@@ -1,0 +1,735 @@
+Constraints	Vazby
+Transformations	Transformace
+Tools	Nástroje
+Points and planes repetition	Body a násobení bodů a rovin
+Line	Přímka
+Polyline	Lomená čára
+Plane (offset from a plane)	Rovina (odsazená od roviny)
+Plane (parallel through a point)	Rovina (rovnoběžná bodem)
+Plane (angle or normal to a plane)	Rovina (pod úhlem / kolmo k rovině)
+Plane (through a planar curve)	Rovina (rovinnou křivkou)
+Plane (normal to a curve)	Rovina (normála ke křivce)
+Plane (through three points)	Rovina (třemi body)
+Plane (through two lines)	Rovina (dvěma přímkami)
+Plane (through a point and a line)	Rovina (bodem a přímkou)
+Plane (tangent to a surface)	Rovina (tečná k ploše)
+Boundary	Hranice
+Extract	Vyjmout plochu
+Circle	Kružnice
+Corner	Zaoblení rohu
+Connect curve	Spojovací křivka
+Conic	Kuželosečka
+Spline	Spline
+Helix	Šroubovice
+Spiral	Spirála
+Sphere	Koule
+Cylinder	Válec
+Blend	Přechodová plocha
+Join	Spojit
+Healing	Opravit
+Curve smooth	Vyhladit křivku
+Untrim	Zrušit oříznutí
+Trim	Oříznout
+Shape fillet	Zaoblení ploch
+Edge fillet	Zaoblení hran
+Variable fillet	Zaoblení s proměnným poloměrem
+Extrapolate	Extrapolovat
+&Small	&Malé
+&Medium	&Střední
+&Large	&Velké
+&Geometry	&Geometrie
+S&pecifications	&Specifikace
+&Compass	&Kompas
+&Collapse All	&Sbalit vše
+Black	Černá
+White	Bílá
+Grey	Šedá
+Red	Červená
+Orange	Oranžová
+Yellow	Žlutá
+Green	Zelená
+Cyan	Azurová
+Blue	Modrá
+Purple	Fialová
+Pink	Růžová
+Brown	Hnědá
+%1: %2 mm	%1: %2 mm
+Current selection :	Aktuální výběr:
+Mass	Hmotnost
+Graphic	Grafika
+Center of Gravity	Těžiště
+Inertia Matrix	Matice setrvačnosti
+Only main body	Jen hlavní těleso
+Fill	Výplň
+Color	Barva
+Transparency	Průhlednost
+(body colour)	(barva tělesa)
+Linetype	Typ čáry
+Lines and Curves	Čáry a křivky
+Symbol	Symbol
+Global Properties	Obecné vlastnosti
+Shown	Zobrazeno
+Pickable	Lze vybrat
+Low Intensity	Tlumeně
+Layers	Vrstvy
+Rendering Style	Styl vykreslení
+No specific rendering	Žádné zvláštní vykreslení
+%1 kB	%1 kB
+%1 MB	%1 MB
+Feature Properties	Vlastnosti prvku
+Feature Name	Název prvku
+Creation Date	Datum vytvoření
+Last Modification	Poslední změna
+Document	Dokument
+Product	Sestava
+Name	Název
+not saved yet (%1)	zatím neuloženo (%1)
+Path	Cesta
+Size	Velikost
+Last Change	Poslední změna
+Attributes	Atributy
+Read only	Jen pro čtení
+Created	Vytvořeno
+Last saved	Naposledy uloženo
+Saved by	Uložil
+Saved with	Uloženo verzí
+Modified	Změněn
+Save as new	Uložit jako nový
+Save Management	Správa ukládání
+State	Stav
+Location	Umístění
+Action	Akce
+Access	Přístup
+Save As...	Uložit jako...
+Propagate directory	Použít složku pro vše
+Reset	Vrátit
+Save As	Uložit jako
+Assembly (*.mlasm)	Sestava (*.mlasm)
+Part (*.mlpart)	Díl (*.mlpart)
+%1 Unsaved File(s) Left	Zbývá neuložených souborů: %1
+Wheel: comes closer	Kolečko: přibližuje
+Wheel: steps back	Kolečko: oddaluje
+Try the mouse here: drag with the buttons and keys of the scheme	Vyzkoušej si tu myš: táhni s tlačítky a klávesami zvoleného schématu
+Orbit	Otáčení
+Pan	Posun
+Zoom (drag up comes closer)	Zoom (tah nahoru přibližuje)
+Nothing	Nic
+no key	bez klávesy
+not used	nepoužito
+middle button	prostřední tlačítko
+right button	pravé tlačítko
+left button	levé tlačítko
+middle + left	prostřední + levé
+middle + right	prostřední + pravé
+left + right	levé + pravé
+Mouse and Navigation	Myš a navigace
+mouse orbit pan zoom wheel scheme buttons speed	myš otáčení posun zoom kolečko schéma tlačítka rychlost mouse orbit pan wheel
+Mouse scheme:	Schéma myši:
+Custom scheme: the drag that does each view change	Vlastní schéma: tah, který dělá jednotlivé změny pohledu
+Orbit:	Otáčení:
+Pan:	Posun:
+Zoom:	Zoom:
+Speed and direction	Rychlost a směr
+Orbit speed:	Rychlost otáčení:
+Pan speed:	Rychlost posunu:
+Zoom speed (drag and wheel):	Rychlost zoomu (tah i kolečko):
+Reverse the wheel (turn forward to step back)	Obrátit kolečko (otočením dopředu oddálit)
+The left button alone selects and the right button alone opens the menu: neither can be a view change.\nThe wheel always zooms about the cursor.	Samotné levé tlačítko vybírá a samotné pravé otevírá menu: ani jedno nemůže měnit pohled.\nKolečko vždy zoomuje kolem kurzoru.
+The left or the right button alone cannot orbit, pan or zoom: they select and open the menu. Add a key.	Samotným levým ani pravým tlačítkem nelze otáčet, posouvat ani zoomovat: slouží k výběru a menu. Přidej klávesu.
+Two view changes have the same buttons and keys.	Dvě změny pohledu mají stejná tlačítka a klávesy.
+Graphics	Grafika
+background colour color selection preselection body edge line light shading anti-aliasing msaa accuracy sag mesh tessellation smooth vertices triangles view mode z-buffer depth	pozadí barva barvy výběr předvýběr těleso hrana čára světlo stínování vyhlazování přesnost síť vrcholy trojúhelníky režim zobrazení hloubka background colour color selection edge light anti-aliasing accuracy
+Background	Pozadí
+Graduated colour background	Pozadí s barevným přechodem
+Background, top	Pozadí, nahoře
+Background, bottom	Pozadí, dole
+Top (the only colour when not graduated):	Nahoře (jediná barva bez přechodu):
+Colours of the view	Barvy pohledu
+Selected elements	Vybrané prvky
+Preselected elements	Předvybrané prvky
+Body without a colour of its own	Těleso bez vlastní barvy
+Selected elements:	Vybrané prvky:
+Preselected elements (under the cursor):	Předvybrané prvky (pod kurzorem):
+Body without a colour of its own:	Těleso bez vlastní barvy:
+Edges of bodies	Hrany těles
+Draw the edges	Kreslit hrany
+Edges	Hrany
+Colour:	Barva:
+Light and quality	Světlo a kvalita
+A light from the upper left (faces of a part differ in brightness)	Světlo zleva shora (stěny dílu se liší jasem)
+A lamp at the eye (even)	Lampa u oka (rovnoměrné)
+Light:	Světlo:
+Ambient light:	Okolní světlo:
+Anti-aliasing (smooth edges):	Vyhlazování hran (anti-aliasing):
+Accuracy of the shapes (3D accuracy)	Přesnost tvarů (3D přesnost)
+Proportional to the size of the body	Úměrná velikosti tělesa
+Fixed, the same on every body	Pevná, stejná pro každé těleso
+Sag:	Odchylka sítě:
+Proportional: coefficient (0.1 to 1):	Úměrná: koeficient (0,1 až 1):
+Fixed: sag (0.01 to 10 mm):	Pevná: odchylka (0,01 až 10 mm):
+A low value gives a fine mesh and a slow redraw; a high one a coarse mesh and a quick redraw. The edges and the\nfaces share it. It applies to what is shown from the next display on.	Nízká hodnota dává jemnou síť a pomalé překreslování, vysoká hrubou síť a rychlé. Platí pro hrany i stěny\na projeví se od dalšího zobrazení.
+View mode	Režim zobrazení
+All edges	Všechny hrany
+Half visible smooth edges	Hladké hrany poloviční viditelností
+No smooth edges (and no seams of round faces)	Bez hladkých hran (a švů oblých ploch)
+Edges:	Hrany:
+Show the vertices of the edges	Zobrazit vrcholy hran
+Show the triangles of the mesh on the faces	Zobrazit trojúhelníky sítě na stěnách
+Isoparametric lines on each face, in U and in V:	Izoparametrické čáry na každé stěně, ve směru U a V:
+Display all elements using Z-buffer depth (planes, lines and points hide behind bodies)	Zobrazovat vše podle hloubky (roviny, přímky a body se schovají za tělesy)
+Selection	Výběr
+selection preselect preselection highlight hover tolerance pixel pick click	výběr předvýběr zvýraznění tolerance pixel klik selection preselection hover pick
+Picking	Výběr myší
+Light up the element under the cursor before the click	Rozsvítit prvek pod kurzorem ještě před kliknutím
+Hit tolerance (how near an edge or vertex is found):	Tolerance zásahu (jak blízko se najde hrana nebo vrchol):
+Part	Díl
+part delete confirm ask dialog body feature	díl mazání potvrzení dotaz těleso prvek part delete confirm
+Ask before deleting a body or several selected elements	Zeptat se před smazáním tělesa nebo více vybraných prvků
+tree specification expand product automatic collapse	strom specifikace rozbalení sestava automaticky tree expand product
+Expansion	Rozbalování
+Open a product's tree fully whenever it is rebuilt	Po každé přestavbě rozbalit strom sestavy celý
+Import / Export	Import / Export
+export import step iges ap214 ap242 unit inch wireframe points format	export import step iges ap214 ap242 jednotka palec drátová geometrie body formát unit inch wireframe
+Export starts with	Export začíná s
+Format:	Formát:
+AP242 (with product manufacturing information)	AP242 (s výrobními informacemi PMI)
+STEP version:	Verze STEP:
+Length unit:	Jednotka délky:
+Include points, lines, planes and axis systems	Zahrnout body, přímky, roviny a osové systémy
+Constraints and Measure	Vazby a měření
+measure line colour color width text height size dimension	měření čára barva šířka text výška velikost kóta measure line colour color
+Measure lines	Čáry měření
+Measure line	Čára měření
+Line colour:	Barva čáry:
+Measure text	Text měření
+Text colour:	Barva textu:
+Line width:	Šířka čáry:
+Text height:	Výška textu:
+The measure picked in the tree stays heavier and red.	Měření vybrané ve stromu zůstává silnější a červené.
+Drawing	Výkres
+drawing sheet format size a3 a4 orientation projection standard iso asme author	výkres list formát velikost a3 a4 orientace promítání norma iso asme autor drawing sheet
+A new drawing	Nový výkres
+Landscape	Na šířku
+Portrait	Na výšku
+Third angle (ASME)	Třetí úhel (ASME)
+First angle (ISO)	První úhel (ISO)
+Projection:	Promítání:
+ISO frame and title block	Rám a razítko ISO
+ISO frame and Czech title block	Rám ISO a české razítko
+ANSI frame and title block	Rám a razítko ANSI
+Blank (no title block)	Prázdný (bez razítka)
+Simple title block	Jednoduché razítko
+Sheet template:	Šablona listu:
+ISO 129 (values along the line)	ISO 129 (hodnoty podél čáry)
+ASME Y14.5 (values horizontal)	ASME Y14.5 (hodnoty vodorovně)
+Dimensioning standard:	Kótovací norma:
+Author in the title block:	Autor v razítku:
+Calibrating a picture: the two axes agreeing within this are scaled alike, a larger difference is an affinity	Kalibrace obrázku: osy, které se shodují v této toleranci, se zvětší stejně; větší rozdíl je afinita
+Calibrated picture, the axes alike within:	Kalibrovaný obrázek, osy shodné v rozmezí:
+General	Obecné
+general recent files list start page history	obecné poslední soubory seznam úvodní stránka historie jazyk general recent language
+Recent files	Poslední soubory
+Files listed in File and on the start page (0 keeps none):	Počet souborů v menu Soubor a na úvodní stránce (0 žádné):
+English	English
+Language of menus and toolbars (after a restart):	Jazyk programu (po novém spuštění):
+Units	Jednotky
+units decimal places digits measure display round length angle area volume millimeter	jednotky desetinná místa měření zobrazení zaokrouhlení délka úhel plocha objem units decimal
+Units of measured values	Jednotky měřených hodnot
+Millimeter (mm)	Milimetr (mm)
+Centimeter (cm)	Centimetr (cm)
+Meter (m)	Metr (m)
+Square millimeter (mm2)	Čtvereční milimetr (mm2)
+Square centimeter (cm2)	Čtvereční centimetr (cm2)
+Square meter (m2)	Čtvereční metr (m2)
+Cubic millimeter (mm3)	Krychlový milimetr (mm3)
+Cubic centimeter (cm3)	Krychlový centimetr (cm3)
+Cubic meter (m3)	Krychlový metr (m3)
+Liter (L)	Litr (L)
+Degree (deg)	Stupeň (deg)
+Radian (rad)	Radián (rad)
+Decimal places:	Desetinná místa:
+They apply to what Measure says. The model itself stays in millimetres and degrees.	Platí pro výsledky měření. Model sám zůstává v milimetrech a stupních.
+Sketcher	Náčrtník
+sketch grid snap construction constraint horizontal vertical auto smartpick plane screen	skica náčrt mřížka přichytávání konstrukce vazba vodorovně svisle rovina sketch grid snap constraint
+Grid	Mřížka
+Snap to grid when a sketch starts	Na začátku náčrtu přichytávat k mřížce
+Automatic: a round step that follows the zoom	Automaticky: kulatý krok podle zoomu
+Fixed step	Pevný krok
+Step:	Krok:
+Fixed step:	Pevný krok:
+Geometry	Geometrie
+New curves are construction elements (dashed, not part of a profile)	Nové křivky jsou konstrukční (čárkované, netvoří profil)
+Constraints made while drawing	Vazby vytvářené při kreslení
+A line drawn near horizontal or vertical is made so	Čára kreslená téměř vodorovně nebo svisle se tak rovnou udělá
+Near means within:	Téměř znamená do:
+View	Zobrazení
+Turn the view square to the sketch plane when a sketch starts	Na začátku náčrtu natočit pohled kolmo k jeho rovině
+Search settings	Hledat v nastavení
+Show	Zobrazit
+Rename	Přejmenovat
+Activate	Aktivovat
+Deactivate	Deaktivovat
+Replace...	Nahradit...
+Select	Výběr
+Rectangle	Obdélník
+Oriented Rectangle	Natočený obdélník
+Parallelogram	Rovnoběžník
+Elongated Hole	Drážka
+Cylindrical Elongated Hole	Oblouková drážka
+Keyhole Profile	Klíčová dírka
+Hexagon	Šestiúhelník
+Centered Rectangle	Obdélník ze středu
+Centered Parallelogram	Rovnoběžník ze středu
+Three Point Circle	Kružnice třemi body
+Circle Using Coordinates	Kružnice ze souřadnic
+Tri-Tangent Circle	Kružnice tečná ke třem čarám
+Three Point Arc	Oblouk třemi body
+Three Point Arc Starting With Limits	Oblouk třemi body od krajů
+Arc (center, start, end)	Oblouk (střed, začátek, konec)
+Spline (double click or Esc ends it)	Spline (ukončí dvojklik nebo Esc)
+Connect (tangent curve between two curves)	Spojit (tečná křivka mezi dvěma křivkami)
+Ellipse	Elipsa
+Parabola by Focus	Parabola z ohniska
+Hyperbola by Focus	Hyperbola z ohniska
+Axis (the line a Revolve or a Revolve Cut turns about)	Osa (čára, kolem které otáčí rotace a rotační vybrání)
+Corner (round two lines)	Zaoblení rohu (dvě čáry)
+Trim (cut a curve at the others)	Oříznout (odstranit kus křivky mezi ostatními)
+Break (split a curve in two where you click)	Rozdělit (křivku na dvě v místě kliknutí)
+Erase	Smazat
+Close arc	Uzavřít oblouk
+Complement of an arc	Doplněk oblouku
+Dimension (double-click a value to change it)	Kóta (dvojklikem na hodnotu ji změníš)
+Mirror (pick the elements, then the axis)	Zrcadlit (vyber prvky, potom osu)
+Symmetry (mirror, the original becomes auxiliary)	Symetrie (zrcadlit, originál se stane konstrukčním)
+Translate (the picked elements)	Posunout (vybrané prvky)
+Rotate (the picked elements)	Otočit (vybrané prvky)
+Scale (the picked elements, or all)	Změnit měřítko (vybraných, nebo všeho)
+Offset (pick a curve)	Odsadit (vyber křivku)
+Project 3D Elements	Promítnout 3D prvky
+Intersect 3D Elements	Průsečík s 3D prvky
+Project Silhouette	Promítnout obrys
+Horizontal/Vertical	Vodorovně / svisle
+Coincident	Ztotožnit
+Equal	Stejně velké
+Parallel	Rovnoběžně
+Perpendicular	Kolmo
+Unfix	Uvolnit
+Midpoint	Do středu
+Concentric	Soustředně
+Collinear	Na jedné přímce
+Empty View: click where the blank view goes (Esc cancels)	Prázdný pohled: klikni, kam patří (Esc ruší)
+Click where the picture's lower left corner goes (Esc cancels)	Klikni, kam patří levý dolní roh obrázku (Esc ruší)
+Click the first point of a horizontal distance on the picture (Esc cancels)	Klikni na první bod vodorovné vzdálenosti na obrázku (Esc ruší)
+Polyline: click the corners one after another (Esc ends)	Lomená čára: klikej rohy jeden po druhém (Esc ukončí)
+Rectangle: click two opposite corners (Esc ends)	Obdélník: klikni na dva protilehlé rohy (Esc ukončí)
+Centered rectangle: click the center, then a corner (Esc ends)	Obdélník ze středu: klikni na střed a pak na roh (Esc ukončí)
+Circle: click the center, then a point on the circle (Esc ends)	Kružnice: klikni na střed a pak na bod kružnice (Esc ukončí)
+Click the second point of the horizontal distance	Klikni na druhý bod vodorovné vzdálenosti
+Click the second point of the vertical distance	Klikni na druhý bod svislé vzdálenosti
+Calibrate Picture	Kalibrace obrázku
+Real distance between the two points (mm on the part)	Skutečná vzdálenost obou bodů (mm na dílu)
+Click the first point of a vertical distance (Esc: the horizontal one serves both ways)	Klikni na první bod svislé vzdálenosti (Esc: vodorovná platí pro oba směry)
+Insert DXF	Vložit DXF
+DXF drawings (*.dxf)	Výkresy DXF (*.dxf)
+The file names no unit. Its numbers are in	Soubor neuvádí jednotku. Jeho čísla jsou v
+Insert Picture	Vložit obrázek
+Pictures (*.jpg *.jpeg *.png)	Obrázky (*.jpg *.jpeg *.png)
+The file cannot be read	Soubor nelze přečíst
+That is no picture	To není obrázek
+Width on the sheet (mm)	Šířka na listu (mm)
+Click a picture first	Nejdřív klikni na obrázek
+Picture Size	Velikost obrázku
+This picture cannot be calibrated (it is not a PNG or JPEG)	Tento obrázek nelze kalibrovat (není to PNG ani JPEG)
+Picture scaled by one distance (both axes alike)	Obrázek zvětšen podle jedné vzdálenosti (obě osy stejně)
+The axes differ by %1 %: the picture is stretched by each axis (affinity)	Osy se liší o %1 %: obrázek je roztažen po každé ose zvlášť (afinita)
+The axes differ by %1 %: averaged, the picture keeps its proportions	Osy se liší o %1 %: zprůměrováno, obrázek si drží poměr stran
+Hide/Show: select a view or an annotation first (Swap shows what is hidden)	Skrýt / zobrazit: nejdřív vyber pohled nebo popisek (Prohození ukáže skryté)
+%1 hidden element(s); Swap visible space shows them	Skrytých prvků: %1; ukáže je Prohodit viditelný prostor
+The hidden space: select an element and press Hide/Show to bring it back	Skrytý prostor: vyber prvek a stiskni Skrýt / zobrazit, vrátí se
+empty view	prázdný pohled
+Picture	Obrázek
+Drawn lines, arcs and texts (%1)	Kreslené čáry, oblouky a texty (%1)
+Print Sheet	Tisk listu
+The sheet could not be printed	List se nepodařilo vytisknout
+%1 cannot be opened	%1 nelze otevřít
+%1 already points at %2 (links go one way)	%1 už odkazuje na %2 (vazby vedou jen jedním směrem)
+%1 holds no %2	%1 neobsahuje %2
+Desk: open a document first	Odkazy dokumentů: nejdřív otevři dokument
+Desk	Odkazy dokumentů
+Document / link	Dokument / odkaz
+Status	Stav
+Find...	Najít...
+Automatic: the copy is brought up to date when the source is saved or the window comes forward. Off: by hand (Synchronize, Update).	Automaticky: kopie se obnoví, když se zdroj uloží nebo okno přijde dopředu. Vypnuto: ručně (Synchronizovat, Aktualizovat).
+Refresh	Obnovit seznam
+New links automatic	Nové odkazy automaticky
+Loaded	Načtený
+  (automatic)	  (automaticky)
+%1 of %2 links synchronized	Synchronizováno odkazů: %1 z %2
+File Selection	Výběr souboru
+Modeleta designs (*.mlpart *.mlasm *.mitpart *.mitproduct *.mitcad);;All files (*)	Návrhy Modeleta (*.mlpart *.mlasm *.mitpart *.mitproduct *.mitcad);;Všechny soubory (*)
+The links point at %1 now: Synchronize brings the copies up to date	Odkazy teď vedou na %1: Synchronizovat obnoví kopie
+The picture has no size	Obrázek nemá velikost
+The two points are too close across the picture, or the distance is not positive	Oba body jsou na obrázku vodorovně příliš blízko, nebo vzdálenost není kladná
+The two points are too close up the picture, or the distance is not positive	Oba body jsou na obrázku svisle příliš blízko, nebo vzdálenost není kladná
+The line stands square to the plane: pick another line.	Přímka stojí kolmo k rovině: vyber jinou přímku.
+The two edges lie on one line: pick two that span a plane.	Obě hrany leží na jedné přímce: vyber dvě, které určují rovinu.
+The point lies on the edge's line: pick another point.	Bod leží na přímce hrany: vyber jiný bod.
+The three points lie on one line: pick points that span a plane.	Všechny tři body leží na jedné přímce: vyber body, které určují rovinu.
+Tree	Strom
+The drawing's tree: sheets, views and annotations	Strom výkresu: listy, pohledy a popisky
+The chosen part	Vybraný díl
+&New Drawing	&Nový výkres
+The drawing %1 does not open	Výkres %1 se neotevře
+The plane pick did not bring the sheet back	Výběr roviny nevrátil list
+The click did not place the view	Kliknutí pohled neumístilo
+Drafting	Kreslení
+View: pick a plane or a flat face in the 3D window, then click on the sheet	Pohled: vyber rovinu nebo plochou stěnu ve 3D okně a pak klikni na list
+Base View: the orientation chosen in the panel	Základní pohled: orientace zvolená v panelu
+Projected View	Promítnutý pohled
+Section View	Řez
+Detail View	Detail
+Break View	Zlomený pohled
+Empty View: click on the sheet where the blank view goes (for lines, texts, pictures)	Prázdný pohled: klikni na list, kam patří (pro čáry, texty, obrázky)
+Insert DXF: a 2D drawing file becomes a new view of its own lines, arcs and texts	Vložit DXF: 2D výkres se stane novým pohledem z vlastních čar, oblouků a textů
+Insert Picture: a JPG or PNG file, then click where its lower left corner goes	Vložit obrázek: soubor JPG nebo PNG, pak klikni, kam patří jeho levý dolní roh
+Picture Size: the width of the selected picture on the sheet	Velikost obrázku: šířka vybraného obrázku na listu
+Calibrate Picture: the selected picture is scaled by a known horizontal and vertical distance	Kalibrace obrázku: vybraný obrázek se zvětší podle známé vodorovné a svislé vzdálenosti
+Dimension: one element and its place, or two elements and the dimension between them	Kóta: jeden prvek a její místo, nebo dva prvky a kóta mezi nimi
+Ordinate	Kóty od počátku
+Baseline and Chain Dimensions	Řetězové kóty a kóty od základny
+Model Items: the dimensions of the model's sketches	Prvky modelu: kóty náčrtů modelu
+Center Mark	Značka středu
+Centerline	Osa
+Line: its two ends, on a view or on the sheet	Čára: dva její konce, v pohledu nebo na listu
+Polyline: click the corners one after another, Esc ends	Lomená čára: klikej rohy jeden po druhém, Esc ukončí
+Rectangle: two opposite corners	Obdélník: dva protilehlé rohy
+Centered Rectangle: the center, then a corner	Obdélník ze středu: střed a pak roh
+Circle: the center, then a point on it	Kružnice: střed a pak bod na ní
+Arc: the center, the start and the end	Oblouk: střed, začátek a konec
+Text	Text
+Note	Poznámka
+Datum Label	Značka základny
+Feature Control Frame	Geometrická tolerance
+Surface Finish	Drsnost povrchu
+Weld Symbol	Značka svaru
+Hole Table	Tabulka otvorů
+Bill of Materials	Kusovník
+Balloon	Pozice (balonek)
+Delete the selection	Smazat výběr
+Sheet Settings: format, orientation, projection, template, title block, standard	Nastavení listu: formát, orientace, promítání, šablona, razítko, norma
+Export Drawing: PDF, SVG, DXF or DWG	Export výkresu: PDF, SVG, DXF nebo DWG
+Print the sheet at its own size	Tisknout list ve skutečné velikosti
+Update: project the views again from the model	Aktualizovat: znovu promítnout pohledy z modelu
+Fit the sheet in the window	Přizpůsobit list oknu
+Frames	Rámečky
+Frames of the views: shown or hidden	Rámečky pohledů: zobrazit nebo skrýt
+Sheet border and title block: shown or hidden	Rám listu a razítko: zobrazit nebo skrýt
+3D layer: the projected model, shown or hidden	Vrstva 3D: promítnutý model, zobrazit nebo skrýt
+2D layer: lines, arcs, texts and pictures drawn by hand, shown or hidden	Vrstva 2D: ručně kreslené čáry, oblouky, texty a obrázky, zobrazit nebo skrýt
+Hidden edges of the model: shown (the views draw them) or hidden	Zakryté hrany modelu: zobrazit (kreslí je pohledy) nebo skrýt
+The view shows everything (a body picked in the tree: only that one). 	Pohled ukazuje vše (těleso vybrané ve stromu: jen to). 
+The view shows only %1. 	Pohled ukazuje jen %1. 
+Pick a plane or a flat face, or two edges, an edge and a point, or three points	Vyber rovinu nebo plochou stěnu, případně dvě hrany, hranu a bod, nebo tři body
+Export	Export
+STEP (*.stp)	STEP (*.stp)
+IGES (*.igs)	IGES (*.igs)
+AP214 (ISO 10303-214, the default)	AP214 (ISO 10303-214, výchozí)
+AP242 (ISO 10303-242, with product manufacturing information)	AP242 (ISO 10303-242, s výrobními informacemi PMI)
+AP203 (ISO 10303-203, configuration controlled design)	AP203 (ISO 10303-203, návrh s řízenou konfigurací)
+AP214 CD (committee draft)	AP214 CD (návrh komise)
+AP214 DIS (draft international standard)	AP214 DIS (návrh mezinárodní normy)
+Comes later: the kernel writes AP214 and AP242	Přijde později: jádro zapisuje AP214 a AP242
+Browse...	Procházet...
+The wireframe of the part as it is drawn, written beside the bodies (lines as long as they are drawn, planes as the squares drawn)	Drátová geometrie dílu tak, jak je nakreslená, zapsaná vedle těles (přímky v kreslené délce, roviny jako kreslené čtverce)
+File:	Soubor:
+IGES (*.igs *.iges)	IGES (*.igs *.iges)
+STEP (*.stp *.step)	STEP (*.stp *.step)
+Choose the file to write	Vyber soubor k zápisu
+File written: %1	Soubor zapsán: %1
+The point cannot be put on the other side of the line: something holds it.	Bod nelze dát na druhou stranu čáry: něco ho drží.
+An axis system or an end of a line cannot be projected: pick the point, line, curve or plane	Osový systém ani konec čáry promítnout nelze: vyber bod, čáru, křivku nebo rovinu
+The edge is projected as its wall: it keeps its place when the edge is chamfered or rounded	Hrana se promítne jako svá stěna: drží místo, když se hrana srazí nebo zaoblí
+%1 edges are projected as their walls: they keep their places when the edges are chamfered or rounded	Hrany (%1) se promítnou jako své stěny: drží místo, když se hrany srazí nebo zaoblí
+A corner needs two curves with ends.	Zaoblení rohu potřebuje dvě křivky s konci.
+The two curves do not meet in a corner: join them first.	Obě křivky se v rohu nepotkávají: nejdřív je spoj.
+The curves run straight on: there is no corner to round.	Křivky na sebe plynule navazují: není tu roh k zaoblení.
+A radius of this size does not fit between the two curves.	Poloměr této velikosti se mezi obě křivky nevejde.
+The corner could not be rounded: 	Roh se nepodařilo zaoblit: 
+a curve could not be cut.	křivku se nepodařilo rozříznout.
+the pieces at the corner could not be removed.	kousky v rohu se nepodařilo odstranit.
+the cut ends were not found.	konce po řezu se nenašly.
+the arc was refused.	oblouk byl odmítnut.
+no arc was made.	oblouk nevznikl.
+the arc could not be made tangent to the second curve.	oblouk se nepodařilo udělat tečný ke druhé křivce.
+fully constrained	plně určený
+%1 degrees of freedom	stupňů volnosti: %1
+pick the elements for this constraint (Esc gives it up)	vyber prvky pro tuto vazbu (Esc ji zruší)
+pick what this constraint takes (with the Select tool)	vyber, k čemu vazba patří (nástrojem Výběr)
+Offset: click the curve to offset (or pick a chain with Select first)	Odsazení: klikni na křivku (nebo nejdřív nástrojem Výběr vyber řetěz)
+Length (mm)	Délka (mm)
+Diameter (mm)	Průměr (mm)
+Radius (mm)	Poloměr (mm)
+The plane is parallel to the sketch's plane: it cuts it nowhere	Rovina je rovnoběžná s rovinou náčrtu: nikde ji neprotne
+The corner of the body was projected into the sketch as a point	Roh tělesa byl promítnut do náčrtu jako bod
+The edge of the body was projected into the sketch	Hrana tělesa byla promítnuta do náčrtu
+The two lines cannot be made parallel: one of them must be free to turn, without a horizontal, vertical or perpendicular constraint or a fixed position. (%1)	Obě čáry nelze udělat rovnoběžné: jedna z nich se musí moci otáčet, bez vodorovné, svislé nebo kolmé vazby a bez upevnění. (%1)
+Dimension: move the pointer and click to place it; click another line for a distance or an angle	Kóta: posuň kurzor a kliknutím ji umísti; klikni na další čáru pro vzdálenost nebo úhel
+Dimension: move the pointer and click to place it	Kóta: posuň kurzor a kliknutím ji umísti
+Mirror: pick the elements with Select first, then choose Mirror and click the axis	Zrcadlit: nejdřív nástrojem Výběr vyber prvky, pak zvol Zrcadlit a klikni na osu
+Mirror: click a line (also an auxiliary one) or an axis of the origin	Zrcadlit: klikni na čáru (i konstrukční) nebo na osu počátku
+Tri-tangent circle: %1 of 3 lines picked	Kružnice tečná ke třem čarám: vybráno %1 ze 3
+Arc through three points: click its end point	Oblouk třemi body: klikni na koncový bod
+click to draw, Esc ends the line, Esc again leaves	klikáním kresli, Esc ukončí čáru, další Esc nástroj opustí
+This dimension has no parameter to name	Tato kóta nemá parametr, který by šel pojmenovat
+Rename dimension	Přejmenovat kótu
+Name (other values can use it):	Název (mohou ho používat jiné hodnoty):
+Dimension value	Hodnota kóty
+A value or an expression (d1 * 2, another dimension's name):	Hodnota nebo výraz (d1 * 2, název jiné kóty):
+A reference dimension or one that follows another is not switched: change the one it follows	Referenční kótu ani kótu, která sleduje jinou, nelze přepnout: změň tu, kterou sleduje
+The dimension could not be written as a %1: it is taken off	Kótu nešlo zapsat jako %1: odstraňuje se
+This kind of dimension cannot be taken off its parameter here	Tento druh kóty tu nelze odpojit od parametru
+Copy: pick the elements with Select first	Kopírovat: nejdřív nástrojem Výběr vyber prvky
+%1 element(s) copied	Zkopírováno prvků: %1
+Paste: nothing copied (pick elements, then Ctrl+C)	Vložit: nic není zkopírováno (vyber prvky a stiskni Ctrl+C)
+Paste: the copied elements are gone	Vložit: zkopírované prvky už neexistují
+Translate: pick the elements with Select first	Posunout: nejdřív nástrojem Výběr vyber prvky
+Pattern Definition	Definice pole
+Translation Definition	Definice posunutí
+Mode	Režim
+Duplicate mode (copies; off: the elements move)	Režim kopií (vypnuto: prvky se přesunou)
+Linked: an array that follows its originals	S vazbou: pole, které sleduje originály
+Keep internal constraints of the copies	Zachovat vnitřní vazby kopií
+Direction 1	Směr 1
+Direction 2	Směr 2
+Along a line (click it)	Podél čáry (klikni na ni)
+Between two points (click them)	Mezi dvěma body (klikni na ně)
+Dimension...	Kóta...
+Take the length from a dimension (a linked array follows it)	Převzít délku z kóty (pole s vazbou ji sleduje)
+Translate: click the value of a dimension	Posunout: klikni na hodnotu kóty
+Translate: click a line for the direction	Posunout: klikni na čáru, která určí směr
+Translate: click the first point, then the second	Posunout: klikni na první bod a pak na druhý
+Translate: an angle is not a length	Posunout: úhel není délka
+Translate: click the second point	Posunout: klikni na druhý bod
+Rotate: pick the elements with Select first	Otočit: nejdřív nástrojem Výběr vyber prvky
+Rotation Definition	Definice otočení
+Duplicate	Kopie
+Duplicate mode (copies; off: the elements turn)	Režim kopií (vypnuto: prvky se otočí)
+Linked: a pattern that follows its originals	S vazbou: pole, které sleduje originály
+Share out over 360 degrees	Rozdělit po 360 stupních
+Center	Střed
+click a point of the sketch	klikni na bod náčrtu
+Pick...	Vybrat...
+Rotate: click a point of the sketch (or the origin) as the centre	Otočit: klikni na bod náčrtu (nebo počátek) jako střed
+Rotate: choose the centre first (click a point of the sketch)	Otočit: nejdřív zvol střed (klikni na bod náčrtu)
+click near the end of a curve	klikni poblíž konce křivky
+Connect: click near the end of the first curve, then near the end of the second	Spojit: klikni poblíž konce první křivky a pak druhé
+Connect: choose the continuity and the tension, then OK (a click picks the end again)	Spojit: zvol návaznost a napětí, pak OK (kliknutím vybereš konec znovu)
+Connect: now the second curve	Spojit: teď druhou křivku
+Connect Curve	Spojovací křivka
+%1 constraint(s) or dimension(s) are tied to this curve and will be lost when it is made again. Continue?	Na tuto křivku je navázáno vazeb nebo kót: %1. Při novém vytvoření se ztratí. Pokračovat?
+Offset Definition	Definice odsazení
+Instances	Instance
+Linked: follows the original and is edited again	S vazbou: sleduje originál a dá se znovu upravit
+Corners as they are	Rohy beze změny
+Sharp corners	Ostré rohy
+Round corners	Zaoblené rohy
+Corners:	Rohy:
+To the other side	Na druhou stranu
+Offset: pick the curves with Select first	Odsazení: nejdřív nástrojem Výběr vyber křivky
+Scale Definition	Definice měřítka
+Duplicate mode (a scaled copy; off: the elements are scaled)	Režim kopií (zvětšená kopie; vypnuto: zvětší se prvky)
+Keep internal constraints of the copy	Zachovat vnitřní vazby kopie
+Scale	Měřítko
+Center of gravity of the elements	Těžiště prvků
+Scale: click a point of the sketch as the centre (the origin is the default)	Měřítko: klikni na bod náčrtu jako střed (výchozí je počátek)
+Scale: the centre is the origin; click a point of the sketch to take another	Měřítko: střed je počátek; jiný zvolíš kliknutím na bod náčrtu
+A tangent arc needs a curve to continue: draw a line first.	Tečný oblouk potřebuje křivku, na kterou naváže: nejdřív nakresli čáru.
+Tangent arc: click its end point	Tečný oblouk: klikni na koncový bod
+Arc through three points: click a point it passes through	Oblouk třemi body: klikni na bod, kterým prochází
+%1 element(s) picked	Vybráno prvků: %1
+no dimension value near the double click (%1 known)	u dvojkliku není hodnota kóty (známých: %1)
+This dimension follows %1: change the dimension without brackets	Tato kóta sleduje %1: změň kótu bez závorek
+A reference dimension only shows the size: its value cannot be edited	Referenční kóta jen ukazuje velikost: její hodnotu nelze měnit
+Angle (degrees)	Úhel (stupně)
+Dimension value (mm)	Hodnota kóty (mm)
+constraint given up	vazba zrušena
+Reference	Referenční
+The dimension only shows the size (in brackets) and holds nothing	Kóta jen ukazuje velikost (v závorkách) a nic nedrží
+Distance	Vzdálenost
+The distance of the two lines instead of their angle: they are made parallel	Vzdálenost dvou čar místo jejich úhlu: udělají se rovnoběžné
+Allow symmetry line	Povolit osu symetrie
+Click a third line: the two lines become symmetric about it	Klikni na třetí čáru: obě čáry budou podle ní souměrné
+Horizontal Measure Direction	Měřit vodorovně
+Vertical Measure Direction	Měřit svisle
+Aligned (the distance)	Zarovnaná (vzdálenost)
+Horizontal alignment	Vodorovné zarovnání
+Vertical alignment	Svislé zarovnání
+Parallelism	Rovnoběžnost
+Perpendicularity	Kolmost
+Equal length	Stejná délka
+Concentricity	Soustřednost
+Equal radius	Stejný poloměr
+Position Dimension	Poloha kóty
+Click the line of symmetry	Klikni na osu symetrie
+Edit pattern...	Upravit pole...
+Make the copies independent	Udělat kopie nezávislé
+Value or expression...	Hodnota nebo výraz...
+Remove dependency (holds its own value)	Odpojit od výrazu (drží vlastní hodnotu)
+no dimension near (%1 values known)	poblíž není kóta (známých hodnot: %1)
+Elements: %1	Prvky: %1
+Curves: %1 (lines %2)	Křivky: %1 (úseček %2)
+Construction elements: %1	Konstrukční prvky: %1
+Type: Point	Typ: bod
+Position: %1, %2 mm	Poloha: %1, %2 mm
+Fixed: %1	Upevněný: %1
+yes	ano
+no	ne
+Constrained: %1	Určený vazbami: %1
+Type: %1	Typ: %1
+Length: %1 mm	Délka: %1 mm
+From: %1, %2	Od: %1, %2
+To: %1, %2	Do: %1, %2
+Center: %1, %2	Střed: %1, %2
+Radius: %1 mm	Poloměr: %1 mm
+Construction element: %1	Konstrukční prvek: %1
+Fully constrained: %1	Plně určený: %1
+Curve	Křivka
+Cone	Kužel
+Torus	Torus
+ (plane)	 (rovina)
+ (cylinder)	 (válec)
+ (cone)	 (kužel)
+ (sphere)	 (koule)
+ (torus)	 (torus)
+Classic CAD: middle button pans, middle + left or right orbits	Klasický CAD: prostřední posouvá, prostřední + levé nebo pravé otáčí
+Mitcad: middle pans, Shift + middle orbits	Mitcad: prostřední posouvá, Shift + prostřední otáčí
+Alt + left orbits, Alt + middle pans, Alt + right zooms	Alt + levé otáčí, Alt + prostřední posouvá, Alt + pravé zoomuje
+Middle orbits, Ctrl + middle pans, Shift + middle zooms	Prostřední otáčí, Ctrl + prostřední posouvá, Shift + prostřední zoomuje
+Right orbits, middle pans, Ctrl + right zooms	Pravé otáčí, prostřední posouvá, Ctrl + pravé zoomuje
+Custom (set below)	Vlastní (nastav níže)
+Restore Defaults	Výchozí hodnoty
+Imported	Načteno
+Opened	Otevřeno
+Show the grid and snap to it when a sketch starts	Na začátku náčrtu zobrazit mřížku a přichytávat k ní
+Grid (shown, clicks snap to it)	Mřížka (zobrazená, kliknutí se na ni přichytávají)
+Grid %1 mm, darker lines every %2 mm	Mřížka %1 mm, tmavé linky po %2 mm
+; clicks snap every %1 mm	; kliknutí po %1 mm
+Dimension style	Kótovací styl
+Save as...	Uložit jako…
+Delete	Smazat
+Filled arrow	Plná šipka
+Open arrow	Otevřená šipka
+Oblique stroke	Šikmá čárka
+Dot	Tečka
+None	Bez koncovky
+Line ends:	Zakončení:
+Size of the end:	Velikost zakončení:
+Decimals at most:	Desetinných míst nejvýš:
+Comma (12,5)	Čárka (12,5)
+Point (12.5)	Tečka (12.5)
+Decimal separator:	Desetinný oddělovač:
+Extension past the line:	Přesah vynášecí čáry:
+Gap from the part:	Mezera od hrany:
+Gap between text and line:	Mezera text–čára:
+Along the line (ISO)	Po kótovací čáře (ISO)
+Horizontal (ASME)	Vodorovně (ASME)
+Text:	Text:
+New drawings get this style. An open drawing takes another one from the Dimension style button in its toolbar.	Tento styl dostanou nové výkresy. Otevřenému výkresu styl změníš tlačítkem Kótovací styl v jeho liště.
+Save the dimension style	Uložit kótovací styl
+Name:	Název:
+%1 (adjusted)	%1 (upravený)
+ISO mechanical	ČSN / ISO strojní
+ISO fine	ISO jemný
+ASME	ASME
+Building	Stavební
+Metalwork	Zámečnický
+Joinery	Truhlářský
+AI	AI
+ai model assistant llm mcp connection key permissions	ai model asistent llm mcp připojení klíč oprávnění
+Connections to a model	Připojení k modelu
+Add connection	Přidat připojení
+Find automatically	Najít automaticky
+Remove connection	Odebrat připojení
+Service at an address	Služba na adrese
+Program on this computer (later)	Program v počítači (později)
+Kind:	Způsob:
+Address:	Adresa:
+Remove key	Odebrat klíč
+Key:	Klíč:
+Model:	Model:
+Test	Otestovat
+Use as default	Nastavit jako výchozí
+What AI may do without asking	Co smí AI bez ptaní
+Read the open model and measure	Číst otevřený model a měřit
+Make drawings	Vytvářet výkresy
+Change the model (also its material and properties)	Měnit model (i jeho materiál a vlastnosti)
+Save designs and write other files	Ukládat modely a zapisovat jiné soubory
+Access from outside	Přístup zvenčí
+Another AI program may control Modeleta (MCP)	Jiný AI program smí ovládat Modeletu (MCP)
+The folder it may work in	Složka, ve které smí pracovat
+Choose folder	Vybrat složku
+Copy configuration	Kopírovat nastavení
+none needed for a local model	u lokálního modelu není potřeba
+saved; type a new one to replace it	uložený; nový napiš, když ho chceš nahradit
+default	výchozí
+New connection	Nové připojení
+Local model	Lokální model
+Looking...	Hledám…
+Added: %1	Přidáno: %1
+Nothing new found. Is the model's server running?	Nic nového jsem nenašel. Běží server s modelem?
+On this computer: nothing leaves it.	V tomto počítači: nic z něj neodchází.
+In the local network, not encrypted.	V místní síti, nešifrovaně.
+In the local network.	V místní síti.
+On the internet: your tasks and data from the designs are sent there.	Na internetu: tvoje zadání a data z modelů se posílají tam.
+Enter the address of the service.	Zadej adresu služby.
+An address on the internet must start with https://.	Adresa na internetu musí začínat https://.
+Asking the service...	Ptám se služby…
+The service refused the key.	Služba odmítla klíč.
+No answer: %1	Neodpovídá: %1
+the service lists no model	služba nenabízí žádný model
+It answers. Trying whether the model can use tools...	Odpovídá. Zkouším, jestli model umí používat nástroje…
+Answers, about %1 tokens per second	Odpovídá, asi %1 tokenů za sekundu
+Answers	Odpovídá
+Can use tools, so it can make drawings	Umí používat nástroje, může tedy kreslit výkresy
+Does not use tools, so it cannot make drawings	Nepoužívá nástroje, výkresy tedy kreslit nemůže
+Cannot use tools: %1	Nástroje použít nejde: %1
+Trying whether it sees pictures...	Zkouším, jestli vidí obrázky…
+Sees pictures, so it can check a drawing	Vidí obrázky, může si výkres zkontrolovat
+Does not see pictures, so it cannot check a drawing	Nevidí obrázky, výkres si nezkontroluje
+This is not an address of a service: %1	Tohle není adresa služby: %1
+Put the key into its field, not into the address.	Klíč patří do svého pole, ne do adresy.
+AI chat	Chat s AI
+New conversation	Nový rozhovor
+AI settings	Nastavení AI
+Close	Zavřít
+Make a drawing of this part...	Udělej výkres tohoto dílu…
+Send	Odeslat
+Stop	Zastavit
+The model is working... %1 s	Model pracuje… %1 s
+No connection to a model yet. Set one up with the … button.	Zatím není žádné připojení k modelu. Nastavíš ho tlačítkem …
+Reading the part	Čtu díl
+Looking at the 3D view	Dívám se na 3D pohled
+Making the drawing	Kreslím výkres
+Data leaves this computer	Data opustí tento počítač
+What you write, data of the open design and pictures of its view will be sent to %1. Continue?	To, co napíšeš, údaje o otevřeném modelu a obrázky jeho pohledu se pošlou na %1. Pokračovat?
+Stopped. The next message starts a new conversation.	Zastaveno. Další zpráva začne nový rozhovor.
+The model did not come to an end. Try a simpler task.	Model se nedobral konce. Zkus jednodušší zadání.
+The model did not answer:	Model neodpověděl:
+The model said nothing.	Model nic neřekl.
+Back into Modeleta	Zpátky do Modelety
+Open in a window of its own	Otevřít v samostatném okně
+A connection has no address. Fill it in, or remove the connection.	Připojení nemá adresu. Vyplň ji, nebo připojení odeber.
+for example %1	například %1
+Making the PDF	Dělám PDF
+Reading the parts of the assembly	Čtu díly sestavy
+Opening the part	Otevírám díl
+Line: click point after point (Esc or double click ends the chain, Shift: no snap)	Čára: klikej bod za bodem (Esc nebo dvojklik ukončí řetěz, Shift: bez chytání)
+Oriented rectangle: click the two ends of a side, then the height (Esc ends)	Natočený obdélník: klikni na oba konce strany, pak na výšku (Esc ukončí)
+Elongated hole: click the two centers, then the width (Esc ends)	Drážka: klikni na oba středy, pak na šířku (Esc ukončí)
+Hexagon: click the center, then a corner (Esc ends)	Šestiúhelník: klikni na střed, pak na roh (Esc ukončí)
+Three point circle: click three points on the circle (Esc ends)	Kružnice třemi body: klikni na tři body kružnice (Esc ukončí)
+Three point arc: click the start, a point on the arc, then the end (Esc ends)	Oblouk třemi body: klikni na začátek, bod na oblouku a konec (Esc ukončí)
+Arc: click the center, the start and the end (Esc ends)	Oblouk: klikni na střed, začátek a konec (Esc ukončí)
+Continue with a line	Pokračovat čárou
+Continue with a tangent arc	Pokračovat tečným obloukem
+Continue with an arc through three points	Pokračovat obloukem třemi body

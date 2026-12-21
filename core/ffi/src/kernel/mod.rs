@@ -1,0 +1,4026 @@
+// SPDX-License-Identifier: MIT
+//! The model's [`Kernel`] implemented with the OCCT geometry library. One
+//! CXX bridge per operation family, all sharing the opaque `Shape` type of
+//! [`shape`], so work on different families touches different files. The
+//! C++ halves are in `core/cpp/bridge/`.
+
+pub mod boolean;
+pub mod dressup;
+pub mod exchange;
+pub mod extrude;
+pub mod profile;
+pub mod query;
+pub mod shape;
+pub mod sketch_ref;
+pub mod transform;
+
+// Face operations (F2).
+pub mod faceops;
+// Construction geometry and analysis (F5).
+pub mod analysis;
+pub mod datum;
+// Profile features (F1).
+pub mod profile_feature;
+// Sweeps, lofts, pipes, coils, ribs and webs (F3).
+pub mod sweeps;
+// Sketch text (P3).
+pub mod text;
+// The result store (P7d).
+pub mod persist;
+// Cancellation inside an operation (P7e).
+pub mod cancel;
+// Triangle meshes for 3D printing (3MF export, mitcad#13).
+pub mod mesh;
+// Shaded meshes of faces (USDZ export, mitcad#123).
+pub mod face_mesh;
+// Sheet material construction (mitcad#206).
+pub mod sheet;
+// The faces a run of features made, copied by a pattern.
+pub mod face_copy;
+// Tangent chains of edges and faces, for the hover (mitcad#290).
+pub mod tangent_chain;
+// Bodies from their boundaries and from triangles (the IFC import,
+// mitcad#273).
+pub mod boundary;
+// Contacts of a new Extrude's tool (mitcad#289).
+pub mod contact;
+// BUILD: the face names of derived parts (mitcad#375).
+pub mod build;
+// Contact sets: bodies that stop each other while joints move (mitcad#454).
+pub mod motion_contact;
+// Emboss: profiles wrapped onto cylinders (mitcad#458).
+pub mod emboss;
+// Thin extrusions along chains of sketch curves (mitcad#463).
+pub mod extrude_curves;
+// Boundary Fill: the cells tool bodies enclose (mitcad#457).
+pub mod boundary_fill;
+// Patch, Stitch and Thicken: surface bodies filled, sewn and made solid
+// (mitcad#456).
+pub mod surfaces;
+// Surface modelling, surface sweeps (mitcad#455).
+pub mod surface_sweeps;
+// Surface modelling: Offset Surface, Ruled Surface and Extend (mitcad#455).
+pub mod surface_offsets;
+// Surface modelling: Trim, Untrim, Unstitch and Reverse Normal (mitcad#455).
+pub mod surface_edits;
+// Plastic part features: the bands of lips and grooves (mitcad#459).
+pub mod plastic;
+// Surface modelling: Blend, Boundary, Match and Fair Surface (mitcad#455).
+pub mod surface_fills;
+// Drawings: views with hidden lines removed and round holes (mitcad#471).
+pub mod drawing;
+// Gears: toothed profiles swept along their axis or ruled to an apex
+// (mitcad#472).
+pub mod gear;
+// Faces moved by a rigid motion (mitcad#343).
+pub mod move_faces;
+// A planar face of a body extruded as a profile (mitcad#535).
+pub mod face_extrude;
+// A planar face of a body revolved as a profile (mitcad#539).
+pub mod face_revolve;
+// Display meshes kept in the result store (mitcad#858).
+pub mod display_mesh;
+// C++ exceptions under bridge calls as errors, tested (mitcad#937).
+pub mod exception_probe;
+// A Fillet's or Chamfer's picked edges as polylines (mitcad#957).
+pub mod input_edges;
+// Dogbones: the relief cylinders at a body's inside corners (mitcad#1011).
+pub mod dogbone;
+// Topology counts for Physical Properties (mitcad#1095).
+pub mod topology;
+// Outlines of faces seen along a direction: Project of a curved face
+// (mitcad#1265).
+pub mod face_outline;
+// The assembly structure of STEP files (mitcad#1274).
+pub mod file_structure;
+// Repeated parts: bodies equal up to a rigid motion (mitcad#1277).
+pub mod repeated_parts;
+// Intersection curves: two sketches' curves swept and crossed (mitcad#1405).
+pub mod intersection_curve;
+// Narrow gaps between bodies that touch: face pairs measured (mitcad#1672).
+pub mod print_gaps;
+// Form bodies: the patches of a control cage's limit surface sewn
+// (mitcad#1757).
+pub mod form;
+// Fill Cavity: the empty spaces of a body below a cap plane (mitcad#1818).
+pub mod fill_cavity;
+// Press Pull continued Straight or Along the walls, tapered (mitcad#1850).
+pub mod press_pull;
+// STEP files of a design's component tree (mitcad#1915).
+pub mod step_tree;
+// Kernel calls given up by a Cancel or the time limit (mitcad#1917).
+pub mod abandon;
+// Flex: routes of flexible items, their solids and end ports (mitcad#1713).
+pub mod flex;
+// Flex drape: a Flex item let hang, its chain and its nodes (mitcad#1713).
+pub mod flex_drape;
+// Surface groups of faces for model_render's edges (mitcad#2148).
+pub mod surface_groups;
+// Point Cloud Deviation: closest points on a body's faces (mitcad#2240).
+pub mod point_clouds;
+
+use std::sync::Arc;
+
+use cxx::SharedPtr;
+use mitcad_model::analysis::{
+    CompareOptions, Comparison, Interference, Measurement, PhysicalProperties, Section, Selection,
+    Separation,
+};
+use mitcad_model::datum::{
+    CurveGeometry, PathParameter, PathPoint, SurfaceGeometry, SurfacePoint, Vec3,
+};
+use mitcad_model::exchange::{
+    ExportBody, ExportFormat, ExportOptions, FaceColor, LengthUnit, ReadOptions, StepSchema,
+};
+use mitcad_model::topo::FaceBoundaryRef;
+use mitcad_model::{BodyKind, ImportBody};
+use mitcad_model::{
+    BooleanOp, BooleanOutput, BooleanPiece, BoundingBox, Chamfer, ChamferSize, EdgeInfo, EdgeName,
+    ExtrudeSpec, FaceInfo, FaceName, FeatureUid, Kernel, KernelError, MassProperties,
+    ProfileRegion, SketchFrame,
+};
+use mitcad_model::{Cylinder, ExtrudeFeatureSpec, HoleSpec, Plane, RevolveSpec, ThreadSpec};
+use mitcad_model::{Instance, PrimitiveShape, PrimitiveSpec, TopoName, Transform};
+// Face operations (F2).
+use mitcad_model::{Datum, DatumPlane, VertexName};
+use mitcad_model::{DraftSpec, FilletSet, FilletSize, ShellSpec, ToolInput};
+// .f3d import (T1d).
+use mitcad_model::EdgeMiddle;
+use mitcad_model::FacePoints;
+// Cancellation inside an operation (P7e).
+use mitcad_model::RecomputeMonitor;
+// Errors with their places (mitcad#1612).
+use mitcad_model::notice::{FeatureError, PLACED_TAIL};
+
+pub use shape::ffi::Shape;
+
+fn failed(error: cxx::Exception) -> KernelError {
+    failed_with(error.what())
+}
+
+/// The error of a C++ exception's message (`what`), as `failed` makes it.
+/// A message the geometry kernel wrote with its places
+/// (`mitcad/geometry/user_error.hpp`, mitcad#1612: the plain message, then
+/// `\n[placed: {"message", "detail", "places"}]`) is split into them and
+/// carried on in the model's form ([`FeatureError::text`]), so that the
+/// model shows the message, paints the places and gives agents the detail;
+/// a tail it cannot read stays text.
+fn failed_with(what: &str) -> KernelError {
+    match what {
+        // A C++ allocation that failed outside the geometry's operations,
+        // which say so themselves (mitcad#80): std::bad_alloc's message of
+        // libstdc++ and libc++, and of MSVC's library.
+        "std::bad_alloc" | "bad allocation" => KernelError::Failed(format!(
+            "the geometry kernel: {}",
+            KernelError::OUT_OF_MEMORY
+        )),
+        what if what.contains(PLACED_TAIL) => {
+            KernelError::Failed(FeatureError::from_text(what).text())
+        }
+        what => KernelError::Failed(what.to_owned()),
+    }
+}
+
+fn occt(shape: &SharedPtr<Shape>) -> Result<&Shape, KernelError> {
+    shape
+        .as_ref()
+        .ok_or_else(|| KernelError::failed("the body has no shape"))
+}
+
+fn names(edges: &[EdgeName]) -> Vec<String> {
+    edges.iter().map(ToString::to_string).collect()
+}
+
+fn shapes(list: &shape::ffi::ShapeList) -> Vec<SharedPtr<Shape>> {
+    (0..list.size()).map(|i| list.at(i)).collect()
+}
+
+fn face_names(faces: &[FaceName]) -> Vec<String> {
+    faces.iter().map(ToString::to_string).collect()
+}
+
+/// A [`ToolInput`] in the form of the face operation bridge.
+struct Tool {
+    spec: faceops::ffi::ToolSpec,
+    shapes: cxx::UniquePtr<shape::ffi::ShapeList>,
+    frame: profile::ffi::Frame,
+    regions: Vec<profile::ffi::Region>,
+}
+
+impl Tool {
+    fn new(input: &ToolInput<'_, SharedPtr<Shape>>) -> Result<Self, KernelError> {
+        let mut tool = Tool {
+            spec: faceops::ffi::ToolSpec {
+                kind: faceops::ffi::ToolKind::Plane,
+                origin: [0.0; 3],
+                normal: [0.0, 0.0, 1.0],
+                face: String::new(),
+                curves: Vec::new(),
+                extend: false,
+            },
+            shapes: shape::ffi::new_shape_list(),
+            frame: profile::frame(&SketchFrame::XY),
+            regions: Vec::new(),
+        };
+        match input {
+            ToolInput::Plane { origin, normal } => {
+                tool.spec.origin = *origin;
+                tool.spec.normal = *normal;
+            }
+            ToolInput::Face { shape, face } => {
+                occt(shape)?;
+                tool.spec.kind = faceops::ffi::ToolKind::Face;
+                tool.spec.face = face.to_string();
+                tool.shapes.pin_mut().push((*shape).clone());
+            }
+            ToolInput::Body { shape } => {
+                occt(shape)?;
+                tool.spec.kind = faceops::ffi::ToolKind::Body;
+                tool.shapes.pin_mut().push((*shape).clone());
+            }
+            ToolInput::Curves {
+                frame,
+                regions,
+                curves,
+                direction,
+            } => {
+                tool.spec.kind = faceops::ffi::ToolKind::Curves;
+                tool.spec.normal = *direction;
+                tool.spec.curves = curves.iter().map(|c| c.curve_name()).collect();
+                tool.frame = profile::frame(frame);
+                tool.regions = regions.iter().map(profile::region).collect();
+            }
+        }
+        Ok(tool)
+    }
+}
+
+pub struct OcctKernel;
+
+impl Kernel for OcctKernel {
+    type Shape = SharedPtr<Shape>;
+
+    fn sheet_shape(
+        &self,
+        spec: &mitcad_model::sheet::SheetShapeSpec<'_>,
+        _prefix: &str,
+    ) -> Result<mitcad_model::sheet::SheetGeometry<Self::Shape>, KernelError> {
+        sheet::shape(spec)
+    }
+
+    fn sheet_trim_domain(
+        &self,
+        spec: &mitcad_model::sheet::SheetTrimSpec<'_>,
+    ) -> Result<mitcad_model::sheet::SheetTrimResult, KernelError> {
+        sheet::trim(spec)
+    }
+
+    fn extrude(&self, spec: &ExtrudeSpec<'_>) -> Result<Self::Shape, KernelError> {
+        let regions: Vec<profile::ffi::Region> = spec.regions.iter().map(profile::region).collect();
+        let sweep = extrude::ffi::Sweep {
+            direction: spec.direction,
+            start: spec.start,
+            end: spec.end,
+        };
+        extrude::ffi::extrude(
+            &spec.feature.to_string(),
+            &profile::frame(&spec.frame),
+            &regions,
+            &sweep,
+        )
+        .map_err(failed)
+    }
+
+    fn profile(
+        &self,
+        frame: &SketchFrame,
+        regions: &[ProfileRegion],
+    ) -> Result<Self::Shape, KernelError> {
+        let regions: Vec<profile::ffi::Region> = regions.iter().map(profile::region).collect();
+        profile::ffi::profile_shape(&profile::frame(frame), &regions).map_err(failed)
+    }
+
+    fn solids(&self, shape: &Self::Shape) -> Result<Vec<Self::Shape>, KernelError> {
+        let list = query::ffi::solids(occt(shape)?).map_err(failed)?;
+        Ok(shapes(&list))
+    }
+
+    fn boolean(
+        &self,
+        op: BooleanOp,
+        targets: &[&Self::Shape],
+        tool: &Self::Shape,
+    ) -> Result<BooleanOutput<Self::Shape>, KernelError> {
+        let mut list = shape::ffi::new_shape_list();
+        for target in targets {
+            occt(target)?;
+            list.pin_mut().push((*target).clone());
+        }
+        let tool = occt(tool)?;
+        let result = match op {
+            BooleanOp::Join => boolean::ffi::boolean_join(&list, tool),
+            BooleanOp::Cut => boolean::ffi::boolean_cut(&list, tool),
+            BooleanOp::Intersect => boolean::ffi::boolean_intersect(&list, tool),
+        }
+        .map_err(failed)?;
+        Ok(BooleanOutput {
+            pieces: (0..result.piece_count())
+                .map(|i| BooleanPiece {
+                    shape: result.piece(i),
+                    sources: result.piece_sources(i),
+                })
+                .collect(),
+            touched: (0..targets.len()).map(|i| result.touched(i)).collect(),
+        })
+    }
+
+    fn fillet(
+        &self,
+        feature: FeatureUid,
+        body: &Self::Shape,
+        sets: &[FilletSet<'_>],
+        rolling_ball_corners: bool,
+    ) -> Result<Self::Shape, KernelError> {
+        let sets: Vec<dressup::ffi::FilletSet> = sets
+            .iter()
+            .map(|set| {
+                let mut out = dressup::ffi::FilletSet {
+                    edges: names(set.edges),
+                    faces: face_names(set.faces),
+                    kind: dressup::ffi::FilletKind::Constant,
+                    value: 0.0,
+                    value2: 0.0,
+                    start_vertex: String::new(),
+                    mid: Vec::new(),
+                    reference_face: String::new(),
+                    flip: false,
+                    curvature: set.curvature,
+                    weight: set.weight,
+                    tangent_chain: set.tangent_chain,
+                    knots: Vec::new(),
+                    radii: Vec::new(),
+                };
+                match set.size {
+                    FilletSize::Constant { radius } => out.value = radius,
+                    FilletSize::ChordLength { length } => {
+                        out.kind = dressup::ffi::FilletKind::ChordLength;
+                        out.value = length;
+                    }
+                    FilletSize::Variable {
+                        start,
+                        end,
+                        start_vertex,
+                        mid,
+                    } => {
+                        out.kind = dressup::ffi::FilletKind::Variable;
+                        out.value = start;
+                        out.value2 = end;
+                        out.start_vertex =
+                            start_vertex.map(ToString::to_string).unwrap_or_default();
+                        out.mid = mid.iter().flat_map(|&(p, r)| [p, r]).collect();
+                    }
+                    FilletSize::Asymmetric {
+                        distance1,
+                        distance2,
+                        reference,
+                        flip,
+                    } => {
+                        out.kind = dressup::ffi::FilletKind::Asymmetric;
+                        out.value = distance1;
+                        out.value2 = distance2;
+                        out.reference_face = reference.map(ToString::to_string).unwrap_or_default();
+                        out.flip = flip;
+                    }
+                    FilletSize::Spline {
+                        start_vertex,
+                        knots,
+                        radii,
+                    } => {
+                        out.kind = dressup::ffi::FilletKind::Spline;
+                        out.start_vertex =
+                            start_vertex.map(ToString::to_string).unwrap_or_default();
+                        out.knots = knots.to_vec();
+                        out.radii = radii.to_vec();
+                    }
+                    FilletSize::FullRound => out.kind = dressup::ffi::FilletKind::FullRound,
+                }
+                out
+            })
+            .collect();
+        // OCCT's fillet does not look at its progress range everywhere: a
+        // call that does not return is given up (mitcad#1917).
+        occt(body)?;
+        let body = body.clone();
+        let feature = feature.to_string();
+        abandon::abandonable(move || {
+            dressup::ffi::fillet(&feature, occt(&body)?, &sets, rolling_ball_corners)
+                .map_err(failed)
+        })
+    }
+
+    fn chamfer(
+        &self,
+        feature: FeatureUid,
+        body: &Self::Shape,
+        sets: &[Chamfer<'_>],
+        corner: mitcad_model::features::ChamferCorner,
+    ) -> Result<Self::Shape, KernelError> {
+        let sets: Vec<dressup::ffi::ChamferSet> = sets
+            .iter()
+            .map(|set| {
+                let (kind, distance, value2) = match set.size {
+                    ChamferSize::EqualDistance { distance } => {
+                        (dressup::ffi::ChamferKind::EqualDistance, distance, 0.0)
+                    }
+                    ChamferSize::TwoDistances {
+                        distance1,
+                        distance2,
+                    } => (
+                        dressup::ffi::ChamferKind::TwoDistances,
+                        distance1,
+                        distance2,
+                    ),
+                    ChamferSize::DistanceAngle { distance, angle } => {
+                        (dressup::ffi::ChamferKind::DistanceAngle, distance, angle)
+                    }
+                };
+                dressup::ffi::ChamferSet {
+                    edges: names(set.edges),
+                    faces: face_names(set.faces),
+                    kind,
+                    distance,
+                    value2,
+                    reference_face: set.reference.map(ToString::to_string).unwrap_or_default(),
+                    flip: set.flip,
+                    tangent_chain: set.tangent_chain,
+                }
+            })
+            .collect();
+        use mitcad_model::features::ChamferCorner;
+        let corner = match corner {
+            ChamferCorner::Chamfer => dressup::ffi::ChamferCornerKind::Chamfer,
+            ChamferCorner::Miter => dressup::ffi::ChamferCornerKind::Miter,
+            ChamferCorner::Blend => dressup::ffi::ChamferCornerKind::Blend,
+        };
+        // As a fillet's (mitcad#1917).
+        occt(body)?;
+        let body = body.clone();
+        let feature = feature.to_string();
+        abandon::abandonable(move || {
+            dressup::ffi::chamfer(&feature, occt(&body)?, &sets, corner).map_err(failed)
+        })
+    }
+
+    // Face operations (F2).
+
+    fn shell(
+        &self,
+        feature: FeatureUid,
+        body: &Self::Shape,
+        spec: &ShellSpec<'_>,
+    ) -> Result<Self::Shape, KernelError> {
+        let params = faceops::ffi::ShellParams {
+            inside: spec.inside,
+            outside: spec.outside,
+            tangent_chain: spec.tangent_chain,
+            rounded: spec.rounded,
+            own_faces: spec.own.iter().map(|own| own.face.to_string()).collect(),
+            own_inside: spec.own.iter().map(|own| own.inside).collect(),
+            own_outside: spec.own.iter().map(|own| own.outside).collect(),
+        };
+        // OCCT's offsets look at their progress range only between their
+        // steps: a call that does not return is given up (mitcad#1922).
+        occt(body)?;
+        let body = body.clone();
+        let feature = feature.to_string();
+        let faces = face_names(spec.faces);
+        abandon::abandonable(move || {
+            faceops::ffi::shell(&feature, occt(&body)?, &faces, &params).map_err(failed)
+        })
+    }
+
+    fn draft(
+        &self,
+        feature: FeatureUid,
+        body: &Self::Shape,
+        spec: &DraftSpec<'_, Self::Shape>,
+    ) -> Result<Self::Shape, KernelError> {
+        let plane = Tool::new(&spec.plane)?;
+        let params = faceops::ffi::DraftParams {
+            angle: spec.angle,
+            two_sided: spec.angle2.is_some(),
+            angle2: spec.angle2.unwrap_or(0.0),
+            flip: spec.flip,
+            tangent_chain: spec.tangent_chain,
+        };
+        faceops::ffi::draft(
+            &feature.to_string(),
+            occt(body)?,
+            &face_names(spec.faces),
+            &plane.spec,
+            &plane.shapes,
+            &params,
+        )
+        .map_err(failed)
+    }
+
+    fn offset_faces(
+        &self,
+        feature: FeatureUid,
+        body: &Self::Shape,
+        faces: &[FaceName],
+        distance: f64,
+        tangent_chain: bool,
+    ) -> Result<Self::Shape, KernelError> {
+        // As a shell's (mitcad#1922).
+        occt(body)?;
+        let body = body.clone();
+        let feature = feature.to_string();
+        let faces = face_names(faces);
+        abandon::abandonable(move || {
+            faceops::ffi::offset_faces(&feature, occt(&body)?, &faces, distance, tangent_chain)
+                .map_err(failed)
+        })
+    }
+
+    fn delete_faces(
+        &self,
+        feature: FeatureUid,
+        body: &Self::Shape,
+        faces: &[FaceName],
+    ) -> Result<Self::Shape, KernelError> {
+        // Healing the body over the deleted faces is OCCT's defeaturing,
+        // which looks at its progress range only between its steps; in a
+        // fillet's retry it ran 300 s without returning (mitcad#1337): a
+        // call that does not return is given up (mitcad#1922).
+        occt(body)?;
+        let body = body.clone();
+        let feature = feature.to_string();
+        let faces = face_names(faces);
+        abandon::abandonable(move || {
+            faceops::ffi::delete_faces(&feature, occt(&body)?, &faces).map_err(failed)
+        })
+    }
+
+    fn replace_faces(
+        &self,
+        feature: FeatureUid,
+        body: &Self::Shape,
+        faces: &[FaceName],
+        target: &ToolInput<'_, Self::Shape>,
+        tangent_chain: bool,
+    ) -> Result<Self::Shape, KernelError> {
+        let target = Tool::new(target)?;
+        faceops::ffi::replace_faces(
+            &feature.to_string(),
+            occt(body)?,
+            &face_names(faces),
+            &target.spec,
+            &target.shapes,
+            tangent_chain,
+        )
+        .map_err(failed)
+    }
+
+    fn split_body(
+        &self,
+        feature: FeatureUid,
+        body: &Self::Shape,
+        tool: &ToolInput<'_, Self::Shape>,
+        extend: bool,
+    ) -> Result<Vec<Self::Shape>, KernelError> {
+        let mut tool = Tool::new(tool)?;
+        tool.spec.extend = extend;
+        let pieces = faceops::ffi::split_body(
+            &feature.to_string(),
+            occt(body)?,
+            &tool.spec,
+            &tool.shapes,
+            &tool.frame,
+            &tool.regions,
+        )
+        .map_err(failed)?;
+        Ok(shapes(&pieces))
+    }
+
+    fn split_faces(
+        &self,
+        feature: FeatureUid,
+        body: &Self::Shape,
+        faces: &[FaceName],
+        tool: &ToolInput<'_, Self::Shape>,
+        extend: bool,
+    ) -> Result<Self::Shape, KernelError> {
+        let mut tool = Tool::new(tool)?;
+        tool.spec.extend = extend;
+        faceops::ffi::split_faces(
+            &feature.to_string(),
+            occt(body)?,
+            &face_names(faces),
+            &tool.spec,
+            &tool.shapes,
+            &tool.frame,
+            &tool.regions,
+        )
+        .map_err(failed)
+    }
+
+    fn count_edges(&self, shape: &Self::Shape, edge: &EdgeName) -> usize {
+        shape
+            .as_ref()
+            .map_or(0, |s| query::ffi::count_edges(s, &edge.to_string()))
+    }
+
+    fn count_faces(&self, shape: &Self::Shape, face: &FaceName) -> Result<usize, KernelError> {
+        Ok(query::ffi::count_faces(occt(shape)?, &face.to_string()))
+    }
+
+    fn faces(&self, shape: &Self::Shape) -> Result<Vec<FaceInfo>, KernelError> {
+        let faces = query::ffi::faces(occt(shape)?).map_err(failed)?;
+        Ok(faces
+            .into_iter()
+            .map(|f| FaceInfo {
+                names: f.names,
+                surface: f.surface,
+                area: f.area,
+            })
+            .collect())
+    }
+
+    fn edges(&self, shape: &Self::Shape) -> Result<Vec<EdgeInfo>, KernelError> {
+        let edges = query::ffi::edges(occt(shape)?).map_err(failed)?;
+        Ok(edges
+            .into_iter()
+            .map(|e| EdgeInfo {
+                name: (!e.name.is_empty()).then_some(e.name),
+                curve: e.curve,
+                length: e.length,
+            })
+            .collect())
+    }
+
+    fn mass_properties(&self, shape: &Self::Shape) -> Result<MassProperties, KernelError> {
+        let props = query::ffi::mass_properties(occt(shape)?).map_err(failed)?;
+        Ok(MassProperties {
+            volume: props.volume,
+            area: props.area,
+            center: props.center,
+        })
+    }
+
+    fn bounding_box(&self, shape: &Self::Shape) -> Result<Option<BoundingBox>, KernelError> {
+        let bounds = query::ffi::bounding_box(occt(shape)?).map_err(failed)?;
+        Ok((!bounds.empty).then_some(BoundingBox {
+            min: bounds.min,
+            max: bounds.max,
+        }))
+    }
+
+    fn enclosing_box(&self, shape: &Self::Shape) -> Result<Option<BoundingBox>, KernelError> {
+        let bounds = query::ffi::enclosing_box(occt(shape)?).map_err(failed)?;
+        Ok((!bounds.empty).then_some(BoundingBox {
+            min: bounds.min,
+            max: bounds.max,
+        }))
+    }
+
+    // Imported bodies and data exchange (exchange.rs).
+
+    fn import_brep(
+        &self,
+        feature: FeatureUid,
+        data: &[u8],
+        first_face: u32,
+    ) -> Result<(Self::Shape, u32), KernelError> {
+        let shape =
+            exchange::ffi::import_brep(&feature.to_string(), data, first_face).map_err(failed)?;
+        let faces = u32::try_from(exchange::ffi::face_count(occt(&shape)?))
+            .map_err(|_| KernelError::failed("the body has too many faces"))?;
+        Ok((shape, faces))
+    }
+
+    fn brep_data(&self, shape: &Self::Shape) -> Result<Vec<u8>, KernelError> {
+        exchange::ffi::brep_data(occt(shape)?).map_err(failed)
+    }
+
+    fn compound(&self, shapes: &[Self::Shape]) -> Result<Self::Shape, KernelError> {
+        let mut list = shape::ffi::new_shape_list();
+        for shape in shapes {
+            occt(shape)?;
+            list.pin_mut().push(shape.clone());
+        }
+        exchange::ffi::compound(&list).map_err(failed)
+    }
+
+    fn body_kind(&self, shape: &Self::Shape) -> Result<BodyKind, KernelError> {
+        Ok(match exchange::ffi::body_kind(occt(shape)?) {
+            exchange::ffi::BodyKind::Solid => BodyKind::Solid,
+            exchange::ffi::BodyKind::Sheet => BodyKind::Sheet,
+            exchange::ffi::BodyKind::Mesh => BodyKind::Mesh,
+            _ => BodyKind::Empty,
+        })
+    }
+
+    fn read_file(
+        &self,
+        path: &str,
+        options: &ReadOptions,
+    ) -> Result<Vec<ImportBody<Self::Shape>>, KernelError> {
+        let mut list = shape::ffi::new_shape_list();
+        let infos =
+            exchange::ffi::read_file(path, options.unit_mm, list.pin_mut()).map_err(failed)?;
+        Ok(infos
+            .into_iter()
+            .zip(shapes(&list))
+            .map(|(info, shape)| ImportBody {
+                name: (!info.name.is_empty()).then_some(info.name),
+                color: info.has_color.then_some(info.color),
+                shape,
+                face_colors: info
+                    .face_colors
+                    .iter()
+                    .map(|f| FaceColor {
+                        face: f.face,
+                        color: f.color,
+                    })
+                    .collect(),
+            })
+            .collect())
+    }
+
+    fn write_file(
+        &self,
+        path: &str,
+        bodies: &[ExportBody<'_, Self::Shape>],
+        options: &ExportOptions,
+    ) -> Result<(), KernelError> {
+        use exchange::ffi::{
+            BodyInfo, BodyPlacement, ExportFormat as Format, ExportSettings, LengthUnit as Unit,
+        };
+        let mut list = shape::ffi::new_shape_list();
+        let mut infos = Vec::with_capacity(bodies.len());
+        for body in bodies {
+            occt(body.shape)?;
+            list.pin_mut().push(body.shape.clone());
+            infos.push(BodyInfo {
+                name: body.name.to_owned(),
+                has_color: body.color.is_some(),
+                color: body.color.unwrap_or_default(),
+                placements: body
+                    .placements
+                    .iter()
+                    .map(|p| BodyPlacement {
+                        rotation: std::array::from_fn(|i| p.transform.linear[i / 3][i % 3]),
+                        translation: p.transform.translation,
+                        name: p.name.clone(),
+                    })
+                    .collect(),
+                face_colors: body
+                    .face_colors
+                    .iter()
+                    .map(|f| exchange::ffi::FaceColor {
+                        face: f.face,
+                        color: f.color,
+                    })
+                    .collect(),
+            });
+        }
+        let tolerance = options.refinement.tolerance();
+        let settings = ExportSettings {
+            format: match options.format {
+                ExportFormat::Step => Format::Step,
+                ExportFormat::Iges => Format::Iges,
+                ExportFormat::Stl => Format::Stl,
+                ExportFormat::Obj => Format::Obj,
+                ExportFormat::Brep => Format::Brep,
+                // The model writes 3MF from triangle_mesh.
+                ExportFormat::ThreeMf => return Err(KernelError::Unsupported("3MF files")),
+                // And USDZ from face_meshes (mitcad#123).
+                ExportFormat::Usdz => return Err(KernelError::Unsupported("USDZ files")),
+                // And URDF packages from triangle_mesh (mitcad#2100).
+                ExportFormat::Urdf => return Err(KernelError::Unsupported("URDF files")),
+            },
+            ap242: options.step_schema == StepSchema::Ap242,
+            single_part: options.step_single_part,
+            wire_kind: options.wireframe.iter().map(|w| w.kind).collect(),
+            wire_names: options.wireframe.iter().map(|w| w.name.clone()).collect(),
+            wire_data: {
+                let mut data = Vec::new();
+                let mut at = 0;
+                for w in &options.wireframe {
+                    if w.kind == 3 {
+                        data.extend([at as f64, w.curve.len() as f64]);
+                        data.extend([0.0; 9]);
+                        at += w.curve.len();
+                    } else {
+                        data.extend(w.a.iter().chain(&w.b).chain(&w.c).chain(&w.size));
+                    }
+                }
+                data
+            },
+            wire_curves: options
+                .wireframe
+                .iter()
+                .flat_map(|w| w.curve.iter().copied())
+                .collect(),
+            unit: match options.unit {
+                LengthUnit::Millimeter => Unit::Millimeter,
+                LengthUnit::Centimeter => Unit::Centimeter,
+                LengthUnit::Meter => Unit::Meter,
+                LengthUnit::Inch => Unit::Inch,
+                LengthUnit::Foot => Unit::Foot,
+            },
+            deviation: tolerance.deviation,
+            angle: tolerance.angle,
+            face_triangles: tolerance.face_triangles,
+            ascii: options.ascii,
+        };
+        exchange::ffi::write_file(path, &list, &infos, &settings).map_err(failed)
+    }
+
+    // Transforms, patterns, mirrors, combine and primitives (F4).
+
+    fn transform_shape(
+        &self,
+        shape: &Self::Shape,
+        map: &Transform,
+        instance: Option<Instance>,
+    ) -> Result<Self::Shape, KernelError> {
+        let affine = transform::ffi::Affine {
+            linear: std::array::from_fn(|i| map.linear[i / 3][i % 3]),
+            translation: map.translation,
+        };
+        let rename = instance.map(|i| i.prefix()).unwrap_or_default();
+        transform::ffi::transform_shape(occt(shape)?, &affine, &rename).map_err(failed)
+    }
+
+    fn move_shape(
+        &self,
+        shape: &Self::Shape,
+        map: &Transform,
+        instance: Option<Instance>,
+    ) -> Result<Self::Shape, KernelError> {
+        let affine = transform::ffi::Affine {
+            linear: std::array::from_fn(|i| map.linear[i / 3][i % 3]),
+            translation: map.translation,
+        };
+        let rename = instance.map(|i| i.prefix()).unwrap_or_default();
+        transform::ffi::move_shape(occt(shape)?, &affine, &rename).map_err(failed)
+    }
+
+    fn unite(&self, shapes: &[&Self::Shape]) -> Result<Self::Shape, KernelError> {
+        let mut list = shape::ffi::new_shape_list();
+        for shape in shapes {
+            occt(shape)?;
+            list.pin_mut().push((*shape).clone());
+        }
+        transform::ffi::unite(&list).map_err(failed)
+    }
+
+    fn face_tool(
+        &self,
+        body: &Self::Shape,
+        faces: &[FaceName],
+    ) -> Result<(Self::Shape, BooleanOp), KernelError> {
+        let faces: Vec<String> = faces.iter().map(ToString::to_string).collect();
+        let tool = transform::ffi::face_tool(occt(body)?, &faces).map_err(failed)?;
+        let op = if tool.material() {
+            BooleanOp::Join
+        } else {
+            BooleanOp::Cut
+        };
+        Ok((tool.tool(), op))
+    }
+
+    fn primitive(&self, spec: &PrimitiveSpec) -> Result<Self::Shape, KernelError> {
+        use transform::ffi::{PrimitiveInput, PrimitiveKind};
+        let input = match spec.shape {
+            PrimitiveShape::Box {
+                length,
+                width,
+                height,
+            } => PrimitiveInput {
+                kind: PrimitiveKind::Box,
+                sizes: [length, width, height],
+            },
+            PrimitiveShape::Cylinder { radius, height } => PrimitiveInput {
+                kind: PrimitiveKind::Cylinder,
+                sizes: [radius, 0.0, height],
+            },
+            PrimitiveShape::Sphere { radius } => PrimitiveInput {
+                kind: PrimitiveKind::Sphere,
+                sizes: [radius, 0.0, 0.0],
+            },
+            PrimitiveShape::Torus {
+                major_radius,
+                minor_radius,
+            } => PrimitiveInput {
+                kind: PrimitiveKind::Torus,
+                sizes: [major_radius, minor_radius, 0.0],
+            },
+            PrimitiveShape::Cone {
+                radius,
+                top_radius,
+                height,
+            } => PrimitiveInput {
+                kind: PrimitiveKind::Cone,
+                sizes: [radius, top_radius, height],
+            },
+        };
+        transform::ffi::primitive(
+            &spec.feature.to_string(),
+            &profile::frame(&spec.frame),
+            &input,
+        )
+        .map_err(failed)
+    }
+
+    // Construction geometry (F5).
+
+    fn face_geometry(
+        &self,
+        shape: &Self::Shape,
+        face: &FaceName,
+    ) -> Result<SurfaceGeometry, KernelError> {
+        datum::ffi::datum_face_geometry(occt(shape)?, &face.to_string())
+            .map(datum::surface)
+            .map_err(failed)
+    }
+
+    fn edge_geometry(
+        &self,
+        shape: &Self::Shape,
+        edge: &EdgeName,
+    ) -> Result<CurveGeometry, KernelError> {
+        datum::ffi::datum_edge_geometry(occt(shape)?, &edge.to_string())
+            .map(datum::curve)
+            .map_err(failed)
+    }
+
+    fn vertex_point(&self, shape: &Self::Shape, vertex: &VertexName) -> Result<Vec3, KernelError> {
+        datum::ffi::datum_vertex_point(occt(shape)?, &vertex.to_string())
+            .map(|p| p.xyz)
+            .map_err(failed)
+    }
+
+    fn path_point(
+        &self,
+        shape: &Self::Shape,
+        edges: &[EdgeName],
+        at: PathParameter,
+    ) -> Result<PathPoint, KernelError> {
+        let (mode, value, near) = datum::path_parameter(at);
+        let point = datum::ffi::datum_path_point(
+            occt(shape)?,
+            &names(edges),
+            mode,
+            value,
+            &datum::vec(near),
+        )
+        .map_err(failed)?;
+        Ok(PathPoint {
+            point: point.point,
+            tangent: point.direction,
+        })
+    }
+
+    fn face_point_normal(
+        &self,
+        shape: &Self::Shape,
+        face: &FaceName,
+        near: Vec3,
+    ) -> Result<SurfacePoint, KernelError> {
+        let point =
+            datum::ffi::datum_face_point(occt(shape)?, &face.to_string(), &datum::vec(near))
+                .map_err(failed)?;
+        Ok(SurfacePoint {
+            point: point.point,
+            normal: point.direction,
+        })
+    }
+
+    fn datum_shape(&self, datum: &Datum, size: f64) -> Result<Self::Shape, KernelError> {
+        match datum {
+            Datum::Plane(plane) => datum::ffi::datum_plane_shape(
+                &datum::vec(plane.origin),
+                &datum::vec(plane.normal()),
+                &datum::vec(plane.x_axis),
+                size,
+            ),
+            Datum::Axis(axis) => datum::ffi::datum_axis_shape(
+                &datum::vec(axis.origin),
+                &datum::vec(axis.direction),
+                size,
+            ),
+            Datum::Point(point) => datum::ffi::datum_point_shape(&datum::vec(point.point)),
+        }
+        .map_err(failed)
+    }
+
+    // Analysis (F5).
+
+    fn physical_properties(
+        &self,
+        shape: &Self::Shape,
+        density: f64,
+    ) -> Result<PhysicalProperties, KernelError> {
+        analysis::ffi::analysis_properties(occt(shape)?, density)
+            .map(analysis::properties)
+            .map_err(failed)
+    }
+
+    fn measure(&self, selection: &Selection<'_, Self::Shape>) -> Result<Measurement, KernelError> {
+        analysis::ffi::analysis_measure(occt(selection.shape)?, &sub_name(selection))
+            .map(analysis::measurement)
+            .map_err(failed)
+    }
+
+    fn measure_between(
+        &self,
+        a: &Selection<'_, Self::Shape>,
+        b: &Selection<'_, Self::Shape>,
+    ) -> Result<Separation, KernelError> {
+        analysis::ffi::analysis_between(occt(a.shape)?, &sub_name(a), occt(b.shape)?, &sub_name(b))
+            .map(analysis::separation)
+            .map_err(failed)
+    }
+
+    fn maximum_face_gap(
+        &self,
+        a: &Selection<'_, Self::Shape>,
+        b: &Selection<'_, Self::Shape>,
+    ) -> Result<Option<f64>, KernelError> {
+        analysis::ffi::analysis_face_gap(occt(a.shape)?, &sub_name(a), occt(b.shape)?, &sub_name(b))
+            .map(analysis::maximum_face_gap)
+            .map_err(failed)
+    }
+
+    fn interferences(
+        &self,
+        bodies: &[&Self::Shape],
+        min_volume: f64,
+    ) -> Result<Vec<Interference<Self::Shape>>, KernelError> {
+        let found = analysis::ffi::analysis_interferences(&*shape_list(bodies)?, min_volume)
+            .map_err(failed)?;
+        Ok((0..found.count())
+            .map(|i| Interference {
+                first: found.first(i),
+                second: found.second(i),
+                volume: found.volume(i),
+                shape: found.shape(i),
+            })
+            .collect())
+    }
+
+    fn section(
+        &self,
+        shape: &Self::Shape,
+        plane: &DatumPlane,
+    ) -> Result<Section<Self::Shape>, KernelError> {
+        let section = analysis::ffi::analysis_section(occt(shape)?, &analysis_plane(plane))
+            .map_err(failed)?;
+        Ok(section_of(&section))
+    }
+
+    fn clip(&self, shape: &Self::Shape, plane: &DatumPlane) -> Result<Self::Shape, KernelError> {
+        let clipped =
+            analysis::ffi::analysis_clip(occt(shape)?, &analysis_plane(plane)).map_err(failed)?;
+        // Null: the plane leaves the body whole, which is then the body's
+        // own shape (the view keeps it drawn as it is, mitcad#438).
+        Ok(if clipped.is_null() {
+            shape.clone()
+        } else {
+            clipped
+        })
+    }
+
+    fn section_all(
+        &self,
+        items: &[(&Self::Shape, DatumPlane)],
+    ) -> Vec<Result<Section<Self::Shape>, KernelError>> {
+        let shapes: Vec<&Self::Shape> = items.iter().map(|(shape, _)| *shape).collect();
+        let Ok(list) = shape_list(&shapes) else {
+            return items
+                .iter()
+                .map(|(shape, plane)| self.section(shape, plane))
+                .collect();
+        };
+        let planes: Vec<_> = items
+            .iter()
+            .map(|(_, plane)| analysis_plane(plane))
+            .collect();
+        match analysis::ffi::analysis_section_all(&list, &planes) {
+            Ok(sections) => (0..items.len())
+                .map(|i| {
+                    let section = sections.section(i);
+                    match section.as_ref() {
+                        Some(section) => Ok(section_of(section)),
+                        None => Err(failed_with(&sections.error(i))),
+                    }
+                })
+                .collect(),
+            Err(error) => {
+                let error = failed(error);
+                items.iter().map(|_| Err(error.clone())).collect()
+            }
+        }
+    }
+
+    fn clip_all(
+        &self,
+        items: &[(&Self::Shape, DatumPlane)],
+    ) -> Vec<Result<Self::Shape, KernelError>> {
+        clip_all_on_cores(self, items)
+    }
+
+    fn detach_all(
+        &self,
+        items: &[(&Self::Shape, DatumPlane)],
+    ) -> Vec<Result<Option<Self::Shape>, KernelError>> {
+        let shapes: Vec<&Self::Shape> = items.iter().map(|(shape, _)| *shape).collect();
+        let list = match shape_list(&shapes) {
+            Ok(list) => list,
+            Err(error) => return items.iter().map(|_| Err(error.clone())).collect(),
+        };
+        let planes: Vec<_> = items
+            .iter()
+            .map(|(_, plane)| analysis_plane(plane))
+            .collect();
+        match analysis::ffi::analysis_detach_all(&list, &planes) {
+            Ok(detached) => (0..items.len())
+                .map(|i| {
+                    let error = detached.error(i);
+                    if !error.is_empty() {
+                        return Err(failed_with(&error));
+                    }
+                    let copy = detached.shape(i);
+                    // Null: the plane passes the shape.
+                    Ok(if copy.is_null() { None } else { Some(copy) })
+                })
+                .collect(),
+            Err(error) => {
+                let error = failed(error);
+                items.iter().map(|_| Err(error.clone())).collect()
+            }
+        }
+    }
+
+    fn compare_step(
+        &self,
+        shapes: &[&Self::Shape],
+        path: &str,
+        options: &CompareOptions,
+    ) -> Result<Comparison, KernelError> {
+        analysis::ffi::analysis_compare_step(
+            &*shape_list(shapes)?,
+            path,
+            options.step_body.as_deref().unwrap_or(""),
+            options.samples,
+            options.fuzzy,
+        )
+        .map(analysis::comparison)
+        .map_err(failed)
+    }
+
+    // Profile features (F1).
+
+    fn extrude_feature(
+        &self,
+        spec: &ExtrudeFeatureSpec<'_, Self::Shape>,
+    ) -> Result<Self::Shape, KernelError> {
+        let regions: Vec<profile::ffi::Region> = spec.regions.iter().map(profile::region).collect();
+        let mut bodies = profile_feature::Bodies::default();
+        let input = profile_feature::extrude_input(spec, &mut bodies)?;
+        profile_feature::ffi::extrude_feature(
+            &spec.feature.to_string(),
+            &profile::frame(&spec.frame),
+            &regions,
+            &input,
+            bodies.list(),
+        )
+        .map_err(failed)
+    }
+
+    fn revolve(&self, spec: &RevolveSpec<'_, Self::Shape>) -> Result<Self::Shape, KernelError> {
+        let regions: Vec<profile::ffi::Region> = spec.regions.iter().map(profile::region).collect();
+        let mut bodies = profile_feature::Bodies::default();
+        let input = profile_feature::revolve_input(spec, &mut bodies)?;
+        profile_feature::ffi::revolve(
+            &spec.feature.to_string(),
+            &profile::frame(&spec.frame),
+            &regions,
+            &input,
+            bodies.list(),
+        )
+        .map_err(failed)
+    }
+
+    fn hole_tool(&self, spec: &HoleSpec<'_, Self::Shape>) -> Result<Self::Shape, KernelError> {
+        let mut bodies = profile_feature::Bodies::default();
+        let input = profile_feature::hole_input(spec, &mut bodies)?;
+        profile_feature::ffi::hole_tool(&spec.feature.to_string(), &input, bodies.list())
+            .map_err(failed)
+    }
+
+    fn modeled_thread(
+        &self,
+        body: &Self::Shape,
+        spec: &ThreadSpec<'_>,
+    ) -> Result<Self::Shape, KernelError> {
+        profile_feature::ffi::modeled_thread(
+            &spec.feature.to_string(),
+            occt(body)?,
+            &profile_feature::thread_input(spec),
+        )
+        .map_err(failed)
+    }
+
+    fn face_plane(&self, shape: &Self::Shape, face: &FaceName) -> Result<Plane, KernelError> {
+        profile_feature::ffi::face_plane(occt(shape)?, &face.to_string())
+            .map(profile_feature::plane)
+            .map_err(failed)
+    }
+
+    fn face_cylinder(&self, shape: &Self::Shape, face: &FaceName) -> Result<Cylinder, KernelError> {
+        profile_feature::ffi::face_cylinder(occt(shape)?, &face.to_string())
+            .map(profile_feature::cylinder)
+            .map_err(failed)
+    }
+
+    // Projected geometry (S1).
+
+    fn curves_of(
+        &self,
+        shape: &Self::Shape,
+        name: &TopoName,
+    ) -> Result<Vec<mitcad_model::Curve3>, KernelError> {
+        let curves =
+            sketch_ref::ffi::model_curves(occt(shape)?, &name.to_string()).map_err(failed)?;
+        Ok(curves.iter().map(sketch_ref::curve).collect())
+    }
+
+    fn face_boundary(
+        &self,
+        shape: &Self::Shape,
+        face: &FaceName,
+    ) -> Result<Vec<(FaceBoundaryRef, mitcad_model::Curve3)>, KernelError> {
+        let curves =
+            sketch_ref::ffi::face_boundary(occt(shape)?, &face.to_string()).map_err(failed)?;
+        curves
+            .iter()
+            .map(|c| {
+                let name = c.name.parse::<FaceBoundaryRef>().map_err(|error| {
+                    KernelError::failed(format!("invalid face boundary edge name: {error}"))
+                })?;
+                Ok((name, sketch_ref::curve(&c.curve)))
+            })
+            .collect()
+    }
+
+    // FreeCAD import (.FCStd).
+
+    fn indexed_element(
+        &self,
+        shape: &Self::Shape,
+        kind: mitcad_model::ElementKind,
+        index: usize,
+    ) -> Result<Option<mitcad_model::IndexedElement>, KernelError> {
+        let kind = match kind {
+            mitcad_model::ElementKind::Face => b'F',
+            mitcad_model::ElementKind::Edge => b'E',
+            mitcad_model::ElementKind::Vertex => b'V',
+        };
+        let element =
+            sketch_ref::ffi::indexed_element(occt(shape)?, kind, index).map_err(failed)?;
+        Ok(element.found.then(|| mitcad_model::IndexedElement {
+            name: (!element.name.is_empty()).then(|| element.name.clone()),
+            curves: element.curves.iter().map(sketch_ref::curve).collect(),
+        }))
+    }
+
+    // .f3d import (T1).
+
+    fn boundary_distances(
+        &self,
+        shape: &Self::Shape,
+        points: &[Vec3],
+    ) -> Result<Vec<f64>, KernelError> {
+        let flat: Vec<f64> = points.iter().flatten().copied().collect();
+        analysis::ffi::analysis_boundary_distances(occt(shape)?, &flat).map_err(failed)
+    }
+
+    fn points_inside(
+        &self,
+        shape: &Self::Shape,
+        points: &[Vec3],
+    ) -> Result<Vec<bool>, KernelError> {
+        let flat: Vec<f64> = points.iter().flatten().copied().collect();
+        analysis::ffi::analysis_points_inside(occt(shape)?, &flat).map_err(failed)
+    }
+
+    fn face_count(&self, shape: &Self::Shape) -> Result<usize, KernelError> {
+        analysis::ffi::analysis_face_count(occt(shape)?).map_err(failed)
+    }
+
+    fn edge_middles(&self, shape: &Self::Shape) -> Result<Vec<EdgeMiddle>, KernelError> {
+        let middles = analysis::ffi::analysis_edge_middles(occt(shape)?).map_err(failed)?;
+        Ok(middles
+            .into_iter()
+            .map(|m| EdgeMiddle {
+                name: m.name,
+                point: m.point,
+                tangent: m.tangent,
+                length: m.length,
+            })
+            .collect())
+    }
+
+    fn face_points(&self, shape: &Self::Shape) -> Result<Vec<FacePoints>, KernelError> {
+        let faces = analysis::ffi::analysis_face_points(occt(shape)?).map_err(failed)?;
+        Ok(faces
+            .into_iter()
+            .map(|f| FacePoints {
+                name: f.name,
+                points: f.points.as_chunks::<3>().0.to_vec(),
+            })
+            .collect())
+    }
+
+    fn compare_shapes(
+        &self,
+        a: &[&Self::Shape],
+        b: &[&Self::Shape],
+        options: &CompareOptions,
+    ) -> Result<Comparison, KernelError> {
+        analysis::ffi::analysis_compare_shapes(
+            &*shape_list(a)?,
+            &*shape_list(b)?,
+            options.samples,
+            options.fuzzy,
+            options.seconds.unwrap_or(0.0),
+            options.booleans_above,
+        )
+        .map(analysis::comparison)
+        .map_err(failed)
+    }
+
+    // Sweeps, lofts, pipes, coils, ribs and webs (F3; sweeps.rs).
+
+    fn sweep(&self, spec: &mitcad_model::SweepSpec<'_>) -> Result<Self::Shape, KernelError> {
+        sweeps::sweep(spec)
+    }
+
+    fn loft(
+        &self,
+        spec: &mitcad_model::LoftSpec<'_, Self::Shape>,
+    ) -> Result<Self::Shape, KernelError> {
+        sweeps::loft(spec)
+    }
+
+    fn pipe(&self, spec: &mitcad_model::PipeSpec<'_>) -> Result<Self::Shape, KernelError> {
+        sweeps::pipe(spec)
+    }
+
+    fn coil(&self, spec: &mitcad_model::CoilSpec) -> Result<Self::Shape, KernelError> {
+        sweeps::coil(spec)
+    }
+
+    fn rib(
+        &self,
+        spec: &mitcad_model::RibSpec<'_, Self::Shape>,
+    ) -> Result<Self::Shape, KernelError> {
+        sweeps::rib(spec)
+    }
+
+    // Sketch text (P3).
+
+    fn font_glyphs(
+        &self,
+        request: &mitcad_model::FontRequest<'_>,
+    ) -> Result<mitcad_model::FontGlyphs, KernelError> {
+        text::font_glyphs(request)
+    }
+
+    // Model warnings (P9).
+
+    fn notes(&self, shape: &Self::Shape) -> Vec<String> {
+        occt(shape).map_or_else(|_| Vec::new(), dressup::ffi::shape_notes)
+    }
+
+    // The result store (P7d).
+
+    fn shape_bytes(&self, shape: &Self::Shape) -> Result<Vec<u8>, KernelError> {
+        let bytes = persist::ffi::shape_bytes(occt(shape)?).map_err(failed)?;
+        Ok(bytes.as_bytes().to_vec())
+    }
+
+    fn shape_from_bytes(&self, bytes: &[u8]) -> Result<Self::Shape, KernelError> {
+        persist::ffi::shape_from_bytes(bytes).map_err(failed)
+    }
+
+    fn shape_memory(&self, shape: &Self::Shape) -> u64 {
+        occt(shape).map_or(0, persist::ffi::shape_memory)
+    }
+
+    // Cancellation inside an operation (P7e).
+
+    fn interruptible<R>(&self, monitor: &Arc<RecomputeMonitor>, f: impl FnOnce() -> R) -> R {
+        cancel::interruptible(monitor, f)
+    }
+
+    // Triangle meshes for 3D printing (3MF export, mitcad#13).
+
+    fn triangle_mesh(
+        &self,
+        shape: &Self::Shape,
+        tolerance: &mitcad_model::exchange::MeshTolerance,
+    ) -> Result<mitcad_model::exchange::TriangleMesh, KernelError> {
+        let mesh = mesh::ffi::triangle_mesh(
+            occt(shape)?,
+            tolerance.deviation,
+            tolerance.angle,
+            tolerance.face_triangles,
+        )
+        .map_err(failed)?;
+        Ok(mitcad_model::exchange::TriangleMesh {
+            vertices: mesh.vertices.as_chunks::<3>().0.to_vec(),
+            triangles: mesh.triangles.as_chunks::<3>().0.to_vec(),
+        })
+    }
+
+    // FreeCAD helices (mitcad#4; sweeps.rs).
+
+    fn helix(
+        &self,
+        spec: &mitcad_model::HelixSpec<'_, Self::Shape>,
+    ) -> Result<Self::Shape, KernelError> {
+        sweeps::helix(spec)
+    }
+
+    // Segment crossings (the .f3d import's thread angles, mitcad#68;
+    // analysis.rs).
+
+    fn segment_crossings(
+        &self,
+        shape: &Self::Shape,
+        from: Vec3,
+        to: Vec3,
+    ) -> Result<Vec<(f64, bool)>, KernelError> {
+        let segment = [from[0], from[1], from[2], to[0], to[1], to[2]];
+        let flat =
+            analysis::ffi::analysis_segment_crossings(occt(shape)?, &segment).map_err(failed)?;
+        Ok(flat
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|[t, side]| (*t, *side < 0.0))
+            .collect())
+    }
+
+    // Removed material (boolean.rs, mitcad#85).
+
+    fn removed_material(
+        &self,
+        before: &Self::Shape,
+        after: &Self::Shape,
+        slack: f64,
+    ) -> Result<Vec<Self::Shape>, KernelError> {
+        let result =
+            boolean::ffi::removed_material(occt(before)?, occt(after)?, slack).map_err(failed)?;
+        Ok((0..result.piece_count()).map(|i| result.piece(i)).collect())
+    }
+
+    // Near copies joined (boolean.rs, mitcad#88).
+
+    fn join_near_copy(
+        &self,
+        body: &Self::Shape,
+        copy: &Self::Shape,
+        slack: f64,
+    ) -> Result<Option<BooleanOutput<Self::Shape>>, KernelError> {
+        let result =
+            boolean::ffi::join_near_copy(occt(body)?, occt(copy)?, slack).map_err(failed)?;
+        // Not a near copy: no piece and the body not touched.
+        if !result.touched(0) {
+            return Ok(None);
+        }
+        Ok(Some(BooleanOutput {
+            pieces: (0..result.piece_count())
+                .map(|i| BooleanPiece {
+                    shape: result.piece(i),
+                    sources: result.piece_sources(i),
+                })
+                .collect(),
+            touched: vec![true],
+        }))
+    }
+
+    // Every face's and edge's geometry at once (the .f3d import's joint
+    // sides, mitcad#87; datum.rs).
+
+    fn face_geometries(
+        &self,
+        shape: &Self::Shape,
+    ) -> Result<Vec<(Vec<String>, SurfaceGeometry)>, KernelError> {
+        let faces = datum::ffi::datum_face_geometries(occt(shape)?).map_err(failed)?;
+        Ok(faces
+            .into_iter()
+            .map(|f| (f.names, datum::surface(f.surface)))
+            .collect())
+    }
+
+    fn edge_geometries(
+        &self,
+        shape: &Self::Shape,
+    ) -> Result<Vec<(Option<String>, CurveGeometry)>, KernelError> {
+        let edges = datum::ffi::datum_edge_geometries(occt(shape)?).map_err(failed)?;
+        Ok(edges
+            .into_iter()
+            .map(|e| {
+                (
+                    (!e.name.is_empty()).then_some(e.name),
+                    datum::curve(e.curve),
+                )
+            })
+            .collect())
+    }
+
+    // Definitions evaluated in parallel (the .f3d import, mitcad#95): the
+    // kernel holds no state; the geometry's state is per thread (its
+    // cancellation scope) or behind locks.
+
+    fn fork(&self) -> Option<Self> {
+        Some(OcctKernel)
+    }
+
+    // A shape's validity (the `.ipt` import's replayed bodies, mitcad#60).
+
+    fn is_valid(&self, shape: &Self::Shape) -> Result<bool, KernelError> {
+        exchange::ffi::shape_is_valid(occt(shape)?).map_err(failed)
+    }
+
+    // An operation's new faces (the .f3d import's geometric check,
+    // mitcad#138; analysis.rs).
+
+    fn new_faces(
+        &self,
+        before: &[&Self::Shape],
+        after: &Self::Shape,
+        count: usize,
+    ) -> Result<Vec<mitcad_model::NewFace>, KernelError> {
+        let faces = analysis::ffi::analysis_new_faces(&*shape_list(before)?, occt(after)?, count)
+            .map_err(failed)?;
+        Ok(faces
+            .into_iter()
+            .map(|f| mitcad_model::NewFace {
+                area: f.area,
+                points: f.points.as_chunks::<3>().0.to_vec(),
+            })
+            .collect())
+    }
+
+    // Measures of other programs' integration (the FreeCAD import's
+    // reference check, mitcad#139; query.rs).
+
+    fn fixed_point_properties(&self, shape: &Self::Shape) -> Result<MassProperties, KernelError> {
+        let props = query::ffi::fixed_point_properties(occt(shape)?).map_err(failed)?;
+        Ok(MassProperties {
+            volume: props.volume,
+            area: props.area,
+            center: props.center,
+        })
+    }
+
+    // Sweeps along guide surfaces (mitcad#157; sweeps.rs).
+
+    fn surface_sweep(
+        &self,
+        spec: &mitcad_model::SweepSpec<'_>,
+        surfaces: &[mitcad_model::GuideSurface<'_, Self::Shape>],
+    ) -> Result<Self::Shape, KernelError> {
+        sweeps::surface_sweep(spec, surfaces)
+    }
+
+    // Shaded meshes of faces (USDZ export, mitcad#123; face_mesh.rs).
+
+    fn face_meshes(
+        &self,
+        shape: &Self::Shape,
+        tolerance: &mitcad_model::exchange::MeshTolerance,
+    ) -> Result<mitcad_model::exchange::FaceMeshes, KernelError> {
+        let mesh = face_mesh::ffi::face_meshes(
+            occt(shape)?,
+            tolerance.deviation,
+            tolerance.angle,
+            tolerance.face_triangles,
+        )
+        .map_err(failed)?;
+        Ok(mitcad_model::exchange::FaceMeshes {
+            vertices: mesh.vertices.as_chunks::<3>().0.to_vec(),
+            normals: mesh.normals.as_chunks::<3>().0.to_vec(),
+            triangles: mesh.triangles.as_chunks::<3>().0.to_vec(),
+            face_triangles: mesh.face_triangles,
+            uvs: mesh.uvs.as_chunks::<2>().0.to_vec(),
+        })
+    }
+
+    // Crossings of several segments (the .f3d import's probes, mitcad#181;
+    // analysis.rs).
+
+    fn segments_crossings(
+        &self,
+        shape: &Self::Shape,
+        segments: &[(Vec3, Vec3)],
+    ) -> Result<Vec<Vec<(f64, bool)>>, KernelError> {
+        let flat: Vec<f64> = segments
+            .iter()
+            .flat_map(|(from, to)| [from[0], from[1], from[2], to[0], to[1], to[2]])
+            .collect();
+        let out =
+            analysis::ffi::analysis_segments_crossings(occt(shape)?, &flat).map_err(failed)?;
+        let mut rest = out.as_slice();
+        let mut all = Vec::with_capacity(segments.len());
+        for _ in segments {
+            let (&n, tail) = rest
+                .split_first()
+                .ok_or_else(|| KernelError::failed("segment crossings: short result"))?;
+            let n = n as usize;
+            if tail.len() < 2 * n {
+                return Err(KernelError::failed("segment crossings: short result"));
+            }
+            all.push(
+                tail[..2 * n]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|[t, side]| (*t, *side < 0.0))
+                    .collect(),
+            );
+            rest = &tail[2 * n..];
+        }
+        Ok(all)
+    }
+
+    // The faces a run of features made (face_copy.rs).
+
+    fn feature_changes(
+        &self,
+        before: &Self::Shape,
+        after: &Self::Shape,
+    ) -> Result<mitcad_model::FeatureChanges<Self::Shape>, KernelError> {
+        let changes =
+            face_copy::ffi::feature_changes(occt(before)?, occt(after)?).map_err(failed)?;
+        Ok(mitcad_model::FeatureChanges {
+            added: (0..changes.added_count())
+                .map(|i| {
+                    let seam = changes.added_seam(i);
+                    mitcad_model::AddedMaterial {
+                        solid: changes.added(i),
+                        seam: (!seam.is_null()).then_some(seam),
+                    }
+                })
+                .collect(),
+            removed: (0..changes.removed_count())
+                .map(|i| changes.removed(i))
+                .collect(),
+        })
+    }
+
+    fn supported_copies(
+        &self,
+        body: &Self::Shape,
+        copies: &[(&Self::Shape, Option<&Self::Shape>)],
+    ) -> Result<Vec<Option<Self::Shape>>, KernelError> {
+        let mut solids = shape::ffi::new_shape_list();
+        let mut seams = shape::ffi::new_shape_list();
+        for (solid, seam) in copies {
+            occt(solid)?;
+            solids.pin_mut().push((*solid).clone());
+            seams
+                .pin_mut()
+                .push(seam.map_or_else(SharedPtr::null, Clone::clone));
+        }
+        let parts =
+            face_copy::ffi::supported_copies(occt(body)?, &solids, &seams).map_err(failed)?;
+        Ok((0..parts.size())
+            .map(|i| {
+                let part = parts.at(i);
+                (!part.is_null()).then_some(part)
+            })
+            .collect())
+    }
+
+    // Face boxes (the `.f3d` import's face lookups through a point,
+    // mitcad#119; analysis.rs).
+
+    fn face_boxes(&self, shape: &Self::Shape) -> Result<Vec<[Vec3; 2]>, KernelError> {
+        let flat = analysis::ffi::analysis_face_boxes(occt(shape)?).map_err(failed)?;
+        Ok(flat
+            .as_chunks::<6>()
+            .0
+            .iter()
+            .map(|b| [[b[0], b[1], b[2]], [b[3], b[4], b[5]]])
+            .collect())
+    }
+
+    // Base features that adopt the shapes their data was written from
+    // (mitcad#244; exchange.rs).
+
+    fn adopt_shape(
+        &self,
+        feature: FeatureUid,
+        shape: &Self::Shape,
+        first_face: u32,
+    ) -> Result<(Self::Shape, u32), KernelError> {
+        let adopted = exchange::ffi::adopt_body(&feature.to_string(), occt(shape)?, first_face)
+            .map_err(failed)?;
+        let faces = u32::try_from(exchange::ffi::face_count(occt(&adopted)?))
+            .map_err(|_| KernelError::failed("the body has too many faces"))?;
+        Ok((adopted, faces))
+    }
+
+    // Tangent chains, for the hover (mitcad#290; tangent_chain.rs).
+
+    fn tangent_chains(
+        &self,
+        shape: &Self::Shape,
+        faces: bool,
+    ) -> Result<Vec<Vec<String>>, KernelError> {
+        let chains = tangent_chain::ffi::tangent_chains(occt(shape)?, faces).map_err(failed)?;
+        Ok(chains.into_iter().map(|chain| chain.names).collect())
+    }
+
+    // Bodies from their boundaries and from triangles (the IFC import,
+    // mitcad#273).
+
+    fn boundary_body(
+        &self,
+        body: &mitcad_model::boundary::BoundaryBody,
+    ) -> Result<(Self::Shape, mitcad_model::boundary::BoundaryReport), KernelError> {
+        boundary::boundary_body(body)
+    }
+
+    fn triangle_body(
+        &self,
+        points: &[[f64; 3]],
+        triangles: &[[u32; 3]],
+    ) -> Result<Self::Shape, KernelError> {
+        boundary::triangle_body(points, triangles)
+    }
+
+    // Contacts of a new Extrude's tool (mitcad#289; contact.rs).
+
+    fn tool_contacts(
+        &self,
+        tool: &Self::Shape,
+        bodies: &[&Self::Shape],
+    ) -> Result<Vec<mitcad_model::ToolContact>, KernelError> {
+        let list = shape_list(bodies)?;
+        let contacts = contact::ffi::tool_contacts(occt(tool)?, &list).map_err(failed)?;
+        Ok(contacts
+            .into_iter()
+            .map(|c| match c {
+                2 => mitcad_model::ToolContact::Inside,
+                1 => mitcad_model::ToolContact::Touches,
+                _ => mitcad_model::ToolContact::Apart,
+            })
+            .collect())
+    }
+
+    // The volume a change makes from the faces it changed (the .ipt
+    // import's change check, mitcad#235; analysis.rs).
+
+    fn changed_volume(
+        &self,
+        before: &[&Self::Shape],
+        after: &[&Self::Shape],
+    ) -> Result<(f64, f64), KernelError> {
+        let values =
+            analysis::ffi::analysis_changed_volume(&*shape_list(before)?, &*shape_list(after)?)
+                .map_err(failed)?;
+        Ok((values[0], values[1]))
+    }
+
+    // Joins within a tolerance (mitcad#298; boolean.rs).
+
+    fn join_within(
+        &self,
+        targets: &[&Self::Shape],
+        tool: &Self::Shape,
+        tolerance: f64,
+    ) -> Result<BooleanOutput<Self::Shape>, KernelError> {
+        let mut list = shape::ffi::new_shape_list();
+        for target in targets {
+            occt(target)?;
+            list.pin_mut().push((*target).clone());
+        }
+        let result =
+            boolean::ffi::boolean_join_within(&list, occt(tool)?, tolerance).map_err(failed)?;
+        Ok(BooleanOutput {
+            pieces: (0..result.piece_count())
+                .map(|i| BooleanPiece {
+                    shape: result.piece(i),
+                    sources: result.piece_sources(i),
+                })
+                .collect(),
+            touched: (0..targets.len()).map(|i| result.touched(i)).collect(),
+        })
+    }
+
+    // Cuts within a tolerance (mitcad#235; boolean.rs).
+
+    fn cut_within(
+        &self,
+        targets: &[&Self::Shape],
+        tool: &Self::Shape,
+        tolerance: f64,
+    ) -> Result<BooleanOutput<Self::Shape>, KernelError> {
+        let mut list = shape::ffi::new_shape_list();
+        for target in targets {
+            occt(target)?;
+            list.pin_mut().push((*target).clone());
+        }
+        let result =
+            boolean::ffi::boolean_cut_within(&list, occt(tool)?, tolerance).map_err(failed)?;
+        Ok(BooleanOutput {
+            pieces: (0..result.piece_count())
+                .map(|i| BooleanPiece {
+                    shape: result.piece(i),
+                    sources: result.piece_sources(i),
+                })
+                .collect(),
+            touched: (0..targets.len()).map(|i| result.touched(i)).collect(),
+        })
+    }
+
+    // BUILD: the face names of derived parts (mitcad#375; build.rs).
+
+    fn rename_faces(
+        &self,
+        shape: &Self::Shape,
+        prefix: &str,
+        renames: &[(FaceName, FaceName)],
+    ) -> Result<Self::Shape, KernelError> {
+        let from: Vec<String> = renames.iter().map(|(f, _)| f.to_string()).collect();
+        let to: Vec<String> = renames.iter().map(|(_, t)| t.to_string()).collect();
+        build::ffi::rename_faces(occt(shape)?, prefix, &from, &to).map_err(failed)
+    }
+
+    // Section curves of sketches (mitcad#389).
+
+    fn section_curves(
+        &self,
+        shape: &Self::Shape,
+        face: Option<&FaceName>,
+        plane: &DatumPlane,
+    ) -> Result<Vec<mitcad_model::SectionCurve>, KernelError> {
+        let name = face.map(ToString::to_string).unwrap_or_default();
+        let pieces =
+            sketch_ref::ffi::section_curves(occt(shape)?, &name, plane.origin, plane.normal())
+                .map_err(failed)?;
+        pieces
+            .iter()
+            .map(|p| {
+                let faces = p
+                    .faces
+                    .iter()
+                    .map(|f| {
+                        f.parse::<FaceName>()
+                            .map_err(|e| KernelError::failed(format!("face name {f}: {e}")))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(mitcad_model::SectionCurve {
+                    curve: sketch_ref::curve(&p.curve),
+                    faces,
+                })
+            })
+            .collect()
+    }
+
+    // Unions within a tolerance (mitcad#397).
+
+    fn unite_within(
+        &self,
+        shapes: &[&Self::Shape],
+        tolerance: f64,
+    ) -> Result<Self::Shape, KernelError> {
+        let mut list = shape::ffi::new_shape_list();
+        for shape in shapes {
+            occt(shape)?;
+            list.pin_mut().push((*shape).clone());
+        }
+        transform::ffi::unite_within(&list, tolerance).map_err(failed)
+    }
+
+    // Contact sets (mitcad#454; motion_contact.rs).
+
+    fn overlap_volumes(
+        &self,
+        pairs: &[mitcad_model::PlacedPair<'_, Self::Shape>],
+        tolerance: f64,
+    ) -> Result<Vec<f64>, KernelError> {
+        let mut list = shape::ffi::new_shape_list();
+        let index = |shape: &Self::Shape,
+                     list: &mut cxx::UniquePtr<shape::ffi::ShapeList>|
+         -> Result<usize, KernelError> {
+            occt(shape)?;
+            let at = list.size();
+            list.pin_mut().push(shape.clone());
+            Ok(at)
+        };
+        let mut inputs = Vec::with_capacity(pairs.len());
+        for pair in pairs {
+            inputs.push(motion_contact::ffi::OverlapPair {
+                a: index(pair.a, &mut list)?,
+                a_placement: motion_contact::rows(&pair.a_placement),
+                b: index(pair.b, &mut list)?,
+                b_placement: motion_contact::rows(&pair.b_placement),
+            });
+        }
+        motion_contact::ffi::overlap_volumes(&list, &inputs, tolerance).map_err(failed)
+    }
+
+    // Emboss: profiles wrapped onto cylinders (mitcad#458; emboss.rs).
+
+    fn wrapped_emboss(
+        &self,
+        spec: &mitcad_model::EmbossWrapSpec<'_>,
+    ) -> Result<Self::Shape, KernelError> {
+        let regions: Vec<profile::ffi::Region> = spec.regions.iter().map(profile::region).collect();
+        let wrap = emboss::ffi::EmbossWrap {
+            axis_origin: spec.axis.origin,
+            axis_direction: spec.axis.direction,
+            radius: spec.radius,
+            to_radius: spec.to_radius,
+            half_angle: spec.half_angle,
+            taper: spec.taper,
+        };
+        emboss::ffi::wrapped_emboss(
+            &spec.feature.to_string(),
+            &profile::frame(&spec.frame),
+            &regions,
+            &wrap,
+        )
+        .map_err(failed)
+    }
+
+    // Thin extrusions along chains of sketch curves (mitcad#463; extrude_curves.rs).
+
+    fn extrude_curves(
+        &self,
+        spec: &ExtrudeFeatureSpec<'_, Self::Shape>,
+        chains: &[Vec<mitcad_model::PathCurve>],
+    ) -> Result<Self::Shape, KernelError> {
+        extrude_curves::extrude_curves(spec, chains)
+    }
+
+    // Boundary Fill (mitcad#457; boundary_fill.rs).
+
+    fn boundary_cells(
+        &self,
+        tools: &[&Self::Shape],
+        points: &[Vec3],
+    ) -> Result<Vec<mitcad_model::BoundaryCell<Self::Shape>>, KernelError> {
+        let list = shape_list(tools)?;
+        let flat: Vec<f64> = points.iter().flatten().copied().collect();
+        let cells = boundary_fill::ffi::boundary_cells(&list, &flat).map_err(failed)?;
+        Ok((0..cells.cell_count())
+            .map(|i| mitcad_model::BoundaryCell {
+                shape: cells.cell(i),
+                holders: cells.cell_holders(i),
+            })
+            .collect())
+    }
+
+    fn boundary_regions(
+        &self,
+        feature: FeatureUid,
+        tools: &[&Self::Shape],
+        planes: &[DatumPlane],
+        points: &[Vec3],
+    ) -> Result<mitcad_model::BoundaryRegions<Self::Shape>, KernelError> {
+        let list = shape_list(tools)?;
+        let flat_planes: Vec<f64> = planes
+            .iter()
+            .flat_map(|p| {
+                let n = p.normal();
+                [
+                    p.origin[0],
+                    p.origin[1],
+                    p.origin[2],
+                    n[0],
+                    n[1],
+                    n[2],
+                    p.x_axis[0],
+                    p.x_axis[1],
+                    p.x_axis[2],
+                ]
+            })
+            .collect();
+        let names: Vec<String> = (1..=planes.len())
+            .map(|i| format!("{feature}:plane{i}"))
+            .collect();
+        let flat: Vec<f64> = points.iter().flatten().copied().collect();
+        let found = boundary_fill::ffi::boundary_regions(&list, &flat_planes, &names, &flat)
+            .map_err(failed)?;
+        let triple = |xyz: Vec<f64>| -> Vec<Vec3> { xyz.as_chunks::<3>().0.to_vec() };
+        let regions = (0..found.region_count())
+            .map(|i| mitcad_model::BoundaryRegion {
+                shape: found.region(i),
+                point: triple(found.region_point(i))
+                    .first()
+                    .copied()
+                    .unwrap_or([0.0; 3]),
+            })
+            .collect();
+        let places = (0..found.place_count())
+            .map(|i| match found.place_kind(i) {
+                0 => mitcad_model::BoundaryPlace::Region(found.place_region(i)),
+                1 => mitcad_model::BoundaryPlace::OnFace,
+                _ => mitcad_model::BoundaryPlace::Open {
+                    gap: triple(found.place_gap(i)),
+                },
+            })
+            .collect();
+        Ok(mitcad_model::BoundaryRegions { regions, places })
+    }
+
+    // Patch, Stitch and Thicken: surface bodies filled, sewn and made solid
+    // (mitcad#456; surfaces.rs).
+
+    fn patch_regions(
+        &self,
+        feature: FeatureUid,
+        frame: &SketchFrame,
+        regions: &[ProfileRegion],
+    ) -> Result<Vec<Self::Shape>, KernelError> {
+        let regions: Vec<profile::ffi::Region> = regions.iter().map(profile::region).collect();
+        let list =
+            surfaces::ffi::patch_regions(&feature.to_string(), &profile::frame(frame), &regions)
+                .map_err(failed)?;
+        Ok(shapes(&list))
+    }
+
+    fn open_boundaries(
+        &self,
+        shape: &Self::Shape,
+    ) -> Result<Vec<mitcad_model::OpenBoundary>, KernelError> {
+        surfaces::ffi::open_boundaries(occt(shape)?)
+            .map_err(failed)?
+            .into_iter()
+            .map(surfaces::open_boundary)
+            .collect()
+    }
+
+    fn patch_loop(
+        &self,
+        spec: &mitcad_model::PatchLoopSpec<'_, Self::Shape>,
+    ) -> Result<Self::Shape, KernelError> {
+        surfaces::ffi::patch_loop(
+            &spec.feature.to_string(),
+            occt(spec.body)?,
+            &surfaces::patch_loop(spec),
+            &surfaces::patch_curves(spec),
+        )
+        .map_err(failed)
+    }
+
+    fn stitch(&self, shapes: &[&Self::Shape], tolerance: f64) -> Result<Self::Shape, KernelError> {
+        let mut list = shape::ffi::new_shape_list();
+        for shape in shapes {
+            occt(shape)?;
+            list.pin_mut().push((*shape).clone());
+        }
+        surfaces::ffi::stitch(&list, tolerance).map_err(failed)
+    }
+
+    fn close_surface(
+        &self,
+        feature: FeatureUid,
+        shape: &Self::Shape,
+        tolerance: f64,
+    ) -> Result<Self::Shape, KernelError> {
+        occt(shape)?;
+        surfaces::ffi::close_surface(&feature.to_string(), occt(shape)?, tolerance).map_err(failed)
+    }
+
+    fn thicken(
+        &self,
+        feature: FeatureUid,
+        shape: &Self::Shape,
+        thickness: f64,
+        symmetric: bool,
+    ) -> Result<Self::Shape, KernelError> {
+        // An offset of the surface, as a shell's (mitcad#1922).
+        occt(shape)?;
+        let shape = shape.clone();
+        let feature = feature.to_string();
+        abandon::abandonable(move || {
+            surfaces::ffi::thicken(&feature, occt(&shape)?, thickness, symmetric).map_err(failed)
+        })
+    }
+
+    // Surface modelling, surface sweeps (mitcad#455; surface_sweeps.rs).
+
+    fn open_faces(
+        &self,
+        shape: &Self::Shape,
+        feature: FeatureUid,
+        roles: &[&str],
+    ) -> Result<Self::Shape, KernelError> {
+        let roles: Vec<String> = roles.iter().map(|r| (*r).to_owned()).collect();
+        surface_sweeps::ffi::open_faces(occt(shape)?, &feature.to_string(), &roles).map_err(failed)
+    }
+
+    fn extrude_sheet(
+        &self,
+        spec: &ExtrudeFeatureSpec<'_, Self::Shape>,
+        chains: &[Vec<mitcad_model::PathCurve>],
+    ) -> Result<Self::Shape, KernelError> {
+        let distance = |side: &mitcad_model::ExtrudeSide<Self::Shape>| match side.end {
+            mitcad_model::SideEnd::Distance(d) => Ok(d),
+            mitcad_model::SideEnd::Target(_) => Err(KernelError::Unsupported(
+                "a surface extrusion of curves up to an object",
+            )),
+        };
+        let one = distance(&spec.side1)?;
+        let two = spec
+            .side2
+            .as_ref()
+            .map(distance)
+            .transpose()?
+            .unwrap_or(0.0);
+        let shift = match spec.start {
+            mitcad_model::ExtrudeStart::Offset(offset) => spec.frame.normal().map(|v| v * offset),
+            mitcad_model::ExtrudeStart::Object(_) => {
+                return Err(KernelError::Unsupported(
+                    "a surface extrusion of curves from an object",
+                ));
+            }
+        };
+        let (curves, counts) = surface_sweeps::chains(chains);
+        surface_sweeps::ffi::extrude_sheet(
+            &spec.feature.to_string(),
+            &curves,
+            &counts,
+            &shift,
+            &spec.direction,
+            one,
+            two,
+            spec.side1.taper,
+            spec.side2.as_ref().map_or(0.0, |side| side.taper),
+        )
+        .map_err(failed)
+    }
+
+    fn revolve_sheet(
+        &self,
+        spec: &RevolveSpec<'_, Self::Shape>,
+        chains: &[Vec<mitcad_model::PathCurve>],
+    ) -> Result<Self::Shape, KernelError> {
+        if spec.target.is_some() {
+            return Err(KernelError::Unsupported(
+                "a surface revolution of curves up to an object",
+            ));
+        }
+        let (curves, counts) = surface_sweeps::chains(chains);
+        surface_sweeps::ffi::revolve_sheet(
+            &spec.feature.to_string(),
+            &curves,
+            &counts,
+            &spec.axis.origin,
+            &spec.axis.direction,
+            spec.angle1,
+            spec.angle2.unwrap_or(0.0),
+        )
+        .map_err(failed)
+    }
+
+    fn curve_sweep_sheet(
+        &self,
+        feature: mitcad_model::FeatureUid,
+        profile: &[mitcad_model::PathCurve],
+        guide: &[mitcad_model::PathCurve],
+        reference: mitcad_model::CurveSweepReference<'_, Self::Shape>,
+    ) -> Result<Self::Shape, KernelError> {
+        let profile: Vec<sweeps::ffi::SweepCurve> = profile.iter().map(sweeps::curve).collect();
+        let guide: Vec<sweeps::ffi::SweepCurve> = guide.iter().map(sweeps::curve).collect();
+        let mut surface = shape::ffi::new_shape_list();
+        let (turn, direction) = match reference {
+            mitcad_model::CurveSweepReference::Least => (0, [0.0, 0.0, 1.0]),
+            mitcad_model::CurveSweepReference::Direction(d) => (1, d),
+            mitcad_model::CurveSweepReference::Surface(body) => {
+                occt(body)?;
+                surface.pin_mut().push(body.clone());
+                (2, [0.0, 0.0, 1.0])
+            }
+        };
+        surface_sweeps::ffi::curve_sweep_sheet(
+            &feature.to_string(),
+            &profile,
+            &guide,
+            turn,
+            &direction,
+            &surface,
+        )
+        .map_err(failed)
+    }
+
+    fn split_element(
+        &self,
+        feature: mitcad_model::FeatureUid,
+        element: mitcad_model::SplitElement<'_, Self::Shape>,
+        tools: &[mitcad_model::SplitCut<'_, Self::Shape>],
+        rest: bool,
+    ) -> Result<Self::Shape, KernelError> {
+        use mitcad_model::{SplitElement, SplitKnife};
+        let mut shapes = shape::ffi::new_shape_list();
+        let mut curves: Vec<sweeps::ffi::SweepCurve> = Vec::new();
+        let (solid, wire_count) = match element {
+            SplitElement::Shape(body) => {
+                occt(body)?;
+                shapes.pin_mut().push(body.clone());
+                (true, 0)
+            }
+            SplitElement::Curve(wire) => {
+                curves.extend(wire.iter().map(sweeps::curve));
+                (false, wire.len())
+            }
+        };
+        let mut counts = Vec::with_capacity(tools.len());
+        let mut data = Vec::with_capacity(8 * tools.len());
+        for tool in tools {
+            let other = if tool.other { 1.0 } else { 0.0 };
+            let mut count = 0;
+            let row = match tool.knife {
+                SplitKnife::Plane { origin: o, normal: n } => {
+                    [0.0, other, o[0], o[1], o[2], n[0], n[1], n[2]]
+                }
+                SplitKnife::Faces(body) => {
+                    occt(body)?;
+                    shapes.pin_mut().push(body.clone());
+                    [1.0, other, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+                }
+                SplitKnife::Curve(path) => {
+                    curves.extend(path.iter().map(sweeps::curve));
+                    count = path.len();
+                    [2.0, other, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+                }
+                SplitKnife::Point(p) => [3.0, other, p[0], p[1], p[2], 0.0, 0.0, 1.0],
+            };
+            counts.push(count);
+            data.extend_from_slice(&row);
+        }
+        surface_sweeps::ffi::split_element(
+            &feature.to_string(),
+            solid,
+            &shapes,
+            &curves,
+            wire_count,
+            &counts,
+            &data,
+            rest,
+        )
+        .map_err(failed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn extrapolate_surface(
+        &self,
+        feature: mitcad_model::FeatureUid,
+        body: &Self::Shape,
+        edge: &str,
+        near: [f64; 3],
+        distance: f64,
+        curvature: bool,
+        assemble: bool,
+    ) -> Result<Self::Shape, KernelError> {
+        occt(body)?;
+        let flag = |on: bool| if on { 1.0 } else { 0.0 };
+        let data = [
+            near[0],
+            near[1],
+            near[2],
+            distance,
+            flag(curvature),
+            flag(assemble),
+        ];
+        surface_sweeps::ffi::extrapolate_surface(&feature.to_string(), body, edge, &data)
+            .map_err(failed)
+    }
+
+    fn ruled_blend(
+        &self,
+        feature: mitcad_model::FeatureUid,
+        sides: &[mitcad_model::BlendInput<'_, Self::Shape>; 2],
+    ) -> Result<Self::Shape, KernelError> {
+        let mut shapes = shape::ffi::new_shape_list();
+        let mut names = Vec::with_capacity(4);
+        let mut data = Vec::with_capacity(10);
+        for side in sides {
+            occt(side.body)?;
+            shapes.pin_mut().push(side.body.clone());
+            names.push(side.edge.clone());
+            names.push(side.face.clone());
+            data.extend_from_slice(&side.near);
+            data.push(f64::from(side.continuity));
+            data.push(side.tension);
+        }
+        surface_sweeps::ffi::ruled_blend(&feature.to_string(), &shapes, &names, &data)
+            .map_err(failed)
+    }
+
+    fn surface_intersection(
+        &self,
+        bodies: &[&Self::Shape],
+        data: &[f64],
+    ) -> Result<Self::Shape, KernelError> {
+        let mut shapes = shape::ffi::new_shape_list();
+        for body in bodies {
+            occt(body)?;
+            shapes.pin_mut().push((*body).clone());
+        }
+        surface_sweeps::ffi::surface_intersection(&shapes, data).map_err(failed)
+    }
+
+    fn curve_projection(
+        &self,
+        curves: &[mitcad_model::PathCurve],
+        bodies: &[&Self::Shape],
+        names: &[String],
+        data: &[f64],
+    ) -> Result<Self::Shape, KernelError> {
+        let curves: Vec<sweeps::ffi::SweepCurve> = curves.iter().map(sweeps::curve).collect();
+        let mut shapes = shape::ffi::new_shape_list();
+        for body in bodies {
+            occt(body)?;
+            shapes.pin_mut().push((*body).clone());
+        }
+        surface_sweeps::ffi::curve_projection(&curves, &shapes, names, data).map_err(failed)
+    }
+
+    fn multi_loft(
+        &self,
+        feature: mitcad_model::FeatureUid,
+        curves: &[mitcad_model::PathCurve],
+        bodies: &[&Self::Shape],
+        names: &[String],
+        data: &[f64],
+    ) -> Result<Self::Shape, KernelError> {
+        let curves: Vec<sweeps::ffi::SweepCurve> = curves.iter().map(sweeps::curve).collect();
+        let mut shapes = shape::ffi::new_shape_list();
+        for body in bodies {
+            occt(body)?;
+            shapes.pin_mut().push((*body).clone());
+        }
+        surface_sweeps::ffi::multi_loft(&feature.to_string(), &curves, &shapes, names, data)
+            .map_err(failed)
+    }
+
+    fn surface_boundary(
+        &self,
+        body: &Self::Shape,
+        edge: &str,
+        near: Option<[f64; 3]>,
+        propagation: u8,
+        limits: &[[f64; 3]],
+    ) -> Result<Self::Shape, KernelError> {
+        occt(body)?;
+        let at = near.unwrap_or_default();
+        let picked = near.is_some() || !edge.is_empty();
+        let mut data = vec![
+            if picked { 1.0 } else { 0.0 },
+            at[0],
+            at[1],
+            at[2],
+            f64::from(propagation),
+        ];
+        data.extend(limits.iter().flatten());
+        surface_sweeps::ffi::surface_boundary(body, edge, &data).map_err(failed)
+    }
+
+    fn fill_surface(
+        &self,
+        feature: mitcad_model::FeatureUid,
+        boundary: &[mitcad_model::FillSide<'_, Self::Shape>],
+        through: &[[f64; 3]],
+    ) -> Result<Self::Shape, KernelError> {
+        use mitcad_model::FillSide;
+        let mut shapes = shape::ffi::new_shape_list();
+        let mut names = Vec::new();
+        let mut data = Vec::new();
+        let mut curves: Vec<sweeps::ffi::SweepCurve> = Vec::new();
+        let mut counts = Vec::new();
+        for side in boundary {
+            match side {
+                FillSide::Edge {
+                    body,
+                    name,
+                    near,
+                    tangent,
+                    face,
+                } => {
+                    occt(body)?;
+                    shapes.pin_mut().push((*body).clone());
+                    names.push(name.clone());
+                    names.push(face.clone());
+                    let tangent = if *tangent { 1.0 } else { 0.0 };
+                    data.extend_from_slice(&[1.0, tangent, near[0], near[1], near[2]]);
+                    counts.push(0);
+                }
+                FillSide::Curve(path) => {
+                    names.push(String::new());
+                    names.push(String::new());
+                    data.extend_from_slice(&[0.0; 5]);
+                    curves.extend(path.iter().map(sweeps::curve));
+                    counts.push(path.len());
+                }
+            }
+        }
+        let through: Vec<f64> = through.iter().flatten().copied().collect();
+        surface_sweeps::ffi::fill_surface(
+            &feature.to_string(),
+            &shapes,
+            &names,
+            &data,
+            &curves,
+            &counts,
+            &through,
+        )
+        .map_err(failed)
+    }
+
+    fn join_faces(
+        &self,
+        feature: mitcad_model::FeatureUid,
+        parts: &[(&Self::Shape, String)],
+        options: &[f64; 6],
+    ) -> Result<Self::Shape, KernelError> {
+        let mut shapes = shape::ffi::new_shape_list();
+        let mut names = Vec::with_capacity(parts.len());
+        for (body, face) in parts {
+            occt(body)?;
+            shapes.pin_mut().push((*body).clone());
+            names.push(face.clone());
+        }
+        surface_sweeps::ffi::join_faces(&feature.to_string(), &shapes, &names, options)
+            .map_err(failed)
+    }
+
+    fn extract_faces(
+        &self,
+        feature: mitcad_model::FeatureUid,
+        body: &Self::Shape,
+        faces: &[String],
+        propagation: u8,
+        complementary: bool,
+    ) -> Result<Self::Shape, KernelError> {
+        let data = [f64::from(propagation), f64::from(u8::from(complementary))];
+        surface_sweeps::ffi::extract_faces(&feature.to_string(), occt(body)?, faces, &data)
+            .map_err(failed)
+    }
+
+    fn heal_faces(
+        &self,
+        feature: mitcad_model::FeatureUid,
+        parts: &[(&Self::Shape, String)],
+        merge: f64,
+        objective: f64,
+    ) -> Result<Self::Shape, KernelError> {
+        let mut shapes = shape::ffi::new_shape_list();
+        let mut names = Vec::with_capacity(parts.len());
+        for (body, face) in parts {
+            occt(body)?;
+            shapes.pin_mut().push((*body).clone());
+            names.push(face.clone());
+        }
+        surface_sweeps::ffi::heal_faces(&feature.to_string(), &shapes, &names, &[merge, objective])
+            .map_err(failed)
+    }
+
+    fn join_curves(
+        &self,
+        feature: mitcad_model::FeatureUid,
+        curves: &[mitcad_model::PathCurve],
+        options: &[f64; 6],
+    ) -> Result<Self::Shape, KernelError> {
+        let curves: Vec<sweeps::ffi::SweepCurve> = curves.iter().map(sweeps::curve).collect();
+        surface_sweeps::ffi::join_curves(&feature.to_string(), &curves, options).map_err(failed)
+    }
+
+    fn all_curves(&self, shape: &Self::Shape) -> Result<Vec<mitcad_model::Curve3>, KernelError> {
+        let curves = sketch_ref::ffi::model_curves(occt(shape)?, "*").map_err(failed)?;
+        Ok(curves.iter().map(sketch_ref::curve).collect())
+    }
+
+    fn sweep_sheet(
+        &self,
+        spec: &mitcad_model::SweepSpec<'_>,
+        chains: &[Vec<mitcad_model::PathCurve>],
+    ) -> Result<Self::Shape, KernelError> {
+        if spec.guide.is_some() || spec.twist != 0.0 || spec.taper != 0.0 || spec.end_scale != 1.0 {
+            return Err(KernelError::Unsupported(
+                "twists, tapers, end scales and guide rails on a surface sweep of curves",
+            ));
+        }
+        let (curves, counts) = surface_sweeps::chains(chains);
+        let path: Vec<sweeps::ffi::SweepCurve> = spec.path.iter().map(sweeps::curve).collect();
+        let normal = spec.frame.normal();
+        let o = spec.frame.origin;
+        let plane = [o[0], o[1], o[2], normal[0], normal[1], normal[2]];
+        // OCCT's pipe shell does not look at its progress range (mitcad#1922).
+        let feature = spec.feature.to_string();
+        let extents = [spec.extent1, spec.extent2];
+        let parallel = spec.orientation == mitcad_model::SweepOrientation::Parallel;
+        abandon::abandonable(move || {
+            surface_sweeps::ffi::sweep_sheet(
+                &feature, &curves, &counts, &path, &plane, &extents, parallel,
+            )
+            .map_err(failed)
+        })
+    }
+
+    fn loft_sheet(
+        &self,
+        feature: FeatureUid,
+        sections: &[Vec<mitcad_model::PathCurve>],
+        ruled: bool,
+        closed: bool,
+        merge_tangent_edges: bool,
+    ) -> Result<Self::Shape, KernelError> {
+        let (curves, counts) = surface_sweeps::chains(sections);
+        // OCCT's loft does not look at its progress range (mitcad#1922).
+        let feature = feature.to_string();
+        abandon::abandonable(move || {
+            surface_sweeps::ffi::loft_sheet(
+                &feature,
+                &curves,
+                &counts,
+                ruled,
+                closed,
+                merge_tangent_edges,
+            )
+            .map_err(failed)
+        })
+    }
+
+    // Surface modelling: Offset Surface, Ruled Surface and Extend
+    // (mitcad#455; surface_offsets.rs).
+
+    fn offset_surface(
+        &self,
+        feature: FeatureUid,
+        body: &Self::Shape,
+        faces: &[FaceName],
+        distance: f64,
+        chain: bool,
+    ) -> Result<Self::Shape, KernelError> {
+        // As a shell's (mitcad#1922).
+        occt(body)?;
+        let body = body.clone();
+        let feature = feature.to_string();
+        let faces = face_names(faces);
+        abandon::abandonable(move || {
+            surface_offsets::ffi::offset_surface(&feature, occt(&body)?, &faces, distance, chain)
+                .map_err(failed)
+        })
+    }
+
+    fn ruled_surface(
+        &self,
+        spec: &mitcad_model::RuledSpec<'_, Self::Shape>,
+    ) -> Result<Self::Shape, KernelError> {
+        surface_offsets::ffi::ruled_surface(
+            &spec.feature.to_string(),
+            occt(spec.body)?,
+            &surface_offsets::ruled(spec),
+        )
+        .map_err(failed)
+    }
+
+    fn extend_surface(
+        &self,
+        body: &Self::Shape,
+        edges: &[EdgeName],
+        openings: &[mitcad_model::OpeningEdges<'_>],
+        distance: f64,
+        mode: mitcad_model::ExtendMode,
+    ) -> Result<Self::Shape, KernelError> {
+        surface_offsets::ffi::extend_surface(
+            occt(body)?,
+            &names(edges),
+            &surface_offsets::openings(openings),
+            distance,
+            surface_offsets::extend_mode(mode),
+        )
+        .map_err(failed)
+    }
+
+    // Surface modelling: Trim, Untrim, Unstitch and Reverse Normal
+    // (mitcad#455; surface_edits.rs).
+
+    fn trim_surface(
+        &self,
+        spec: &mitcad_model::TrimSpec<'_, Self::Shape>,
+    ) -> Result<Self::Shape, KernelError> {
+        let plane = ToolInput::Plane {
+            origin: [0.0; 3],
+            normal: [0.0, 0.0, 1.0],
+        };
+        let (input, chains, direction) = match &spec.tool {
+            mitcad_model::TrimTool::Tool(input) => (input, &[][..], [0.0, 0.0, 1.0]),
+            mitcad_model::TrimTool::Curves { chains, direction } => (&plane, *chains, *direction),
+        };
+        let tool = Tool::new(input)?;
+        let (curves, counts) = surface_sweeps::chains(chains);
+        let data = surface_edits::ffi::TrimData {
+            by_curves: matches!(spec.tool, mitcad_model::TrimTool::Curves { .. }),
+            chains: counts,
+            direction,
+            extend: spec.extend,
+            keep: spec.keep.iter().flatten().copied().collect(),
+        };
+        surface_edits::ffi::trim_surface(
+            occt(spec.body)?,
+            &tool.spec,
+            &tool.shapes,
+            &tool.frame,
+            &tool.regions,
+            &curves,
+            &data,
+        )
+        .map_err(failed)
+    }
+
+    fn untrim_surface(
+        &self,
+        feature: FeatureUid,
+        body: &Self::Shape,
+        face: &FaceName,
+        holes: bool,
+        outer: bool,
+        in_place: bool,
+    ) -> Result<Self::Shape, KernelError> {
+        surface_edits::ffi::untrim_surface(
+            &feature.to_string(),
+            occt(body)?,
+            &face.to_string(),
+            holes,
+            outer,
+            in_place,
+        )
+        .map_err(failed)
+    }
+
+    fn unstitch(
+        &self,
+        body: &Self::Shape,
+        faces: &[FaceName],
+    ) -> Result<mitcad_model::Unstitched<Self::Shape>, KernelError> {
+        let list = surface_edits::ffi::unstitch(occt(body)?, &face_names(faces)).map_err(failed)?;
+        let mut all = shapes(&list).into_iter();
+        let rest = all.next().filter(|s| !s.is_null());
+        Ok((rest, all.collect()))
+    }
+
+    fn reverse_faces(
+        &self,
+        body: &Self::Shape,
+        faces: &[FaceName],
+    ) -> Result<Self::Shape, KernelError> {
+        surface_edits::ffi::reverse_faces(occt(body)?, &face_names(faces)).map_err(failed)
+    }
+
+    // Plastic part features (mitcad#459; plastic.rs).
+
+    fn rim_band(
+        &self,
+        spec: &mitcad_model::RimBandSpec<'_, Self::Shape>,
+    ) -> Result<Self::Shape, KernelError> {
+        let list = shape_list(&[spec.body])?;
+        let band = plastic::ffi::RimBand {
+            feature: spec.feature.to_string(),
+            face: spec.face.to_string(),
+            outside: spec.outside,
+            width: spec.width,
+            free: spec.free,
+            start: spec.start,
+            end: spec.end,
+        };
+        plastic::ffi::rim_band(&list, &band).map_err(failed)
+    }
+
+    // Surface modelling: Blend Surface, Boundary Surface, Match Surface and
+    // Fair Surface (mitcad#455; surface_fills.rs).
+
+    fn blend_surface(
+        &self,
+        spec: &mitcad_model::BlendSpec<'_, Self::Shape>,
+    ) -> Result<Self::Shape, KernelError> {
+        let list = shape_list(&[spec.from.edges.body, spec.to.edges.body])?;
+        let end = |end: &mitcad_model::BlendEnd<'_, Self::Shape>, body| {
+            surface_fills::ffi::BlendEndData {
+                chain: surface_fills::chain(&end.edges, body),
+                continuity: surface_fills::continuity(end.continuity),
+                bulge: end.bulge,
+            }
+        };
+        surface_fills::ffi::blend_surface(
+            &spec.feature.to_string(),
+            &list,
+            &end(&spec.from, 0),
+            &end(&spec.to, 1),
+        )
+        .map_err(failed)
+    }
+
+    fn boundary_surface(
+        &self,
+        spec: &mitcad_model::BoundarySpec<'_, Self::Shape>,
+    ) -> Result<Self::Shape, KernelError> {
+        use mitcad_model::BoundaryCurves;
+        let (u, v, fill) = match spec.curves {
+            BoundaryCurves::Loop(curves) => (curves, &[][..], true),
+            BoundaryCurves::Network { u, v } => (u, v, false),
+        };
+        let mut bodies: Vec<&Self::Shape> = Vec::new();
+        let mut pieces = Vec::new();
+        let u = surface_fills::boundary_data(u, &mut bodies, &mut pieces);
+        let v = surface_fills::boundary_data(v, &mut bodies, &mut pieces);
+        let list = shape_list(&bodies)?;
+        surface_fills::ffi::boundary_surface(
+            &spec.feature.to_string(),
+            &list,
+            &pieces,
+            fill,
+            &u,
+            &v,
+        )
+        .map_err(failed)
+    }
+
+    fn match_surface(
+        &self,
+        body: &Self::Shape,
+        face: Option<&FaceName>,
+        target: &mitcad_model::BodyEdges<'_, Self::Shape>,
+        continuity: mitcad_model::PatchContinuity,
+    ) -> Result<Self::Shape, KernelError> {
+        let list = shape_list(&[target.body])?;
+        surface_fills::ffi::match_surface(
+            occt(body)?,
+            &face.map(ToString::to_string).unwrap_or_default(),
+            &list,
+            &surface_fills::chain(target, 0),
+            surface_fills::continuity(continuity),
+        )
+        .map_err(failed)
+    }
+
+    fn fair_surface(
+        &self,
+        body: &Self::Shape,
+        faces: &[FaceName],
+        fairing: mitcad_model::Fairing,
+    ) -> Result<Self::Shape, KernelError> {
+        surface_fills::ffi::fair_surface(
+            occt(body)?,
+            &face_names(faces),
+            fairing.strength,
+            fairing.iterations,
+            fairing.keep_edges,
+            fairing.tolerance,
+        )
+        .map_err(failed)
+    }
+
+    // Drawings (mitcad#471; drawing.rs).
+
+    fn draws_every_edge(&self) -> bool {
+        true
+    }
+
+    fn project_view(
+        &self,
+        shapes: &[&Self::Shape],
+        spec: &mitcad_model::drawing::ViewSpec,
+    ) -> Result<mitcad_model::drawing::ViewProjection, KernelError> {
+        // OCCT's hidden-line removal looks at no progress range, and a
+        // large view's takes minutes: a Cancel gives the call up
+        // (mitcad#1997, as a fillet's, mitcad#1917).
+        let shapes: Vec<SharedPtr<Shape>> = shapes.iter().map(|s| (*s).clone()).collect();
+        for shape in &shapes {
+            occt(shape)?;
+        }
+        let view = drawing::view(spec);
+        abandon::abandonable(move || {
+            let refs: Vec<&SharedPtr<Shape>> = shapes.iter().collect();
+            let list = shape_list(&refs)?;
+            drawing::ffi::project_view(&list, &view)
+                .map(|drawn| drawing::projection(&drawn))
+                .map_err(failed)
+        })
+    }
+
+    fn round_holes(
+        &self,
+        shape: &Self::Shape,
+    ) -> Result<Vec<mitcad_model::drawing::RoundHole>, KernelError> {
+        drawing::ffi::round_holes(occt(shape)?)
+            .map(|holes| holes.iter().map(drawing::hole).collect())
+            .map_err(failed)
+    }
+
+    // Gears: toothed profiles swept along their axis or ruled to an apex
+    // (mitcad#472; gear.rs).
+
+    fn gear_sweep(
+        &self,
+        spec: &mitcad_model::GearSweepSpec<'_>,
+    ) -> Result<Self::Shape, KernelError> {
+        let steps: Vec<gear::ffi::GearStep> = spec
+            .steps
+            .iter()
+            .map(|s| gear::ffi::GearStep {
+                length: s.length,
+                twist: s.twist,
+                shift: s.shift,
+            })
+            .collect();
+        gear::ffi::gear_sweep(
+            &spec.feature.to_string(),
+            &profile::frame(&spec.frame),
+            &gear::region_of(spec.loops),
+            spec.turn,
+            spec.start,
+            &steps,
+            spec.start_name,
+            spec.end_name,
+        )
+        .map_err(failed)
+    }
+
+    fn gear_cone(&self, spec: &mitcad_model::GearConeSpec<'_>) -> Result<Self::Shape, KernelError> {
+        gear::ffi::gear_cone(
+            &spec.feature.to_string(),
+            &profile::frame(&spec.frame),
+            &gear::region_of(spec.loops),
+            spec.apex,
+            spec.scale,
+            &gear::loop_of(spec.blank),
+        )
+        .map_err(failed)
+    }
+
+    // Sketch text shaped by the model (mitcad#473; text.rs).
+
+    fn font_source(
+        &self,
+        request: &mitcad_model::FontRequest<'_>,
+    ) -> Result<mitcad_model::FontSource, KernelError> {
+        text::font_source(request)
+    }
+
+    fn face_cone(
+        &self,
+        shape: &Self::Shape,
+        face: &FaceName,
+    ) -> Result<mitcad_model::ConeFace, KernelError> {
+        let cone = emboss::ffi::face_cone(occt(shape)?, &face.to_string()).map_err(failed)?;
+        Ok(mitcad_model::ConeFace {
+            apex: cone.apex,
+            axis: cone.axis,
+            half_angle: cone.half_angle,
+            internal: cone.internal,
+        })
+    }
+
+    // Faces moved by a rigid motion (mitcad#343; move_faces.rs).
+
+    fn move_faces(
+        &self,
+        feature: FeatureUid,
+        body: &Self::Shape,
+        faces: &[FaceName],
+        motion: &Transform,
+    ) -> Result<Self::Shape, KernelError> {
+        let affine = transform::ffi::Affine {
+            linear: std::array::from_fn(|i| motion.linear[i / 3][i % 3]),
+            translation: motion.translation,
+        };
+        move_faces::ffi::move_faces(
+            &feature.to_string(),
+            occt(body)?,
+            &face_names(faces),
+            &affine,
+        )
+        .map_err(failed)
+    }
+
+    // A planar face of a body extruded as a profile (mitcad#535;
+    // face_extrude.rs).
+
+    fn extrude_face(
+        &self,
+        spec: &mitcad_model::FaceExtrudeSpec<'_, Self::Shape>,
+    ) -> Result<Self::Shape, KernelError> {
+        // A side's distance, or its target (mitcad#2033) with no distance.
+        let mut bodies = profile_feature::Bodies::default();
+        let mut end =
+            |side: Option<&mitcad_model::SideEnd<Self::Shape>>| -> Result<_, KernelError> {
+                Ok(match side {
+                    None => (0.0, profile_feature::unset()),
+                    Some(mitcad_model::SideEnd::Distance(d)) => (*d, profile_feature::unset()),
+                    Some(mitcad_model::SideEnd::Target(b)) => {
+                        (0.0, profile_feature::bound(b, &mut bodies)?)
+                    }
+                })
+            };
+        let (side1, target1) = end(Some(&spec.side1))?;
+        let (side2, target2) = end(spec.side2.as_ref())?;
+        let extrusion = face_extrude::ffi::FaceExtrusion {
+            reversed: spec.reversed,
+            start: spec.start,
+            side1,
+            two_sides: spec.side2.is_some(),
+            side2,
+            has_direction: spec.direction.is_some(),
+            direction: spec.direction.unwrap_or([0.0; 3]),
+            taper1: spec.taper1,
+            taper2: spec.taper2,
+        };
+        face_extrude::ffi::extrude_face(
+            &spec.feature.to_string(),
+            occt(spec.body)?,
+            &spec.face.to_string(),
+            &spec.key.to_string(),
+            &extrusion,
+            &target1,
+            &target2,
+            bodies.list(),
+        )
+        .map_err(failed)
+    }
+
+    // A planar face of a body revolved as a profile (mitcad#539;
+    // face_revolve.rs).
+
+    fn revolve_face(
+        &self,
+        spec: &mitcad_model::FaceRevolveSpec<'_, Self::Shape>,
+    ) -> Result<Self::Shape, KernelError> {
+        let revolution = face_revolve::ffi::FaceRevolution {
+            axis_origin: spec.axis.origin,
+            axis_direction: spec.axis.direction,
+            angle1: spec.angle1,
+            two_sides: spec.angle2.is_some(),
+            angle2: spec.angle2.unwrap_or(0.0),
+        };
+        face_revolve::ffi::revolve_face(
+            &spec.feature.to_string(),
+            occt(spec.body)?,
+            &spec.face.to_string(),
+            &spec.key.to_string(),
+            &revolution,
+        )
+        .map_err(failed)
+    }
+
+    // A planar face of a body swept along a path (mitcad#543; sweeps.rs).
+
+    fn face_sweep(
+        &self,
+        spec: &mitcad_model::SweepSpec<'_>,
+        face: &mitcad_model::sweeps::ProfileFace<'_, Self::Shape>,
+    ) -> Result<Self::Shape, KernelError> {
+        sweeps::face_sweep(spec, face)
+    }
+
+    fn solid_count(&self, shape: &Self::Shape) -> Result<usize, KernelError> {
+        Ok(query::ffi::solid_count(occt(shape)?))
+    }
+
+    // Boxes of single faces and edges (the faces and edges queries,
+    // mitcad#714; query.rs).
+
+    fn face_bounding_boxes(
+        &self,
+        shape: &Self::Shape,
+        faces: &[usize],
+    ) -> Result<Vec<Option<BoundingBox>>, KernelError> {
+        let found =
+            query::ffi::face_bounding_boxes(occt(shape)?, &item_indices(faces)?).map_err(failed)?;
+        Ok(found.into_iter().map(item_box).collect())
+    }
+
+    fn edge_bounding_boxes(
+        &self,
+        shape: &Self::Shape,
+        edges: &[usize],
+    ) -> Result<Vec<Option<BoundingBox>>, KernelError> {
+        let found =
+            query::ffi::edge_bounding_boxes(occt(shape)?, &item_indices(edges)?).map_err(failed)?;
+        Ok(found.into_iter().map(item_box).collect())
+    }
+
+    // The extended tool of a split or trim, for its preview (mitcad#712;
+    // faceops.rs, geometry's split.hpp).
+
+    fn extended_tool(
+        &self,
+        tool: &ToolInput<'_, Self::Shape>,
+        extend: bool,
+        bounds: &BoundingBox,
+    ) -> Result<Self::Shape, KernelError> {
+        let mut tool = Tool::new(tool)?;
+        tool.spec.extend = extend;
+        faceops::ffi::extended_tool(
+            &tool.spec,
+            &tool.shapes,
+            &tool.frame,
+            &tool.regions,
+            bounds.min,
+            bounds.max,
+        )
+        .map_err(failed)
+    }
+
+    // Crossing points of a sketch's Intersect (mitcad#736; sketch_ref.rs,
+    // geometry's sketch_ref.hpp).
+
+    fn section_points(
+        &self,
+        shape: &Self::Shape,
+        edge: &EdgeName,
+        plane: &DatumPlane,
+    ) -> Result<Vec<[f64; 3]>, KernelError> {
+        let found = sketch_ref::ffi::section_points(
+            occt(shape)?,
+            &edge.to_string(),
+            plane.origin,
+            plane.normal(),
+        )
+        .map_err(failed)?;
+        Ok(found.chunks(3).map(|p| [p[0], p[1], p[2]]).collect())
+    }
+
+    // Features evaluated on worker threads (the recompute, mitcad#842): OCCT's
+    // crash handlers on the thread, as on the import's workers.
+
+    fn worker_thread<R>(&self, f: impl FnOnce() -> R) -> R {
+        exchange::ffi::catch_occt_crashes();
+        f()
+    }
+
+    // Warm opens from the result store (mitcad#858; display_mesh.rs).
+
+    fn display_mesh_bytes(&self, shape: &Self::Shape) -> Result<Vec<u8>, KernelError> {
+        let bytes = display_mesh::ffi::display_mesh_bytes(occt(shape)?).map_err(failed)?;
+        Ok(bytes.as_bytes().to_vec())
+    }
+
+    fn restore_display_mesh(
+        &self,
+        shape: &Self::Shape,
+        bytes: &[u8],
+    ) -> Result<usize, KernelError> {
+        let faces = display_mesh::ffi::restore_display_mesh(occt(shape)?, bytes).map_err(failed)?;
+        Ok(usize::try_from(faces).unwrap_or(usize::MAX))
+    }
+
+    fn shape_unpacker(
+        &self,
+    ) -> Result<mitcad_model::kernel::ShapeUnpacker<Self::Shape>, KernelError> {
+        Ok(mitcad_model::kernel::ShapeUnpacker {
+            unpack: |bytes| persist::ffi::shape_from_bytes(bytes).map_err(failed),
+            // Never read: a body's state holds it only until the shape is
+            // made (and the kernel's operations refuse a null shape).
+            stand_in: SharedPtr::null,
+        })
+    }
+
+    // Feature inputs drawn where they were (mitcad#957; input_edges.rs,
+    // geometry's input_edges.hpp).
+
+    fn edge_polylines(
+        &self,
+        shape: &Self::Shape,
+        edges: &[EdgeName],
+        faces: &[FaceName],
+        deflection: f64,
+        angle: f64,
+    ) -> Result<Vec<Vec<[f64; 3]>>, KernelError> {
+        let lines = input_edges::ffi::edge_polylines(
+            occt(shape)?,
+            &names(edges),
+            &face_names(faces),
+            deflection,
+            angle,
+        )
+        .map_err(failed)?;
+        Ok(lines
+            .into_iter()
+            .map(|line| line.points.chunks(3).map(|p| [p[0], p[1], p[2]]).collect())
+            .collect())
+    }
+
+    // Dogbones: relief cuts at a body's inside corners (mitcad#1011;
+    // dogbone.rs, geometry's dogbone.hpp).
+
+    fn dogbone_tool(
+        &self,
+        spec: &mitcad_model::kernel::DogboneSpec<'_, Self::Shape>,
+    ) -> Result<Self::Shape, KernelError> {
+        let dogbone = dogbone::ffi::Dogbone {
+            feature: spec.feature.to_string(),
+            edges: names(spec.edges),
+            faces: face_names(spec.faces),
+            axis: spec.axis,
+            diameter: spec.diameter,
+            extra: spec.extra,
+            along_side: spec.kind == mitcad_model::kernel::DogboneKind::AlongSide,
+        };
+        dogbone::ffi::dogbone_tool(occt(spec.body)?, &dogbone).map_err(failed)
+    }
+
+    // Emboss by projection onto any face (mitcad#1091; emboss.rs).
+
+    fn projected_emboss(
+        &self,
+        spec: &mitcad_model::kernel::EmbossProjectSpec<'_, Self::Shape>,
+    ) -> Result<Self::Shape, KernelError> {
+        let regions: Vec<profile::ffi::Region> = spec.regions.iter().map(profile::region).collect();
+        let projection = emboss::ffi::EmbossProjection {
+            direction: spec.direction,
+            depth: spec.depth,
+            taper: spec.taper,
+        };
+        emboss::ffi::projected_emboss(
+            &spec.feature.to_string(),
+            &profile::frame(&spec.frame),
+            &regions,
+            occt(spec.body)?,
+            &spec.face.to_string(),
+            &projection,
+        )
+        .map_err(failed)
+    }
+
+    // Topology counts for Physical Properties (mitcad#1095; topology.rs).
+
+    fn topology_counts(
+        &self,
+        shape: &Self::Shape,
+    ) -> Result<mitcad_model::kernel::TopologyCounts, KernelError> {
+        let counts = topology::ffi::topology_counts(occt(shape)?);
+        Ok(mitcad_model::kernel::TopologyCounts {
+            faces: counts.faces,
+            edges: counts.edges,
+            vertices: counts.vertices,
+        })
+    }
+
+    // Model information (mitcad#1106).
+
+    fn infos(&self, shape: &Self::Shape) -> Vec<String> {
+        occt(shape).map_or_else(|_| Vec::new(), dressup::ffi::shape_infos)
+    }
+
+    // Outlines of faces seen along a direction: Project of a curved face
+    // (mitcad#1265; face_outline.rs).
+
+    fn face_outline(
+        &self,
+        shape: &Self::Shape,
+        face: &FaceName,
+        direction: [f64; 3],
+    ) -> Result<Vec<mitcad_model::Curve3>, KernelError> {
+        let curves = face_outline::ffi::face_outline(occt(shape)?, &face.to_string(), direction)
+            .map_err(failed)?;
+        Ok(curves.iter().map(face_outline::curve).collect())
+    }
+
+    // The assembly structure of STEP files (mitcad#1274; file_structure.rs).
+
+    fn read_file_structure(
+        &self,
+        path: &str,
+        options: &ReadOptions,
+        keep_assembly: bool,
+    ) -> Result<mitcad_model::exchange::FileRead<Self::Shape>, KernelError> {
+        use mitcad_model::exchange::{FileRead, ImportAssembly, ImportInstance, ImportPart};
+        let step = ExportFormat::of_path(path) == Some(ExportFormat::Step);
+        if !step {
+            return self.read_file(path, options).map(FileRead::Bodies);
+        }
+        let mut list = shape::ffi::new_shape_list();
+        let read = file_structure::ffi::read_step_structure(path, keep_assembly, list.pin_mut())
+            .map_err(failed)?;
+        let named = |name: String| (!name.is_empty()).then_some(name);
+        let mut bodies: Vec<ImportBody<Self::Shape>> = read
+            .bodies
+            .into_iter()
+            .zip(shapes(&list))
+            .map(|(info, shape)| ImportBody {
+                name: named(info.name),
+                color: info.has_color.then_some(info.color),
+                shape,
+                face_colors: info
+                    .face_colors
+                    .iter()
+                    .map(|f| FaceColor {
+                        face: f.face,
+                        color: f.color,
+                    })
+                    .collect(),
+            })
+            .collect();
+        if !read.assembly {
+            return Ok(FileRead::Bodies(bodies));
+        }
+        let instance = |i: &file_structure::ffi::StructureInstance| ImportInstance {
+            part: i.node,
+            name: named(i.name.clone()),
+            transform: Transform {
+                linear: std::array::from_fn(|r| std::array::from_fn(|c| i.rotation[3 * r + c])),
+                translation: i.translation,
+            },
+        };
+        let mut parts = Vec::with_capacity(read.nodes.len());
+        // The nodes take their bodies in order, each a run of the list.
+        let mut rest = bodies.drain(..);
+        for node in &read.nodes {
+            parts.push(ImportPart {
+                name: named(node.name.clone()),
+                bodies: rest.by_ref().take(node.body_count).collect(),
+                instances: read.instances
+                    [node.first_instance..node.first_instance + node.instance_count]
+                    .iter()
+                    .map(instance)
+                    .collect(),
+            });
+        }
+        Ok(FileRead::Assembly(ImportAssembly {
+            parts,
+            roots: read.roots.iter().map(instance).collect(),
+        }))
+    }
+
+    // Repeated parts: bodies equal up to a rigid motion (mitcad#1277;
+    // repeated_parts.rs).
+
+    fn rigid_copies(
+        &self,
+        bodies: &[&Self::Shape],
+        tolerance: f64,
+    ) -> Result<Vec<mitcad_model::kernel::RigidCopy>, KernelError> {
+        let list = shape_list(bodies)?;
+        let copies = repeated_parts::ffi::rigid_copies(&list, tolerance).map_err(failed)?;
+        Ok(copies
+            .into_iter()
+            .map(|copy| mitcad_model::kernel::RigidCopy {
+                of: copy.of,
+                transform: Transform {
+                    linear: [
+                        [copy.linear[0], copy.linear[1], copy.linear[2]],
+                        [copy.linear[3], copy.linear[4], copy.linear[5]],
+                        [copy.linear[6], copy.linear[7], copy.linear[8]],
+                    ],
+                    translation: copy.translation,
+                },
+            })
+            .collect())
+    }
+
+    // Notice places (mitcad#1327; dressup.rs).
+
+    fn note_places(&self, shape: &Self::Shape) -> Vec<Vec<mitcad_model::notice::NoticePlace>> {
+        occt(shape).map_or_else(|_| Vec::new(), dressup::note_places)
+    }
+
+    // Intersection curves: two sketches' curves swept and crossed
+    // (mitcad#1405; intersection_curve.rs).
+
+    fn intersection_curves(
+        &self,
+        first: &[mitcad_model::PathCurve],
+        first_direction: [f64; 3],
+        second: &[mitcad_model::PathCurve],
+        second_direction: [f64; 3],
+    ) -> Result<Vec<mitcad_model::Curve3>, KernelError> {
+        let first: Vec<sweeps::ffi::SweepCurve> = first.iter().map(sweeps::curve).collect();
+        let second: Vec<sweeps::ffi::SweepCurve> = second.iter().map(sweeps::curve).collect();
+        let curves = intersection_curve::ffi::intersection_curves(
+            &first,
+            first_direction,
+            &second,
+            second_direction,
+        )
+        .map_err(failed)?;
+        Ok(curves.iter().map(intersection_curve::curve).collect())
+    }
+
+    // Sheet footprints (mitcad#1628).
+    fn sheet_cylinder_footprint(
+        &self,
+        shape: &Self::Shape,
+        chart: &mitcad_model::sheet::CylinderEmbedding,
+        radius: f64,
+        tolerance: f64,
+    ) -> Result<Vec<Vec<mitcad_model::sheet::BoundedCurve2>>, KernelError> {
+        sheet::cylinder_footprint(shape, chart, radius, tolerance)
+    }
+
+    // Body edges in a sketch's plane: every named edge at once (mitcad#1656).
+
+    fn named_edge_curves(
+        &self,
+        shape: &Self::Shape,
+    ) -> Result<Vec<(TopoName, mitcad_model::Curve3)>, KernelError> {
+        let edges = sketch_ref::ffi::named_edge_curves(occt(shape)?).map_err(failed)?;
+        Ok(edges
+            .iter()
+            .filter_map(|e| {
+                Some((
+                    e.name.parse::<TopoName>().ok()?,
+                    sketch_ref::curve(&e.curve),
+                ))
+            })
+            .collect())
+    }
+
+    // Narrow gaps between bodies that touch: their faces measured pair by
+    // pair (mitcad#1672; print_gaps.rs).
+
+    fn face_separations(
+        &self,
+        a: &Self::Shape,
+        b: &Self::Shape,
+        within: f64,
+    ) -> Result<Vec<mitcad_model::kernel::FaceSeparation>, KernelError> {
+        let found =
+            print_gaps::ffi::face_separations(occt(a)?, occt(b)?, within).map_err(failed)?;
+        Ok(found
+            .iter()
+            .map(|s| mitcad_model::kernel::FaceSeparation {
+                face_a: s.face_a,
+                face_b: s.face_b,
+                distance: s.distance,
+                on_a: s.on_a,
+                on_b: s.on_b,
+                normal_a: s.normal_a,
+                normal_b: s.normal_b,
+            })
+            .collect())
+    }
+
+    // Flex: routes, the solids of sections that are not round and end
+    // ports (mitcad#1713; flex.rs).
+
+    fn flex_route(
+        &self,
+        spec: &mitcad_model::flex::FlexRouteSpec<'_, Self::Shape>,
+    ) -> Result<mitcad_model::flex::FlexRoute, KernelError> {
+        flex::route(spec)
+    }
+
+    fn flex_solid(
+        &self,
+        spec: &mitcad_model::flex::FlexSolidSpec<'_>,
+    ) -> Result<Self::Shape, KernelError> {
+        flex::solid(spec)
+    }
+
+    fn end_port(
+        &self,
+        shape: &Self::Shape,
+        cap: &FaceName,
+    ) -> Result<mitcad_model::flex::EndPort, KernelError> {
+        flex::end_port(shape, cap)
+    }
+
+    // Curve tools: helical curves, sections of faces and bodies, and helices
+    // of sketch curves (mitcad#1777; intersection_curve.rs, surface_sweeps.rs).
+
+    fn helix_curve(
+        &self,
+        spec: &mitcad_model::kernel::HelixCurveSpec,
+    ) -> Result<Vec<mitcad_model::Curve3>, KernelError> {
+        let input = intersection_curve::ffi::HelixCurveInput {
+            origin: spec.origin,
+            direction: spec.direction,
+            x_axis: spec.x_axis,
+            radius: spec.radius,
+            pitch: spec.pitch,
+            revolutions: spec.revolutions,
+            left_handed: spec.left_handed,
+            growth: spec.growth,
+        };
+        let curves = intersection_curve::ffi::helix_curve(&input).map_err(failed)?;
+        Ok(curves.iter().map(intersection_curve::curve).collect())
+    }
+
+    fn spiral_on_surface(
+        &self,
+        spec: &mitcad_model::kernel::HelixCurveSpec,
+        surface: &[mitcad_model::kernel::SectionPart<'_, Self::Shape>],
+    ) -> Result<Vec<mitcad_model::Curve3>, KernelError> {
+        let input = intersection_curve::ffi::HelixCurveInput {
+            origin: spec.origin,
+            direction: spec.direction,
+            x_axis: spec.x_axis,
+            radius: spec.radius,
+            pitch: spec.pitch,
+            revolutions: spec.revolutions,
+            left_handed: spec.left_handed,
+            growth: spec.growth,
+        };
+        let mut list = shape::ffi::new_shape_list();
+        let mut faces: Vec<String> = Vec::new();
+        let mut counts = Vec::with_capacity(surface.len());
+        for part in surface {
+            occt(part.shape)?;
+            list.pin_mut().push(part.shape.clone());
+            faces.extend(part.faces.iter().map(ToString::to_string));
+            counts.push(part.faces.len());
+        }
+        let curves = intersection_curve::ffi::spiral_on_surface(&input, &list, &faces, &counts)
+            .map_err(failed)?;
+        Ok(curves.iter().map(intersection_curve::curve).collect())
+    }
+
+    fn shape_section(
+        &self,
+        first: &[mitcad_model::kernel::SectionPart<'_, Self::Shape>],
+        second: &[mitcad_model::kernel::SectionPart<'_, Self::Shape>],
+    ) -> Result<Vec<mitcad_model::Curve3>, KernelError> {
+        type Side = (
+            cxx::UniquePtr<shape::ffi::ShapeList>,
+            Vec<String>,
+            Vec<usize>,
+        );
+        let side = |parts: &[mitcad_model::kernel::SectionPart<'_, Self::Shape>]| -> Result<Side, KernelError> {
+            let mut list = shape::ffi::new_shape_list();
+            let mut faces = Vec::new();
+            let mut counts = Vec::with_capacity(parts.len());
+            for part in parts {
+                occt(part.shape)?;
+                list.pin_mut().push(part.shape.clone());
+                faces.extend(part.faces.iter().map(ToString::to_string));
+                counts.push(part.faces.len());
+            }
+            Ok((list, faces, counts))
+        };
+        let (first_list, first_faces, first_counts) = side(first)?;
+        let (second_list, second_faces, second_counts) = side(second)?;
+        let curves = intersection_curve::ffi::shape_section(
+            &first_list,
+            &first_faces,
+            &first_counts,
+            &second_list,
+            &second_faces,
+            &second_counts,
+        )
+        .map_err(failed)?;
+        Ok(curves.iter().map(intersection_curve::curve).collect())
+    }
+
+    fn helix_sheet(
+        &self,
+        spec: &mitcad_model::HelixSpec<'_, Self::Shape>,
+        chains: &[Vec<mitcad_model::PathCurve>],
+    ) -> Result<Self::Shape, KernelError> {
+        if spec.freecad || spec.piece_shift != 0.0 {
+            return Err(KernelError::Unsupported(
+                "a surface helix of curves of another construction than MitCad's",
+            ));
+        }
+        let (curves, counts) = surface_sweeps::chains(chains);
+        let [x, y, z] = spec.origin;
+        let [dx, dy, dz] = spec.direction;
+        surface_sweeps::ffi::helix_sheet(
+            &spec.feature.to_string(),
+            &curves,
+            &counts,
+            &[x, y, z, dx, dy, dz],
+            spec.pitch,
+            spec.revolutions,
+            spec.left_handed,
+            spec.growth,
+            &spec.ends,
+        )
+        .map_err(failed)
+    }
+
+    // Subdivision surfaces: Form bodies sewn from the patches of a control
+    // cage's limit surface (mitcad#1757; form.rs).
+
+    fn patch_body(
+        &self,
+        spec: &mitcad_model::kernel::PatchBodySpec<'_>,
+    ) -> Result<Self::Shape, KernelError> {
+        let patches: Vec<form::ffi::FormPatch> = spec.patches.iter().map(form::patch).collect();
+        form::ffi::patch_body(&patches, spec.closed, spec.tolerance).map_err(failed)
+    }
+
+    // Fill Cavity: the empty spaces of a body below a cap plane
+    // (mitcad#1818; fill_cavity.rs, geometry's fill_cavity.hpp).
+
+    fn cavity_pieces(
+        &self,
+        spec: &mitcad_model::kernel::CavitySpec<'_, Self::Shape>,
+    ) -> Result<Vec<Self::Shape>, KernelError> {
+        let cavity = fill_cavity::ffi::Cavity {
+            feature: spec.feature.to_string(),
+            top: spec.top.to_string(),
+            origin: spec.origin,
+            x_axis: spec.x_axis,
+            normal: spec.normal,
+            min: spec.min,
+            max: spec.max,
+        };
+        let list = fill_cavity::ffi::cavity_pieces(occt(spec.body)?, &cavity).map_err(failed)?;
+        Ok(shapes(&list))
+    }
+
+    // Sketches on cylindrical and conical faces (mitcad#1768; emboss.rs).
+
+    fn wrapped_curves(
+        &self,
+        spec: &mitcad_model::kernel::WrappedCurvesSpec<'_>,
+    ) -> Result<Self::Shape, KernelError> {
+        let curves: Vec<profile::ffi::Segment> = spec
+            .curves
+            .iter()
+            .map(|c| profile::segment(c.name.clone(), &c.geometry))
+            .collect();
+        let wrap = emboss::ffi::EmbossWrap {
+            axis_origin: spec.axis.origin,
+            axis_direction: spec.axis.direction,
+            radius: spec.radius,
+            to_radius: spec.radius,
+            half_angle: spec.half_angle,
+            taper: 0.0,
+        };
+        emboss::ffi::wrapped_curves(
+            &spec.feature.to_string(),
+            &profile::frame(&spec.frame),
+            &curves,
+            &wrap,
+            spec.inner,
+            spec.outer,
+        )
+        .map_err(failed)
+    }
+
+    // Mesh bodies with texture coordinates (mitcad#1862; mesh.rs).
+
+    fn textured_triangle_body(
+        &self,
+        points: &[[f64; 3]],
+        triangles: &[[u32; 3]],
+        uvs: &[[f64; 2]],
+    ) -> Result<Self::Shape, KernelError> {
+        if uvs.len() != points.len() {
+            return Err(KernelError::failed(format!(
+                "{} texture coordinates for {} points",
+                uvs.len(),
+                points.len()
+            )));
+        }
+        mesh::ffi::mesh_from_textured_triangles(
+            points.as_flattened(),
+            triangles.as_flattened(),
+            uvs.as_flattened(),
+        )
+        .map_err(failed)
+    }
+
+    // Press Pull continued Straight or Along the walls, tapered
+    // (mitcad#1850; press_pull.rs).
+
+    fn press_pull(
+        &self,
+        feature: FeatureUid,
+        body: &Self::Shape,
+        faces: &[FaceName],
+        spec: &mitcad_model::kernel::PressPullSpec,
+    ) -> Result<Self::Shape, KernelError> {
+        use mitcad_model::kernel::{PressPullRun, PressPullTaper};
+        let (taper, taper_angle, end_scale) = match spec.taper {
+            PressPullTaper::None => (press_pull::ffi::PressPullTaper::Untapered, 0.0, 1.0),
+            PressPullTaper::Draft { angle } => (press_pull::ffi::PressPullTaper::Draft, angle, 1.0),
+            PressPullTaper::Scale { end } => (press_pull::ffi::PressPullTaper::Scale, 0.0, end),
+        };
+        let params = press_pull::ffi::PressPullParams {
+            run: match spec.run {
+                PressPullRun::Straight => press_pull::ffi::PressPullRun::Straight,
+                PressPullRun::Along => press_pull::ffi::PressPullRun::Along,
+            },
+            distance: spec.distance,
+            taper,
+            taper_angle,
+            end_scale,
+        };
+        press_pull::ffi::press_pull(
+            &feature.to_string(),
+            occt(body)?,
+            &face_names(faces),
+            &params,
+        )
+        .map_err(failed)
+    }
+
+    fn face_run(
+        &self,
+        body: &Self::Shape,
+        face: &FaceName,
+    ) -> Result<mitcad_model::kernel::FaceRun, KernelError> {
+        use mitcad_model::kernel::{FaceAlong, FaceRun};
+        let run = press_pull::ffi::face_run(occt(body)?, &face.to_string()).map_err(failed)?;
+        let along = match run.along {
+            press_pull::ffi::FaceAlong::Straight => FaceAlong::Straight {
+                direction: run.direction,
+            },
+            press_pull::ffi::FaceAlong::Turn => FaceAlong::Turn {
+                origin: run.axis_origin,
+                axis: run.axis_direction,
+                radius: run.radius,
+            },
+            _ => FaceAlong::Refused { error: run.refusal },
+        };
+        Ok(FaceRun {
+            centre: run.centre,
+            normal: run.normal,
+            reach: run.reach,
+            along,
+        })
+    }
+
+    // Faces and edges stored as other types read as what they are
+    // (mitcad#1863; datum.rs).
+
+    fn recognised_face_geometries(
+        &self,
+        shape: &Self::Shape,
+        faces: &[usize],
+    ) -> Result<Vec<SurfaceGeometry>, KernelError> {
+        let found =
+            datum::ffi::datum_recognised_face_geometries(occt(shape)?, &item_indices(faces)?)
+                .map_err(failed)?;
+        Ok(found.into_iter().map(datum::surface).collect())
+    }
+
+    fn recognised_edge_geometries(
+        &self,
+        shape: &Self::Shape,
+        edges: &[usize],
+    ) -> Result<Vec<CurveGeometry>, KernelError> {
+        let found =
+            datum::ffi::datum_recognised_edge_geometries(occt(shape)?, &item_indices(edges)?)
+                .map_err(failed)?;
+        Ok(found.into_iter().map(datum::curve).collect())
+    }
+
+    // Remarks: what the panel points out while it is open (mitcad#1914;
+    // dressup.rs).
+
+    fn remarks(
+        &self,
+        shape: &Self::Shape,
+    ) -> Vec<(String, Vec<mitcad_model::notice::NoticePlace>)> {
+        occt(shape).map_or_else(|_| Vec::new(), dressup::remarks)
+    }
+
+    // STEP files of a design's component tree (mitcad#1915; step_tree.rs).
+
+    fn write_step_tree(
+        &self,
+        path: &str,
+        tree: &mitcad_model::exchange::ExportTree<'_, Self::Shape>,
+        options: &ExportOptions,
+    ) -> Result<(), KernelError> {
+        use step_tree::ffi::{TreeBody, TreeDefinition, TreeInstance, TreePlacement, TreeUnit};
+        // Only STEP has component trees (the model asks for STEP alone).
+        if options.format != ExportFormat::Step {
+            return Err(KernelError::Unsupported("STEP component trees"));
+        }
+        let placement = |transform: &Transform, name: &str| TreePlacement {
+            rotation: std::array::from_fn(|i| transform.linear[i / 3][i % 3]),
+            translation: transform.translation,
+            name: name.to_owned(),
+        };
+        let mut list = shape::ffi::new_shape_list();
+        let mut bodies = Vec::new();
+        let mut definitions = Vec::with_capacity(tree.definitions.len());
+        for definition in &tree.definitions {
+            let first_body = bodies.len();
+            for body in &definition.bodies {
+                occt(body.shape)?;
+                list.pin_mut().push(body.shape.clone());
+                bodies.push(TreeBody {
+                    name: body.name.to_owned(),
+                    has_color: body.color.is_some(),
+                    color: body.color.unwrap_or_default(),
+                    placements: body
+                        .placements
+                        .iter()
+                        .map(|p| placement(&p.transform, &p.name))
+                        .collect(),
+                    face_colors: body
+                        .face_colors
+                        .iter()
+                        .map(|f| step_tree::ffi::TreeFaceColor {
+                            face: f.face,
+                            color: f.color,
+                        })
+                        .collect(),
+                });
+            }
+            definitions.push(TreeDefinition {
+                name: definition.name.clone(),
+                first_body,
+                body_count: definition.bodies.len(),
+                instances: definition
+                    .instances
+                    .iter()
+                    .map(|i| TreeInstance {
+                        definition: i.definition,
+                        placement: placement(&i.transform, &i.name),
+                    })
+                    .collect(),
+            });
+        }
+        let unit = match options.unit {
+            LengthUnit::Millimeter => TreeUnit::Millimeter,
+            LengthUnit::Centimeter => TreeUnit::Centimeter,
+            LengthUnit::Meter => TreeUnit::Meter,
+            LengthUnit::Inch => TreeUnit::Inch,
+            LengthUnit::Foot => TreeUnit::Foot,
+        };
+        step_tree::ffi::write_step_tree(
+            path,
+            &list,
+            &bodies,
+            &definitions,
+            options.step_schema == StepSchema::Ap242,
+            unit,
+        )
+        .map_err(failed)
+    }
+
+    // Silhouettes of curved faces on drawings' views (mitcad#1909;
+    // face_outline.rs).
+
+    fn face_silhouettes(
+        &self,
+        shape: &Self::Shape,
+        face: &FaceName,
+        direction: [f64; 3],
+    ) -> Result<Vec<mitcad_model::Curve3>, KernelError> {
+        let name = face.to_string();
+        let curves =
+            face_outline::ffi::face_silhouettes(occt(shape)?, &name, direction).map_err(failed)?;
+        Ok(curves.iter().map(face_outline::curve).collect())
+    }
+
+    // Flex drape: a Flex item let hang, its chain and its nodes
+    // (mitcad#1713; flex_drape.rs).
+
+    fn flex_drape_step(
+        &self,
+        spec: &mitcad_model::flex_drape::DrapeStepSpec<'_, Self::Shape>,
+    ) -> Result<mitcad_model::flex_drape::DrapeStep, KernelError> {
+        flex_drape::step(spec)
+    }
+
+    fn flex_drape_nodes(
+        &self,
+        spec: &mitcad_model::flex_drape::DrapeNodesSpec<'_, Self::Shape>,
+    ) -> Result<mitcad_model::flex_drape::DrapeNodes, KernelError> {
+        flex_drape::nodes(spec)
+    }
+
+    // Many shapes' boxes at once (mitcad#1997; query.rs).
+
+    fn bounding_boxes(
+        &self,
+        shapes: &[&Self::Shape],
+    ) -> Result<Vec<Option<BoundingBox>>, KernelError> {
+        let list = shape_list(shapes)?;
+        let boxes = query::ffi::bounding_boxes(&list).map_err(failed)?;
+        Ok(boxes.into_iter().map(item_box).collect())
+    }
+
+    // Many shapes placed at once (mitcad#2021; transform.rs).
+
+    fn transform_shapes(
+        &self,
+        shapes: &[(&Self::Shape, &Transform)],
+    ) -> Result<Vec<Self::Shape>, KernelError> {
+        let refs: Vec<&Self::Shape> = shapes.iter().map(|(shape, _)| *shape).collect();
+        let list = shape_list(&refs)?;
+        let maps: Vec<transform::ffi::Affine> = shapes
+            .iter()
+            .map(|(_, map)| transform::ffi::Affine {
+                linear: std::array::from_fn(|i| map.linear[i / 3][i % 3]),
+                translation: map.translation,
+            })
+            .collect();
+        let mapped = transform::ffi::transform_shapes(&list, &maps).map_err(failed)?;
+        Ok((0..mapped.size()).map(|i| mapped.at(i)).collect())
+    }
+
+    // Surface groups of faces for model_render's edges (mitcad#2148;
+    // surface_groups.rs).
+
+    fn face_surface_groups(&self, shape: &Self::Shape) -> Result<Vec<u32>, KernelError> {
+        surface_groups::ffi::face_surface_groups(occt(shape)?).map_err(failed)
+    }
+
+    // Point Cloud Deviation: closest points on a body's faces (mitcad#2240;
+    // point_clouds.rs).
+
+    fn boundary_nearest(
+        &self,
+        shape: &Self::Shape,
+        faces: &[FaceName],
+        points: &[Vec3],
+    ) -> Result<Vec<(f64, Vec3)>, KernelError> {
+        let flat: Vec<f64> = points.iter().flatten().copied().collect();
+        let found = point_clouds::ffi::boundary_nearest(occt(shape)?, &face_names(faces), &flat)
+            .map_err(failed)?;
+        Ok(found
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| (c[0], [c[1], c[2], c[3]]))
+            .collect())
+    }
+
+    // Curves of free edges: a loft's section of a surface body's free
+    // edges (mitcad#2395; sketch_ref.rs, geometry's surface_offsets.hpp).
+
+    fn opening_curves(
+        &self,
+        shape: &Self::Shape,
+        opening: &mitcad_model::OpeningEdges<'_>,
+    ) -> Result<Vec<mitcad_model::surface_modelling::FreeEdgeCurve>, KernelError> {
+        let faces: Vec<String> = opening.faces.iter().map(ToString::to_string).collect();
+        let at: Vec<f64> = opening.at.iter().flatten().copied().collect();
+        let index = i32::try_from(opening.index)
+            .map_err(|_| KernelError::failed(format!("no opening {}", opening.index)))?;
+        let found =
+            sketch_ref::ffi::opening_curves(occt(shape)?, index, &faces, &at).map_err(failed)?;
+        found
+            .iter()
+            .map(|p| {
+                let face = match p.faces.first() {
+                    Some(f) => Some(
+                        f.parse::<FaceName>()
+                            .map_err(|e| KernelError::failed(format!("face name {f}: {e}")))?,
+                    ),
+                    None => None,
+                };
+                Ok(mitcad_model::surface_modelling::FreeEdgeCurve {
+                    curve: sketch_ref::curve(&p.curve),
+                    face,
+                })
+            })
+            .collect()
+    }
+
+    // Triangle meshes with their faces: the colours of faces coloured on
+    // their own in 3MF files (mitcad#2385; mesh.rs).
+
+    fn triangle_mesh_faces(
+        &self,
+        shape: &Self::Shape,
+        tolerance: &mitcad_model::exchange::MeshTolerance,
+    ) -> Result<mitcad_model::exchange::FacedTriangleMesh, KernelError> {
+        let mesh = mesh::ffi::triangle_mesh(
+            occt(shape)?,
+            tolerance.deviation,
+            tolerance.angle,
+            tolerance.face_triangles,
+        )
+        .map_err(failed)?;
+        Ok(mitcad_model::exchange::FacedTriangleMesh {
+            mesh: mitcad_model::exchange::TriangleMesh {
+                vertices: mesh.vertices.as_chunks::<3>().0.to_vec(),
+                triangles: mesh.triangles.as_chunks::<3>().0.to_vec(),
+            },
+            faces: mesh.faces,
+        })
+    }
+
+    // Curved sheet faces developed (mitcad#2435).
+    fn sheet_face_development(
+        &self,
+        shape: &Self::Shape,
+        faces: &[FaceName],
+        neutral_depth: f64,
+        thickness: f64,
+    ) -> Result<mitcad_model::sheet::SheetFaceDevelopment, KernelError> {
+        sheet::face_development(shape, faces, neutral_depth, thickness)
+    }
+
+    fn face_bending(
+        &self,
+        shape: &Self::Shape,
+        face: &FaceName,
+    ) -> Result<mitcad_model::sheet::FaceBending, KernelError> {
+        sheet::face_bending(shape, face)
+    }
+}
+
+/// Face or edge indices for the bridge (mitcad#714).
+fn item_indices(items: &[usize]) -> Result<Vec<u32>, KernelError> {
+    items
+        .iter()
+        .map(|&i| u32::try_from(i).map_err(|_| KernelError::failed(format!("no item {i}"))))
+        .collect()
+}
+
+fn item_box(found: query::ffi::BoundingBox) -> Option<BoundingBox> {
+    (!found.empty).then_some(BoundingBox {
+        min: found.min,
+        max: found.max,
+    })
+}
+
+/// The name of a selection's sub-shape, empty for the whole body.
+fn sub_name<S>(selection: &Selection<'_, S>) -> String {
+    selection.name.map(ToString::to_string).unwrap_or_default()
+}
+
+fn shape_list(
+    shapes: &[&SharedPtr<Shape>],
+) -> Result<cxx::UniquePtr<shape::ffi::ShapeList>, KernelError> {
+    let mut list = shape::ffi::new_shape_list();
+    for shape in shapes {
+        occt(shape)?;
+        list.pin_mut().push((*shape).clone());
+    }
+    Ok(list)
+}
+
+fn analysis_plane(plane: &DatumPlane) -> analysis::ffi::AnalysisPlane {
+    analysis::ffi::AnalysisPlane {
+        origin: plane.origin,
+        normal: plane.normal(),
+    }
+}
+
+fn section_of(section: &analysis::ffi::AnalysisSection) -> Section<SharedPtr<Shape>> {
+    Section {
+        curves: section.curves(),
+        faces: section.faces(),
+        edge_count: section.edge_count(),
+        face_count: section.face_count(),
+        length: section.length(),
+        area: section.area(),
+    }
+}
+
+/// `clip_all` (mitcad#438): the clips on all cores; one by one when the
+/// shapes cannot be listed.
+fn clip_all_on_cores(
+    kernel: &OcctKernel,
+    items: &[(&SharedPtr<Shape>, DatumPlane)],
+) -> Vec<Result<SharedPtr<Shape>, KernelError>> {
+    let shapes: Vec<&SharedPtr<Shape>> = items.iter().map(|(shape, _)| *shape).collect();
+    let Ok(list) = shape_list(&shapes) else {
+        return items
+            .iter()
+            .map(|(shape, plane)| kernel.clip(shape, plane))
+            .collect();
+    };
+    let planes: Vec<_> = items
+        .iter()
+        .map(|(_, plane)| analysis_plane(plane))
+        .collect();
+    match analysis::ffi::analysis_clip_all(&list, &planes) {
+        Ok(clips) => items
+            .iter()
+            .enumerate()
+            .map(|(i, (shape, _))| {
+                let error = clips.error(i);
+                if !error.is_empty() {
+                    return Err(failed_with(&error));
+                }
+                let clipped = clips.shape(i);
+                // Null: the body whole, as `clip` gives it.
+                Ok(if clipped.is_null() {
+                    (*shape).clone()
+                } else {
+                    clipped
+                })
+            })
+            .collect(),
+        Err(error) => {
+            let error = failed(error);
+            items.iter().map(|_| Err(error.clone())).collect()
+        }
+    }
+}

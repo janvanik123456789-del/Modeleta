@@ -1,0 +1,942 @@
+// SPDX-License-Identifier: MIT
+//! Construction planes (also those of imported .f3d designs). Each
+//! definition gives the plane and an in-plane frame, which sketches on the
+//! plane use. Mitcad's rules (experiment K67 tests them on .f3d designs):
+//!
+//! - offset: the reference frame moved along its normal (a face's normal is
+//!   outward); a negative distance goes the other way; offset through a
+//!   point: the same, by the point's distance from the reference;
+//! - angle: the plane through the line, the reference plane turned about
+//!   the line's direction by the angle (right-handed); at 0 it is parallel
+//!   to the reference plane, or as close to it as a plane through the line
+//!   can be;
+//! - tangent: the plane touching a cylinder or cone along the line where
+//!   the reference plane's normal, turned about the face's axis by the
+//!   angle, leaves the face; the normal points away from the axis; an
+//!   `offset` moves it along that normal, negative into the face;
+//! - midplane: halfway between parallel planes with the first plane's
+//!   normal and frame; between crossing planes the bisector through their
+//!   intersection with the normal along n1 - n2 (between two faces of a
+//!   solid, the plane through its inside);
+//! - through two edges, an edge and a point, three points: the normal is
+//!   d1 × d2 (d1 × (o2 - o1) for parallel lines), d × (p - o) and
+//!   (p2 - p1) × (p3 - p1); the frame starts at the first line or point
+//!   with x along it;
+//! - tangent at a point, along a path, normal at a point: the outward face
+//!   normal or the path's tangent, with the default x axis; a tangent
+//!   plane's `offset` moves it along the face normal, negative into the
+//!   face;
+//! - perpendicular to a face at a point (mitcad#2111): through the face
+//!   point nearest to the point, x along the reference direction (a line's
+//!   direction, a plane's normal, else the first of X, Y, Z not along the
+//!   face normal) projected onto the face's tangent plane there and turned
+//!   about the face normal by the angle (right-handed), y along the outward
+//!   face normal; the plane's normal is x × y;
+//! - through a curve: the plane a planar curve lies in. A sketch curve gives
+//!   its sketch's plane; another path is sampled along its length, and its
+//!   normal points along its largest component. A straight line (it lies in
+//!   many planes) and a curve that leaves one plane are refused;
+//! - flange wall (mitcad#1776): the wall frame of the sheet-metal flange
+//!   whose profile sketch lies on the plane, its origin on the bend's
+//!   moving tangent line at the middle of the boundary, x along that line
+//!   and y along the wall.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use super::{GeomRef, PathRef, Want, along_slot, distinct, finite};
+use crate::datum::{Datum, DatumAxis, DatumPlane, PathParameter, SurfaceGeometry, Vec3};
+use crate::features::pattern::none;
+use crate::features::{
+    CheckContext, EvalContext, Evaluate, FeatureInfo, FeatureOutput, References, is_false,
+};
+use crate::ids::{BodyUid, FeatureUid};
+use crate::kernel::Kernel;
+use crate::links::OccurrenceLink;
+use crate::parameters::ParamId;
+use crate::sketch::geometry::Curve2;
+use mitcad_model_base::internal::datum::{ANGULAR, LINEAR, rotate, rotate_onto};
+use mitcad_vec3::{add, norm, scale, sub, unit};
+use mitcad_vec3::{cross, dot};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConstructionPlaneDef<P = ParamId> {
+    pub definition: PlaneDefinition<P>,
+    /// Reverses the normal (y axis), e.g. to match an imported design whose
+    /// stored plane faces the other way (K67).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub flip: bool,
+    /// Bodies of other components that the definition's faces, edges and
+    /// vertices are on (mitcad#196, as an extrusion's `object_links`): each
+    /// is read in its component and moved into the plane's coordinates by
+    /// the placements at its point of the timeline, so that a plane between
+    /// faces of two components is made where the design places them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub links: BTreeMap<BodyUid, OccurrenceLink>,
+    /// Construction planes, axes and points (mitcad#1035) and sketches
+    /// (mitcad#1039) of other components that the definition names: each
+    /// datum, and each sketch's frame with its curves and points, made in
+    /// its component's coordinates, is moved into the plane's by the
+    /// placements, as `links` moves bodies.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub datum_links: BTreeMap<FeatureUid, OccurrenceLink>,
+}
+
+/// How the plane is defined; lengths in millimetres, angles in radians.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PlaneDefinition<P = ParamId> {
+    /// Offset Plane: parallel to a plane or planar face.
+    Offset { plane: GeomRef, distance: P },
+    /// Plane at Angle: through a line, at an angle to a plane.
+    Angle {
+        line: GeomRef,
+        angle: P,
+        plane: GeomRef,
+    },
+    /// Tangent Plane: touching a cylindrical or conical face, at an angle
+    /// about its axis from a reference plane.
+    Tangent {
+        face: GeomRef,
+        angle: P,
+        plane: GeomRef,
+        /// Moves the plane along its normal (mm, mitcad#1779): positive
+        /// away from the face, negative into it; none is 0.
+        #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+        offset: Option<P>,
+    },
+    /// Midplane between two planes or planar faces.
+    Midplane { plane1: GeomRef, plane2: GeomRef },
+    /// Plane Through Two Edges: two lines in one plane.
+    TwoEdges { line1: GeomRef, line2: GeomRef },
+    /// Plane Through Three Points.
+    ThreePoints {
+        point1: GeomRef,
+        point2: GeomRef,
+        point3: GeomRef,
+    },
+    /// Through a line and a point off it.
+    EdgeAndPoint { line: GeomRef, point: GeomRef },
+    /// Tangent to a face at the face point nearest to a point. The face may
+    /// be a plane (mitcad#2282): the result is that plane (before the
+    /// offset), facing along its normal.
+    TangentAtPoint {
+        face: GeomRef,
+        point: GeomRef,
+        /// As [`PlaneDefinition::Tangent`]'s `offset`.
+        #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+        offset: Option<P>,
+    },
+    /// Plane Along Path: normal to a path at a fraction of its length, or
+    /// at a length (mm) from its start with `physical`.
+    AlongPath {
+        path: PathRef,
+        distance: P,
+        #[serde(default, skip_serializing_if = "is_false")]
+        physical: bool,
+    },
+    /// Normal to a path at the path point nearest to a point.
+    NormalAtPoint { path: PathRef, point: GeomRef },
+    /// Through a planar curve: the plane the whole path lies in.
+    ThroughCurve { path: PathRef },
+    /// A fixed plane (the non-parametric `setByPlane` of .f3d designs, and the
+    /// importer's fallback for definitions Mitcad lacks): its origin and
+    /// frame. The x axis is normalized and y made perpendicular to it.
+    Fixed {
+        origin: Vec3,
+        x_axis: Vec3,
+        y_axis: Vec3,
+    },
+    /// Offset through a point: parallel to a plane or planar face, through
+    /// a point (a vertex or another point).
+    OffsetThroughPoint { plane: GeomRef, point: GeomRef },
+    /// The wall of the sheet-metal flange whose profile sketch lies on the
+    /// plane (mitcad#1776): the wall's sketch frame
+    /// (`sheet::folded::flange_profile_frame`), worked out again at every
+    /// recompute from the sheet before the plane and the flange's boundary,
+    /// angle, radius and position, so that the profile stays on the wall
+    /// when the sheet's edge or the flange changes. The flange is the first
+    /// one in the timeline whose `profile` is a sketch on this plane; until
+    /// one names such a sketch (while a new flange's profile is drawn), the
+    /// plane is the stored frame, as a fixed plane.
+    FlangeWall {
+        origin: Vec3,
+        x_axis: Vec3,
+        y_axis: Vec3,
+    },
+    /// Plane Perpendicular to Face at Point (mitcad#2111): through the face
+    /// point nearest to `point`, containing the face's normal there, turned
+    /// about that normal by `angle` from the reference direction. The face
+    /// may be a plane (mitcad#2282): through the point's projection onto
+    /// it, containing its normal.
+    PerpendicularAtPoint {
+        face: GeomRef,
+        point: GeomRef,
+        /// Radians about the face normal; none is 0.
+        #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+        angle: Option<P>,
+        /// What angle 0 lies along: a line's direction or a plane's normal
+        /// (an axis, a straight or circular edge, a sketch line, a face of
+        /// revolution's axis, a plane or a planar face), projected onto the
+        /// face's tangent plane at the point; none is the first of the
+        /// origin axes X, Y, Z that is not along the face normal.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reference: Option<GeomRef>,
+    },
+}
+
+impl<P> ConstructionPlaneDef<P> {
+    pub const TYPE: &'static str = "construction_plane";
+    pub const BASE_NAME: &'static str = "Plane";
+
+    pub fn new(definition: PlaneDefinition<P>) -> Self {
+        Self {
+            definition,
+            flip: false,
+            links: BTreeMap::new(),
+            datum_links: BTreeMap::new(),
+        }
+    }
+
+    // Written by hand: the definition maps by its kind (`definition.angle`).
+    pub fn map_params<Q, E>(
+        &self,
+        f: &mut dyn FnMut(&str, &P) -> Result<Q, E>,
+    ) -> Result<ConstructionPlaneDef<Q>, E> {
+        use PlaneDefinition as D;
+        let definition = match &self.definition {
+            D::Offset { plane, distance } => D::Offset {
+                plane: plane.clone(),
+                distance: f("definition.distance", distance)?,
+            },
+            D::Angle { line, angle, plane } => D::Angle {
+                line: line.clone(),
+                angle: f("definition.angle", angle)?,
+                plane: plane.clone(),
+            },
+            D::Tangent {
+                face,
+                angle,
+                plane,
+                offset,
+            } => D::Tangent {
+                face: face.clone(),
+                angle: f("definition.angle", angle)?,
+                plane: plane.clone(),
+                offset: map_offset(offset, f)?,
+            },
+            D::Midplane { plane1, plane2 } => D::Midplane {
+                plane1: plane1.clone(),
+                plane2: plane2.clone(),
+            },
+            D::TwoEdges { line1, line2 } => D::TwoEdges {
+                line1: line1.clone(),
+                line2: line2.clone(),
+            },
+            D::ThreePoints {
+                point1,
+                point2,
+                point3,
+            } => D::ThreePoints {
+                point1: point1.clone(),
+                point2: point2.clone(),
+                point3: point3.clone(),
+            },
+            D::EdgeAndPoint { line, point } => D::EdgeAndPoint {
+                line: line.clone(),
+                point: point.clone(),
+            },
+            D::TangentAtPoint {
+                face,
+                point,
+                offset,
+            } => D::TangentAtPoint {
+                face: face.clone(),
+                point: point.clone(),
+                offset: map_offset(offset, f)?,
+            },
+            D::AlongPath {
+                path,
+                distance,
+                physical,
+            } => D::AlongPath {
+                path: path.clone(),
+                // A fraction of the path is unitless (mitcad#662).
+                distance: f(along_slot(*physical), distance)?,
+                physical: *physical,
+            },
+            D::NormalAtPoint { path, point } => D::NormalAtPoint {
+                path: path.clone(),
+                point: point.clone(),
+            },
+            D::ThroughCurve { path } => D::ThroughCurve { path: path.clone() },
+            D::Fixed {
+                origin,
+                x_axis,
+                y_axis,
+            } => D::Fixed {
+                origin: *origin,
+                x_axis: *x_axis,
+                y_axis: *y_axis,
+            },
+            D::OffsetThroughPoint { plane, point } => D::OffsetThroughPoint {
+                plane: plane.clone(),
+                point: point.clone(),
+            },
+            D::FlangeWall {
+                origin,
+                x_axis,
+                y_axis,
+            } => D::FlangeWall {
+                origin: *origin,
+                x_axis: *x_axis,
+                y_axis: *y_axis,
+            },
+            D::PerpendicularAtPoint {
+                face,
+                point,
+                angle,
+                reference,
+            } => D::PerpendicularAtPoint {
+                face: face.clone(),
+                point: point.clone(),
+                angle: angle
+                    .as_ref()
+                    .map(|value| f("definition.angle", value))
+                    .transpose()?,
+                reference: reference.clone(),
+            },
+        };
+        Ok(ConstructionPlaneDef {
+            definition,
+            flip: self.flip,
+            links: self.links.clone(),
+            datum_links: self.datum_links.clone(),
+        })
+    }
+
+    /// The references with what each must be.
+    fn inputs(&self) -> Vec<(&GeomRef, Want)> {
+        use PlaneDefinition as D;
+        match &self.definition {
+            D::Offset { plane, .. } => vec![(plane, Want::Plane)],
+            D::Angle { line, plane, .. } => vec![(line, Want::Line), (plane, Want::Plane)],
+            D::Tangent { face, plane, .. } => vec![(face, Want::Face), (plane, Want::Plane)],
+            D::Midplane { plane1, plane2 } => vec![(plane1, Want::Plane), (plane2, Want::Plane)],
+            D::TwoEdges { line1, line2 } => vec![(line1, Want::Line), (line2, Want::Line)],
+            D::ThreePoints {
+                point1,
+                point2,
+                point3,
+            } => vec![
+                (point1, Want::Point),
+                (point2, Want::Point),
+                (point3, Want::Point),
+            ],
+            D::EdgeAndPoint { line, point } => vec![(line, Want::Line), (point, Want::Point)],
+            D::TangentAtPoint { face, point, .. } => {
+                vec![(face, Want::FaceOrPlane), (point, Want::Point)]
+            }
+            D::AlongPath { .. }
+            | D::ThroughCurve { .. }
+            | D::Fixed { .. }
+            | D::FlangeWall { .. } => Vec::new(),
+            D::NormalAtPoint { point, .. } => vec![(point, Want::Point)],
+            D::OffsetThroughPoint { plane, point } => {
+                vec![(plane, Want::Plane), (point, Want::Point)]
+            }
+            // The reference is checked as a direction (`direction`).
+            D::PerpendicularAtPoint { face, point, .. } => {
+                vec![(face, Want::FaceOrPlane), (point, Want::Point)]
+            }
+        }
+    }
+
+    /// The optional reference direction (`perpendicular_at_point`).
+    fn direction(&self) -> Option<&GeomRef> {
+        match &self.definition {
+            PlaneDefinition::PerpendicularAtPoint { reference, .. } => reference.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn path(&self) -> Option<&PathRef> {
+        match &self.definition {
+            PlaneDefinition::AlongPath { path, .. }
+            | PlaneDefinition::NormalAtPoint { path, .. }
+            | PlaneDefinition::ThroughCurve { path } => Some(path),
+            _ => None,
+        }
+    }
+}
+
+impl FeatureInfo for ConstructionPlaneDef {
+    fn references(&self) -> References {
+        let mut references = References::default();
+        for (reference, _) in self.inputs() {
+            reference.add_to(&mut references);
+        }
+        if let Some(path) = self.path() {
+            path.add_to(&mut references);
+        }
+        if let Some(direction) = self.direction() {
+            direction.add_to(&mut references);
+        }
+        references
+    }
+
+    fn check(&self, ctx: &CheckContext<'_>) -> Result<(), String> {
+        let inputs = self.inputs();
+        for (reference, want) in &inputs {
+            reference.check(ctx, *want)?;
+        }
+        distinct(&inputs.iter().map(|(r, _)| *r).collect::<Vec<_>>())?;
+        if let Some(path) = self.path() {
+            path.check(ctx)?;
+        }
+        if let Some(direction) = self.direction() {
+            crate::features::coordinate_system::check_direction(ctx, direction)?;
+        }
+        if let PlaneDefinition::Fixed {
+            origin,
+            x_axis,
+            y_axis,
+        }
+        | PlaneDefinition::FlangeWall {
+            origin,
+            x_axis,
+            y_axis,
+        } = &self.definition
+        {
+            fixed(*origin, *x_axis, *y_axis)?;
+        }
+        Ok(())
+    }
+}
+
+impl<K: Kernel> Evaluate<K> for ConstructionPlaneDef {
+    fn evaluate(&self, ctx: &mut EvalContext<'_, K>) -> Result<FeatureOutput<K::Shape>, String> {
+        use PlaneDefinition as D;
+        ctx.geom_links.clone_from(&self.links);
+        ctx.datum_links.clone_from(&self.datum_links);
+        let plane = match &self.definition {
+            D::Offset { plane, distance } => {
+                let base = ctx.plane(plane)?;
+                let distance = ctx.param(*distance)?;
+                base.translated(scale(base.normal(), distance))
+            }
+            D::Angle { line, angle, plane } => {
+                let line = ctx.axis(line)?;
+                let base = ctx.plane(plane)?;
+                at_angle(&line, &base, ctx.param(*angle)?)?
+            }
+            D::Tangent {
+                face,
+                angle,
+                plane,
+                offset,
+            } => {
+                let surface = ctx.surface(face)?;
+                let base = ctx.plane(plane)?;
+                let touching = tangent(&surface, &base, ctx.param(*angle)?)?;
+                offset_along_normal(touching, *offset, ctx)?
+            }
+            D::Midplane { plane1, plane2 } => midplane(&ctx.plane(plane1)?, &ctx.plane(plane2)?),
+            D::TwoEdges { line1, line2 } => through_lines(&ctx.axis(line1)?, &ctx.axis(line2)?)?,
+            D::ThreePoints {
+                point1,
+                point2,
+                point3,
+            } => through_points(ctx.point(point1)?, ctx.point(point2)?, ctx.point(point3)?)?,
+            D::EdgeAndPoint { line, point } => {
+                through_line_and_point(&ctx.axis(line)?, ctx.point(point)?)?
+            }
+            D::TangentAtPoint {
+                face,
+                point,
+                offset,
+            } => {
+                let point = ctx.point(point)?;
+                let touch = ctx.face_point(face, point)?;
+                let touching = DatumPlane::from_normal(touch.point, touch.normal, None);
+                offset_along_normal(touching, *offset, ctx)?
+            }
+            D::AlongPath {
+                path,
+                distance,
+                physical,
+            } => {
+                let value = ctx.param(*distance)?;
+                let at = if *physical {
+                    PathParameter::Length(value)
+                } else {
+                    PathParameter::Fraction(value)
+                };
+                let on = ctx.path_point(path, at)?;
+                DatumPlane::from_normal(on.point, on.tangent, None)
+            }
+            D::NormalAtPoint { path, point } => {
+                let point = ctx.point(point)?;
+                let on = ctx.path_point(path, PathParameter::Near(point))?;
+                DatumPlane::from_normal(on.point, on.tangent, None)
+            }
+            D::ThroughCurve { path } => through_curve(ctx, path)?,
+            D::Fixed {
+                origin,
+                x_axis,
+                y_axis,
+            } => fixed(*origin, *x_axis, *y_axis)?,
+            D::OffsetThroughPoint { plane, point } => {
+                let base = ctx.plane(plane)?;
+                let distance = base.distance_to(ctx.point(point)?);
+                base.translated(scale(base.normal(), distance))
+            }
+            D::FlangeWall {
+                origin,
+                x_axis,
+                y_axis,
+            } => match crate::sheet::folded::flange_wall_plane(ctx)? {
+                Some(wall) => DatumPlane {
+                    origin: wall.origin,
+                    x_axis: wall.x_axis,
+                    y_axis: wall.y_axis,
+                },
+                None => fixed(*origin, *x_axis, *y_axis)?,
+            },
+            D::PerpendicularAtPoint {
+                face,
+                point,
+                angle,
+                reference,
+            } => {
+                let near = ctx.point(point)?;
+                let on = ctx.face_point(face, near)?;
+                let along = match reference {
+                    Some(reference) => Some((
+                        reference,
+                        crate::features::coordinate_system::direction(ctx, reference, on.point)?,
+                    )),
+                    None => None,
+                };
+                let angle = match angle {
+                    Some(id) => ctx.param(*id)?,
+                    None => 0.0,
+                };
+                perpendicular_at(on.point, on.normal, along, angle)?
+            }
+        };
+        let plane = if self.flip {
+            DatumPlane {
+                y_axis: scale(plane.y_axis, -1.0),
+                ..plane
+            }
+        } else {
+            plane
+        };
+        let datum = finite(Datum::Plane(plane))?;
+        let drawn = self.drawn(ctx, &plane);
+        Ok(FeatureOutput {
+            datum: Some(datum),
+            drawn,
+            ..FeatureOutput::default()
+        })
+    }
+}
+
+impl ConstructionPlaneDef {
+    /// Where the plane is drawn without a size of its own (mitcad#1827,
+    /// [`super::drawn`]): over the faces it is made on or from (offset,
+    /// at an angle, tangent, midplane), else over the bodies and geometry
+    /// it goes through; none for a fixed plane.
+    fn drawn<K: Kernel>(
+        &self,
+        ctx: &mut EvalContext<'_, K>,
+        plane: &DatumPlane,
+    ) -> Option<super::DrawnExtent> {
+        use PlaneDefinition as D;
+        let (faces, nearby): (Vec<&GeomRef>, Vec<&GeomRef>) = match &self.definition {
+            D::Offset { plane, .. } => (vec![plane], Vec::new()),
+            D::OffsetThroughPoint { plane, point } => (vec![plane], vec![point]),
+            D::Angle { line, plane, .. } => (vec![plane], vec![line]),
+            D::Tangent { face, .. } => (vec![face], Vec::new()),
+            D::TangentAtPoint { face, point, .. } => (vec![face], vec![point]),
+            D::Midplane { plane1, plane2 } => (vec![plane1, plane2], Vec::new()),
+            D::TwoEdges { line1, line2 } => (Vec::new(), vec![line1, line2]),
+            D::ThreePoints {
+                point1,
+                point2,
+                point3,
+            } => (Vec::new(), vec![point1, point2, point3]),
+            D::EdgeAndPoint { line, point } => (Vec::new(), vec![line, point]),
+            D::NormalAtPoint { point, .. } => (Vec::new(), vec![point]),
+            D::AlongPath { .. } | D::ThroughCurve { .. } => (Vec::new(), Vec::new()),
+            D::Fixed { .. } | D::FlangeWall { .. } => return None,
+            // Edge-on to the face: over where it cuts the face's body.
+            D::PerpendicularAtPoint { face, point, .. } => (Vec::new(), vec![face, point]),
+        };
+        let fitted = super::drawn::plane_extent(ctx, plane, &faces, &nearby, self.path());
+        // A plane about a line, through a point or along a curve is drawn
+        // there, not over the middle of what it cuts.
+        let at = match &self.definition {
+            D::Angle { line, .. } => {
+                let middle = super::drawn::middle_of(ctx, line);
+                match middle {
+                    Some(middle) => Some(middle),
+                    None => ctx.axis(line).ok().map(|axis| axis.project(plane.origin)),
+                }
+            }
+            D::OffsetThroughPoint { point, .. } => ctx.point(point).ok(),
+            D::AlongPath { .. } | D::NormalAtPoint { .. } | D::ThroughCurve { .. } => {
+                Some(plane.origin)
+            }
+            _ => None,
+        };
+        match at {
+            // Put on the plane: a point or a line's middle lies on it up to rounding.
+            Some(at) => {
+                let normal = plane.normal();
+                let on = sub(at, scale(normal, dot(sub(at, plane.origin), normal)));
+                Some(super::DrawnExtent::around(fitted, plane, on))
+            }
+            None => fitted,
+        }
+    }
+}
+
+/// The optional `offset` of a tangent plane mapped (slot
+/// `definition.offset`, after the definition's other values).
+fn map_offset<P, Q, E>(
+    offset: &Option<P>,
+    f: &mut dyn FnMut(&str, &P) -> Result<Q, E>,
+) -> Result<Option<Q>, E> {
+    offset
+        .as_ref()
+        .map(|value| f("definition.offset", value))
+        .transpose()
+}
+
+/// `plane` moved along its own normal by the optional `offset` (mitcad#1779;
+/// none leaves it where it is). The normal is the one the definition gives,
+/// before `flip`: positive is away from the face.
+fn offset_along_normal<K: Kernel>(
+    plane: DatumPlane,
+    offset: Option<ParamId>,
+    ctx: &mut EvalContext<'_, K>,
+) -> Result<DatumPlane, String> {
+    let Some(offset) = offset else {
+        return Ok(plane);
+    };
+    let distance = ctx.param(offset)?;
+    Ok(plane.translated(scale(plane.normal(), distance)))
+}
+
+/// The plane `path` lies in. A sketch curve takes its sketch's plane (also a
+/// spline or an ellipse, which have no length to be measured along here).
+fn through_curve<K: Kernel>(
+    ctx: &mut EvalContext<'_, K>,
+    path: &PathRef,
+) -> Result<DatumPlane, String> {
+    const STRAIGHT: &str = "a straight line lies in many planes: pick a curved one";
+    if let PathRef::SketchCurve { sketch, curve, .. } = path {
+        let output = ctx.sketch(*sketch)?;
+        let frame = output.frame;
+        let origin = match output.solved.curves.get(curve) {
+            Some(Curve2::Line { .. }) => return Err(STRAIGHT.to_owned()),
+            Some(Curve2::Circle { center, .. } | Curve2::Arc { center, .. }) => frame.point(*center),
+            Some(_) => frame.point([0.0, 0.0]),
+            None => {
+                return Err(format!(
+                    "{} has no curve {}",
+                    ctx.feature_name(*sketch),
+                    curve.curve_name()
+                ));
+            }
+        };
+        return Ok(DatumPlane::from_normal(
+            origin,
+            frame.normal(),
+            Some(frame.x_axis),
+        ));
+    }
+    const SAMPLES: usize = 48;
+    let mut points = Vec::with_capacity(SAMPLES + 1);
+    for i in 0..=SAMPLES {
+        let at = PathParameter::Fraction(i as f64 / SAMPLES as f64);
+        points.push(ctx.path_point(path, at)?.point);
+    }
+    through_samples(&points)
+}
+
+/// The plane of points along a curve: through their mean, its normal along
+/// its largest component.
+pub(crate) fn through_samples(points: &[Vec3]) -> Result<DatumPlane, String> {
+    const STRAIGHT: &str = "a straight line lies in many planes: pick a curved one";
+    let first = *points.first().ok_or("the curve has no points")?;
+    // The farthest point from the first, then the farthest from that line:
+    // the widest triangle the samples give.
+    let far = points
+        .iter()
+        .copied()
+        .max_by(|a, b| norm(sub(*a, first)).total_cmp(&norm(sub(*b, first))))
+        .ok_or("the curve has no points")?;
+    let size = norm(sub(far, first)).max(1.0);
+    let along = unit(sub(far, first)).ok_or("the curve has no length")?;
+    let off = |p: Vec3| cross(along, sub(p, first));
+    let widest = points
+        .iter()
+        .copied()
+        .max_by(|a, b| norm(off(*a)).total_cmp(&norm(off(*b))))
+        .ok_or("the curve has no points")?;
+    if norm(off(widest)) <= 1e-6 * size {
+        return Err(STRAIGHT.to_owned());
+    }
+    let normal = unit(off(widest)).ok_or(STRAIGHT)?;
+    let apart = points
+        .iter()
+        .map(|p| dot(sub(*p, first), normal).abs())
+        .fold(0.0, f64::max);
+    if !(apart <= 1e-6 * size) {
+        return Err(format!(
+            "the curve does not lie in one plane (it leaves it by {apart:.6} mm)"
+        ));
+    }
+    let largest = (0..3).fold(0, |best, i| {
+        if normal[i].abs() > normal[best].abs() + 1e-9 {
+            i
+        } else {
+            best
+        }
+    });
+    let normal = if normal[largest] < 0.0 {
+        scale(normal, -1.0)
+    } else {
+        normal
+    };
+    // A closed curve's end is its start again: counted once, so that a
+    // circle's mean is its centre.
+    let closed = points
+        .last()
+        .is_some_and(|last| norm(sub(*last, first)) <= 1e-6 * size);
+    let counted = &points[..points.len() - usize::from(closed)];
+    let sum = counted.iter().fold([0.0; 3], |sum, p| add(sum, *p));
+    let mean = scale(sum, 1.0 / counted.len() as f64);
+    Ok(DatumPlane::from_normal(mean, normal, None))
+}
+
+/// A fixed plane from its origin and (nearly) perpendicular axes.
+pub(crate) fn fixed(origin: Vec3, x_axis: Vec3, y_axis: Vec3) -> Result<DatumPlane, String> {
+    if !origin
+        .iter()
+        .chain(&x_axis)
+        .chain(&y_axis)
+        .all(|v| v.is_finite())
+    {
+        return Err("the plane's numbers must be finite".to_owned());
+    }
+    let x_axis = unit(x_axis).ok_or("the plane's x axis is zero")?;
+    let y_axis = unit(sub(y_axis, scale(x_axis, dot(y_axis, x_axis))))
+        .filter(|_| norm(cross(x_axis, y_axis)) > ANGULAR * norm(y_axis))
+        .ok_or("the plane's y axis is zero or along its x axis")?;
+    Ok(DatumPlane {
+        origin,
+        x_axis,
+        y_axis,
+    })
+}
+
+/// The plane through `line` turned by `angle` about it from `base`.
+pub(crate) fn at_angle(
+    line: &DatumAxis,
+    base: &DatumPlane,
+    angle: f64,
+) -> Result<DatumPlane, String> {
+    let d = line.direction;
+    let n0 = base.normal();
+    // The plane through the line closest to parallel with the base.
+    let n1 = unit(sub(n0, scale(d, dot(n0, d))))
+        .ok_or("the line is at right angles to the reference plane")?;
+    let turn = |v: Vec3| rotate(rotate_onto(v, n0, n1), d, angle);
+    Ok(DatumPlane {
+        origin: line.project(base.origin),
+        x_axis: turn(base.x_axis),
+        y_axis: turn(base.y_axis),
+    })
+}
+
+/// The plane touching a cylinder or cone, at `angle` about its axis from
+/// the direction of the reference plane's normal.
+#[doc(hidden)]
+pub fn tangent(
+    surface: &SurfaceGeometry,
+    base: &DatumPlane,
+    angle: f64,
+) -> Result<DatumPlane, String> {
+    let (origin, axis, radius, half_angle) = match *surface {
+        SurfaceGeometry::Cylinder {
+            origin,
+            axis,
+            radius,
+        } => (origin, axis, radius, 0.0),
+        SurfaceGeometry::Cone {
+            origin,
+            axis,
+            radius,
+            half_angle,
+        } => (origin, axis, radius, half_angle),
+        ref other => {
+            return Err(format!(
+                "a tangent plane needs a cylindrical or conical face, not a {} face",
+                other.kind()
+            ));
+        }
+    };
+    let n0 = base.normal();
+    let u0 = unit(sub(n0, scale(axis, dot(n0, axis))))
+        .ok_or("the reference plane is at right angles to the face's axis")?;
+    let u = rotate(u0, axis, angle);
+    let (sin, cos) = half_angle.sin_cos();
+    let normal = sub(scale(u, cos), scale(axis, sin));
+    let line = DatumAxis {
+        origin: add(origin, scale(u, radius)),
+        direction: add(scale(axis, cos), scale(u, sin)),
+    };
+    let turn = |v: Vec3| rotate_onto(rotate(rotate_onto(v, n0, u0), axis, angle), u, normal);
+    Ok(DatumPlane {
+        origin: line.project(base.origin),
+        x_axis: turn(base.x_axis),
+        y_axis: turn(base.y_axis),
+    })
+}
+
+pub(crate) fn midplane(first: &DatumPlane, second: &DatumPlane) -> DatumPlane {
+    let (n1, n2) = (first.normal(), second.normal());
+    match first.intersection(second) {
+        None => {
+            let gap = dot(sub(second.origin, first.origin), n1);
+            first.translated(scale(n1, gap / 2.0))
+        }
+        Some(line) => {
+            let normal = unit(sub(n1, n2)).expect("crossing planes have different normals");
+            DatumPlane::from_normal(line.origin, normal, Some(first.x_axis))
+        }
+    }
+}
+
+pub(crate) fn through_lines(first: &DatumAxis, second: &DatumAxis) -> Result<DatumPlane, String> {
+    let d1 = first.direction;
+    let gap = sub(second.origin, first.origin);
+    let crossing = cross(d1, second.direction);
+    let normal = if norm(crossing) < ANGULAR {
+        unit(cross(d1, gap))
+            .filter(|_| first.distance_to(second.origin) > LINEAR)
+            .ok_or("the two lines are the same line")?
+    } else {
+        let normal = scale(crossing, 1.0 / norm(crossing));
+        let apart = dot(gap, normal).abs();
+        if apart > LINEAR {
+            return Err(format!(
+                "the two lines do not lie in one plane (they pass {apart:.6} mm apart)"
+            ));
+        }
+        normal
+    };
+    Ok(DatumPlane::from_normal(first.origin, normal, Some(d1)))
+}
+
+pub(crate) fn through_points(p1: Vec3, p2: Vec3, p3: Vec3) -> Result<DatumPlane, String> {
+    let (a, b) = (sub(p2, p1), sub(p3, p1));
+    let normal = cross(a, b);
+    let size = norm(a).max(norm(b));
+    // Points that are not finite are refused here too.
+    if !normal.iter().all(|v| v.is_finite()) || norm(normal) <= LINEAR * size.max(1.0) {
+        return Err("the three points lie on one line".to_owned());
+    }
+    let normal = unit(normal).ok_or("the three points lie on one line")?;
+    Ok(DatumPlane::from_normal(p1, normal, Some(a)))
+}
+
+pub(crate) fn through_line_and_point(line: &DatumAxis, point: Vec3) -> Result<DatumPlane, String> {
+    let off = line.distance_to(point);
+    if off.is_nan() || off <= LINEAR {
+        return Err("the point lies on the line".to_owned());
+    }
+    let normal =
+        unit(cross(line.direction, sub(point, line.origin))).ok_or("the point lies on the line")?;
+    Ok(DatumPlane::from_normal(
+        line.origin,
+        normal,
+        Some(line.direction),
+    ))
+}
+
+/// The plane through `at` containing the unit face normal `normal`, its x
+/// axis along `reference`'s direction (else the first of X, Y, Z not along
+/// the normal) projected square to the normal and turned about it by
+/// `angle`, its y axis the normal (mitcad#2111). A reference along the
+/// normal is refused.
+pub(crate) fn perpendicular_at(
+    at: Vec3,
+    normal: Vec3,
+    reference: Option<(&GeomRef, Vec3)>,
+    angle: f64,
+) -> Result<DatumPlane, String> {
+    let normal = unit(normal).ok_or("the face has no normal at the point")?;
+    let across = |v: Vec3| unit(sub(v, scale(normal, dot(v, normal))));
+    let start = match reference {
+        Some((reference, direction)) => across(direction)
+            .filter(|_| norm(cross(direction, normal)) > ANGULAR * norm(direction))
+            .ok_or_else(|| {
+                reference.error(|what| {
+                    format!(
+                        "{what} is along the face's normal at the point: pick a reference across it"
+                    )
+                })
+            })?,
+        None => {
+            let along = |axis: Vec3| dot(axis, normal).abs() >= 1.0 - 1e-3;
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+                .into_iter()
+                .find(|axis| !along(*axis))
+                .and_then(across)
+                .ok_or("the face has no normal at the point")?
+        }
+    };
+    Ok(DatumPlane {
+        origin: at,
+        x_axis: rotate(start, normal, angle),
+        y_axis: normal,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn samples_of_a_circle_give_its_plane() {
+        let circle: Vec<Vec3> = (0..=48)
+            .map(|i| {
+                let t = std::f64::consts::TAU * i as f64 / 48.0;
+                [10.0 * t.cos(), 7.0, 10.0 * t.sin()]
+            })
+            .collect();
+        let plane = through_samples(&circle).unwrap();
+        assert!(norm(sub(plane.normal(), [0.0, 1.0, 0.0])) < 1e-9);
+        assert!(norm(sub(plane.origin, [0.0, 7.0, 0.0])) < 1e-9);
+    }
+
+    #[test]
+    fn a_line_and_a_twisted_curve_are_refused() {
+        let line: Vec<Vec3> = (0..5).map(|i| [i as f64, 2.0 * i as f64, 0.0]).collect();
+        assert!(through_samples(&line).unwrap_err().contains("straight"));
+        let twisted: Vec<Vec3> = (0..9)
+            .map(|i| {
+                let t = i as f64 / 4.0;
+                [t, t * t, t * t * t]
+            })
+            .collect();
+        assert!(through_samples(&twisted).unwrap_err().contains("one plane"));
+    }
+}

@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: MIT
+//! Tests of the Mitcad model through its JSON api (mitcad#777): Commands
+//! and queries in general: the document query, the browser, named views and
+//! DXF insert, small UI gaps and metric defaults, failed features,
+//! inserting at a timeline position, autoselected profiles, faces and edges
+//! with geometry, text parameters, parameter limits, the caches of results,
+//! cancelling recomputes, the result store and preview placement.
+//!
+//! A test crate of its own, so that a test added here recompiles only
+//! this crate (core/model-tests/README.md).
+#![cfg(test)]
+
+mod api_tests;
+mod autoselect_tests;
+mod browser_tests;
+mod cache_tests;
+mod face_lists_tests;
+mod failed_features_tests;
+mod insert_feature_tests;
+mod metric_defaults_tests;
+mod monitor_tests;
+mod parameter_limits_tests;
+mod preview_placement_tests;
+mod store_tests;
+mod tables_tests;
+mod text_parameter_tests;
+mod ui_gaps_tests;
+mod view_file_tests;
+// Configurations: options, rows and rules (mitcad#797).
+mod configurations_tests;
+// Tables in configurations (mitcad#806).
+mod configuration_tables_tests;
+// Filling a closed table: generated rows with parameter columns, the rows
+// as CSV (mitcad#1044).
+mod closed_table_fill_tests;
+// The Center of Mass marker and its query (mitcad#1094).
+mod center_of_mass_tests;
+// Features that share a name: lookups by name refuse it with the uids
+// (mitcad#1107).
+mod shared_feature_names_tests;
+// Allowed-value formulas in independent component copies (mitcad#1129).
+mod copy_allowed_values_tests;
+// Table references in bindings and rule expressions (mitcad#1131).
+mod table_reference_rename_tests;
+// The rolled-back features evaluated beside the document, adopted by it
+// (mitcad#1267).
+mod rolled_back_tests;
+// View › Show of the whole design (mitcad#1287).
+mod view_show_tests;
+// Lengths entered in a design in inches (mitcad#1452).
+mod inch_entry_tests;
+// The command reference as MCP's agents see it, with the names MCP permits
+// (mitcad#1509).
+mod mcp_reference_tests;
+// A feature value that uses the field's own parameter keeps it as a user
+// parameter (mitcad#1536).
+mod feature_own_parameter_tests;
+// 3D sketches through their sketch3d.* commands and query (mitcad#1522).
+mod sketch3d_tests;
+// Read-only modeling guidance and bounded print analysis (mitcad#1513).
+mod design_review_tests;
+// Occurrence-specific print context in design review (mitcad#1513).
+mod design_review_print_context_tests;
+// What a person reads names no faces, edges, ids or points (mitcad#1612).
+mod user_text_guard_tests;
+// What a person reads of 3D sketches' refusals and failures names no ids
+// (mitcad#1644).
+mod sketch3d_user_text_tests;
+// 3D relations and dimensions: parallel, perpendicular, angle, symmetry,
+// concentric, curvature, On Plane, spline length, tangent magnitude and
+// driven dimensions used by the sketch's own (mitcad#1661).
+mod sketch3d_relations_tests;
+// Copy, Cut and Paste of 3D sketch geometry, and planar geometry pasted into
+// a 3D sketch (mitcad#1661).
+mod sketch3d_clipboard_tests;
+// The `bodies` query's last feature of each body (mitcad#1704).
+mod body_last_features_tests;
+// The CNC spindle's design read into the CAM spindle model (mitcad#1013).
+mod cam_spindle_tests;
+// The `parameter_range` query: the design at a parameter's limits on a copy
+// (mitcad#1730).
+mod parameter_range_tests;
+// How large construction planes and axes are drawn: their resize handles' size
+// (mitcad#1748).
+mod datum_display_size_tests;
+// The eyes of each component's Bodies, Sketches and Construction folders
+// (mitcad#1771).
+mod folder_eye_tests;
+// Show Dimensions of a sketch's row: its dimensions drawn outside sketch
+// mode, kept as display state (mitcad#1772).
+mod sketch_dimensions_shown_tests;
+// Forms: a control cage made, queried and edited, symmetric, previewed,
+// saved and read back (mitcad#1757).
+mod form_tests;
+// Where construction planes and axes are drawn: fitted to what they are
+// made from, under the resize handles' size (mitcad#1827).
+mod datum_drawn_extent_tests;
+// MCP's command schemas against the fields the API reads (mitcad#1897).
+mod mcp_schema_tests;
+// References between the entries of a model_command array: a parametric
+// outline and its extrusion in one array, refusals and failed features
+// (mitcad#1897).
+mod array_refs_1897_tests;
+// Acknowledged warnings: kept with undo and in the file, lapsing when the
+// warning changes or the feature fails (mitcad#1935).
+mod acknowledged_warnings_tests;
+// Recompute All: every feature evaluated again, without the cached
+// results (mitcad#1982).
+mod recompute_all_tests;
+// Groups of user parameters: nested paths, moves, renames, deletes, undo
+// and the design file (mitcad#2180).
+mod parameter_groups_tests;
+// Refused parameter expressions in words, without the parser's byte
+// offsets, with the near miss of an unknown name (mitcad#2181).
+mod parameter_refusal_words_tests;
+// The outline set in the sketch and profiles queries (mitcad#2194).
+mod outline_set_2194_tests;
+// What uses a user parameter: the `parameters` query's `used_by`, and the
+// refusals of `delete_parameter` (mitcad#2202).
+mod parameter_users_2202_tests;
+// The timeline as a script, add_feature with a uid, run_script as one
+// undo step, and every CLI script's design replayed (mitcad#2245).
+mod script_export_tests;
+// Edit in Place: a linked component edited inside the assembly that holds
+// it (mitcad#2321).
+mod edit_in_place_tests;
+// suppress_feature with dependents: a chain in one undo step, conditions
+// left alone (mitcad#2314).
+mod suppress_dependents_2314_tests;
+// What a tutorial's page reads of its design through the bridge's query:
+// the allow-list, its answers and its refusals (mitcad#2371).
+mod tutorial_bridge_2371_tests;
+// Preferences › Sketch › Hide a sketch when a feature uses it, off: a
+// shown sketch keeps its light bulb (mitcad#2393).
+mod used_sketch_shown_2393_tests;

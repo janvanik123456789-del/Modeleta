@@ -1,0 +1,443 @@
+%1 (User)	%1 (uživatel)
+%1 (Project)	%1 (projekt)
+Simple Title Block	Jednoduché razítko
+Puts a weld symbol on an edge, a corner or a joint	Umístí značku svaru na hranu, roh nebo spoj
+Click the edge, corner or joint the arrow points at	Klikni na hranu, roh nebo spoj, na který má mířit šipka
+Arrow Side	Strana šipky
+Fillet Size	Velikost koutového svaru
+Throat (a)	Výška svaru (a)
+Leg (z)	Odvěsna (z)
+Penetration	Průvar
+Count	Počet
+Pitch	Rozteč
+Contour	Tvar povrchu
+Flush	Zarovnaný
+Convex	Převýšený
+Concave	Vydutý
+Finish	Úprava
+Ground (G)	Broušením (G)
+Machined (M)	Obráběním (M)
+Chipped (C)	Sekáním (C)
+Hammered (H)	Kováním (H)
+Rolled (R)	Válcováním (R)
+Any Way (U)	Libovolně (U)
+Toes Blended	Plynulé přechody
+Other Side	Druhá strana
+Other Side Size	Velikost na druhé straně
+Staggered	Přesazený
+All Around	Po obvodu
+Field Weld	Montážní svar
+Tail	Vidlice
+Click where the reference line starts	Klikni, kde začíná odkazová čára
+Propose Welds	Navrhnout svary
+Proposes a weld symbol for each joint of the BUILD members clicked	Navrhne značku svaru pro každý spoj kliknutých prvků BUILD
+Click the members whose joints are welded, then beside them	Klikni na prvky, jejichž spoje se svařují, a pak vedle nich
+Lists the holes a view sees end on, tagged in the view	Vypíše otvory, které pohled vidí čelně, a označí je v pohledu
+Click the view whose holes the table lists	Klikni na pohled, jehož otvory má tabulka vypsat
+Lower Left Corner	Levý dolní roh
+Component Origin	Počátek součásti
+Tags	Značky
+By Size	Podle velikosti
+Numbers	Čísla
+Click where the table goes	Klikni, kam patří tabulka
+Lists the components a view shows, numbered	Vypíše očíslované součásti, které pohled ukazuje
+Click the view whose components the list shows	Klikni na pohled, jehož součásti má seznam ukázat
+Rows	Řádky
+First Level	První úroveň
+Components Only	Jen součásti
+Group identical parts	Sloučit stejné díly
+Balloons	Pozice
+Click where the list goes	Klikni, kam patří seznam
+Shows a component's number in the bill of materials	Ukáže číslo součásti v kusovníku
+Click an edge of the component on a view	Klikni na hranu součásti v pohledu
+Click where the balloon goes	Klikni, kam patří pozice
+Dimensions edges, circles and corners of a view	Kótuje hrany, kružnice a rohy pohledu
+Click a straight edge for its length, or the edges, circles or corners to dimension	Klikni na přímou hranu pro její délku, nebo na hrany, kružnice či rohy, které chceš kótovat
+Aligned	Zarovnaná
+Click where the dimension goes (Shift: no snap)	Klikni, kam patří kóta (Shift: bez přichytávání)
+Dimensions a point from an origin along the view	Kótuje bod od počátku podél pohledu
+Click the origin, then the point to dimension	Klikni na počátek a pak na kótovaný bod
+Direction	Směr
+Click where the value goes (Shift: no snap)	Klikni, kam patří hodnota (Shift: bez přichytávání)
+Baseline	Od základny
+Dimensions several points from the first, or each from the last	Kótuje více bodů od prvního, nebo každý od předchozího
+Click the points to dimension, then a free place for the dimension lines	Klikni na kótované body a pak na volné místo pro kótovací čáry
+Chain	Řetězec
+Model Items	Prvky modelu
+Brings the model's dimensions and annotations into views	Přenese kóty a popisky modelu do pohledů
+Select views (none: all the sheet's), then Apply	Vyber pohledy (žádný: všechny na listu) a potvrď
+Sketch Dimensions	Kóty náčrtů
+Model Annotations	Popisky modelu
+Marks a circle's center, or a round face's centerline	Označí střed kružnice nebo osu oblé plochy
+Click a circle, or a round face seen from the side	Klikni na kružnici nebo na oblou plochu viděnou z boku
+Draws a centerline through two circles or between two edges	Nakreslí osu dvěma kružnicemi nebo mezi dvěma hranami
+Click two circles, or two parallel edges	Klikni na dvě kružnice nebo dvě rovnoběžné hrany
+Drawn	Kreslená
+In the View Clicked	V kliknutém pohledu
+On the Sheet	Na listu
+Draws a line on the sheet or in a view, outside the design	Nakreslí čáru na listu nebo v pohledu, mimo model
+Click the line's two ends	Klikni na oba konce čáry
+Width	Šířka
+Pattern	Vzor
+Draws an arc on the sheet or in a view, outside the design	Nakreslí oblouk na listu nebo v pohledu, mimo model
+Click the arc's center, its start, then its end (counter-clockwise)	Klikni na střed oblouku, jeho začátek a pak konec (proti směru hodin)
+Center Pattern	Osy pole
+Marks every hole of a pattern from one of them	Označí všechny otvory pole podle jednoho z nich
+Click one hole of the pattern, seen end on	Klikni na jeden otvor pole viděný čelně
+Edge Extension	Prodloužení hran
+Runs straight edges on to where they meet	Prodlouží přímé hrany až do místa, kde se potkají
+Click the straight edges to run on	Klikni na přímé hrany k prodloužení
+Two, to Their Corner	Dvě, do společného rohu
+One, Both Ways	Jednu, na obě strany
+Writes a note on the sheet or in a view	Napíše poznámku na list nebo do pohledu
+Click where the text goes	Klikni, kam patří text
+Writes a note on a leader to an edge or a point	Napíše poznámku s odkazovou čárou k hraně nebo bodu
+Click the edge or point the note's arrow points at	Klikni na hranu nebo bod, na který má mířit šipka poznámky
+Click where the note's text goes	Klikni, kam patří text poznámky
+Hole Callout	Popis otvoru
+Writes a hole's size, depth or thread on a leader to it	Napíše velikost, hloubku nebo závit otvoru s odkazovou čárou
+Click a hole: its circle, or its round face seen from the side	Klikni na otvor: jeho kružnici nebo oblou plochu viděnou z boku
+Click where the callout's text goes	Klikni, kam patří text popisu
+Labels a face or an axis as a datum	Označí plochu nebo osu jako základnu
+Click the edge of the face, the round face, or inside a face seen face on, that is the datum	Klikni na hranu plochy, na oblou plochu, nebo dovnitř plochy viděné čelně, která je základnou
+Letter	Písmeno
+Terminator	Zakončení
+Triangle	Trojúhelník
+Dot	Tečka
+Click where its label goes	Klikni, kam patří její označení
+Adds a geometric tolerance to a face or an axis	Přidá k ploše nebo ose geometrickou toleranci
+Click the edge of the face, or the round face, to tolerance	Klikni na hranu plochy nebo oblou plochu, kterou chceš tolerovat
+Click where the frame goes	Klikni, kam patří rámeček
+Puts a surface finish symbol on a face	Umístí na plochu značku drsnosti
+Click the edge of the face the symbol stands on	Klikni na hranu plochy, na které značka stojí
+Any Process	Libovolný způsob
+Material Removed	S úběrem materiálu
+No Material Removed	Bez úběru materiálu
+Requirement	Požadavek
+Front	Zepředu
+Top	Shora
+Right	Zprava
+Back	Zezadu
+Bottom	Zdola
+Left	Zleva
+Isometric	Izometrický
+Isometric, Top Left	Izometrický, vlevo nahoře
+Isometric, Bottom Right	Izometrický, vpravo dole
+Isometric, Bottom Left	Izometrický, vlevo dole
+Current View	Současný pohled
+Twice Its Parent's	Dvojnásobek nadřazeného
+Base View	Základní pohled
+Places a view of the design on the sheet	Umístí pohled na model na list
+Click where the view goes	Klikni, kam patří pohled
+Shows	Zobrazuje
+The Design	Model
+Orientation	Orientace
+Exploded View	Rozložený pohled
+Assembled	Sestavené
+Hidden Edges	Zakryté hrany
+Tangent Edges	Tečné hrany
+Shaded	Stínovaný
+Flat Pattern View	Pohled rozvinu
+Places a sheet-metal body's Flat Pattern on the sheet	Umístí na list rozvin plechového tělesa
+Click where the Flat Pattern goes	Klikni, kam patří rozvin
+Bend Notes	Popisy ohybů
+Projects a view from one beside it	Promítne pohled ze sousedního
+Drag out of a view, or click where the next view goes	Táhni z pohledu, nebo klikni, kam patří další pohled
+Cuts a view along a line drawn on it	Řízne pohled podél čáry na něm nakreslené
+Click the two ends of the section line on a view (Shift: no snap)	Klikni na oba konce čáry řezu v pohledu (Shift: bez přichytávání)
+Hatching	Šrafování
+Look the Other Way	Dívat se opačně
+Click where the section view goes	Klikni, kam patří řez
+Enlarges a circle of a view	Zvětší kruhový výřez pohledu
+Click the middle of the detail on a view, then its edge	Klikni na střed detailu v pohledu a pak na jeho okraj
+Click where the detail view goes	Klikni, kam patří detail
+Break	Zlomit
+Shortens a view by taking a band out	Zkrátí pohled vynecháním pásu
+Click the two sides of the band on a view (Shift: no snap)	Klikni na obě strany pásu v pohledu (Shift: bez přichytávání)
+Create	Tvorba
+Dimensions	Kóty
+Symbols	Značky
+Tables	Tabulky
+%1 Flat Pattern	Rozvin %1
+%1 and %2	%1 a %2
+%1 and %n More	%1 a další: %n
+The Selection (%n body(s))	Výběr (těles: %n)
+%1 Drawing	Výkres %1
+Fit the Sheet	Přizpůsobit list
+Its Parent's	Podle nadřazeného
+Above	Nad
+Below	Pod
+Above Right	Vpravo nahoře
+Above Left	Vlevo nahoře
+Below Right	Vpravo dole
+Below Left	Vlevo dole
+Thin	Tenká
+Extra Thick	Velmi tlustá
+Continuous	Plná
+Dashed	Čárkovaná
+Center Line	Čerchovaná
+Long Dash Double Dot	Dlouhá čárka se dvěma tečkami
+No Weld	Bez svaru
+Fillet	Koutový
+Square Butt (I)	Tupý I
+V Butt	Tupý V
+Bevel Butt (Half V)	Poloviční V
+Y Butt	Tupý Y
+U Butt	Tupý U
+J Butt	Tupý J
+Flare V	Lemový V
+Flare Bevel	Lemový poloviční V
+Plug or Slot	Děrový nebo žlábkový
+Spot	Bodový
+Seam	Švový
+Back Weld	Podložený kořen
+Backing	Podložka
+Surfacing	Návar
+&Description	&Popis
+Today	Dnes
+Da&te	Dat&um
+&By	&Kdo
+%1°	%1°
+%1 mm × %2	%1 mm × %2
+Custom	Vlastní
+A standard sheet, or Custom for a width and height of your own	Normalizovaný list, nebo Vlastní pro svou šířku a výšku
+Sheet Width	Šířka listu
+Sheet Height	Výška listu
+Drawing Book	Sada výkresů
+The book's title, on its cover page; the design's name when left empty	Název sady na titulní straně; prázdný znamená název návrhu
+&Title:	&Název:
+Sheets	Listy
+Checked drawings go into the book, in this order	Zaškrtnuté výkresy se vloží do sady v tomto pořadí
+Move &Up	Posunout &nahoru
+Moves the drawing, or the design with its drawings, one place up	Posune výkres nebo návrh s jeho výkresy o místo nahoru
+Move &Down	Posunout &dolů
+Moves the drawing, or the design with its drawings, one place down	Posune výkres nebo návrh s jeho výkresy o místo dolů
+&Cover page	&Titulní strana
+Prints a page with the title and the contents before the first sheet	Vytiskne před prvním listem stranu s názvem a obsahem
+&Print…	&Tisk…
+Keeps the book with the design without printing it	Uloží sadu k návrhu bez tisku
+In the Drawings folder of %1	Ve složce výkresů návrhu %1
+This design	Tento návrh
+Drawings of this design	Výkresy tohoto návrhu
+%1, linked as %2	%1, připojeno jako %2
+Keeps the book with the design and prints it	Uloží sadu k návrhu a vytiskne ji
+No drawings yet. Create a drawing in this design or in a design it links to put it in the book.	Zatím nejsou žádné výkresy. Vytvoř výkres v tomto návrhu nebo v návrhu, na který odkazuje, a půjde vložit do sady.
+The book has no drawing to print	Sada nemá žádný výkres k tisku
+Check the drawings to print	Zaškrtni výkresy k tisku
+These drawings cannot be printed: %1. Uncheck them, or correct their designs, to print the book.	Tyto výkresy nelze vytisknout: %1. Pro tisk sady je odškrtni, nebo oprav jejich návrhy.
+Some chosen drawings cannot be printed	Některé vybrané výkresy nelze vytisknout
+View %1: %2	Pohled %1: %2
+Updating…	Aktualizuji…
+a body	těleso
+Extreme point of %1	Krajní bod: %1
+Outline of %1	Obrys: %1
+Center of %1	Střed: %1
+Corner of %1	Roh: %1
+Edge of %1	Hrana: %1
+Circle of %1	Kružnice: %1
+Round face of %1	Oblá plocha: %1
+Face of %1	Plocha: %1
+Close Drawing	Zavřít výkres
+Shows the 3D view again	Znovu ukáže 3D pohled
+Adds a sheet	Přidá list
+Sheet…	List…
+The sheet's size, projection, units, template and title block	Velikost listu, promítání, jednotky, šablona a razítko
+Add Revision…	Přidat revizi…
+Adds a row to the drawing's revision table	Přidá řádek do tabulky revizí výkresu
+Export…	Export…
+The drawing as PDF, SVG, DXF or DWG	Výkres jako PDF, SVG, DXF nebo DWG
+PDF…	PDF…
+SVG…	SVG…
+DXF…	DXF…
+DWG…	DWG…
+Add Components…	Přidat součásti…
+Adds bodies as flat components, each seen along its largest planar face	Přidá tělesa jako ploché součásti, každé viděné ve směru největší rovinné plochy
+The components' outlines at 1:1 as DXF or SVG	Obrysy součástí v měřítku 1:1 jako DXF nebo SVG
+Component Names on the LABEL Layer	Názvy součástí ve vrstvě LABEL
+Click where the dimension goes, or a second edge, circle or corner (Shift: no snap)	Klikni, kam patří kóta, nebo na druhou hranu, kružnici či roh (Shift: bez přichytávání)
+Drawing the views…	Kreslím pohledy…
+Material…	Materiál…
+The cut sheet's material: its width and height	Materiál nářezového plánu: jeho šířka a výška
+A cut sheet holds components: Add Components… adds them.	Nářezový plán obsahuje součásti: přidává je Přidat součásti…
+The title block is being edited: Done or Cancel first.	Upravuje se razítko: nejdřív Hotovo nebo Zrušit.
+Flat Pattern View: the design has no sheet-metal body.	Pohled rozvinu: návrh nemá žádné plechové těleso.
+Click two opposite corners of the field's cell	Klikni na dva protilehlé rohy buňky pole
+Click two opposite corners of the image's box	Klikni na dva protilehlé rohy rámečku obrázku
+Click a line, field or image to select it, drag it to move it	Kliknutím vybereš čáru, pole nebo obrázek, tažením je posuneš
+Add Components… adds bodies; drag a component to move it, its menu turns it	Přidat součásti… přidává tělesa; součást posuneš tažením, otočíš přes její menu
+Sheet %1	List %1
+%1 × %2 mm	%1 × %2 mm
+The Design's	Podle návrhu
+Views	Pohledy
+Template	Šablona
+Decimals	Desetinná místa
+The letters' height of the drawing's dimensions and annotations without their own, mm	Výška písma kót a popisků výkresu, které nemají vlastní, mm
+A text height is a size in millimeters, not %1.	Výška textu je rozměr v milimetrech, ne %1.
+A text height is more than 0 and at most 100 mm.	Výška textu je větší než 0 a nejvýše 100 mm.
+Text Height (mm)	Výška textu (mm)
+ISO	ISO
+ASME	ASME
+ISO: values along the line. ASME: horizontal in a break, inches without leading zero	ISO: hodnoty podél čáry. ASME: vodorovně v přerušení, palce bez úvodní nuly
+Revision %1	Revize %1
+Next free	Další volná
+All of the sheet's	Všechny na listu
+%1: choose what it brings in.	%1: zvol, co se přenese.
+%1 is not a size.	%1 není rozměr.
+A scale is a ratio of two positive numbers, such as 2:3 or 1:1.5, not %1.	Měřítko je poměr dvou kladných čísel, například 2:3 nebo 1:1,5, ne %1.
+%1 %2	%1 %2
+Each bend line's direction, angle and inside radius	Směr, úhel a vnitřní poloměr každé čáry ohybu
+Given	Zadané
+Update from Model	Aktualizovat z modelu
+Shows the occurrences and bodies the 3D view shows now	Ukáže výskyty a tělesa, které teď ukazuje 3D pohled
+Shows the parts at an explode view's places, with trail lines	Ukáže díly na místech rozloženého pohledu, se spojovacími čarami
+Side	Strana
+The circle's radius on the sheet, mm	Poloměr kružnice na listu, mm
+A detail's radius is a size in millimeters, not %1.	Poloměr detailu je rozměr v milimetrech, ne %1.
+The circle's center on the sheet, mm from its lower left corner	Střed kružnice na listu, mm od levého dolního rohu
+A detail's center is a place in millimeters, not %1.	Střed detailu je místo v milimetrech, ne %1.
+Center X (mm)	Střed X (mm)
+Center Y (mm)	Střed Y (mm)
+Twice Its Parent's (%1)	Dvojnásobek nadřazeného (%1)
+Its Parent's (%1)	Podle nadřazeného (%1)
+How far the view is turned on the sheet, degrees counter-clockwise	O kolik je pohled na listu otočen, stupně proti směru hodin
+A rotation is a number of degrees, not %1.	Natočení je počet stupňů, ne %1.
+Rotation (°)	Natočení (°)
+Label	Popis
+Center Marks	Značky středů
+Keep Model Annotations (%1)	Ponechat popisky modelu (%1)
+Makes them the drawing's own, to move or edit them; the model stays as it is	Udělá z nich popisky výkresu, které lze přesouvat a upravovat; model zůstane beze změny
+In Line with Its Parent	Zarovnaný
+Remove Breaks	Odstranit zlomy
+Delete View	Smazat pohled
+The occurrences and bodies the view draws	Výskyty a tělesa, které pohled kreslí
+The 3D view has no direction to take.	3D pohled nemá směr, který by šel převzít.
+Click it, then a second edge, circle or corner to dimension it from	Klikni na něj a pak na druhou hranu, kružnici nebo roh, od kterého se má kótovat
+Click on a view.	Klikni na pohled.
+Nothing to pick there: click an edge, a circle or a corner of the view.	Tady není co vybrat: klikni na hranu, kružnici nebo roh pohledu.
+Picked already: click another edge, circle or corner.	Už vybráno: klikni na jinou hranu, kružnici nebo roh.
+Click a second edge, circle or corner to dimension it from (Esc: start again)	Klikni na druhou hranu, kružnici nebo roh, od kterého se má kótovat (Esc: začít znovu)
+View %1	Pohled %1
+The sheet	List
+Tolerance…	Tolerance…
+Add Tolerance…	Přidat toleranci…
+Tolerance	Tolerance
+Text Before	Text před
+Text After	Text za
+Replace Value	Nahradit hodnotu
+Measured	Naměřeno
+Text…	Text…
+A weld's size, length, pitch or count is a number more than 0, not %1.	Velikost, délka, rozteč nebo počet svaru je číslo větší než 0, ne %1.
+The drawing's	Podle výkresu
+Set Part number and Description in a component's Property Sets… (its Browser menu).	Číslo dílu a popis nastav ve Vlastnostech součásti… (v menu jejího stromu).
+A table shows one column at least.	Tabulka ukazuje alespoň jeden sloupec.
+Columns	Sloupce
+Property names	Názvy vlastností
+More Columns	Další sloupce
+Sort By	Řadit podle
+Descending	Sestupně
+A Point of the Design	Bod návrhu
+HOLES	OTVORY
+BILL OF MATERIALS	KUSOVNÍK
+Title	Nadpis
+%1 Items Selected	Vybráno položek: %1
+Annotation	Popisek
+Delete %1 items of %2	Smazat položky: %1 z %2
+Move %1 items of %2	Přesunout položky: %1 z %2
+Rotate 90° Left	Otočit o 90° doleva
+Rotate 90° Right	Otočit o 90° doprava
+Add Copy	Přidat kopii
+Delete Component	Smazat součást
+Edit Text…	Upravit text…
+Edit Line…	Upravit čáru…
+Reset Label Position	Vrátit polohu popisu
+Edit Title Block	Upravit razítko
+Add Sheet	Přidat list
+Edit Line	Upravit čáru
+This Edge	Tato hrana
+Its Body	Její těleso
+Its Component	Její součást
+Applies To	Platí pro
+Reset to View Style	Vrátit na styl pohledu
+Draws these lines as the view draws its other lines again	Kreslí tyto čáry opět jako ostatní čáry pohledu
+Sheet	List
+&Template	&Šablona
+Third Angle	Třetí úhel
+First Angle	První úhel
+Millimeters (mm)	Milimetry (mm)
+Centimeters (cm)	Centimetry (cm)
+Meters (m)	Metry (m)
+Inches (in)	Palce (in)
+Feet (ft)	Stopy (ft)
+Micrometres (um)	Mikrometry (um)
+Mils (mil)	Mily (mil)
+&Units	&Jednotky
+The design's name	Název návrhu
+Drawing Number	Číslo výkresu
+Drawn By	Kreslil
+Date	Datum
+Rename…	Přejmenovat…
+Rename Sheet	Přejmenovat list
+Delete Sheet	Smazat list
+Save as Template…	Uložit jako šablonu…
+Save as Template	Uložit jako šablonu
+&Name	&Název
+User	Uživatel
+Project	Projekt
+&Library	&Knihovna
+Template saved to %1.	Šablona uložena do %1.
+This sheet has no title block to edit.	Tento list nemá razítko k úpravě.
+Title Block Image	Obrázek razítka
+Images (*.png *.jpg *.jpeg *.svg)	Obrázky (*.png *.jpg *.jpeg *.svg)
+%1 cannot be read, or is larger than 4 MB.	%1 nelze přečíst, nebo je větší než 4 MB.
+%1 is no PNG, JPEG or SVG image.	%1 není obrázek PNG, JPEG ani SVG.
+Title Block	Razítko
+Selects a line, field or image; a drag moves it	Vybere čáru, pole nebo obrázek; tažením je posune
+Draws a line between two clicks	Nakreslí čáru mezi dvěma kliknutími
+Field	Pole
+Adds a field whose cell two clicks give	Přidá pole, jehož buňku určí dvě kliknutí
+Image…	Obrázek…
+Places a PNG, JPEG or SVG image, such as a logo, in a box two clicks give	Umístí obrázek PNG, JPEG nebo SVG, například logo, do rámečku z dvou kliknutí
+The step that clicks and moves snap to	Krok, na který se přichytává klikání a přesouvání
+Height	Výška
+Frame	Rámeček
+Draws the frame inside the sheet's margins	Kreslí rámeček uvnitř okrajů listu
+Title block	Razítko
+Draws the title block, its fields and the revision table	Kreslí razítko, jeho pole a tabulku revizí
+Written small in the cell's upper left corner	Drobně v levém horním rohu buňky
+Its value: names in braces, such as {material}, are filled in from the design	Hodnota: názvy ve složených závorkách, například {material}, se doplní z návrhu
+The height of the text's capitals, mm	Výška velkých písmen textu, mm
+Deletes the selected line, field or image	Smaže vybranou čáru, pole nebo obrázek
+Done	Hotovo
+Stores the title block in the sheet; Save as Template… then keeps it in a library	Uloží razítko do listu; Uložit jako šablonu… ho pak uchová v knihovně
+Leaves the title block as it was	Nechá razítko, jak bylo
+Add Revision	Přidat revizi
+Export Cut Sheet	Export nářezového plánu
+Export Drawing	Export výkresu
+PDF (*.pdf)	PDF (*.pdf)
+SVG (*.svg)	SVG (*.svg)
+DWG (*.dwg)	DWG (*.dwg)
+Exported %1 (%n component(s)%2).	Exportováno: %1 (počet součástí: %n%2).
+Exported %1 (%n sheet(s)%2).	Exportováno: %1 (počet listů: %n%2).
+Add Components	Přidat součásti
+The bodies to add as components, one or several	Tělesa, která se přidají jako součásti, jedno nebo více
+&Bodies	&Tělesa
+How many components of each body	Kolik součástí z každého tělesa
+&Count	&Počet
+Choose the bodies to add as components.	Vyber tělesa, která přidáš jako součásti.
+Cut Sheet	Nářezový plán
+&Width	&Šířka
+&Height	&Výška
+Components	Součásti
+Component %1	Součást %1
+Largest Planar Face	Největší rovinná plocha
+%1 (%2 mm²)	%1 (%2 mm²)
+The planar face the component is seen along	Rovinná plocha, ve směru které je součást vidět
+How far the component is turned on the sheet, degrees counter-clockwise	O kolik je součást na listu otočena, stupně proti směru hodin
+Adds another component of the same body and face	Přidá další součást ze stejného tělesa a plochy
+It leaves the sheet.	Vypadne z listu.
+It overlaps component %1.	Překrývá součást %1.
++ Drawing	+ Výkres
+Adds a drawing of the design and opens its sheet	Přidá výkres návrhu a otevře jeho list
+%1 (%2)	%1 (%2)
+%1: a cut sheet	%1: nářezový plán
+%1: %n sheet(s)	%1: počet listů: %n

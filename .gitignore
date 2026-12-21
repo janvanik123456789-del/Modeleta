@@ -1,0 +1,16 @@
+# Build output and the runtime deployed next to the executable
+/build/
+
+# Logs and outputs written by the build/run/smoke helpers
+*_out.txt
+*.log
+/build_*.txt
+/test_*.txt
+
+# Documents saved while trying the program (smoke-test artifacts, hand tests)
+*.mitpart
+*.mitproduct
+
+# Python caches
+__pycache__/
+/core/target/

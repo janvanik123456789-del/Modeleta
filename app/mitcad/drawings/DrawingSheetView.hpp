@@ -1,0 +1,581 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+// A drawing's sheet (mitcad#707): paints what the model's `drawing` query
+// gives (core/model-api/src/commands.md, "Drawings in the design": groups
+// of lines, arcs, polylines, fills, shading and texts in millimetres of
+// paper drawn with the widths of its `pens`, the views' boxes, the
+// annotations' boxes) on a sheet of paper,
+// zoomed and panned with the wheel and the middle button, and turns the
+// user's clicks into what the active tool waits for (DrawingTools.hpp).
+// Nothing of the model is computed here: points go to the model in sheet
+// millimetres, and the model says what a click on a view picks.
+//
+// Logs for UI tests: "Drawing sheet view x0,y0 x1,y1 x2,y2" (where the
+// sheet points (0, 0), (100, 0) and (0, 100) are in the window) whenever
+// that changes, "Drawing view <id> at x,y" (the middle of its box in the
+// window), "Drawing view <id> label at x,y" (its label's middle, which a
+// drag moves: "Drawing view <id> label dragged by dx,dy", mitcad#1909;
+// "Drawing view <id> label offset x,y" or "none" as the model keeps it),
+// "Drawing annotation <id> at x,y" (the middle of its box),
+// "Drawing view <id> selected", "Drawing annotation <id> selected",
+// "Drawing sheet drawn: <n> views, <n> items, <n> center marks" when a
+// sheet comes, "Drawing annotations drawn: 1 = 20 ±0.1 | 2 broken" when
+// its annotations change, "Drawing placing view" when a line, a circle or
+// picks wait for the click that places what they make, "Drawing preview:
+// <what>" when what is placed shows under the pointer meanwhile (a view's
+// box, a dimension's lines, a leader), "Drawing selection: view 3, annotation
+// 1" when Ctrl+click adds to the selection or takes from it, "Drawing point
+// <n> at x,y" for each click of a line or an arc drawn outside the model
+// (mitcad#729) and of a section's line or a break's sides (mitcad#1362:
+// "(snapped)" to a point, "(at 90 degrees)" turned, after "Drawing snap:
+// section line at 90 degrees"), "Drawing corner marker at x,y, radius <r> px, filled" (sheet
+// mm) when a point under the pointer is marked, "Drawing corner dots: <n>,
+// radius <r> px" or "Drawing corner dots: none" when they change
+// (mitcad#1338). A view the
+// model could not draw keeps a red box at its place, as does an annotation
+// whose picks are gone, to be selected and deleted.
+//
+// Several items are selected with Ctrl+click (mitcad#725): Delete deletes
+// them and a drag moves them together; the right button asks for the
+// sheet's menu of what is under the pointer, a double-click on a note for
+// its text.
+//
+// A title block's images (mitcad#1625, the groups' `image` items) are
+// painted from their files (PNG, JPEG, SVG) under the lines. While the
+// title block editor is on (setTitleBlockEditor) the left button's clicks
+// and drags and Delete are its own, the model's title block is hidden and
+// the editor's block painted instead: its grid, lines, fields (dashed
+// cells with their labels and texts as typed), images, the selected item
+// and a tool's line or box to the pointer. Logs "Title block <what>"
+// ("Title block line added: 0,30 50,30", "Title block field 3 selected").
+
+#include <functional>
+#include <optional>
+
+#include <QHash>
+#include <QImage>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QLineF>
+#include <QList>
+#include <QMargins>
+#include <QPixmap>
+#include <QPoint>
+#include <QPointF>
+#include <QPolygonF>
+#include <QRectF>
+#include <QSize>
+#include <QString>
+#include <QVector>
+#include <QWidget>
+
+#include "DrawingTools.hpp"
+
+namespace mitcad::drawings {
+
+class TitleBlockEditor;
+
+// A view of the sheet, as the query gives it.
+struct SheetView {
+  int id = 0;
+  QString type; // base, projected, section, detail
+  int parent = 0;
+  QRectF box; // on the sheet, mm; empty when it shows nothing
+  QRectF modelBox; // CADCAT: the projected design's alone (box also holds what is drawn in the view)
+  QString label;
+  // Its label's box on the sheet (mm), which a drag moves (mitcad#1909);
+  // empty when it writes none.
+  QRectF labelBox;
+  QString error;
+  QJsonObject json; // all the query says of it
+};
+
+// An annotation of the sheet (a view's, or a text note), as the query
+// gives it.
+struct SheetAnnotation {
+  int id = 0;
+  int view = 0; // 0: a text note on the sheet
+  QString type; // linear, angle, …, note, text
+  QString label;
+  bool broken = false;
+  QString error;
+  QRectF box;       // on the sheet, mm
+  QJsonObject json; // all the query says of it
+  // What it draws (its group `A<id>`), on the sheet: its lines and arcs as
+  // segments, its texts and fills as areas. A click picks it on them, not
+  // anywhere in its box (mitcad#717: a box could cover a view).
+  QVector<QLineF> lines;
+  QVector<QPolygonF> areas;
+  // A point on it that picks it (its first text's middle, else its first
+  // line's): where it is logged.
+  QPointF handle;
+  // A datum label's triangle or a feature control frame's arrow (its
+  // first fill; mitcad#1295): a drag that starts on it slides the tip
+  // along its edge. Empty for the others.
+  QPolygonF tip;
+  // A hole callout's arrow (its first fill, its point first; mitcad#2212),
+  // logged on the sheet. Empty for the others.
+  QPolygonF arrow;
+};
+
+class DrawingSheetView : public QWidget {
+  Q_OBJECT
+
+public:
+  explicit DrawingSheetView(QWidget* parent = nullptr);
+
+  // CADCAT: what of a sheet is shown (hidden elements, layers); asked at every setSheet. Empty: all.
+  std::function<QJsonObject(const QJsonObject&)> sheetFilter;
+  // CADCAT: the sheet as shown, painted into `target` (printing), and its size in millimetres.
+  void renderSheet(QPainter& painter, const QRectF& target);
+  QSizeF sheetSize() const { return QSizeF(m_width, m_height); }
+
+  // A sheet of the `drawing` query (its size, views, annotations and
+  // groups); the view is fitted the first time and when the sheet's size
+  // changes, and keeps its zoom and pan otherwise (mitcad#751: the next
+  // model command does not undo a zoom).
+  void setSheet(const QJsonObject& sheet);
+  // What the clicks are for; None: the selection. With `place`, one more
+  // click after a line or a circle says where the new view goes.
+  void setPick(SheetPick pick, bool place = false);
+  SheetPick pick() const { return m_pick; }
+  // A line over the top of the sheet (the active tool's hint); none when
+  // empty. Logged as "Drawing hint: <text>".
+  void setHint(const QString& text);
+  // The view picked first (a projected view's parent): the next clicks
+  // beside it place views projected from it.
+  void setParentView(int id);
+  int parentView() const { return m_parentView; }
+
+  // The view or the annotation selected alone, or the first one of several.
+  int selectedView() const { return m_selected; }
+  // Selects one view alone (0: nothing).
+  void selectView(int id);
+  const QVector<SheetView>& views() const { return m_views; }
+  const SheetView* view(int id) const;
+  // The view under a sheet point, the smallest first; 0 for none.
+  int viewAt(const QPointF& sheet) const;
+  // The view a line from a to b belongs to when it starts off every view (CADCAT): the one under b, else the
+  // smallest one it crosses, else the one nearest a.
+  int viewOfLine(const QPointF& a, const QPointF& b) const;
+
+  // The annotations: one is selected alone (then no view), or several
+  // items with Ctrl+click.
+  int selectedAnnotation() const { return m_selectedAnnotation; }
+  void selectAnnotation(int id);
+  // Everything selected (mitcad#725): the views, the annotations, and how
+  // many in all; nothing selected clears it.
+  QList<int> selectedViews() const;
+  QList<int> selectedAnnotations() const;
+  int selectionSize() const;
+  void clearSelection();
+  const QVector<SheetAnnotation>& annotations() const { return m_annotations; }
+  const SheetAnnotation* annotation(int id) const;
+  // The annotation whose lines or texts are under a sheet point (near
+  // them on the screen), the nearest; one without any (a broken one) by
+  // its box. 0 for none.
+  int annotationAt(const QPointF& sheet) const;
+
+  // What the model found for an annotation tool's clicks so far, drawn
+  // over the sheet (the `drawing_pick` query's `items`); empty: none.
+  void setPickMarks(const QJsonArray& items);
+  // What an annotation tool's click would pick where the pointer is
+  // (mitcad#725), drawn lighter; empty: nothing. A point (a corner, a
+  // centre) is a filled marker of kCornerMarkerRadius (mitcad#1338); an
+  // `outline` item (a list of sheet points) a line of the body the pick
+  // is on, drawn narrower under the pick's mark (mitcad#1691).
+  void setHoverMarks(const QJsonArray& items);
+  // That marker's radius, logical pixels (which follow the display's
+  // scale): larger than the largest corner dot, so that it shows over them.
+  static constexpr double kCornerMarkerRadius = 6.0;
+  // The width of a line's, a circle's or an arc's mark, hovered or picked,
+  // logical pixels (mitcad#1618): as wide as the line it marks is drawn at
+  // the zoom (the item's `pen`, at least a pixel) and kMarkMargin more on
+  // each side, never narrower than kHoverMarkWidth (the hover) or
+  // kPickMarkWidth (a pick); those alone for an item without a pen.
+  double markWidth(const QJsonObject& item, bool picked) const;
+  static constexpr double kHoverMarkWidth = 2.0;
+  static constexpr double kPickMarkWidth = 2.5;
+  static constexpr double kMarkMargin = 2.0;
+  // The width of the hovered pick's body's lines (an `outline` item of the
+  // hover's marks, mitcad#1691), logical pixels.
+  static constexpr double kOutlineMarkWidth = 1.5;
+  // Logical pixels per sheet millimetre.
+  double zoom() const { return m_zoom; }
+  // The corners the views show (sheet mm), each drawn as a filled dot of
+  // `radius` logical pixels while Always show corners is on (mitcad#1338);
+  // empty: none. On the screen only.
+  void setCornerDots(const QVector<QPointF>& points, double radius);
+  int cornerDotCount() const { return static_cast<int>(m_cornerDots.size()); }
+  // An annotation tool's picks are there (or it takes none): the next
+  // click places what it makes.
+  void startPlacing();
+  // Whether a placing click is awaited.
+  bool isPlacing() const { return m_placing; }
+  // What follows the pointer while an annotation is placed (mitcad#725):
+  // "dimension" (lines from the two points, sheet mm, to a dimension line
+  // through the pointer), "leader" (a line from the point to the pointer
+  // and a box there), empty for none; a word after it says more for the
+  // log ("dimension aligned", "leader diameter"). A dimension's
+  // `direction` (a unit vector on the sheet, mitcad#1272) is what it
+  // measures along, as the model says; null: horizontal or vertical,
+  // whichever its points lie further apart along.
+  void setPlacingPreview(const QString& kind, const QVector<QPointF>& points,
+                         const QPointF& direction = QPointF());
+  // What the placed annotation writes, as the model's `drawing_snap` says
+  // (mitcad#1691: a dimension's value, in its own words and precision),
+  // written on the preview; empty: nothing. Logged "Drawing preview value:
+  // 1449.2".
+  void setPlacingLabel(const QString& label);
+  QString placingLabel() const { return m_previewLabel; }
+  // What is under the pointer in words ("Corner of Tube 2", mitcad#1691),
+  // in a pill at the foot of the sheet (the tool's hint is at its top);
+  // empty: none. Logged "Drawing hover words: …" when it changes.
+  void setHoverWords(const QString& words);
+  // While a placing click is awaited a click may still pick (the
+  // Dimension tool's Auto with one pick, mitcad#1272): the pointer asks
+  // what a click there would pick (`hoverRequested`) meanwhile.
+  void setPicksWhilePlacing(bool on);
+  // Where the clicks of a line or an arc drawn outside the model go
+  // (mitcad#1272), and since mitcad#1362 a section's line's and a break's
+  // sides': the view under the click (0: none; a section's or a break's
+  // second click: the view of its first) and the click give the point it
+  // snaps to (sheet mm), none for the click itself. A section's second
+  // click that snaps to no point turns onto 0°, 45°, 90° or a multiple
+  // from its first (snapLineAngle). Shift, or Alt where the desktop
+  // leaves it to the application (dragsFreely): as clicked.
+  void setPointSnap(std::function<std::optional<QPointF>(int view, const QPointF& at)> snap);
+  // Where a dimension placed goes when it snaps to the spacing of the one
+  // before (mitcad#1173): its preview there (sheet mm) instead of at the
+  // pointer, with a short hint beside it ("12 mm × 2"); `snapped` false:
+  // at the pointer.
+  void setPlacingSnap(bool snapped, const QPointF& at, const QString& hint);
+  // A dimension dragged alone snaps likewise: its outline moves by
+  // `delta` (sheet mm) instead of the pointer's drag; so does a note's
+  // text, a datum's square or a frame, its leader to 45 degrees
+  // (mitcad#1294). A hole callout's preview is the model's drawing of it
+  // at that place, with the arrow on the hole (mitcad#2253).
+  void setDragSnap(bool snapped, const QPointF& delta, const QString& hint, const QJsonObject& preview);
+  // Keep the final callout preview until setSheet replaces it with the
+  // settled drawing. Clear it explicitly when the edit fails.
+  void setDraggedCallout(const QJsonObject& preview);
+  // The keyboard modifiers of the last mouse button released: with Shift
+  // (or Alt, dragsFreely) a dimension is placed or dragged freely, without
+  // its snap.
+  Qt::KeyboardModifiers releaseModifiers() const { return m_releaseModifiers; }
+  // Whether a click or a drag with these modifiers goes where it is
+  // clicked or dropped, without any of the drawing's snaps: Shift, or Alt
+  // where the desktop leaves Alt-drags to the application (Linux desktops
+  // move windows with them; mitcad#1294, for every snap since
+  // mitcad#1362).
+  static bool dragsFreely(Qt::KeyboardModifiers modifiers) {
+    return modifiers.testFlag(Qt::ShiftModifier) || modifiers.testFlag(Qt::AltModifier);
+  }
+
+  // Drops a tool's picks so far (and a placing click awaited); false when
+  // there were none.
+  bool cancelPicks();
+
+  // Views whose new scale the model works out (mitcad#1997): their lines
+  // as the sheet has them now, each scaled by `factor` about its place,
+  // drawn lighter, with a dashed box and "Updating…" over it, until the
+  // next sheet comes (setSheet) or clearUpdating(). A factor of 1 (a scale
+  // the model has yet to choose) marks them only. Logged "Drawing views
+  // updating: 1, 2 by 0.5" and "Drawing views updating: none".
+  void showUpdating(const QList<int>& viewIds, double factor);
+  void clearUpdating();
+  QList<int> updatingViews() const { return m_updating.keys(); }
+  // A note over the top of the sheet while the model draws it in a job of
+  // its own (mitcad#1997: "Drawing the views…"), the sheet as it was
+  // drawn under it; empty: none. Logged "Drawing note: <text>" ("none").
+  void setBusyNote(const QString& text);
+  QString busyNote() const { return m_busyNote; }
+
+  // The whole sheet in the widget, less its covered margins.
+  void fit();
+  // What covers the widget at its sides (mitcad#1008: the Floating
+  // layout's browser card over the sheet's left): the sheet is fitted
+  // beside it; a sheet shown as fitted is fitted again.
+  void setFitMargins(const QMargins& margins);
+  QPointF toSheet(const QPointF& widget) const;
+  QPointF toWidget(const QPointF& sheet) const;
+  // The title block editor (mitcad#1625) the sheet's clicks go to, or none
+  // (null); the view does not own it.
+  void setTitleBlockEditor(TitleBlockEditor* editor);
+  TitleBlockEditor* titleBlockEditor() const { return m_blockEditor; }
+  // The editor changed outside the sheet (its panel): painted again.
+  void titleBlockChanged() { update(); }
+
+  // How many times the sheet itself (the paper and the groups' lines,
+  // fills and texts) was painted (mitcad#759): it is kept as a picture
+  // painted again only for a new sheet, a zoom, a pan or another size, and
+  // the selection, the hover and the previews are painted over it. For
+  // tests.
+  int sheetPaints() const { return m_sheetPaints; }
+  // CADCAT: the active view (double-click on its frame, red as in classic CAD) takes the sections, lines and texts drawn;
+  // a double-click off the views leaves it. 0: none.
+  int activeView() const { return m_activeView; }
+  // CADCAT: asked first on a double click at a point of the sheet; true
+  // when it took it (a part's hatching), else the view becomes the active one.
+  void setDoubleClickTaker(std::function<bool(QPointF)> taker) { m_doubleClickTaker = std::move(taker); }
+  void setActiveView(int id);
+  // CADCAT: every view's frame shown, not only the one under the pointer.
+  bool showFrames = false;
+
+signals:
+  void viewSelected(int id);
+  void activeViewChanged(int id);  // CADCAT
+  // A view dragged with the selection, by this on the sheet.
+  void viewMoved(int id, QPointF delta);
+  // What a tool waits for came: the view it is on (0: none) and the
+  // points; a circle's radius on the sheet.
+  void picked(const ToolPicks& picks);
+  void deleteRequested(int id);
+  // A selected detail's circle dragged on its parent: its new centre (sheet
+  // mm).
+  void detailCircleMoved(int id, QPointF center);
+  // A view's label dragged, by this on the sheet (mitcad#1909).
+  void viewLabelMoved(int id, QPointF delta);
+  // A view label's width handle dragged: the width its lines break at, mm.
+  void viewLabelWidthChanged(int id, double width);
+  // An annotation tool's click (SheetPick::Picks) before its placing one:
+  // the view under it (0: none) and where it is; the workspace asks the
+  // model what it picks.
+  void pickRequested(int view, QPointF at);
+  void annotationSelected(int id);
+  // An annotation dragged with the selection, by this on the sheet.
+  void annotationMoved(int id, QPointF delta);
+  // A datum label's triangle or a frame's arrow dragged, by this on the
+  // sheet (mitcad#1295): its tip slides along its edge.
+  void annotationTipMoved(int id, QPointF delta);
+  // A text box's right handle dragged: the width its lines break at, paper mm.
+  void annotationWidthChanged(int id, double width);
+  void annotationDeleteRequested(int id);
+  // Esc: the picks so far, the tool, the selection or the drawing is done
+  // (the workspace says which). Also a right click while a tool picks
+  // (mitcad#1404): the picks so far, else the tool.
+  void toolCancelled();
+  // A tool's line or circle is drawn: the next click places its view.
+  void placing();
+  // The pointer moved while an annotation tool waits for a pick (or a
+  // line or an arc drawn outside the model for a click that snaps,
+  // mitcad#1272, a section's line or a break's sides, mitcad#1362: after
+  // its first click the view of that one): the view under it (0: none)
+  // and where it is; the
+  // workspace asks the model what a click there would pick. A view of -1:
+  // the pointer left the sheet.
+  void hoverRequested(int view, QPointF at);
+  // The selection changed by Ctrl+click (several items, or one again).
+  void selectionChanged();
+  // Several selected items dragged together, by this on the sheet.
+  void selectionMoved(QPointF delta);
+  // Delete with several items selected.
+  void deleteSelectionRequested();
+  // The right button on the sheet (with no tool): what is under the
+  // pointer is selected first; `at` on the sheet, `global` on the screen.
+  void contextMenuRequested(QPointF at, QPoint global);
+  // A double-click on an annotation (with no tool).
+  void annotationDoubleClicked(int id);
+  // The pointer moved (or Shift or Alt was pressed or released) while what
+  // an annotation tool picked is placed: where it is, and whether Shift or
+  // Alt is held (dragsFreely, mitcad#1362); the workspace asks where a
+  // dimension snaps (mitcad#1173).
+  void placingMoved(QPointF at, bool freely);
+  // An annotation dragged alone, by this so far (or Alt pressed or
+  // released meanwhile).
+  void annotationDragged(int id, QPointF delta, bool freely);
+  // A click or a drag of the title block editor changed it or its
+  // selection (mitcad#1625).
+  void titleBlockEdited();
+
+protected:
+  // Whether the pointer asks what a click would pick (`hoverRequested`):
+  // an annotation tool's picks, a line's or an arc's snapping clicks.
+  bool asksHover() const;
+  bool event(QEvent* event) override;
+  void paintEvent(QPaintEvent* event) override;
+  void resizeEvent(QResizeEvent* event) override;
+  void hideEvent(QHideEvent* event) override;
+  void showEvent(QShowEvent* event) override;
+  void mousePressEvent(QMouseEvent* event) override;
+  void mouseMoveEvent(QMouseEvent* event) override;
+  void mouseReleaseEvent(QMouseEvent* event) override;
+  void mouseDoubleClickEvent(QMouseEvent* event) override;
+  void contextMenuEvent(QContextMenuEvent* event) override;
+  void enterEvent(QEnterEvent* event) override;
+  void leaveEvent(QEvent* event) override;
+  void wheelEvent(QWheelEvent* event) override;
+  void keyPressEvent(QKeyEvent* event) override;
+  void keyReleaseEvent(QKeyEvent* event) override;
+
+private:
+  // Shift or Alt pressed or released: where a dimension placed or dragged
+  // goes is asked again (placingMoved, annotationDragged).
+  void askSnap(bool freely);
+  // Whether an annotation is dragged alone (its drag snaps).
+  bool draggedAlone() const;
+  // Where a section's line's or a break's side's click at `at` goes
+  // (mitcad#1362): to `snap` (the point a click there snaps to, none when
+  // nothing is near), else a section's second click turned onto a
+  // multiple of 45 degrees from its first; `freely`: at `at`. `angle` (when
+  // given) gets the angle it was turned onto, -1 when it was not.
+  QPointF lineEnd(const QPointF& at, const std::optional<QPointF>& snap, bool freely,
+                  double* angle = nullptr) const;
+  // The point the hover's marks show a click snapping to (the model's
+  // answer for the pointer, mitcad#1362), if any.
+  std::optional<QPointF> hoverPoint() const;
+  // Paints the paper and the groups' items into the sheet's picture, of
+  // `pixels` at `ratio` device pixels per pixel.
+  void paintSheet(const QSize& pixels, qreal ratio);
+  // The sheet's picture is painted again before the next paint.
+  void sheetMoved();
+  // Whether what is painted follows the pointer (a tool's rubber band or
+  // preview): every move paints again then, else only a change of what is
+  // under the pointer does.
+  bool followsPointer() const;
+  // Paints the groups' items with the sheet's transform.
+  void paintItems(QPainter& painter, const QJsonArray& groups, const QString& hiddenGroup = {}) const;
+  // Paints a title block's image over a box (sheet mm), its proportions
+  // kept; false when its file could not be read.
+  bool paintImage(QPainter& painter, const QString& base64, const QString& format, const QRectF& box) const;
+  // Paints the title block editor's block over the sheet (mitcad#1625).
+  void paintBlockEditor(QPainter& painter) const;
+  // Paints the annotations' selection, broken ones and an annotation
+  // tool's picks.
+  void paintAnnotations(QPainter& painter) const;
+  // The circle of a detail view on its parent (sheet mm): false when the
+  // view is no detail.
+  bool detailCircle(int id, QPointF* center, double* radius) const;
+  void logPlaces();
+  void logAnnotations();
+  // The view whose label is under a sheet point (mitcad#1909), 0 for none.
+  int labelAt(const QPointF& sheet) const;
+  // "Drawing view <id> label offset x,y" (or "none") when they change.
+  void logLabels();
+  void resetPicks();
+  // Ctrl+click: the view or annotation goes into the selection, or out of
+  // it when it is in.
+  void toggleSelected(int view, int annotation);
+  bool isSelectedView(int id) const;
+  bool isSelectedAnnotation(int id) const;
+  // The selected text's width handle (the middle of its right side), when it is the only one selected.
+  const SheetAnnotation* widthHandleOwner() const;
+  // The one selected view whose label shows its width handle (Modeleta), its width now and where the handle is.
+  const SheetView* labelHandleView() const;
+  double labelWidthNow(const SheetView& v) const;
+  QPointF labelHandlePoint(const SheetView& v) const;
+  bool onWidthHandle(const SheetAnnotation& a, QPointF at) const;
+  void logSelection();
+  // The preview of what is placed under the pointer (mitcad#725).
+  void paintPreview(QPainter& painter) const;
+  // The box a view would have at the pointer while it is placed, sheet
+  // mm: the parent's for a projected view or a section, the detail's
+  // circle at twice its parent's scale; empty when it is not known.
+  QRectF previewBox() const;
+  void logPreview(const QString& what);
+
+  // The views being updated (showUpdating, mitcad#1997): by view id, the
+  // factor their lines are scaled by; and the note over the sheet.
+  QHash<int, double> m_updating;
+  QString m_busyNote;
+  // The title block editor on (mitcad#1625), none: off.
+  TitleBlockEditor* m_blockEditor = nullptr;
+  // The images' files read, by their base64 (a PNG's or a JPEG's pixels).
+  mutable QHash<QString, QImage> m_imageCache;
+  QVector<SheetView> m_views;
+  QVector<SheetAnnotation> m_annotations;
+  QJsonArray m_groups;
+  // The pens' widths and dashes by name, as the model's writers draw them
+  // (the query's `pens`).
+  QJsonObject m_pens;
+  double m_width = 297.0; // mm
+  double m_height = 210.0;
+  // Pixels per millimetre and where the sheet's lower left corner is.
+  double m_zoom = 1.0;
+  QPointF m_origin;
+  // Showing the whole sheet: a resize fits it again. A zoom or a pan ends
+  // it.
+  bool m_fitted = false;
+  // Fitted once: a later sheet of the same size keeps the zoom and the pan
+  // (mitcad#751).
+  bool m_everFitted = false;
+  QMargins m_fitMargins; // setFitMargins
+  // The paper with the groups' items, as painted last (mitcad#759).
+  QPixmap m_sheetPicture;
+  bool m_sheetPainted = false;
+  int m_sheetPaints = 0;
+
+  SheetPick m_pick = SheetPick::None;
+  bool m_place = false;   // a placing click after the line or circle
+  bool m_placing = false; // the line or circle drawn, waiting for it
+  QString m_hint;
+  int m_selected = 0;
+  int m_selectedAnnotation = 0;
+  // Further items Ctrl+click selected besides the first.
+  QList<int> m_moreViews;
+  QList<int> m_moreAnnotations;
+  // A press on an item of several selected keeps them for a drag; a
+  // click without a drag then selects it alone.
+  bool m_dragSelection = false;
+  QJsonArray m_hoverMarks;
+  QString m_loggedMarker;
+  QVector<QPointF> m_cornerDots;
+  double m_cornerDotRadius = 0.0;
+  QString m_previewKind;
+  QVector<QPointF> m_previewPoints;
+  QPointF m_previewDirection; // a dimension's, mitcad#1272; null: H or V
+  QString m_previewLabel;     // what it writes, mitcad#1691
+  QString m_hoverWords;       // what is under the pointer, mitcad#1691
+  bool m_picksWhilePlacing = false;
+  std::function<std::optional<QPointF>(int, const QPointF&)> m_pointSnap;
+  QString m_loggedPreview;
+  int m_parentView = 0;
+  int m_activeView = 0;  // CADCAT
+  std::function<bool(QPointF)> m_doubleClickTaker;  // CADCAT
+  int m_hovered = 0;
+  int m_hoveredAnnotation = 0;
+  // Where each view's label was dragged, as logged last (mitcad#1909).
+  QString m_loggedLabels;
+  // Whether the sheet shows a frame and a title block, as logged last
+  // (mitcad#2325).
+  QString m_loggedBorder;
+  // A tool's picks so far, and the pointer for the rubber band.
+  ToolPicks m_picks;
+  QJsonArray m_pickMarks;
+  QPointF m_pointer; // sheet mm
+  bool m_pointerIn = false;
+  // A drag: of a view or an annotation with the selection, of the sheet
+  // with the middle button, out of a view with the projected view's tool,
+  // of a selected detail's circle on its parent, of a view's label
+  // (mitcad#1909).
+  enum class Drag { None, View, Pan, OutOfView, DetailCircle, Annotation, Label, TextWidth, LabelWidth };
+  Drag m_drag = Drag::None;
+  int m_dragView = 0; // the view, the detail or the annotation dragged
+  QPointF m_dragFrom;   // sheet mm (a pan: widget px)
+  QPointF m_dragOffset; // a view's drag so far, mm
+  bool m_dragMoved = false;
+  // An annotation's drag that started on its tip (a datum's triangle, a
+  // frame's arrow; mitcad#1295).
+  bool m_dragTip = false;
+  QString m_loggedPlaces;
+  QString m_loggedAnnotations;
+  // The views' phantom lines as last logged (mitcad#2113).
+  QString m_loggedPhantom;
+  // A dimension's snapped place while it is placed, or its snapped drag
+  // (mitcad#1173), and the hint shown beside it.
+  bool m_snapped = false;
+  QPointF m_snapAt;
+  bool m_dragSnapped = false;
+  QPointF m_dragSnap;
+  QJsonObject m_draggedCallout; // model's group and box in sheet millimetres
+  QString m_snapHint;
+  Qt::KeyboardModifiers m_releaseModifiers;
+  // The last right press (mitcad#1404): whether a tool was picking then,
+  // and where (widget px). Its release, moved at most 4 px, is the tool's
+  // Esc, and its context menu (on Windows after the release) is none.
+  bool m_rightPressTool = false;
+  QPointF m_rightPressAt;
+};
+
+} // namespace mitcad::drawings

@@ -1,0 +1,1375 @@
+Definition	Definice
+Modeleta	Modeleta
+Recently opened	Naposledy otevřené
+Part Design	Díl
+Thick Surface	Zesílená plocha
+Close Surface	Uzavřít plochu
+Add: the body picked joins the work object	Sjednotit: vybrané těleso se přidá k pracovnímu objektu
+Coincidence Constraint: planes coplanar, axes concentric, points together	Vazba ztotožnění: roviny v jedné rovině, osy souosé, body na sobě
+Contact Constraint: faces touching	Vazba dotyku: plochy se dotýkají
+Offset Constraint: elements at a distance	Vazba odsazení: prvky ve vzdálenosti
+Angle Constraint	Úhlová vazba
+Fix Together: the picked components move as one	Spojit dohromady: vybrané součásti se hýbou jako jedna
+Fix Component: the picked component stays in place (again: free)	Upevnit součást: vybraná součást zůstane na místě (znovu: uvolnit)
+Circular Pattern	Kruhové pole
+User Pattern	Pole podle bodů
+Curve Pattern	Pole podle křivky
+Update: bring the copies pasted With Link up to date (grey when they all are)	Aktualizovat: obnovit kopie vložené s vazbou (šedé, když jsou aktuální)
+Axis System	Osový systém
+Axis System: a local axis system at a point, along edges, axes or faces	Osový systém: místní osový systém v bodě, podél hran, os nebo ploch
+Measure Between	Změřit mezi prvky
+Measure Between: the distance and the angle between two elements	Změřit mezi prvky: vzdálenost a úhel mezi dvěma prvky
+Measure Item	Změřit prvek
+Measure Item: the length, radius, area or volume of one element	Změřit prvek: délka, poloměr, obsah nebo objem jednoho prvku
+Measure Inertia	Změřit setrvačnost
+Measure Inertia: the volume and the mass of a body or of the whole design, with a material's density	Změřit setrvačnost: objem a hmotnost tělesa nebo celého návrhu s hustotou materiálu
+Create geometry: open the part the points belong to (an assembly keeps no geometry of its own yet)	Vytvořit geometrii: otevři díl, kterému body patří (sestava zatím vlastní geometrii nemá)
+Create geometry: %1 point(s) made at %2	Vytvořit geometrii: vytvořeno %1 bodů v %2
+Geometrical Set.1	Geometrical Set.1
+Import Wireframe	Import Wireframe
+%1 kept under Measures	%1 uloženo pod Měřeními
+Update: nothing to bring up to date	Aktualizace: není co obnovit
+Show: pick a hidden element first	Zobrazit: nejdřív vyber skrytý prvek
+Hide: pick a body, an element or a Geometrical Set first	Skrýt: nejdřív vyber těleso, prvek nebo geometrickou skupinu
+%1 body(ies) hidden	Skryto těles: %1
+%1 hidden element(s) shown	Zobrazeno skrytých prvků: %1
+Nothing is hidden	Nic není skryté
+This measure was made on elements the design does not name: it stays as it was measured	Toto měření bylo na prvcích, které návrh nepojmenovává: zůstává, jak bylo změřeno
+Selection 1: %1	Výběr 1: %1
+Selection 2: %1	Výběr 2: %1
+Minimum distance: %1 mm	Nejmenší vzdálenost: %1 mm
+%1 mm	%1 mm
+%1 updated: %2 mm	%1 aktualizováno: %2 mm
+The measure is no longer valid: %1	Měření už neplatí: %1
+Measure Inertia: open a part or an assembly first	Změřit setrvačnost: nejdřív otevři díl nebo sestavu
+Measure Between: open a part or an assembly first	Změřit mezi prvky: nejdřív otevři díl nebo sestavu
+%1 of %2	%1 z %2
+%1 plane of %2	%1 rovina %2
+Wireframe and Surface	Dráty a plochy
+Projection: a curve onto a surface along a direction	Průmět: křivka na plochu ve směru
+Projection: open the part the curve belongs to	Průmět: otevři díl, kterému křivka patří
+Intersection: the curve where two surfaces or planes meet	Průnik: křivka, kde se potkávají dvě plochy nebo roviny
+Intersection: open the part the surfaces belong to	Průnik: otevři díl, kterému plochy patří
+Extrude: a surface from a sketch or an edge	Vytažená plocha: plocha z náčrtu nebo hrany
+Revolve: a surface from a sketch or a curve turned about an axis	Rotační plocha: plocha z náčrtu nebo křivky otočené kolem osy
+Revolve: open the part the surface belongs to	Rotační plocha: otevři díl, kterému plocha patří
+Offset: a surface at a distance from another	Odsazení: plocha ve vzdálenosti od jiné
+Offset: open the part the surface belongs to	Odsazení: otevři díl, kterému plocha patří
+Sweep: a profile carried along a guide curve	Tažená plocha: profil vedený po vodicí křivce
+Sweep: open the part the surface belongs to	Tažená plocha: otevři díl, kterému plocha patří
+Multi-sections surface	Plocha z průřezů
+Multi-sections surface: through section curves, along guides	Plocha z průřezů: přes křivky průřezů, podél vodicích křivek
+Multi-sections surface: open the part the curves belong to	Plocha z průřezů: otevři díl, kterému křivky patří
+A new Geometrical Set is the one the next point or plane is made in	Nová geometrická skupina je ta, do které se vytvoří další bod nebo rovina
+Expand &First Level	Rozbalit &první úroveň
+Expand &Second Level	Rozbalit &druhou úroveň
+Expand &All	Rozbalit &vše
+Expand &Selection	Rozbalit v&ýběr
+Zoom In	Přiblížit
+Zoom Out	Oddálit
+Normal View (needs a selected plane)	Kolmý pohled (potřebuje vybranou rovinu)
+Create Multi-View	Více pohledů
+Isometric View	Izometrický pohled
+View Mode	Režim zobrazení
+Hide/Show: the picked elements go to the hidden space, or (in the swapped space) come back	Skrýt / zobrazit: vybrané prvky jdou do skrytého prostoru, nebo se (v přepnutém prostoru) vrátí
+Swap visible space: show the hidden elements instead of the visible ones	Přepnout viditelný prostor: ukázat skryté prvky místo viditelných
+The hidden space: pick an element and press Hide/Show to bring it back	Skrytý prostor: vyber prvek a stiskni Skrýt / zobrazit, aby se vrátil
+Other Selection...	Jiný výběr...
+Parents/Children...	Rodiče a potomci...
+Sketch: 	Náčrt:
+Constraint Definition	Definice vazby
+Graphic Properties	Grafické vlastnosti
+Fill color: the color of a body or of the faces picked	Barva výplně: barva tělesa nebo vybraných ploch
+Fill color	Barva výplně
+Opacity: 100 % solid, 0 % clear	Krytí: 100 % neprůhledné, 0 % průhledné
+Line thickness	Tloušťka čáry
+Auto	Automaticky
+Line type	Typ čáry
+Point symbol	Symbol bodu
+Copy graphic format: pick what has the look, click here, pick what should get it	Kopírovat vzhled: vyber, co vzhled má, klikni sem, pak vyber, co ho dostane
+Copy graphic format: select the element that has the look first	Kopírovat vzhled: nejdřív vyber prvek, který vzhled má
+Copy graphic format: select what should get the look	Kopírovat vzhled: vyber, co má vzhled dostat
+%1: %2 of %3 element(s) stay. %4	%1: %2 z %3 prvků zůstává. %4
+Graphic format copied	Vzhled zkopírován
+Graphic properties: select a body, a face or an element first	Grafické vlastnosti: nejdřív vyber těleso, plochu nebo prvek
+Selected: %1	Vybráno: %1
+Selected: %1 of %2	Vybráno: %1 z %2
+Empty product	Prázdná sestava
+Empty part	Prázdný díl
+Imported %1: %2 point(s), %3 curve(s), %4 plane(s)	Importováno %1: bodů %2, křivek %3, rovin %4
+Modeleta designs (*.mlpart *.mlasm *.mitpart *.mitproduct *.mitcad);;STEP, IGES, BREP (*.stp *.step *.igs *.iges *.brep *.brp);;All files (*)	Návrhy Modeleta (*.mlpart *.mlasm *.mitpart *.mitproduct *.mitcad);;STEP, IGES, BREP (*.stp *.step *.igs *.iges *.brep *.brp);;Všechny soubory (*)
+Part (*.mlpart);;Assembly (*.mlasm);;Design (*.mitcad)	Díl (*.mlpart);;Sestava (*.mlasm);;Návrh (*.mitcad)
+Saved %1	Uloženo %1
+Saved %1. %2 link(s) still point at %3: File > Desk... points them at the new file	Uloženo %1. Na %3 stále ukazují vazby (%2): Soubor > Odkazy dokumentů... je přesměruje na nový soubor
+%1 has changed. Save it?	%1 se změnil. Uložit?
+Read Write	Čtení i zápis
+Read Only	Jen pro čtení
+Saved	Uloženo
+%1 is the active component	%1 je aktivní součást
+%1 is open in its own window	%1 je otevřeno ve vlastním okně
+%1 is a sub-assembly: Open in New Window opens its file	%1 je podsestava: Otevřít v novém okně otevře její soubor
+%1 is edited in %2	%1 se upravuje v %2
+&Undo %1	&Zpět %1
+&Redo %1	Zn&ovu %1
+Delete Drawing	Smazat výkres
+Delete this drawing with all its sheets?	Smazat tento výkres se všemi listy?
+New name:	Nový název:
+Synchronized with %1	Synchronizováno s %1
+Delete the %1 selected elements?	Smazat vybrané prvky (%1)?
+Open Sub-Tree	Otevřít podstrom
+Delete %1 with its %2 feature(s)?	Smazat %1 a jeho prvky (%2)?
+%1 in a window of its own	%1 ve vlastním okně
+Save %1 as its own document	Uložit %1 jako samostatný dokument
+Part (*.mlpart);;Assembly (*.mlasm)	Díl (*.mlpart);;Sestava (*.mlasm)
+New Component	Nová součást
+Name:	Název:
+Existing Component	Existující součást
+Modeleta designs (*.mlpart *.mlasm *.mitpart *.mitproduct);;All files (*)	Návrhy Modeleta (*.mlpart *.mlasm *.mitpart *.mitproduct);;Všechny soubory (*)
+Command line: %1 is not JSON	Příkazová řádka: %1 není JSON
+Command line: no document to command	Příkazová řádka: není dokument pro příkaz
+Command line: 	Příkazová řádka:
+Command applied	Příkaz proveden
+Box Definition	Definice kvádru
+Length:	Délka:
+Width:	Šířka:
+Height:	Výška:
+Box: 	Kvádr:
+Box %1 x %2 x %3 mm added	Kvádr %1 x %2 x %3 mm přidán
+Sketch: select a plane (in the tree or in the view)	Náčrt: vyber rovinu (ve stromu nebo v pohledu)
+Open a sketch first: the 3D elements are projected into it.	Nejdřív otevři náčrt: 3D prvky se promítají do něj.
+Project Silhouette: click a body	Promítnout obrys: klikni na těleso
+Intersection	Průnik
+Projection	Průmět
+No Selection	Nic není vybráno
+Element(s) to intersect	Prvky k průniku
+Element(s) to project	Prvky k promítnutí
+Intersect 3D Elements: pick faces, edges, bodies or elements of other sketches (Ctrl adds)	Průnik 3D prvků: vyber plochy, hrany, tělesa nebo prvky jiných náčrtů (Ctrl přidává)
+Project 3D Elements: pick faces, edges, vertices or elements of other sketches (Ctrl adds)	Promítnout 3D prvky: vyber plochy, hrany, vrcholy nebo prvky jiných náčrtů (Ctrl přidává)
+Constraints (pick with Select)	Vazby (vybírej nástrojem Výběr)
+Construction element (new curves are auxiliary, dashed)	Konstrukční prvek (nové křivky jsou pomocné, čárkované)
+Snap to grid	Přichytávat k mřížce
+Sketch view	Pohled na náčrt
+Sketch view (look straight at the sketch plane)	Pohled na náčrt (kolmo na rovinu náčrtu)
+Exit sketch	Ukončit náčrt
+Finish Sketch	Dokončit náčrt
+Sketch: pick elements, or choose a tool to draw (Esc leaves)	Náčrt: vybírej prvky, nebo zvol nástroj ke kreslení (Esc opustí)
+Sketch left	Náčrt opuštěn
+Paste Special	Vložit jinak
+Paste with link	Vložit s vazbou
+As specified in Part document	Jak je v dokumentu dílu
+As Result With Link	Jako výsledek s vazbou
+As Result	Jako výsledek
+Copy: pick a body in the tree first	Kopírovat: nejdřív vyber těleso ve stromu
+Copy: this body holds nothing yet	Kopírovat: toto těleso zatím nic neobsahuje
+%1 copied: Paste at the top of a part, or Paste Special	%1 zkopírováno: Vložit na vrchol dílu, nebo Vložit jinak
+Synchronize: %1 cannot be found - File > Desk... can point the link at the file	Synchronizace: %1 nelze najít - Soubor > Odkazy dokumentů... může vazbu nasměrovat na soubor
+Synchronize: 	Synchronizace:
+the reference is gone	odkazovaný prvek už neexistuje
+Automatic links synchronized	Automatické vazby synchronizovány
+%1 of %2 external references synchronized	Synchronizováno externích odkazů: %1 z %2
+Copy: %1 cannot be opened	Kopírovat: %1 nelze otevřít
+Copy: %1 holds nothing	Kopírovat: %1 nic neobsahuje
+%1 copied from %2: it is pasted where the assembly has it	%1 zkopírováno z %2: vloží se tam, kde ho má sestava
+Paste: %1 cannot be opened	Vložit: %1 nelze otevřít
+Paste Special: With Link points at a file - the part has none	Vložit jinak: S vazbou ukazuje na soubor - díl žádný nemá
+Paste Special: With Link would close a circle - %1 already points at %2 (links go one way)	Vložit jinak: S vazbou by uzavřelo kruh - %1 už ukazuje na %2 (vazby vedou jedním směrem)
+Paste: 	Vložit:
+Paste: the copy could not be placed: 	Vložit: kopii nelze umístit:
+Pasted where the assembly has it	Vloženo tam, kde ho má sestava
+Pasted at its own origin (the assembly places it only while this part is edited in it)	Vloženo do vlastního počátku (sestava ho umístí jen při úpravě dílu v ní)
+Copy: pick an element in the tree first	Kopírovat: nejdřív vyber prvek ve stromu
+Copy: this element cannot be copied	Kopírovat: tento prvek zkopírovat nelze
+Element copied: Paste into a Geometrical Set, or Paste Special	Prvek zkopírován: Vložit do geometrické skupiny, nebo Vložit jinak
+Copy: these elements cannot be copied	Kopírovat: tyto prvky zkopírovat nelze
+%1 element(s) copied; %2 selected row(s) are no elements and stay out	Zkopírováno prvků: %1; %2 vybraných řádků nejsou prvky a zůstávají
+%1 element(s) copied: Paste into a Geometrical Set, or Paste Special	Zkopírováno prvků: %1: Vložit do geometrické skupiny, nebo Vložit jinak
+Copy: this Geometrical Set holds nothing yet	Kopírovat: tato geometrická skupina zatím nic neobsahuje
+%1 copied: Paste into a Geometrical Set, or Paste Special	%1 zkopírováno: Vložit do geometrické skupiny, nebo Vložit jinak
+Paste: nothing copied (pick a body or an element, then Copy)	Vložit: nic není zkopírováno (vyber těleso nebo prvek a zvol Kopírovat)
+Error Pasting Data	Chyba při vkládání
+Paste is forbidden : Pasting an ordered geometrical set under a mechanical body is forbidden.	Vložení není dovoleno: uspořádanou geometrickou skupinu nelze vložit pod mechanické těleso.
+Paste is forbidden : Pasting a body below the part is forbidden. Use Paste Special.	Vložení není dovoleno: těleso nelze vložit pod díl. Použij Vložit jinak.
+Paste Special: As Result needs the window the copy was made in (it was closed)	Vložit jinak: Jako výsledek potřebuje okno, kde kopie vznikla (bylo zavřeno)
+Paste Special: With Link points at a file - save the part the copy was made in first	Vložit jinak: S vazbou ukazuje na soubor - nejdřív ulož díl, ve kterém kopie vznikla
+External References	Externí odkazy
+Pasted with its history: the copy edits without touching the original	Vloženo s historií: kopii lze upravovat bez vlivu na originál
+Pasted with a link: the copy follows its source	Vloženo s vazbou: kopie sleduje svůj zdroj
+Pasted as a result: fixed in place, no history, no tie to the original	Vloženo jako výsledek: pevné, bez historie, bez vazby na originál
+Thin wall	Tenká stěna
+Edit sketch	Upravit náčrt
+Cancel	Storno
+%1: face %2 (%3, %4 mm²)	%1: plocha %2 (%3, %4 mm²)
+Nothing to show for this element yet	U tohoto prvku zatím není co ukázat
+Part Number:	Číslo dílu:
+Part number	Číslo dílu
+%1 - Modeleta	%1 - Modeleta
+Forget the picked faces	Zapomenout vybrané plochy
+Face(s) to draft:	Plochy pro úkos:
+Neutral element:	Neutrální prvek:
+Click here, then a plane or a face: the direction the part is pulled in (a face's outward normal, a plane's normal)	Klikni sem a pak na rovinu nebo plochu: směr vytahování dílu (vnější normála plochy, normála roviny)
+Pulling direction:	Směr vytahování:
+None	Žádné
+Smooth	Hladce
+Reverse the pulling direction	Obrátit směr vytahování
+Parting = Neutral	Dělicí = neutrální
+The neutral plane splits the faces and only the part on the pulling side is drafted (Reverse takes the other side). Without it the whole face turns about the neutral plane.	Neutrální rovina rozdělí plochy a úkos dostane jen část na straně vytahování (Obrátit vezme druhou). Bez toho se celá plocha natočí kolem neutrální roviny.
+Both parts of the split faces lean away from the neutral plane by the angle	Obě části rozdělených ploch se odklánějí od neutrální roviny o zadaný úhel
+Plane %1	Rovina %1
+%1 face(s)	Ploch: %1
+A draft works on one body: that face belongs to another one	Úkos pracuje na jednom tělese: tato plocha patří jinému
+Pick the faces to draft: click the Face(s) to draft field, then the faces in the view	Vyber plochy pro úkos: klikni do pole Plochy pro úkos a pak na plochy v pohledu
+The angle must not be zero	Úhel nesmí být nula
+Pick the neutral element: click the Neutral element field, then a plane or a face	Vyber neutrální prvek: klikni do pole Neutrální prvek a pak na rovinu nebo plochu
+The pulling direction and the neutral element must be planes or flat faces	Směr vytahování a neutrální prvek musí být roviny nebo rovinné plochy
+Preview: the draft as it would be	Náhled: úkos, jak by vypadal
+Sketch axis V	Osa V náčrtu
+Sketch axis H	Osa H náčrtu
+Sketch axis	Osa náčrtu
+Construction line %1	Konstrukční přímka %1
+Limits	Limity
+First angle:	První úhel:
+Second angle:	Druhý úhel:
+Profile	Profil
+Selection:	Výběr:
+Axis	Osa
+: choose an axis	: vyber osu
+: the sketch holds no closed profile	: náčrt nemá uzavřený profil
+%1: the profile, the angles and the axis	%1: profil, úhly a osa
+a sketch	náčrt
+a sketch, a curve or an edge	náčrt, křivka nebo hrana
+Center curve:	Řídicí křivka:
+Profile control	Vedení profilu
+Keep angle	Zachovat úhel
+Pulling direction	Směr vytahování
+Reference surface	Referenční plocha
+Merge %1's ends	Spojit konce (%1)
+Thick Profile	Tenký profil
+a face	plocha
+a plane, a line or an axis	rovina, přímka nebo osa
+Pick the profile: click the Profile field, then a sketch	Vyber profil: klikni do pole Profil a pak na náčrt
+Pick the center curve: click the Center curve field, then a curve, a sketch or an edge	Vyber řídicí křivku: klikni do pole Řídicí křivka a pak na křivku, náčrt nebo hranu
+Pick the pulling direction	Vyber směr vytahování
+Pick the reference surface: a face	Vyber referenční plochu
+The profile sketch holds no closed profile	Náčrt profilu nemá uzavřený profil
+The center curve's sketch has no curves	Náčrt řídicí křivky nemá křivky
+: the profile sketch, then the center curve	: náčrt profilu, potom řídicí křivka
+Extrude: open the part the surface belongs to	Vytažená plocha: otevři díl, kterému plocha patří
+Extruded Surface Definition	Definice vytažené plochy
+click here, then a sketch, a line, a spline or an edge	klikni sem a pak na náčrt, přímku, spline nebo hranu
+Default	Výchozí
+Extrusion Limits	Limity vytažení
+Dimension	Rozměr
+Up-to next	K dalšímu
+Up-to last	K poslednímu
+Up-to plane	K rovině
+Up-to surface	K ploše
+Limit 1	Limit 1
+Dimension:	Rozměr:
+The lean of the wall from the direction; positive outwards	Odklon stěny od směru; kladně ven
+Limit 2	Limit 2
+Follow Limit 1	Podle limitu 1
+The second side carries the wall of the first straight on; unchecked: its own angle	Druhá strana pokračuje stěnou první strany; bez zaškrtnutí má vlastní úhel
+Mirrored Extent	Souměrně
+Limit 1 on both sides of the profile	Limit 1 na obě strany profilu
+Default (the sketch's normal)	Výchozí (normála náčrtu)
+click here, then an edge, a face, an axis or a plane (Default: the face's normal)	klikni sem a pak na hranu, plochu, osu nebo rovinu (výchozí: normála plochy)
+A strip off an edge has one limit	Pruh od hrany má jen jeden limit
+That element does not fit here: the profile is a sketch, a line, a spline or an edge	Tento prvek se sem nehodí: profilem je náčrt, přímka, spline nebo hrana
+Pick the profile: click the Profile field, then a sketch in the tree, a line, a spline or an edge in the view	Vyber profil: klikni do pole Profil a pak na náčrt ve stromu, přímku, spline nebo hranu v pohledu
+That sketch has no curves to extrude	Tento náčrt nemá křivky k vytažení
+Limit 1 must be more than zero	Limit 1 musí být větší než nula
+Pick the direction: click the Direction field, then an edge, a face, an axis or a plane (or X, Y, Z)	Vyber směr: klikni do pole Směr a pak na hranu, plochu, osu nebo rovinu (nebo X, Y, Z)
+The limits add up to nothing: give Limit 1 or Limit 2 a length	Limity dohromady nic nedávají: zadej délku Limitu 1 nebo Limitu 2
+Extruded surface added	Vytažená plocha přidána
+Extruded surface edited	Vytažená plocha upravena
+Vector (%1, %2, %3)	Vektor (%1, %2, %3)
+Extruded Surface: click the Profile field, then a sketch in the tree, a line, a spline or an edge in the view	Vytažená plocha: klikni do pole Profil a pak na náčrt ve stromu, přímku, spline nebo hranu v pohledu
+First Limit	První limit
+Second Limit	Druhý limit
+Thick	Tenká stěna
+Reverse Side	Obrátit stranu
+Neutral Fiber	Neutrální vlákno
+Merge Ends	Spojit konce
+Thickness1:	Tloušťka 1:
+Thickness2:	Tloušťka 2:
+Up to next	K dalšímu
+Up to last	K poslednímu
+Up to plane	K rovině
+Up to surface	K ploše
+Limit:	Limit:
+Axis Definition	Definice osy
+click a hole, a cylinder or a cone	klikni na díru, válec nebo kužel
+Element:	Prvek:
+Revolution axis	Osa rotace
+Axis type:	Typ osy:
+OK	OK
+Preview	Náhled
+The window is closed	Okno je zavřené
+Click the wall of a hole, a cylinder or a cone	Klikni na stěnu díry, válce nebo kužele
+Axis added	Osa přidána
+Axis edited	Osa upravena
+Axis: click the wall of a hole, a cylinder or a cone	Osa: klikni na stěnu díry, válce nebo kužele
+Axis System: open the part the axis system belongs to	Osový systém: otevři díl, kterému patří
+Axis System Definition	Definice osového systému
+Comes later	Přijde později
+Standard	Standardní
+Axis rotation	Natočení os
+Euler angles	Eulerovy úhly
+Axis system type:	Typ osového systému:
+Default (Computed)	Výchozí (vypočtený)
+Reverse	Obrátit
+Origin:	Počátek:
+Turns the X axis round (Y follows)	Obrátí osu X (Y ji následuje)
+X axis:	Osa X:
+Y follows X and Z: the axis system stays right-handed	Y se řídí podle X a Z: systém zůstává pravotočivý
+Y axis:	Osa Y:
+Turns the Z axis round (Y follows)	Obrátí osu Z (Y ji následuje)
+Z axis:	Osa Z:
+Current	Aktuální
+Right-handed	Pravotočivý
+Under the Axis Systems node	Pod uzlem Osové systémy
+An axis system always stands under the Axis Systems node	Osový systém vždy stojí pod uzlem Osové systémy
+That element does not fit an axis system	Tento prvek se do osového systému nehodí
+%1 plane	Rovina %1
+Vertex	Vrchol
+Vertex (%1, %2, %3)	Vrchol (%1, %2, %3)
+Edge %1	Hrana %1
+Face %1	Plocha %1
+Preview: the axis system as it would be	Náhled: osový systém, jak by vypadal
+Axis system added	Osový systém přidán
+Axis system edited	Osový systém upraven
+Point (%1, %2, %3)	Bod (%1, %2, %3)
+Axis System: click a field, then an element in the view	Osový systém: klikni do pole a pak na prvek v pohledu
+Blend Definition	Definice přechodové plochy
+First curve:	První křivka:
+First support:	První podpora:
+Second curve:	Druhá křivka:
+Second support:	Druhá podpora:
+Point	Bod
+Tangency	Tečnost
+Curvature	Křivost
+ continuity:	 – návaznost:
+Trim %1 support	Oříznout podporu (%1)
+Both extremities	Oba konce
+ tangent borders:	 – tečné okraje:
+Basic	Základní
+ tension:	 – napětí:
+Tension	Napětí
+No selection	Nic není vybráno
+Click the two curves to join	Klikni na dvě křivky, které se mají spojit
+Click the second curve; a surface is the support	Klikni na druhou křivku; plocha je podpora
+Blend added	Přechodová plocha přidána
+Blend edited	Přechodová plocha upravena
+Blend: click the first curve and its support, then the second	Přechodová plocha: klikni na první křivku a její podporu, pak na druhou
+Body to remove:	Těleso k odečtení:
+Body to intersect:	Těleso k průniku:
+Body to add:	Těleso k přidání:
+The work object (Define In Work Object changes it): the result stays in it	Pracovní objekt (mění se příkazem Nastavit jako pracovní objekt): výsledek zůstává v něm
+Target body:	Cílové těleso:
+click a body	klikni na těleso
+There is no target body: make a body first	Není cílové těleso: nejdřív nějaké vytvoř
+Click the body to take part in the operation	Klikni na těleso, které se operace účastní
+ done	 hotovo
+ edited	 upraveno
+: click the body to take part (the target is the work object)	: klikni na těleso, které se účastní (cílem je pracovní objekt)
+Boundary Definition	Definice hranice
+Complete boundary	Celá hranice
+Point continuity	Bodová návaznost
+Tangent continuity	Tečná návaznost
+No propagation	Bez šíření
+Propagation type:	Typ šíření:
+Surface edge:	Hrana plochy:
+Limit1:	Limit 1:
+Limit2:	Limit 2:
+Vertex 	Vrchol
+Click an edge of a surface, or a surface	Klikni na hranu plochy nebo na plochu
+Boundary added	Hranice přidána
+Boundary edited	Hranice upravena
+Boundary: click an edge (then vertices as limits), or a surface	Hranice: klikni na hranu (pak vrcholy jako meze), nebo na plochu
+Chamfer Definition	Definice sražení
+Length1/Angle	Délka 1 / úhel
+Length1/Length2	Délka 1 / délka 2
+Mode:	Režim:
+Length 1:	Délka 1:
+Length 2:	Délka 2:
+Angle:	Úhel:
+pick edges or faces in the view	vyber hrany nebo plochy v pohledu
+Clear	Vyčistit
+Forget the picked elements	Zapomenout vybrané prvky
+Object(s) to chamfer:	Prvky ke sražení:
+Minimal	Minimální
+Propagation:	Šíření:
+Measure Length 1 on the other face of the edge	Měřit délku 1 na druhé ploše hrany
+A chamfer works on one body: that element belongs to another one	Sražení pracuje na jednom tělese: tento prvek patří jinému
+Pick the edges or the faces to chamfer in the view first	Nejdřív v pohledu vyber hrany nebo plochy ke sražení
+The elements name no body	Prvky neudávají těleso
+Preview: the chamfer as it would be	Náhled: sražení, jak by vypadalo
+Chamfer added	Sražení přidáno
+Chamfer edited	Sražení upraveno
+Circle Definition	Definice kružnice
+Center and radius	Střed a poloměr
+Center and point	Střed a bod
+Two points and radius	Dva body a poloměr
+Three points	Tři body
+Center and tangent	Střed a tečna
+Circle type:	Typ kružnice:
+Center:	Střed:
+Point:	Bod:
+Point 3:	Bod 3:
+Support:	Podpora:
+Tangent curve:	Tečná křivka:
+Radius:	Poloměr:
+Next Solution	Další řešení
+Circle Limitations	Omezení kružnice
+Arc	Oblouk
+Full circle	Celá kružnice
+Start:	Začátek:
+End:	Konec:
+Point 1:	Bod 1:
+Point 2:	Bod 2:
+Pick the support: a plane or a face	Vyber podporu: rovinu nebo plochu
+Pick the tangent curve	Vyber tečnou křivku
+Pick the points	Vyber body
+Vertex %1	Vrchol %1
+Circle added	Kružnice přidána
+Circle edited	Kružnice upravena
+Click the center, then a plane or a face	Klikni na střed a pak na rovinu nebo plochu
+Circle Definition: click the points and the support	Definice kružnice: klikni na body a podporu
+CloseSurface Definition	Definice uzavření plochy
+click a surface	klikni na plochu
+Object to close:	Objekt k uzavření:
+Click the surface to close	Klikni na plochu, kterou uzavřít
+The solid as it would be	Těleso, jak by vypadalo
+CloseSurface added	Uzavření plochy přidáno
+CloseSurface edited	Uzavření plochy upraveno
+CloseSurface: click the surface to close	Uzavřít plochu: klikni na plochu
+Connect Curve Definition	Definice spojovací křivky
+First Curve	První křivka
+Second Curve	Druhá křivka
+An end, or click a point	Konec, nebo klikni na bod
+Click a curve near an end	Klikni na křivku blízko konce
+Curve:	Křivka:
+Continuity:	Návaznost:
+Tension:	Napětí:
+Reverse Direction	Obrátit směr
+Trim elements	Oříznout prvky
+Not made yet	Zatím není
+Pick the two curves	Vyber dvě křivky
+%1 end %2	%1 konec %2
+Connect curve added	Spojovací křivka přidána
+Connect curve edited	Spojovací křivka upravena
+Connect Curve: click two curves near the ends to be joined	Spojovací křivka: klikni na dvě křivky blízko konců, které se mají spojit
+That body belongs to no component of the product	Toto těleso nepatří žádné součásti sestavy
+That component is placed more than once: select the placement in the tree first	Součást je umístěna vícekrát: nejdřív vyber umístění ve stromu
+Constraint type:	Typ vazby:
+click the first element	klikni na první prvek
+First element:	První prvek:
+click the second element	klikni na druhý prvek
+Second element:	Druhý prvek:
+Offset:	Odsazení:
+Undefined	Neurčeno
+Same	Stejně
+Opposite	Proti sobě
+Planes: the normals pointing the same way or against each other (Undefined keeps what they are now)	Roviny: normály stejným směrem, nebo proti sobě (Neurčeno ponechá současný stav)
+Orientation:	Orientace:
+The component that holds both elements was not found	Součást, která obsahuje oba prvky, nebyla nalezena
+Contact is between planes, cylinders and spheres (a %1 and a %2 were picked)	Dotyk je mezi rovinami, válci a koulemi (vybráno %1 a %2)
+An angle is between planes or axes (a %1 and a %2 were picked)	Úhel je mezi rovinami nebo osami (vybráno %1 a %2)
+Click the two elements to hold against each other	Klikni na dva prvky, které se mají držet vůči sobě
+%1 deg	%1 °
+%1 axis	Osa %1
+%1 axis %2	Osa %1 %2
+ constraint added	 – vazba přidána
+: click an element of the first component, then one of the second	: klikni na prvek první součásti a pak na prvek druhé
+Fix: click a component in the view or select it in the tree first	Upevnit: nejdřív klikni na součást v pohledu nebo ji vyber ve stromu
+The component is free again	Součást je opět volná
+The component is fixed in space	Součást je upevněná v prostoru
+Fix Together: pick two or more components in the view first (Ctrl adds)	Spojit dohromady: nejdřív vyber v pohledu dvě nebo více součástí (Ctrl přidává)
+Fix Together: the components move as one	Spojit dohromady: součásti se hýbou jako jedna
+Constraint:	Vazba:
+Type:	Typ:
+Held against:	Drží vůči:
+Value:	Hodnota:
+Status:	Stav:
+Close	Zavřít
+Coincidence.1 (test)	Coincidence.1 (test)
+Corner Definition	Definice zaoblení rohu
+Click a line or a straight edge	Klikni na přímku nebo přímou hranu
+Element %1:	Prvek %1:
+Trim element %1	Oříznout prvek %1
+Pick the two elements: lines or straight edges	Vyber dva prvky: přímky nebo přímé hrany
+%1 is the other element already	%1 už je druhý prvek
+A corner is made of lines and straight edges	Roh se dělá z přímek a přímých hran
+Corner added	Zaoblení rohu přidáno
+Corner edited	Zaoblení rohu upraveno
+Corner Definition: click two lines or straight edges	Zaoblení rohu: klikni na dvě přímky nebo přímé hrany
+Curve Pattern Definition	Definice pole podle křivky
+A sketch (its row in the tree) or an edge	Náčrt (jeho řádek ve stromu) nebo hrana
+Object:	Objekt:
+Instance(s) & Spacing	Počet a rozteč
+Instance(s) & Length	Počet a délka
+Parameters:	Parametry:
+Instance(s):	Počet:
+Spacing:	Rozteč:
+Nearest to the original	Nejbližší k originálu
+Start of the curve	Začátek křivky
+The place on the curve the original belongs to: each copy keeps the original's position relative to its own place	Místo na křivce, ke kterému patří originál: každá kopie zachová jeho polohu vůči svému místu
+Original at:	Originál v:
+Keep orientation to the curve	Držet orientaci ke křivce
+Each copy turns as the curve's tangent turns; off: the copies only move	Každá kopie se otáčí s tečnou křivky; vypnuto: kopie se jen posouvají
+Reverse direction	Obrátit směr
+Symmetric (copies on both sides)	Souměrně (kopie na obě strany)
+Pick the curve: a sketch's row in the tree, or an edge in the view	Vyber křivku: řádek náčrtu ve stromu, nebo hranu v pohledu
+Pick the object: a feature in the tree, or a face of it in the view	Vyber objekt: prvek ve stromu, nebo jeho plochu v pohledu
+%1 has no curves (construction curves do not count)	%1 nemá křivky (konstrukční se nepočítají)
+Curve Pattern added	Pole podle křivky přidáno
+Curve Pattern edited	Pole podle křivky upraveno
+Curve Pattern: the curve (a sketch in the tree or an edge), then the features to repeat	Pole podle křivky: křivka (náčrt ve stromu nebo hrana), potom prvky k opakování
+Extract Definition	Definice vyjmutí ploch
+click faces	klikni na plochy
+A click on a face adds it, a click on it again takes it out	Kliknutí na plochu ji přidá, další kliknutí ji odebere
+Element(s) to extract:	Prvky k vyjmutí:
+Complementary mode	Doplňkový režim
+%1\Face %2	%1\Plocha %2
+%1 faces	Ploch: %1
+Click the face(s) to extract	Klikni na plochy, které vyjmout
+Preview: the surface as it would be	Náhled: plocha, jak by vypadala
+Extract added	Vyjmutá plocha přidána
+Extract edited	Vyjmutá plocha upravena
+Extract: click the face(s) of a solid or a surface	Vyjmout plochy: klikni na plochy tělesa nebo plochy
+%1 faces, area %2	Ploch: %1, obsah %2
+Extrapolate Definition	Definice prodloužení
+Boundary:	Hranice:
+Extrapolated:	Prodlužovaná:
+Limit	Mez
+Length	Délka
+Constant distance optimization	Optimalizace pro stálou vzdálenost
+Up to:	K prvku:
+Extremities:	Konce:
+Tangent	Tečně
+Propagation mode:	Režim šíření:
+Assemble result	Sloučit výsledek
+Extend extrapolated edges	Prodloužit prodloužené hrany
+Click the edge of the surface to continue	Klikni na hranu plochy, která se má prodloužit
+Extrapolate added	Prodloužení přidáno
+Extrapolate edited	Prodloužení upraveno
+Extrapolate: click an edge of the surface's open boundary	Prodloužit: klikni na hranu otevřeného okraje plochy
+Fill Surface Definition	Definice výplně
+Add After	Přidat za
+Replace	Nahradit
+Add Before	Přidat před
+Replace Support	Nahradit podporu
+Remove Support	Odebrat podporu
+Outer Boundaries	Vnější obrys
+Inner Boundaries	Vnitřní obrysy
+Passing element(s)	Procházející prvky
+Planar Boundary Only	Jen rovinná hranice
+Deviation 0.001 mm	Odchylka 0,001 mm
+Canonical portion detection	Rozpoznat kanonické části
+Click the edges or curves around the opening	Klikni na hrany nebo křivky kolem otvoru
+Fill added	Výplň přidána
+Fill edited	Výplň upravena
+Fill: click edges or curves; for tangency mark rows and click their surface	Výplň: klikni na hrany nebo křivky; pro tečnost označ řádky a klikni na jejich plochu
+This fillet has a size the dialog does not edit yet (%1)	Toto zaoblení má rozměr, který okno zatím neupraví (%1)
+Variable Radius Fillet Definition	Definice zaoblení s proměnným poloměrem
+Chordal Fillet Definition	Definice zaoblení se zadanou tětivou
+Edge Fillet Definition	Definice zaoblení hran
+Chordal length:	Délka tětivy:
+Object(s) to fillet:	Prvky k zaoblení:
+Swap	Prohodit
+The start is the end of the edge the kernel starts from: swap the two ends (and the points between)	Začátek je konec hrany, od kterého začíná jádro: prohodí oba konce (i body mezi nimi)
+Start radius:	Počáteční poloměr:
+End radius:	Koncový poloměr:
+Linear	Lineárně
+Cubic	Kubicky
+The radius changes evenly along the edge between the points	Poloměr se mezi body mění po hraně rovnoměrně
+The kernel's own smooth law: the radius changes slowly at the points and fastest between them	Hladký zákon jádra: v bodech se poloměr mění pomalu, mezi nimi nejrychleji
+Variation:	Průběh:
+Position 0-1	Poloha 0–1
+Add point	Přidat bod
+Remove point	Odebrat bod
+Points between:	Body mezi:
+Options	Možnosti
+The kernel has no such option yet	Tuto možnost jádro zatím nemá
+Edge(s) to keep:	Zachovat hrany:
+Limiting element(s):	Omezující prvky:
+Conic parameter:	Parametr kuželosečky:
+Trim ribbons	Oříznout pásy
+Blend corner(s)	Zaoblit rohy
+More >>	Více >>
+<< Less	<< Méně
+Start R%1	Začátek R%1
+End R%1	Konec R%1
+A fillet works on one body: that element belongs to another one	Zaoblení pracuje na jednom tělese: tento prvek patří jinému
+pick the edge in the view	vyber hranu v pohledu
+Pick the edges or the faces to fillet in the view first	Nejdřív v pohledu vyber hrany nebo plochy k zaoblení
+The radii must be more than zero	Poloměry musí být větší než nula
+Try a smaller radius, or fillet fewer edges at once.	Zkus menší poloměr, nebo zaobli najednou méně hran.
+A chordal fillet needs faces that meet at a constant angle along the edge.	Zaoblení s tětivou potřebuje plochy, které se po hraně potkávají pod stálým úhlem.
+The radius must be more than zero.	Poloměr musí být větší než nula.
+Try a smaller radius, or the other Propagation (Tangency or Minimal).	Zkus menší poloměr, nebo jiné šíření (Tečné nebo Minimální).
+Preview: the fillet as it would be	Náhled: zaoblení, jak by vypadalo
+ added	 přidáno
+Healing Definition	Definice opravy ploch
+Elements To Heal	Prvky k opravě
+Parameters	Parametry
+Merging distance:	Vzdálenost sloučení:
+Distance objective:	Cílová vzdálenost:
+Click the surfaces to heal	Klikni na plochy, které opravit
+Healing added	Oprava přidána
+Healing edited	Oprava upravena
+Healing: click faces or surfaces	Oprava: klikni na plochy
+Helix Curve Definition	Definice šroubovice
+Pitch and Revolution	Stoupání a počet závitů
+Height and Pitch	Výška a stoupání
+Height and Revolution	Výška a počet závitů
+Helix Type:	Typ šroubovice:
+Constant Pitch	Stálé stoupání
+Variable Pitch	Proměnné stoupání
+Law...	Zákon...
+Pitch:	Stoupání:
+Revolutions:	Počet závitů:
+Starting Point:	Počáteční bod:
+Axis:	Osa:
+Counterclockwise	Proti směru hodin
+Clockwise	Po směru hodin
+Starting Angle:	Počáteční úhel:
+Radius variation	Změna poloměru
+Taper Angle:	Úhel kuželovitosti:
+Inward	Dovnitř
+Outward	Ven
+Way:	Směr:
+Closing radius at the start	Uzavírací poloměr na začátku
+Closing radius at the end	Uzavírací poloměr na konci
+Pick the starting point and the axis	Vyber počáteční bod a osu
+Pick the axis	Vyber osu
+Pick the starting point	Vyber počáteční bod
+The axis is a straight element: a line, an axis or a straight edge	Osou je přímý prvek: přímka, osa nebo přímá hrana
+Helix added	Šroubovice přidána
+Helix edited	Šroubovice upravena
+Click the starting point, then the axis	Klikni na počáteční bod a pak na osu
+Helix Curve Definition: click the starting point and the axis	Definice šroubovice: klikni na počáteční bod a osu
+Hole cancelled	Díra zrušena
+Hole: pick up to two edges (Ctrl adds), then click a planar face	Díra: vyber až dvě hrany (Ctrl přidává) a pak klikni na rovinnou plochu
+Hole: click a planar face (face %1, click %2, picks %3)	Díra: klikni na rovinnou plochu (plocha %1, klik %2, výběr %3)
+Hole: the position could not be made	Díra: polohu se nepodařilo určit
+Hole: the hole does not reach the material	Díra: díra nedosáhne do materiálu
+Hole: 	Díra:
+Hole added	Díra přidána
+Hole Definition	Definice díry
+Blind	Slepá
+Up To Last	K poslední ploše
+Extension:	Zakončení:
+Diameter:	Průměr:
+Depth:	Hloubka:
+Flat	Ploché
+V-Bottom	Kuželové
+Bottom:	Dno:
+Position %1:	Poloha %1:
+Positioning Sketch...	Poziční náčrt...
+Extension	Zakončení
+Taper angle:	Úhel kuželovitosti:
+Type	Typ
+Threaded	Se závitem
+Thread type:	Druh závitu:
+Thread size:	Velikost závitu:
+Right-Threaded	Pravý závit
+Model the thread (cut into the wall; the bore is then the thread's minor diameter)	Vymodelovat závit (vyříznout do stěny; díra pak má malý průměr závitu)
+Thread Definition	Definice závitu
+The thread of this hole (%1) comes from a file and is kept as it is.	Závit této díry (%1) pochází ze souboru a zůstává, jak je.
+%1: major %2 mm, pitch %3 mm, inner diameter %4 mm (tap drill %5 mm)	%1: velký průměr %2 mm, stoupání %3 mm, malý průměr %4 mm (vrták pro závit %5 mm)
+No thread table: put .csv files into %1	Není tabulka závitů: vlož soubory .csv do %1
+Hole edited	Díra upravena
+Hole position	Poloha díry
+Distance (mm):	Vzdálenost (mm):
+Shell Definition	Definice skořepiny
+Default inside thickness:	Výchozí tloušťka dovnitř:
+Default outside thickness:	Výchozí tloušťka ven:
+pick the faces to remove in the view	vyber v pohledu plochy k odstranění
+Forget the picked faces (a shell without any is a closed void)	Zapomenout vybrané plochy (skořepina bez nich je uzavřená dutina)
+Faces to remove:	Plochy k odstranění:
+Propagate faces to remove	Šířit odstraňované plochy
+Faces that continue a removed face smoothly are removed with it	Plochy hladce navazující na odstraňovanou se odstraní také
+A shell works on one body: that face belongs to another one	Skořepina pracuje na jednom tělese: tato plocha patří jinému
+Pick the faces to remove in the view first	Nejdřív v pohledu vyber plochy k odstranění
+One of the thicknesses must be more than zero	Jedna z tlouštěk musí být větší než nula
+Warning: 	Varování:
+Preview: the shell as it would be	Náhled: skořepina, jak by vypadala
+Shell added	Skořepina přidána
+Shell edited	Skořepina upravena
+Intersection Definition	Definice průniku
+a surface, a solid or a plane	plocha, těleso nebo rovina
+Extend linear supports for intersection	Prodloužit přímé podpory pro průnik
+First Element:	První prvek:
+Second Element:	Druhý prvek:
+Extrapolate intersection on first element	Extrapolovat průnik na prvním prvku
+Click both elements: surfaces, solids or planes	Klikni na oba prvky: plochy, tělesa nebo roviny
+Preview: the curve as it would be	Náhled: křivka, jak by vypadala
+Intersection added	Průnik přidán
+Intersection edited	Průnik upraven
+Intersection: click the first element, then the second	Průnik: klikni na první prvek a pak na druhý
+%1\Edge %2	%1\Hrana %2
+Join Definition	Definice spojení
+Elements To Join	Prvky ke spojení
+Check tangency	Kontrolovat tečnost
+Check connexity	Kontrolovat souvislost
+Check manifold	Kontrolovat manifold
+Simplify the result	Zjednodušit výsledek
+Ignore erroneous elements	Ignorovat chybné prvky
+Angular Threshold:	Mezní úhel:
+Click the elements to join: faces, surfaces, curves or edges	Klikni na prvky ke spojení: plochy, křivky nebo hrany
+Surfaces are being joined: pick faces or surfaces	Spojují se plochy: vyber plochy
+Join added	Spojení přidáno
+Join edited	Spojení upraveno
+Join: click faces, surfaces, curves or edges	Spojit: klikni na plochy, křivky nebo hrany
+Line Definition	Definice přímky
+Point-Point	Bod–bod
+Point-Direction	Bod–směr
+Angle/Normal to curve	Úhel / normála ke křivce
+Tangent to curve	Tečna ke křivce
+Normal to surface	Normála k ploše
+Bisecting	Osa úhlu
+Line type:	Typ přímky:
+Comes later: the kernel's line is infinite, with no start, end or length	Přijde později: přímka jádra je nekonečná, bez začátku, konce a délky
+Up-to 1:	Až k 1:
+Up-to 2:	Až k 2:
+Length Type	Typ délky
+Infinite Start Point	Nekonečný počátek
+Infinite End Point	Nekonečný konec
+Mirrored extent	Souměrně
+click here, then a point	klikni sem a pak na bod
+Default (None)	Výchozí (žádný)
+Direction:	Směr:
+click here, then an edge, a face, an axis or a plane	klikni sem a pak na hranu, plochu, osu nebo rovinu
+or a global axis:	nebo globální osa:
+The direction is the %1 axis of the part	Směrem je osa %1 dílu
+Turns the line the other way	Otočí přímku na druhou stranu
+click here, then a straight edge, an axis or a circle	klikni sem a pak na přímou hranu, osu nebo kružnici
+Default (Plane)	Výchozí (rovina)
+Geometry on support	Geometrie na podpoře
+Normal to Curve	Normála ke křivce
+The angle becomes 90 degrees	Úhel bude 90 stupňů
+Next solution	Další řešení
+The line turned by the angle the other way round the curve	Přímka otočená o úhel na druhou stranu křivky
+Repeat object after OK	Po OK opakovat
+Element 2:	Prvek 2:
+Tangency options	Volby tečnosti
+Mono-Tangent	Jedna tečna
+Surface:	Plocha:
+click here, then a face	klikni sem a pak na plochu
+Line 1:	Přímka 1:
+click here, then a straight edge or an axis	klikni sem a pak na přímou hranu nebo osu
+Line 2:	Přímka 2:
+Default (Intersection)	Výchozí (průsečík)
+The other bisector of the two lines	Druhá osa úhlu obou přímek
+That element does not fit this line type	Tento prvek se k typu přímky nehodí
+Pick the two points: click a field, then a vertex or a point of the part	Vyber dva body: klikni do pole a pak na vrchol nebo bod dílu
+The points must be vertices or points of the part	Body musí být vrcholy nebo body dílu
+Pick the point and the direction: click a field, then the element in the view	Vyber bod a směr: klikni do pole a pak na prvek v pohledu
+The point must be a vertex or a point of the part	Bodem musí být vrchol nebo bod dílu
+The direction must be a straight edge, a flat face, an axis or a plane	Směrem musí být přímá hrana, rovinná plocha, osa nebo rovina
+The direction has no length	Směr nemá délku
+Pick the curve and the point: click a field, then the element in the view	Vyber křivku a bod: klikni do pole a pak na prvek v pohledu
+The curve must be a straight edge, an axis or a circle	Křivkou musí být přímá hrana, osa nebo kružnice
+The point is on the axis of the circle: there is no direction of the curve there	Bod leží na ose kružnice: křivka tam nemá směr
+Pick the surface and the point: click a field, then a face and a vertex	Vyber plochu a bod: klikni do pole a pak na plochu a vrchol
+Pick the two lines: click a field, then a straight edge or an axis	Vyber dvě přímky: klikni do pole a pak na přímou hranu nebo osu
+The lines must be straight edges or axes	Přímkami musí být přímé hrany nebo osy
+This line type comes later	Tento typ přímky přijde později
+A line of a length cannot be turned into an infinite one: make a new line	Úsečku s délkou nelze změnit na nekonečnou: vytvoř novou
+The line has no length: give Start or End a length, or choose Infinite	Přímka nemá délku: zadej Začátek nebo Konec, nebo zvol Nekonečná
+Preview: the line as it would be	Náhled: přímka, jak by vypadala
+Line added	Přímka přidána
+Line edited	Přímka upravena
+This line was not made with the Line command: it cannot be edited here	Tato přímka nevznikla příkazem Přímka: tady ji upravit nelze
+Multi-Sections Surface Definition	Definice plochy z průřezů
+Sections	Průřezy
+Tangent to its surface (the section picked in the list)	Tečně k ploše (průřez vybraný v seznamu)
+Guides	Vodicí křivky
+Closing points facing each other (closed sections)	Uzavírací body proti sobě (uzavřené průřezy)
+Each closed section starts where it lies nearest to the one before it; unchecked: where it was drawn to start	Každý uzavřený průřez začíná tam, kde je nejblíž předchozímu; vypnuto: kde byl nakreslen
+Click two or more sections, in their order	Klikni na dva nebo více průřezů v jejich pořadí
+%1 has no curves	%1 nemá křivky
+Multi-sections surface added	Plocha z průřezů přidána
+Multi-sections surface edited	Plocha z průřezů upravena
+Multi-sections surface: click the sections in order; click the Guides list for guides	Plocha z průřezů: klikej na průřezy po pořadě; pro vodicí křivky klikni do seznamu
+Mirror Definition	Definice zrcadlení
+Plane or flat face	Rovina nebo rovinná plocha
+Mirroring element:	Prvek zrcadlení:
+Object to mirror:	Zrcadlený objekt:
+Pick the mirroring element and the object	Vyber prvek zrcadlení a objekt
+Mirror added	Zrcadlení přidáno
+Mirror edited	Zrcadlení upraveno
+Current Solid	Aktuální těleso
+Mirror: pick the plane or flat face; for features click the object field first	Zrcadlit: vyber rovinu nebo rovinnou plochu; pro prvky nejdřív klikni do pole objektu
+Offset Surface Definition	Definice odsazené plochy
+Both sides	Obě strany
+Click the surface to offset	Klikni na plochu, kterou odsadit
+Offset surface added	Odsazená plocha přidána
+Offset surface edited	Odsazená plocha upravena
+Offset: click the surface, give the distance	Odsazení: klikni na plochu a zadej vzdálenost
+%1: %2 faces, area %3, %4	%1: ploch %2, obsah %3, %4
+Circular Pattern Definition	Definice kruhového pole
+Rectangular Pattern Definition	Definice obdélníkového pole
+Instance(s) & total angle	Počet a celkový úhel
+Instance(s) & angular spacing	Počet a úhlová rozteč
+Angular spacing & total angle	Úhlová rozteč a celkový úhel
+Complete crown	Celý kruh
+Instance(s) & unequal angular spacing	Počet a nestejné úhlové rozteče
+Angular spacing:	Úhlová rozteč:
+Total angle:	Celkový úhel:
+Line, axis, edge, round face or plane	Přímka, osa, hrana, oblá plocha nebo rovina
+Plane, line, axis or edge	Rovina, přímka, osa nebo hrana
+As the first, if it is a plane	Jako první, je-li to rovina
+Reference element:	Referenční prvek:
+Axial Reference	Osová reference
+First Direction	První směr
+Second Direction	Druhý směr
+Object to Pattern	Objekt pole
+Position of Object in Pattern	Poloha objektu v poli
+Row in angular direction:	Řada v úhlovém směru:
+Row in direction %1:	Řada ve směru %1:
+Into:	Do:
+Geometrical Set.1 (new)	Geometrical Set.1 (nová)
+At most %1 elements for now	Zatím nejvýše %1 prvků
+Pick the object and the reference of the first direction	Vyber objekt a referenci prvního směru
+%1 %2 axis	Osa %1 %2
+Circular pattern added	Kruhové pole přidáno
+Circular pattern edited	Kruhové pole upraveno
+Rectangular pattern added	Obdélníkové pole přidáno
+Rectangular pattern edited	Obdélníkové pole upraveno
+Circular Pattern: pick the axis; click a mark to leave that copy out	Kruhové pole: vyber osu; kliknutím na značku kopii vynecháš
+Rectangular Pattern: pick the reference; click a mark to leave that copy out	Obdélníkové pole: vyber referenci; kliknutím na značku kopii vynecháš
+Plane Definition	Definice roviny
+Offset from plane	Odsazená od roviny
+Parallel through point	Rovnoběžná bodem
+Angle/Normal to plane	Pod úhlem / kolmo k rovině
+Through three points	Třemi body
+Through two lines	Dvěma přímkami
+Through point and line	Bodem a přímkou
+Through planar curve	Rovinnou křivkou
+Normal to curve	Kolmá ke křivce
+Tangent to surface	Tečná k ploše
+Plane type:	Typ roviny:
+Reference:	Reference:
+Rotation axis:	Osa otáčení:
+Normal to plane	Kolmo k rovině
+Project rotation axis on reference plane	Promítnout osu otáčení na referenční rovinu
+Forbid non coplanar lines	Zakázat mimoběžné přímky
+Line:	Přímka:
+Default (Middle)	Výchozí (střed)
+Back to the middle of the curve	Zpět na střed křivky
+This plane type comes later	Tento typ roviny přijde později
+That element does not fit this plane type	Tento prvek se k typu roviny nehodí
+Pick the reference: a plane or a flat face	Vyber referenci: rovinu nebo rovinnou plochu
+The offset is zero	Odsazení je nula
+Pick the reference (a plane or a flat face) and the point	Vyber referenci (rovinu nebo rovinnou plochu) a bod
+Pick the rotation axis (a straight edge, a line or an axis) and the reference plane	Vyber osu otáčení (přímou hranu, přímku nebo osu) a referenční rovinu
+Pick the curve: an edge in the view, or a sketch or a line in the tree	Vyber křivku: hranu v pohledu, nebo náčrt či přímku ve stromu
+Pick three points: vertices or points	Vyber tři body: vrcholy nebo body
+Preview: the plane as it would be	Náhled: rovina, jak by vypadala
+Plane added	Rovina přidána
+Plane edited	Rovina upravena
+This kind of plane cannot be edited here	Tento druh roviny tady upravit nelze
+Plane Definition: click the elements in the view or the tree	Definice roviny: klikej na prvky v pohledu nebo ve stromu
+Update points	Aktualizovat body
+Point Definition	Definice bodu
+Coordinates	Souřadnice
+On curve	Na křivce
+On plane	Na rovině
+On surface	Na ploše
+Circle / Sphere / Ellipse center	Střed kružnice / koule / elipsy
+Tangent on curve	Tečna na křivce
+Between	Mezi body
+Point type:	Typ bodu:
+Reference Point:	Referenční bod:
+Default (Origin)	Výchozí (počátek)
+Default (Absolute)	Výchozí (absolutní)
+Axis System:	Osový systém:
+Compass Location	Poloha kompasu
+click here, then an edge or a line	klikni sem a pak na hranu nebo přímku
+Distance to reference	Vzdálenost od reference
+Distance on curve	Vzdálenost po křivce
+Distance along direction	Vzdálenost ve směru
+Ratio of curve length	Poměr délky křivky
+Ratio:	Poměr:
+Geodesic	Geodetická
+Euclidean	Eukleidovská
+Nearest extremity	Nejbližší konec
+Middle point	Střed
+Default (Extremity)	Výchozí (konec)
+Measured from the other end of the curve	Měřeno od druhého konce křivky
+Plane:	Rovina:
+H:	H:
+ mm	 mm
+V:	V:
+Projection Surface:	Plocha průmětu:
+Distance:	Vzdálenost:
+Dynamic positioning	Dynamické umístění
+Coarse	Hrubé
+Fine	Jemné
+A circle's centre (a circular edge); spheres and ellipses come later	Střed kružnice (kruhové hrany); koule a elipsy přijdou později
+Circle / Sphere / Ellipse:	Kružnice / koule / elipsa:
+The ratio is measured from the second point	Poměr se měří od druhého bodu
+Middle Point	Střed
+That element does not fit this point type	Tento prvek se k typu bodu nehodí
+Pick the curve: click the Curve field, then an edge or a line	Vyber křivku: klikni do pole Křivka a pak na hranu nebo přímku
+That line has no length to run along	Ta přímka nemá délku, po které by šlo jít
+The length of that edge is not known: Reverse Direction cannot be applied	Délka hrany není známa: směr nelze obrátit
+Pick a circular edge: click the field, then the edge	Vyber kruhovou hranu: klikni do pole a pak na hranu
+This point type comes later	Tento typ bodu přijde později
+Preview: the point as it would be	Náhled: bod, jak by vypadal
+Point added	Bod přidán
+Point edited	Bod upraven
+This kind of point cannot be edited here	Tento druh bodu tady upravit nelze
+Point Definition: click a field, then an element in the view	Definice bodu: klikni do pole a pak na prvek v pohledu
+Polyline Definition	Definice lomené čáry
+Same radius for all corners	Stejný poloměr ve všech rozích
+Close polyline	Uzavřít lomenou čáru
+A closed polyline needs at least three points	Uzavřená lomená čára potřebuje aspoň tři body
+Pick at least two points	Vyber aspoň dva body
+%1 stands next in the list already	%1 už je v seznamu vedle
+A polyline goes through points: click a point or an end	Lomená čára vede přes body: klikni na bod nebo konec
+Polyline added	Lomená čára přidána
+Polyline edited	Lomená čára upravena
+Click the points the polyline goes through	Klikni na body, přes které má lomená čára vést
+Polyline Definition: click points; mark a corner in the list to give it a radius	Definice lomené čáry: klikej na body; rohu v seznamu lze dát poloměr
+Projection Definition	Definice průmětu
+Along a direction	Ve směru
+Normal	Kolmo
+Projection type:	Typ průmětu:
+Projected:	Promítané:
+The direction is an axis: of the axis system clicked, else of the part	Směrem je osa: z osového systému, na který se kliklo, jinak z dílu
+%1: press X, Y or Z for its axis	%1: stiskni X, Y nebo Z pro jeho osu
+Fill all three: what is projected, the support and the direction	Vyplň všechny tři: co se promítá, podporu a směr
+That sketch has no curves to project	Tento náčrt nemá křivky k promítnutí
+Projection added	Průmět přidán
+Projection edited	Průmět upraven
+Projection: click what is projected, the support, then the direction	Průmět: klikni na promítané, podporu a pak směr
+Remove Face Definition	Definice odstranění ploch
+pick the faces in the view	vyber plochy v pohledu
+%1 elements	Prvků: %1
+Faces are removed from one body: that face belongs to another one	Plochy se odstraňují z jednoho tělesa: tato plocha patří jinému
+%1 face(s) picked picked. Preview shows the result.	Vybráno ploch: %1. Náhled ukáže výsledek.
+Preview: the body without those faces	Náhled: těleso bez těchto ploch
+Faces removed	Plochy odstraněny
+Remove Face edited	Odstranění ploch upraveno
+Revolution Surface Definition	Definice rotační plochy
+Profile:	Profil:
+a sketch or a curve	náčrt nebo křivka
+Revolution axis:	Osa rotace:
+a line or an axis	přímka nebo osa
+Angular Limits	Úhlové meze
+Angle 1:	Úhel 1:
+Angle 2:	Úhel 2:
+Pick the profile: click the Profile field, then a sketch or a curve	Vyber profil: klikni do pole Profil a pak na náčrt nebo křivku
+Pick the axis: click the Revolution axis field, then a line, an axis or a straight edge	Vyber osu: klikni do pole Osa rotace a pak na přímku, osu nebo přímou hranu
+The angles add up to nothing	Úhly dohromady nic nedávají
+That sketch has no curves to revolve	Tento náčrt nemá křivky k otočení
+The kind of profile of an existing surface cannot be changed: make a new one	Druh profilu hotové plochy nelze změnit: vytvoř novou
+Revolution surface added	Rotační plocha přidána
+Revolution surface edited	Rotační plocha upravena
+Revolve: click the profile (a sketch or a curve), then the axis	Rotační plocha: klikni na profil (náčrt nebo křivku) a pak na osu
+Spiral Curve Definition	Definice spirály
+Center point:	Středový bod:
+Reference direction:	Referenční směr:
+Center H:	Střed H:
+Center V:	Střed V:
+Start angle:	Počáteční úhel:
+Angle & Radius	Úhel a poloměr
+Angle & Pitch	Úhel a stoupání
+Radius & Pitch	Poloměr a stoupání
+End angle:	Koncový úhel:
+Pick the support: a plane or a flat face	Vyber podporu: rovinu nebo rovinnou plochu
+Spiral added	Spirála přidána
+Spiral edited	Spirála upravena
+Spiral Curve Definition: click the support, then the center point if it is not the origin	Definice spirály: klikni na podporu a na středový bod, pokud to není počátek
+Spline Definition	Definice splinu
+Tangents Direction	Směr tečny
+Curvature Direction	Směr křivosti
+Curvature Radius	Poloměr křivosti
+Add Point After	Přidat bod za
+Add Point Before	Přidat bod před
+Replace Point	Nahradit bod
+Close Spline	Uzavřít spline
+Explicit	Explicitní
+From curve	Z křivky
+Click a line, plane or curve	Klikni na přímku, rovinu nebo křivku
+Tangent Tension:	Napětí tečny:
+Curvature continuity comes later	Křivostní návaznost přijde později
+Remove Point	Odebrat bod
+Remove Tgt.	Odebrat tečnu
+Reverse Tgt.	Obrátit tečnu
+Remove Cur.	Odebrat křivost
+Hide parameters <<	Skrýt parametry <<
+Show parameters >>	Zobrazit parametry >>
+A closed spline needs at least three points	Uzavřený spline potřebuje aspoň tři body
+%1 is in the list already	%1 už je v seznamu
+Pick a point first: the element gives its tangent	Nejdřív vyber bod: prvek mu dá tečnu
+The element does not give a tangent that way	Prvek tímto způsobem tečnu nedává
+Spline added	Spline přidán
+Spline edited	Spline upraven
+Click the points the spline goes through	Klikni na body, přes které spline vede
+Spline Definition: click points; a line, plane or curve gives the marked point's tangent	Definice splinu: klikej na body; přímka, rovina nebo křivka dá tečnu vybraného bodu
+Split Definition	Definice rozdělení
+Pick the element to cut	Vyber prvek k rozříznutí
+a solid, a surface or a curve	těleso, plocha nebo křivka
+Element to cut:	Prvek k rozříznutí:
+Cutting elements	Řezné prvky
+Other side	Druhá strana
+Elements to remove:	Odstraněné prvky:
+Elements to keep:	Ponechané prvky:
+Ignore no intersecting elements	Ignorovat prvky bez průniku
+Keep elements in half space	Ponechat prvky v poloprostoru
+Split - Solid: the body is changed	Rozdělit – těleso: těleso se změní
+Split - Surface: makes a new Split, hides the source	Rozdělit – plocha: vznikne nové rozdělení, zdroj se skryje
+Split - Curve: makes a new Split, hides the source	Rozdělit – křivka: vznikne nové rozdělení, zdroj se skryje
+%1  (other side)	%1  (druhá strana)
+Pick the element to cut and a cutting element	Vyber prvek k rozříznutí a řezný prvek
+Red goes away. Click it, or Other side, to swap.	Červené zmizí. Kliknutím na ně, nebo Druhá strana, se prohodí.
+An element cannot cut itself	Prvek nemůže rozříznout sám sebe
+A point cuts a curve only	Bodem lze dělit jen křivku
+Split added	Rozdělení přidáno
+Split edited	Rozdělení upraveno
+Split: pick the element to cut, then the cutting elements	Rozdělit: vyber prvek k rozříznutí a pak řezné prvky
+Swept Surface Definition	Definice tažené plochy
+Profile type: Explicit	Typ profilu: explicitní
+a line or another curve	přímka nebo jiná křivka
+Guide curve:	Vodicí křivka:
+a polyline or another curve	lomená čára nebo jiná křivka
+none (a surface or a direction)	nic (plocha nebo směr)
+No reference	Bez reference
+Pick the profile: click the Profile field, then a line or another curve	Vyber profil: klikni do pole Profil a pak na přímku nebo jinou křivku
+Pick the guide curve: click the Guide curve field, then a polyline or another curve	Vyber vodicí křivku: klikni do pole Vodicí křivka a pak na lomenou čáru nebo jinou křivku
+Swept surface added	Tažená plocha přidána
+Swept surface edited	Tažená plocha upravena
+Swept Surface: click the profile, then the guide curve; a surface or a direction is optional	Tažená plocha: klikni na profil a pak na vodicí křivku; plocha nebo směr jsou volitelné
+ThickSurface Definition	Definice zesílené plochy
+First Offset:	První odsazení:
+Second Offset:	Druhé odsazení:
+Object to offset:	Objekt k odsazení:
+More>>	Více >>
+%1 is a solid: click a surface	%1 je těleso: klikni na plochu
+Preview: the solid as it would be	Náhled: těleso, jak by vypadalo
+ThickSurface added	Zesílená plocha přidána
+ThickSurface edited	Zesílená plocha upravena
+ThickSurface: click the surface, give the offsets	Zesílit plochu: klikni na plochu a zadej odsazení
+Thickness Definition	Definice tloušťky
+Positive adds material to the faces, negative takes it away	Kladná hodnota materiál na plochy přidá, záporná ubere
+Default thickness:	Výchozí tloušťka:
+Default thickness faces:	Plochy s výchozí tloušťkou:
+Pick the faces in the view first	Nejdřív vyber plochy v pohledu
+The thickness must not be zero	Tloušťka nesmí být nula
+A thickness works on one body: that face belongs to another one	Tloušťka pracuje na jednom tělese: tato plocha patří jinému
+%1 face(s) picked (with the tangent ones). Preview shows the result.	Vybráno ploch: %1 (včetně tečných). Náhled ukáže výsledek.
+Preview: the thickness as it would be	Náhled: tloušťka, jak by vypadala
+Thickness added	Tloušťka přidána
+Thickness edited	Tloušťka upravena
+ Definition	 – definice
+Axis-Angle	Osa a úhel
+Direction, distance	Směr a vzdálenost
+Point to point	Z bodu do bodu
+Definition Mode:	Způsob zadání:
+Vector Definition:	Zadání vektoru:
+Point or vertex	Bod nebo vrchol
+Plane or planar face	Rovina nebo rovinná plocha
+Line, axis or edge	Přímka, osa nebo hrana
+Plane, line or point	Rovina, přímka nebo bod
+Click an axis system, or fill the three	Klikni na osový systém, nebo vyplň všechny tři
+Axis system:	Osový systém:
+Start point:	Počáteční bod:
+End point:	Koncový bod:
+XY plane:	Rovina XY:
+Ratio %1:	Poměr %1:
+Move	Přesunout
+Move: the element itself goes to the mirrored place. Copy: it stays and a mirrored one is made	Přesunout: prvek sám přejde na zrcadlové místo. Kopírovat: zůstane a vytvoří se zrcadlový
+Result:	Výsledek:
+The Geometrical Set the copy goes into	Geometrická skupina, do které jde kopie
+Hide initial element	Skrýt původní prvek
+Pick a solid, surfaces or curves, then what to mirror them in	Vyber těleso, plochy nebo křivky a pak podle čeho je zrcadlit
+Pick a solid (it is turned), or surfaces and curves (they are copied)	Vyber těleso (otočí se), nebo plochy a křivky (zkopírují se)
+Pick a solid (it is scaled), or surfaces and curves (they are copied)	Vyber těleso (změní měřítko), nebo plochy a křivky (zkopírují se)
+Pick a solid (it is stretched), or surfaces and curves (they are copied)	Vyber těleso (roztáhne se), nebo plochy a křivky (zkopírují se)
+Pick a solid (it is moved), or surfaces and curves (they are copied)	Vyber těleso (posune se), nebo plochy a křivky (zkopírují se)
+Solid: a mirrored body is made	Těleso: vznikne zrcadlové těleso
+Solid: the body is turned	Těleso: těleso se otočí
+Solid: the body is scaled	Těleso: těleso změní měřítko
+Solid: the body is stretched	Těleso: těleso se roztáhne
+Solid: the body is moved	Těleso: těleso se posune
+Surface / curve: a copy is made	Plocha / křivka: vznikne kopie
+Curve: the new one takes the place of the source, which is hidden	Křivka: nová nahradí zdroj, který se skryje
+Surface: it is moved	Plocha: přesune se
+Pick the elements and the vector	Vyber prvky a vektor
+Pick a plane or a planar face	Vyber rovinu nebo rovinnou plochu
+Pick a line, an axis or an edge	Vyber přímku, osu nebo hranu
+Pick a point or a vertex	Vyber bod nebo vrchol
+%1 added	%1 – přidáno
+%1 edited	%1 – upraveno
+Symmetry: pick a solid, surfaces or curves, then a plane, a line or a point	Symetrie: vyber těleso, plochy nebo křivky a pak rovinu, přímku nebo bod
+Rotate: pick a solid, surfaces or curves, then the axis	Otočit: vyber těleso, plochy nebo křivky a pak osu
+Scaling: pick a solid, surfaces or curves, then a point	Měřítko: vyber těleso, plochy nebo křivky a pak bod
+Affinity: pick a solid, surfaces or curves, then the axis system and the ratios	Afinita: vyber těleso, plochy nebo křivky, pak osový systém a poměry
+Translate: pick a solid, surfaces or curves, then the direction	Posunout: vyber těleso, plochy nebo křivky a pak směr
+User Pattern Definition	Definice pole podle bodů
+A sketch with points (its row in the tree)	Náčrt s body (jeho řádek ve stromu)
+Positions:	Polohy:
+The sketch point the original stands at: each copy keeps the original's position relative to it	Bod náčrtu, na kterém stojí originál: každá kopie zachová polohu originálu vůči němu
+Anchor:	Kotva:
+Instances:	Instance:
+Pick the sketch with the positions: its row in the tree	Vyber náčrt s polohami: jeho řádek ve stromu
+The sketch has no point for a copy (besides the anchor and construction points)	Náčrt nemá bod pro kopii (kromě kotvy a konstrukčních bodů)
+%1 has no points: draw them with the Point tool of the sketcher	%1 nemá body: nakresli je nástrojem Bod v náčrtníku
+User Pattern added	Pole podle bodů přidáno
+User Pattern edited	Pole podle bodů upraveno
+This pattern does not stand on a sketch's points and cannot be edited here	Toto pole nestojí na bodech náčrtu a tady ho upravit nelze
+User Pattern: the sketch in the tree, the anchor (a point row of the sketch, or the list), the features	Pole podle bodů: náčrt ve stromu, kotva (řádek bodu náčrtu nebo ze seznamu), prvky
+Feature Reorder	Změna pořadí prvku
+Move %1 to a new place:	Přesunout %1 na nové místo:
+After	Za
+Before	Před
+The feature goes just below the one picked.	Prvek půjde hned pod vybraný.
+The feature goes just above the one picked.	Prvek půjde hned nad vybraný.
+Feature moved	Prvek přesunut
+Feature moved, but: %1	Prvek přesunut, ale: %1
+Measure Item: the properties of one element (length, radius, area, volume...)	Změřit prvek: vlastnosti jednoho prvku (délka, poloměr, obsah, objem...)
+Any geometry	Libovolná geometrie
+Any geometry, infinite	Libovolná geometrie, nekonečná
+Picking point	Vybrání bodu
+Point only	Jen bod
+Edge only	Jen hrana
+Surface only	Jen plocha
+Product only	Jen sestava
+Part only	Jen díl
+Picking axis	Vybrání osy
+Edge limits	Meze hrany
+Arc center	Střed oblouku
+Center of 3 points arc	Střed oblouku ze 3 bodů
+Selection 1 mode:	Režim výběru 1:
+Selection 2 mode:	Režim výběru 2:
+Other axis:	Jiná osa:
+Measuring in another axis system comes in a later step	Měření v jiném osovém systému přijde v dalším kroku
+Calculation mode:	Způsob výpočtu:
+Exact else approximate	Přesně, jinak přibližně
+Results	Výsledky
+Selection 1:	Výběr 1:
+Selection 2:	Výběr 2:
+Minimum distance:	Nejmenší vzdálenost:
+Keep measure	Ponechat měření
+Every measure made while this is on is kept in the tree under Measures	Každé měření provedené při zapnutí se uloží do stromu pod Měření
+Create geometry	Vytvořit geometrii
+Points at the two ends of the measure (Measure Between) or at the point of the element (Measure Item)	Body na obou koncích měření (mezi prvky) nebo v bodě prvku (prvek)
+Customize...	Přizpůsobit...
+Pick the second element	Vyber druhý prvek
+Pick the first element in the view or in the tree	Vyber první prvek v pohledu nebo ve stromu
+Selection %1	Výběr %1
+%1 is not what %2 mode takes	%1 nepatří do režimu %2
+%1: pick a body, a face, an edge or a vertex of the %2	%1: vyber těleso, plochu, hranu nebo vrchol (%2)
+Picking point: click on the geometry in the view	Vybrání bodu: klikni na geometrii v pohledu
+Point %1	Bod %1
+Picking axis: click in the view	Vybrání osy: klikni v pohledu
+Edge limits: click near an end of an edge	Meze hrany: klikni blízko konce hrany
+End %1 of %2	Konec %1 z %2
+Arc center: pick the edge of a circle or an arc, or a sphere	Střed oblouku: vyber hranu kružnice nebo oblouku, nebo kouli
+Center %1 of %2	Střed %1 z %2
+Coordinate: choose it in the list again to enter the numbers	Souřadnice: vyber ji v seznamu znovu a zadej čísla
+Intersection takes straight edges, axes, planar faces and planes	Průnik bere přímé hrany, osy, rovinné plochy a roviny
+Intersection: pick the element that crosses %1	Průnik: vyber prvek, který protíná %1
+%1 and %2 do not meet in a point	%1 a %2 se neprotínají v bodě
+Intersection %1	Průnik %1
+Center of 3 points arc: pick vertices or click on the arc	Střed oblouku ze 3 bodů: vyber vrcholy nebo klikni na oblouk
+Center of 3 points arc: point %1 of 3 taken	Střed oblouku ze 3 bodů: vybrán bod %1 ze 3
+The three points lie on one line: no circle	Tři body leží na přímce: kružnice není
+Arc center %1	Střed oblouku %1
+Pick or enter Selection 1 first	Nejdřív vyber nebo zadej Výběr 1
+Coordinate	Souřadnice
+Coordinate %1	Souřadnice %1
+Angle by 3 points	Úhel ze 3 bodů
+Angle by 3 points: pick three existing points	Úhel ze 3 bodů: vyber tři existující body
+Angle by 3 points: point %1 of 3 taken	Úhel ze 3 bodů: vybrán bod %1 ze 3
+Two of the points are the same	Dva z bodů jsou stejné
+Projected angle comes later	Promítnutý úhel přijde později
+Nothing to measure there	Tady není co měřit
+Calculation mode: Exact	Způsob výpočtu: přesný
+Measure Item Customization	Přizpůsobení měření prvku
+Projected Angle	Promítnutý úhel
+Point 1	Bod 1
+Point 2	Bod 2
+Point 3	Bod 3
+Direction Vector	Směrový vektor
+Center point	Středový bod
+Center of gravity	Těžiště
+Comes in a later step	Přijde v dalším kroku
+These two cannot be measured	Tyto dva nelze změřit
+Point 1 %1\nPoint 2 %2	Bod 1 %1\nBod 2 %2
+Parallel planes: the gap between the planes is %1	Rovnoběžné roviny: mezera mezi nimi je %1
+The two touch or cross	Oba se dotýkají nebo protínají
+Minimum distance: %1	Nejmenší vzdálenost: %1
+Measure Between Customization	Přizpůsobení měření mezi prvky
+Specifications	Parametry
+Minimum Distance / Curve Length / Angle	Nejmenší vzdálenost / délka křivky / úhel
+Smallest Angle	Nejmenší úhel
+Maximum Distance	Největší vzdálenost
+Maximum Distance from 1 to 2	Největší vzdálenost od 1 k 2
+Display Options	Zobrazení
+Panel	Panel
+Material	Materiál
+Database...	Databáze...
+Search the dataset of materials and use one of them	Prohledat sadu materiálů a jeden použít
+Result	Výsledek
+The density the figures are worked out with. A value typed here is not kept in the design; choose a material to keep one.	Hustota, se kterou se počítá. Ručně zadaná hodnota se v návrhu neuloží; pro uložení vyber materiál.
+Density:	Hustota:
+Volume:	Objem:
+Area:	Obsah:
+Mass:	Hmotnost:
+Center of gravity G:	Těžiště G:
+Principal moments:	Hlavní momenty:
+A point at the center of gravity, in a Geometrical Set of the part	Bod v těžišti v geometrické skupině dílu
+(no material)	(bez materiálu)
+%1  (%2 g/cm³)	%1  (%2 g/cm³)
+The material belongs to the part: set it in the part's own window	Materiál patří dílu: nastav ho v okně dílu
+The whole design (%1 bodies)	Celý návrh (těles: %1)
+%1 cm³   (%2 mm³)	%1 cm³   (%2 mm³)
+%1 mm²	%1 mm²
+%1 kg	%1 kg
+(%1 ; %2 ; %3) mm	(%1 ; %2 ; %3) mm
+%1 ; %2 ; %3  kg·mm²	%1 ; %2 ; %3  kg·mm²
+Selection: %1	Výběr: %1
+Density: %1 g/cm³	Hustota: %1 g/cm³
+Volume: %1	Objem: %1
+Area: %1	Obsah: %1
+Mass: %1	Hmotnost: %1
+Center of gravity: %1	Těžiště: %1
+Worked out with the density typed here; it is not kept in the design	Vypočteno s hustotou zadanou zde; v návrhu se neuloží
+No material: 1 g/cm³ is taken; choose a material or type a density	Bez materiálu: počítá se 1 g/cm³; vyber materiál nebo zadej hustotu
+Materials database	Databáze materiálů
+Search: steel, aluminium, 6061, ...	Hledej: ocel, hliník, 6061, ...
+%1   -   %2 g/cm³  (%3)	%1   -   %2 g/cm³  (%3)
+click here, then the faces to draft	klikni sem a pak na plochy pro úkos
+click here, then a plane or a face	klikni sem a pak na rovinu nebo plochu
+none: from the neutral element	žádný: podle neutrálního prvku
+\nTry a smaller angle, the other Propagation, or Reverse.	\nZkus menší úhel, jiné šíření nebo Obrátit.
+That cannot be the profile: the kernel extrudes a sketch, a line of a length, a spline or an edge of a body. Click the Direction field to take it as the direction.	Tohle nemůže být profil: jádro vytahuje náčrt, úsečku s délkou, spline nebo hranu tělesa. Klikni do pole Směr, aby se vzal jako směr.
+That face is %1: click the wall of a hole, a cylinder or a cone	Tato plocha je %1: klikni na stěnu díry, válce nebo kužele
+not round	není kulatá
+The axis as it would be	Osa, jak by vypadala
+Preview: the axis as it would be	Náhled: osa, jak by vypadala
+First	První
+Second	Druhá
+Click the first curve (an edge)	Klikni na první křivku (hranu)
+A support is the surface one of the curves lies on: click the curve first	Podpora je plocha, na které leží jedna z křivek: nejdřív klikni na křivku
+Intersect	Průnik
+%1 is the target body: click the other one	%1 je cílové těleso: klikni na druhé
+Preview or OK make the result	Náhled nebo OK vytvoří výsledek
+Preview: the result as it would be	Náhled: výsledek, jak by vypadal
+%1 edge(s)	Hran: %1
+\n(The elements it is about are red in the view.)	\n(Prvky, kterých se to týká, jsou v pohledu červené.)
+\nTry smaller lengths, or the other Propagation (Tangency or Minimal).	\nZkus menší délky, nebo jiné šíření (Tečné nebo Minimální).
+a point	bod
+a plane or a face	rovina nebo plocha
+a line, a curve or an edge	přímka, křivka nebo hrana
+(as defined)	(podle definice)
+%1: click a point of it	%1: klikni na jeho bod
+Click a curve, a line or a point	Klikni na křivku, přímku nebo bod
+Contact	Dotyk
+Offset	Odsazení
+Angle	Úhel
+Coincidence	Ztotožnění
+The two elements must be on different components: that one is on %1 too	Oba prvky musí být na různých součástech: i tento je na %1
+Preview or OK make the constraint	Náhled nebo OK vytvoří vazbu
+Click the second element	Klikni na druhý prvek
+The part's file cannot be read: %1	Soubor dílu nelze přečíst: %1
+That axis is not under a component of this product	Tato osa nepatří pod součást této sestavy
+Preview: the constraint as it holds	Náhled: jak vazba drží
+ face	 plocha
+align (coincidence, contact or offset of planes, axes or points)	zarovnání (ztotožnění, dotyk nebo odsazení rovin, os či bodů)
+insert (a circle into a hole)	vložení (kružnice do díry)
+does not hold	nedrží
+Solids or features: one kind at a time	Tělesa, nebo prvky: vždy jen jeden druh
+Pick a sketch or an edge for the curve, or a feature to repeat	Vyber náčrt nebo hranu jako křivku, nebo prvek k opakování
+Pick an edge for the curve, or a face of the feature to repeat	Vyber hranu jako křivku, nebo plochu prvku k opakování
+(a curve this window does not pick)	(křivka, kterou toto okno nevybírá)
+No.	Č.
+Curves	Křivky
+Supports	Podpory
+Closed contour	Uzavřený obrys
+Open contour: click the next edge	Otevřený obrys: klikni na další hranu
+Mark the edges in the list first, then click their surface	Nejdřív označ hrany v seznamu a pak klikni na jejich plochu
+The support must be the surface the marked edge lies on	Podporou musí být plocha, na které označená hrana leží
+Click the surface the marked edge lies on	Klikni na plochu, na které označená hrana leží
+Radius	Poloměr
+Click the surfaces to heal; click one again to take it out	Klikni na plochy, které opravit; dalším kliknutím plochu odebereš
+a line, an axis or a straight edge	přímka, osa nebo přímá hrana
+    Radius:	    Poloměr:
+    Chord:	    Tětiva:
+Simple	Jednoduchá
+Tapered	Kuželová
+Counterbored	S válcovým zahloubením
+Countersunk	S kuželovým zahloubením
+Counterdrilled	S válcovým a kuželovým zahloubením
+\nTry a thinner wall, or other faces to remove.	\nZkus tenčí stěnu, nebo odstranit jiné plochy.
+Plane	Rovina
+Click the elements to join	Klikni na prvky ke spojení
+Curves are being joined: pick curves or edges	Spojují se křivky: vyber křivky nebo hrany
+Click the elements to join; click one again to take it out	Klikni na prvky ke spojení; dalším kliknutím prvek odebereš
+Infinite	Nekonečná
+Edge	Hrana
+Face	Plocha
+Spine	Páteřní křivka
+Coupling	Párování
+Relimitation	Ořezání
+   Tangent	   Tečná
+Pick a plane, a flat face or a feature to mirror	Vyber rovinu, rovinnou plochu nebo prvek k zrcadlení
+Surfaces and curves are mirrored by Symmetry	Plochy a křivky zrcadlí Symetrie
+Pick a plane or a flat face	Vyber rovinu nebo rovinnou plochu
+The original stays	Originál zůstává
+Solids, surfaces or features: one kind at a time	Tělesa, plochy, nebo prvky: vždy jen jeden druh
+Pick a solid or a surface	Vyber těleso nebo plochu
+%1: click one of its axes in the view	%1: klikni v pohledu na jednu z jeho os
+Pick a plane, a line, an axis or an edge	Vyber rovinu, přímku, osu nebo hranu
+Pick a plane, a face, a line, an axis or an edge	Vyber rovinu, plochu, přímku, osu nebo hranu
+Start	Začátek
+End	Konec
+click here, then a circular edge	klikni sem a pak na kruhovou hranu
+a sketch, a line, a curve or an edge	náčrt, přímka, křivka nebo hrana
+a plane or a flat face	rovina nebo rovinná plocha
+the origin	počátek
+the support's own	vlastní směr podpory
+none: flat (click a surface to wind it on)	žádná: rovinná (klikni na plochu, na kterou ji navinout)
+Points	Body
+Tensions	Napětí
+ (reversed)	 (obráceně)
+Vector	Vektor
+The element of an existing Translate stays	Prvek existujícího posunutí zůstává
+Solids are moved, surfaces and curves copied: one kind at a time	Tělesa se přesouvají, plochy a křivky kopírují: vždy jen jeden druh
+Pick an axis system, or click Origin and fill the three	Vyber osový systém, nebo klikni na Počátek a vyplň všechny tři
+An axis system goes into the field Axis system	Osový systém patří do pole Osový systém
+Origin	Počátek
+Pick a solid, a surface or a curve	Vyber těleso, plochu nebo křivku
+, construction	, konstrukční
+. Pick the Anchor: the sketch point the original stands at	. Vyber kotvu: bod náčrtu, na kterém stojí originál
+Pick a sketch with points, or a feature to repeat	Vyber náčrt s body, nebo prvek k opakování
+Pick a face of the feature to repeat; the sketch is picked in the tree	Vyber plochu prvku k opakování; náčrt se vybírá ve stromu
+Angle: %1	Úhel: %1
+Point 1: %1	Bod 1: %1
+Point 2: %1	Bod 2: %1
+Point 3: %1	Bod 3: %1
+Point: %1	Bod: %1
+Length: %1	Délka: %1
+Direction vector: %1	Směrový vektor: %1
+Radius: %1	Poloměr: %1
+Diameter: %1	Průměr: %1
+Center point: %1	Středový bod: %1
+Plane: %1 x + %2 y + %3 z - %4 = 0	Rovina: %1 x + %2 y + %3 z - %4 = 0
+Perimeter: %1	Obvod: %1
+Angle By 3 Points	Úhel ze 3 bodů
+Description	Popis
+Diameter	Průměr
+Surface	Plocha
+Area	Obsah
+Perimeter	Obvod
+Volume	Objem
+dX %1   dY %2   dZ %3	dX %1   dY %2   dZ %3
+Geometrical Set	Geometrická skupina
+Apply	Použít
+
+Assembly (*.mlasm);;Part (*.mlpart);;Design (*.mitcad)	Sestava (*.mlasm);;Díl (*.mlpart);;Návrh (*.mitcad)

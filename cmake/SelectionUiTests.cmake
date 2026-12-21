@@ -1,0 +1,311 @@
+# SPDX-License-Identifier: MIT
+# The same visible Qt selection-card assertions on every desktop platform.
+# Linux needs its own hidden X server; Windows needs the configured Mesa VM.
+if(BUILD_TESTING AND TARGET mitcad AND TARGET mitcad-cli)
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  set(selection_ui_platform "")
+  # Each test has its own settings (an INI file, not the registry),
+  # autosave, project, thumbnail, crash and discovery folders, MCP listens
+  # on a port the system picks, and the in-process test driver sends its
+  # events to the app's own widgets and grabs its own windows, so nothing
+  # of one test is another's. On Linux each also has a hidden X server of
+  # its own (xvfb-run). On Linux and Windows they therefore run beside the
+  # other tests; the test runner holds them to the machine's UI entries at
+  # once and reruns one that failed beside others alone
+  # (tools/testrun/README.md, mitcad#832, mitcad#870). Windows: no window
+  # is activated by the system in the VM's session 0 (ssh), so no other
+  # process can deactivate one and hide its tooltip or focus, as with the
+  # PowerShell UI tests, which already run side by side there. On macOS
+  # they share the macos_desktop resource lock: one Aqua session, whose
+  # frontmost application, key window and menu bar every UI test shares.
+  # Other tests may run beside them (tools/test-macos.sh).
+  set(selection_ui_alone "")
+  if(APPLE AND MITCAD_MACOS_UI_TESTS)
+    set(selection_ui_platform macos)
+    set(selection_ui_alone RESOURCE_LOCK macos_desktop)
+  elseif(WIN32 AND MITCAD_MESA_DIR)
+    set(selection_ui_platform windows)
+  elseif(UNIX AND NOT APPLE)
+    find_program(MITCAD_XVFB_RUN_EXECUTABLE xvfb-run)
+    if(MITCAD_XVFB_RUN_EXECUTABLE)
+      set(selection_ui_platform linux)
+    endif()
+  endif()
+  # selection_ui_command_prefix(<display>): selection_ui_prefix, the
+  # command's prefix; on Linux xvfb-run looking for a free display from a
+  # number of the test's own. xvfb-run -a
+  # takes the first number without a lock file and only then starts the
+  # server, so tests starting at the same moment from one number could
+  # pick the same one; the shell UI tests use 90-189 (tools/ui-test-lib.sh).
+  function(selection_ui_command_prefix display)
+    if(selection_ui_platform STREQUAL "linux")
+      set(selection_ui_prefix "${MITCAD_XVFB_RUN_EXECUTABLE}" -a -n ${display} -s "-screen 0 1600x1000x24"
+          PARENT_SCOPE)
+    else()
+      set(selection_ui_prefix "" PARENT_SCOPE)
+    endif()
+  endfunction()
+  if(Python3_Interpreter_FOUND AND selection_ui_platform)
+    set(selection_ui_test "app.ui-${selection_ui_platform}-selection-owners")
+    selection_ui_command_prefix(200)
+    add_test(NAME "${selection_ui_test}"
+      COMMAND ${selection_ui_prefix} "${Python3_EXECUTABLE}"
+              "${CMAKE_SOURCE_DIR}/tools/ui-selection-owners-test.py"
+              "$<TARGET_FILE:mitcad>" "$<TARGET_FILE:mitcad-cli>"
+              "${CMAKE_BINARY_DIR}/ui-${selection_ui_platform}-selection-owners"
+              "$<TARGET_FILE_DIR:Qt6::Core>")
+    set_tests_properties("${selection_ui_test}" PROPERTIES TIMEOUT 240 ${selection_ui_alone}
+      ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+    if(selection_ui_platform STREQUAL "linux")
+      set_property(TEST "${selection_ui_test}" APPEND PROPERTY ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1")
+    endif()
+  endif()
+endif()
+
+# The same text-based formula editor and limits acceptance on every platform.
+if(BUILD_TESTING AND TARGET mitcad AND TARGET mitcad-cli AND Python3_Interpreter_FOUND
+   AND selection_ui_platform)
+  set(formula_ui_test "app.ui-${selection_ui_platform}-formula-builder")
+  selection_ui_command_prefix(220)
+  add_test(NAME "${formula_ui_test}"
+    COMMAND ${selection_ui_prefix} "${Python3_EXECUTABLE}"
+            "${CMAKE_SOURCE_DIR}/tools/ui-formula-builder-test.py"
+            "$<TARGET_FILE:mitcad>" "$<TARGET_FILE:mitcad-cli>"
+            "${CMAKE_BINARY_DIR}/ui-${selection_ui_platform}-formula-builder"
+            "$<TARGET_FILE_DIR:Qt6::Core>")
+  set_tests_properties("${formula_ui_test}" PROPERTIES TIMEOUT 420 ${selection_ui_alone}
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+  if(selection_ui_platform STREQUAL "linux")
+    set_property(TEST "${formula_ui_test}" APPEND PROPERTY ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1")
+  endif()
+endif()
+
+# Assistant setup uses private config homes and a compiled stub on each platform.
+if(BUILD_TESTING AND TARGET mitcad AND TARGET mitcad-cli AND TARGET test_assistant_client
+   AND Python3_Interpreter_FOUND AND selection_ui_platform)
+  set(assistant_ui_test "app.ui-${selection_ui_platform}-assistant-setup")
+  selection_ui_command_prefix(240)
+  add_test(NAME "${assistant_ui_test}"
+    COMMAND ${selection_ui_prefix} "${Python3_EXECUTABLE}"
+            "${CMAKE_SOURCE_DIR}/tools/ui-assistant-setup-test.py"
+            "$<TARGET_FILE:mitcad>" "$<TARGET_FILE:mitcad-cli>" "$<TARGET_FILE:test_assistant_client>"
+            "${CMAKE_BINARY_DIR}/ui-${selection_ui_platform}-assistant-setup"
+            "$<TARGET_FILE_DIR:Qt6::Core>")
+  set_tests_properties("${assistant_ui_test}" PROPERTIES TIMEOUT 600 ${selection_ui_alone}
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+  if(selection_ui_platform STREQUAL "windows")
+    # Its copy buttons write the system clipboard and the driver reads it
+    # back. On Windows every test of one ssh logon shares that clipboard,
+    # so the tests that write it do not run at once (MesaRuntime.cmake);
+    # a Linux test has its X server's own.
+    set_property(TEST "${assistant_ui_test}" PROPERTY RESOURCE_LOCK system_clipboard)
+  endif()
+  if(selection_ui_platform STREQUAL "linux")
+    set_property(TEST "${assistant_ui_test}" APPEND PROPERTY ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1")
+  endif()
+endif()
+
+# Portable timeline inspection also runs on Linux and the Windows Mesa VM.
+# macOS uses its platform wrapper in MacUiTests.cmake.
+if(BUILD_TESTING AND TARGET mitcad AND TARGET mitcad-cli AND Python3_Interpreter_FOUND
+   AND selection_ui_platform AND NOT APPLE)
+  set(timeline_ui_test "app.ui-${selection_ui_platform}-timeline-inspection")
+  selection_ui_command_prefix(260)
+  add_test(NAME "${timeline_ui_test}"
+    COMMAND ${selection_ui_prefix} "${Python3_EXECUTABLE}"
+            "${CMAKE_SOURCE_DIR}/tools/ui-timeline-inspection-test.py"
+            "$<TARGET_FILE:mitcad>" "$<TARGET_FILE:mitcad-cli>"
+            "${CMAKE_BINARY_DIR}/ui-${selection_ui_platform}-timeline-inspection"
+            "$<TARGET_FILE_DIR:Qt6::Core>")
+  set_tests_properties("${timeline_ui_test}" PROPERTIES TIMEOUT 360 ${selection_ui_alone}
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+  if(selection_ui_platform STREQUAL "linux")
+    set_property(TEST "${timeline_ui_test}" APPEND PROPERTY ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1")
+  endif()
+endif()
+
+# The chat panel (mitcad#947) with its scripted test agent in place of Claude
+# Code, through the real live MCP server and bridge. Linux runs the same
+# script as tools/ui-chat-test.sh among check-all's UI tests; Windows and
+# macOS run it here (app.ui-windows-chat, app.ui-macos-chat).
+if(BUILD_TESTING AND TARGET mitcad AND TARGET mitcad-cli AND TARGET test_chat_agent
+   AND Python3_Interpreter_FOUND AND selection_ui_platform AND NOT selection_ui_platform STREQUAL "linux")
+  set(chat_ui_test "app.ui-${selection_ui_platform}-chat")
+  selection_ui_command_prefix(280)
+  add_test(NAME "${chat_ui_test}"
+    COMMAND ${selection_ui_prefix} "${Python3_EXECUTABLE}"
+            "${CMAKE_SOURCE_DIR}/tools/ui-chat-test.py"
+            "$<TARGET_FILE:mitcad>" "$<TARGET_FILE:test_chat_agent>"
+            "${CMAKE_BINARY_DIR}/ui-${selection_ui_platform}-chat"
+            "$<TARGET_FILE_DIR:Qt6::Core>")
+  set_tests_properties("${chat_ui_test}" PROPERTIES TIMEOUT 1200 ${selection_ui_alone}
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+endif()
+
+# Sign in Again in the chat panel (mitcad#1585): the scripted test agent and
+# a copy of it as the terminal (MITCAD_TEST_TERMINAL); the confirmation shown
+# whole in both layouts (mitcad#1590). Linux runs the same
+# script as tools/ui-chat-sign-in-again-test.sh among check-all's UI tests.
+if(BUILD_TESTING AND TARGET mitcad AND TARGET mitcad-cli AND TARGET test_chat_agent
+   AND Python3_Interpreter_FOUND AND selection_ui_platform AND NOT selection_ui_platform STREQUAL "linux")
+  set(chat_sign_in_ui_test "app.ui-${selection_ui_platform}-chat-sign-in-again")
+  selection_ui_command_prefix(300)
+  add_test(NAME "${chat_sign_in_ui_test}"
+    COMMAND ${selection_ui_prefix} "${Python3_EXECUTABLE}"
+            "${CMAKE_SOURCE_DIR}/tools/ui-chat-sign-in-again-test.py"
+            "$<TARGET_FILE:mitcad>" "$<TARGET_FILE:test_chat_agent>"
+            "${CMAKE_BINARY_DIR}/ui-${selection_ui_platform}-chat-sign-in-again"
+            "$<TARGET_FILE_DIR:Qt6::Core>")
+  set_tests_properties("${chat_sign_in_ui_test}" PROPERTIES TIMEOUT 450 ${selection_ui_alone}
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+endif()
+
+# Read-only BOM grouping and actual shown CSV/PDF on the default Qt frontend.
+if(BUILD_TESTING AND TARGET mitcad AND TARGET mitcad-cli AND Python3_Interpreter_FOUND
+   AND selection_ui_platform)
+  set(bom_ui_test "app.ui-${selection_ui_platform}-bom-grouping")
+  if(APPLE)
+    add_test(NAME "${bom_ui_test}"
+      COMMAND "${BASH_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/ui-macos-bom-grouping-test.sh"
+              "$<TARGET_FILE:mitcad>" "$<TARGET_FILE:mitcad-cli>"
+              "${CMAKE_BINARY_DIR}/ui-macos-bom-grouping")
+  else()
+    selection_ui_command_prefix(380)
+    add_test(NAME "${bom_ui_test}"
+      COMMAND ${selection_ui_prefix} "${Python3_EXECUTABLE}"
+              "${CMAKE_SOURCE_DIR}/tools/ui-bom-grouping-test.py"
+              "$<TARGET_FILE:mitcad>" "$<TARGET_FILE:mitcad-cli>"
+              "${CMAKE_BINARY_DIR}/ui-${selection_ui_platform}-bom-grouping"
+              "$<TARGET_FILE_DIR:Qt6::Core>")
+  endif()
+  set_tests_properties("${bom_ui_test}" PROPERTIES TIMEOUT 240 SKIP_RETURN_CODE 77 ${selection_ui_alone}
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+  if(selection_ui_platform STREQUAL "linux")
+    set_property(TEST "${bom_ui_test}" APPEND PROPERTY ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1")
+  endif()
+endif()
+
+# Insert > Component from Web (mitcad#1579): a page of the test's own HTTP
+# server with a STEP file, a zip of two and a PDF, through the real CEF
+# window of the web browser component the build made, used from the build
+# tree (MITCAD_BROWSER_COMPONENT_DIR: no download, no network beyond the
+# test's own server); only where the component is built
+# (app/webbrowser/CMakeLists.txt).
+get_property(selection_ui_web_browser GLOBAL PROPERTY MITCAD_BROWSER_COMPONENT_DIR)
+if(BUILD_TESTING AND TARGET mitcad AND TARGET mitcad-cli AND Python3_Interpreter_FOUND
+   AND selection_ui_platform AND selection_ui_web_browser)
+  set(web_ui_test "app.ui-${selection_ui_platform}-component-web")
+  if(APPLE)
+    add_test(NAME "${web_ui_test}"
+      COMMAND "${BASH_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/ui-macos-component-web-test.sh"
+              "$<TARGET_FILE:mitcad>" "$<TARGET_FILE:mitcad-cli>"
+              "${CMAKE_BINARY_DIR}/ui-macos-component-web" "${selection_ui_web_browser}")
+  else()
+    selection_ui_command_prefix(400)
+    add_test(NAME "${web_ui_test}"
+      COMMAND ${selection_ui_prefix} "${Python3_EXECUTABLE}"
+              "${CMAKE_SOURCE_DIR}/tools/ui-component-web-test.py"
+              "$<TARGET_FILE:mitcad>" "$<TARGET_FILE:mitcad-cli>"
+              "${CMAKE_BINARY_DIR}/ui-${selection_ui_platform}-component-web"
+              "$<TARGET_FILE_DIR:Qt6::Core>" "${selection_ui_web_browser}")
+  endif()
+  set_tests_properties("${web_ui_test}" PROPERTIES TIMEOUT 420 ${selection_ui_alone}
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+  if(selection_ui_platform STREQUAL "linux")
+    set_property(TEST "${web_ui_test}" APPEND PROPERTY ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1")
+    # The same view on a display scaled by 1.65 (mitcad#1654): the page
+    # fills it and a click at the button's place on the screen clicks it,
+    # also after the window's scale changes; the frames of the view's
+    # physical pixels (--device-scale, mitcad#1657: CEF given the view in
+    # physical pixels, the page's zoom the scale); the screen read with xwd,
+    # the clicks X input.
+    selection_ui_command_prefix(410)
+    add_test(NAME "app.ui-linux-component-web-scale"
+      COMMAND ${selection_ui_prefix} "${Python3_EXECUTABLE}"
+              "${CMAKE_SOURCE_DIR}/tools/ui-component-web-scale-test.py" --device-scale
+              "$<TARGET_FILE:mitcad>" "${CMAKE_BINARY_DIR}/ui-linux-component-web-scale"
+              "${selection_ui_web_browser}" "$<TARGET_FILE_DIR:Qt6::Core>")
+    set_tests_properties("app.ui-linux-component-web-scale" PROPERTIES TIMEOUT 420 ${selection_ui_alone}
+      ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1;LIBGL_ALWAYS_SOFTWARE=1")
+    # The same at an integer scale, 2 (mitcad#1716): with the window resized
+    # in steps, every frame drawn at the scale it was painted with, at 1.65
+    # above and at 2 here.
+    selection_ui_command_prefix(420)
+    add_test(NAME "app.ui-linux-component-web-scale-2"
+      COMMAND ${selection_ui_prefix} "${Python3_EXECUTABLE}"
+              "${CMAKE_SOURCE_DIR}/tools/ui-component-web-scale-test.py" --device-scale --scale 2
+              "$<TARGET_FILE:mitcad>" "${CMAKE_BINARY_DIR}/ui-linux-component-web-scale-2"
+              "${selection_ui_web_browser}" "$<TARGET_FILE_DIR:Qt6::Core>")
+    set_tests_properties("app.ui-linux-component-web-scale-2" PROPERTIES TIMEOUT 420 ${selection_ui_alone}
+      ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1;LIBGL_ALWAYS_SOFTWARE=1")
+  endif()
+endif()
+
+# WebGL in Component from Web's browser (mitcad#1861, GitHub
+# mitcad/Mitcad#333): a page of the test's own HTTP server makes a WebGL
+# context, draws a triangle and reads it back, through the GPU where there
+# is one and in software (SwiftShader) on the hidden displays here; the
+# same script on Linux and Windows, run by a wrapper on macOS; only where
+# the web browser component is built. In two sessions (mitcad#1906): a
+# failure of the GPU process given to the first leaves the marker the second
+# follows (WebGL in software only), and both check that Help > Send
+# Feedback's diagnostics carry the browser's WebGL, GPU and page errors.
+if(BUILD_TESTING AND TARGET mitcad AND Python3_Interpreter_FOUND
+   AND selection_ui_platform AND selection_ui_web_browser)
+  set(webgl_ui_test "app.ui-${selection_ui_platform}-component-web-webgl")
+  if(APPLE)
+    add_test(NAME "${webgl_ui_test}"
+      COMMAND "${BASH_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/ui-macos-component-web-webgl-test.sh"
+              "$<TARGET_FILE:mitcad>" "${CMAKE_BINARY_DIR}/ui-macos-component-web-webgl"
+              "${selection_ui_web_browser}")
+  else()
+    selection_ui_command_prefix(430)
+    add_test(NAME "${webgl_ui_test}"
+      COMMAND ${selection_ui_prefix} "${Python3_EXECUTABLE}"
+              "${CMAKE_SOURCE_DIR}/tools/ui-component-web-webgl-test.py"
+              "$<TARGET_FILE:mitcad>" "${CMAKE_BINARY_DIR}/ui-${selection_ui_platform}-component-web-webgl"
+              "$<TARGET_FILE_DIR:Qt6::Core>" "${selection_ui_web_browser}")
+  endif()
+  set_tests_properties("${webgl_ui_test}" PROPERTIES TIMEOUT 480 ${selection_ui_alone}
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+  if(selection_ui_platform STREQUAL "linux")
+    set_property(TEST "${webgl_ui_test}" APPEND PROPERTY ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1")
+  endif()
+endif()
+
+# In-app tutorials (mitcad#2012, docs/tutorials.md): a two-step tutorial of
+# a repository of the test's own listed and opened from Help > Tutorials...
+# in the real CEF view of the web browser component the build made; its
+# bridge's guide steps, a command refused, the steps completed with their
+# events, no bridge for a page outside the tutorial, Leave Tutorial; then, in
+# a run of its own, the example tutorials repository's tutorial
+# (docs/examples/tutorials, mitcad#2078) with each of its steps done, so that
+# a UI change that breaks the example fails here (the example's folder is in
+# the command, so that a change of it reruns the test). The same script on
+# Linux and Windows, run by a wrapper on macOS; only where the web browser
+# component is built.
+if(BUILD_TESTING AND TARGET mitcad AND TARGET mitcad-cli AND Python3_Interpreter_FOUND
+   AND selection_ui_platform AND selection_ui_web_browser)
+  set(tutorials_ui_test "app.ui-${selection_ui_platform}-tutorials")
+  if(APPLE)
+    add_test(NAME "${tutorials_ui_test}"
+      COMMAND "${BASH_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/ui-macos-tutorials-test.sh"
+              "$<TARGET_FILE:mitcad>" "$<TARGET_FILE:mitcad-cli>"
+              "${CMAKE_BINARY_DIR}/ui-macos-tutorials" "${selection_ui_web_browser}"
+              "${CMAKE_SOURCE_DIR}/docs/examples/tutorials")
+  else()
+    selection_ui_command_prefix(440)
+    add_test(NAME "${tutorials_ui_test}"
+      COMMAND ${selection_ui_prefix} "${Python3_EXECUTABLE}"
+              "${CMAKE_SOURCE_DIR}/tools/ui-tutorials-test.py"
+              "$<TARGET_FILE:mitcad>" "$<TARGET_FILE:mitcad-cli>"
+              "${CMAKE_BINARY_DIR}/ui-${selection_ui_platform}-tutorials"
+              "$<TARGET_FILE_DIR:Qt6::Core>" "${selection_ui_web_browser}"
+              "${CMAKE_SOURCE_DIR}/docs/examples/tutorials")
+  endif()
+  set_tests_properties("${tutorials_ui_test}" PROPERTIES TIMEOUT 720 ${selection_ui_alone}
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+  if(selection_ui_platform STREQUAL "linux")
+    set_property(TEST "${tutorials_ui_test}" APPEND PROPERTY ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1")
+  endif()
+endif()

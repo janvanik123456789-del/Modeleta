@@ -1,0 +1,42 @@
+# mitcad-sketch
+
+The general sketch of MitCad (mitcad#780): 2D geometry, entities,
+constraints and dimensions, the solve (through `mitcad-solver`), profile
+regions, projections, offsets, patterns, equal spacing, text (fonts,
+shaping, QR codes), SVG and DXF drawings, and the edits the sketch
+commands make (`SketchEdit`). It sits below the model's core, on
+`mitcad-model-base`, `mitcad-expr`, `mitcad-solver`, `mitcad-dxf` and
+`mitcad-vec3`.
+
+| Module | What it holds |
+|---|---|
+| `lib.rs` | Entities, constraints, dimensions, projections, texts and their file forms |
+| `def` | The sketch feature's definition (`SketchDef`, `SketchPlane`, `FrameDef`), its checks and solve, and its evaluated output (`SketchOutput`) |
+| `geometry`, `intersect`, `regions` | 2D curves, their intersections, the profile regions |
+| `solve` | The solve and its status |
+| `edit`, `modify`, `tools`, `points`, `cleanup`, `stale`, `convert`, `axes` | Sketch edits (`SketchEdit`) |
+| `fillet` | The tangent circle of a sketch fillet at a corner of a circular arc with a line or an arc (mitcad#1192) |
+| `conic` | Conic curves (mitcad#2236): the rational quadratic of two ends, a shoulder point and Rho, its pieces for Trim, Break and Extend, the Conic Curve tool and a conic's Rho (`SketchEdit::set_conic_rho`) |
+| `equation` | Equation curves (mitcad#2237): formulas of the design's parameters kept beside the fit point spline whose fixed points they place, placed again before every solve; Equation Curve and Edit Equation Curve |
+| `project` | Model geometry and other sketches' curves and points (`ProjectionSource`, `SketchEntityRef`, mitcad#904) projected into the sketch; linked projections that follow their sources |
+| `offset`, `pattern`, `spacing` | Offsets, patterns, equal spacing |
+| `text`, `fonts`, `code`, `svg`, `dxf` | Texts, font files, QR codes, SVG and DXF drawings |
+| `point_file`, `point_fit`, `bspline` | Insert Points (mitcad#2232): x y coordinates of a point file and airfoils (Selig, Lednicer) into the sketch, the least-squares cubic spline fit, the cubic B-spline basis it shares with the mesh tools' surface fit |
+| `legacy` | The shapes of early version 2 files |
+| `offset_hold` | Points held on derived offsets (mitcad#2278): a `coincident` with what a derived offset computes, solved as the exact offset of its source curve (`PointOnOffset`, `PointOnOffsetCorner` of the solver) |
+
+The model re-exports the crate as `mitcad_model::sketch` and the
+definition as `mitcad_model::features::sketch`, so code above the model
+names it as before. What needs the document stays in the model
+(`core/model/src/features/sketch.rs`): the sketch feature's references
+and checks against the timeline (`FeatureInfo`), its evaluation
+(`Evaluate`: the plane's frame, the sources of linked projections, which
+`project::follow_links` takes as a closure), and the features it names
+through links.
+
+An edit in the model's core does not recompile this crate; an edit here
+recompiles the model and what is above it.
+
+The crate's own tests (`cargo test -p mitcad-sketch`) run as the ctest
+`core.sketch`; tests through the JSON api are in
+`core/model-tests/sketch` and `core/model-tests/sketch-refs`.

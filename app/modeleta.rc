@@ -1,0 +1,2 @@
+// The application's icon on Windows (Explorer, taskbar, its windows): the Modeleta logo, resources/brand.
+IDI_ICON1 ICON "../resources/brand/modeleta.ico"

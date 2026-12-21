@@ -1,0 +1,2 @@
+# Commands that still have no description in app/NgCommandInfo.cpp. The list can only shrink: a new command needs a
+# description, and a command that has one leaves the list (the test commands.info checks both).

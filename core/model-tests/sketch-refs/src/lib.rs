@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: MIT
+//! Tests of the Mitcad model through its JSON api (mitcad#777): Sketch
+//! geometry from elsewhere and kept regular: regular polygons, equal
+//! spacing, driven references, dimension names, projections and their
+//! offsets, Convert to Sketch Geometry, assembly constraints, section
+//! curves and selected profile areas.
+//!
+//! A test crate of its own, so that a test added here recompiles only
+//! this crate (core/model-tests/README.md).
+#![cfg(test)]
+
+mod constraint_tests;
+mod convert_projected_tests;
+mod dimension_names_tests;
+mod driven_references_tests;
+mod equal_spacing_tests;
+mod profile_selection_tests;
+mod projected_offset_tests;
+mod projection_tests;
+mod regular_polygon_tests;
+mod section_curve_tests;
+// Project of another sketch's curves and points (mitcad#904).
+mod face_bounded_profiles_tests;
+mod sketch_projection_tests;
+// Driven dimensions used by their own sketch's dimensions (mitcad#1116).
+mod sketch_driven_uses_tests;
+// Project of a curved face: its outline seen along the sketch's normal
+// (mitcad#1265).
+mod face_outline_tests;
+// Project Again of a projection that stopped following its source
+// (mitcad#1303).
+mod project_again_tests;
+// A dimension's value that uses its own parameter keeps that parameter as
+// a user parameter (mitcad#1535).
+mod own_parameter_tests;
+// A 3D sketch dimension's value that uses its own parameter keeps that
+// parameter as a user parameter, as a planar one does (mitcad#1535).
+mod sketch3d_own_parameter_tests;
+// Remove Name: a parameter's automatic name back (mitcad#1577).
+mod remove_name_tests;
+// A linked projection whose source edge was merged with, or split from,
+// edges on the same curve (mitcad#1784).
+mod projection_successor_tests;
+// Letters of a text on a path picked where they overlapped, found again
+// when the text moves them apart; a letter whose outline does not close
+// (mitcad#1993).
+mod text_profiles_1993_tests;
+// A sketch on a planar face starts with the face's outline, and Convert to
+// Sketch Geometry takes a profile (mitcad#2051).
+mod face_outline_on_create_tests;
+// A sketch pattern's spacing or angle that uses a driven dimension of its
+// own sketch, solved after it like a driving dimension (mitcad#2057).
+mod pattern_driven_uses_2057_tests;
+// The face's own edges and the outline a sketch got when it was made do
+// not split an area the sketch's own curves close (mitcad#2197).
+mod own_area_profiles_2197_tests;
+// A 3D sketch created on a planar face keeps the frame it was placed with
+// when the face leans the other way (mitcad#2465).
+mod spatial_face_frame_2465_tests;

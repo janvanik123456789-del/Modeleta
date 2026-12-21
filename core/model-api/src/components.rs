@@ -1,0 +1,1358 @@
+// SPDX-License-Identifier: MIT
+//! Commands and queries of components and occurrences (F6, see
+//! `commands.md`).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+use super::ApiError;
+use super::dispatch::named_enum;
+use super::prelude::*;
+use mitcad_model::assembly::{from_rows, matrix_rows, matrix4};
+use mitcad_model::features::OccurrencePath;
+use mitcad_model::features::ValueInput;
+use mitcad_model::ids::{BodyUid, ComponentUid, FeatureUid, OccurrenceUid};
+use mitcad_model::kernel::Kernel;
+use mitcad_model::transform::Transform;
+use mitcad_model::{Document, InsertOptions};
+
+/// A placement in a command: rows of a rotation and a translation (3 or 4
+/// rows of 4 numbers), or a translation with an optional rotation about an
+/// axis through the origin (applied first).
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum TransformInput {
+    Rows(Vec<Vec<f64>>),
+    Parts(Parts),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Parts {
+    #[serde(default)]
+    translation: [f64; 3],
+    #[serde(default)]
+    rotation: Option<Rotation>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Rotation {
+    axis: [f64; 3],
+    /// Radians, right-handed.
+    angle: f64,
+}
+
+impl TransformInput {
+    pub(crate) fn transform(&self) -> Result<Transform, ApiError> {
+        match self {
+            Self::Rows(rows) => from_rows(rows).map_err(ApiError),
+            Self::Parts(parts) => {
+                let turn = match &parts.rotation {
+                    Some(r) => Transform::rotation([0.0; 3], r.axis, r.angle)
+                        .ok_or_else(|| ApiError("the rotation axis is zero".to_owned()))?,
+                    None => Transform::IDENTITY,
+                };
+                Ok(Transform::translation(parts.translation).after(&turn))
+            }
+        }
+    }
+}
+
+fn optional(input: Option<&TransformInput>) -> Result<Option<Transform>, ApiError> {
+    input.map(TransformInput::transform).transpose()
+}
+
+named_enum! {
+    #[derive(Debug, Deserialize)]
+    #[serde(tag = "cmd", rename_all = "snake_case", deny_unknown_fields)]
+    pub(crate) enum ComponentCommand {
+        "create_component" => CreateComponent {
+            #[serde(default)]
+            name: Option<String>,
+            #[serde(default)]
+            transform: Option<TransformInput>,
+            #[serde(default = "yes")]
+            activate: bool,
+            /// Its design policy (mitcad#220): a preset name or settings over
+            /// the general defaults; the general defaults when left out.
+            #[serde(default)]
+            policy: Option<Value>,
+        },
+        "components_from_bodies" => ComponentsFromBodies {
+            bodies: Vec<BodyUid>,
+        },
+        "activate_component" => ActivateComponent {
+            component: String,
+            /// As the document opens (mitcad#426): no undo step, no new revision.
+            #[serde(default)]
+            opening: bool,
+        },
+        "rename_component" => RenameComponent {
+            component: String,
+            name: String,
+        },
+        // The kind of the design file (CAD_CAT): "part", "product" or "mixed".
+        "set_design_kind" => SetDesignKind {
+            kind: mitcad_model::assembly::DesignKind,
+        },
+        "ground_occurrence" => GroundOccurrence {
+            occurrence: String,
+            #[serde(default = "yes")]
+            grounded: bool,
+        },
+        "set_occurrence_visible" => SetOccurrenceVisible {
+            occurrence: String,
+            #[serde(default)]
+            visible: Option<bool>,
+            /// A condition the visibility follows instead (mitcad#800); ""
+            /// removes it.
+            #[serde(default)]
+            expression: Option<String>,
+        },
+        "set_occurrence_transform" => SetOccurrenceTransform {
+            occurrence: String,
+            transform: TransformInput,
+            #[serde(default)]
+            capture: bool,
+        },
+        "copy_occurrence" => CopyOccurrence {
+            occurrence: String,
+            #[serde(default)]
+            transform: Option<TransformInput>,
+        },
+        "paste_new" => PasteNew {
+            occurrence: String,
+            #[serde(default)]
+            transform: Option<TransformInput>,
+        },
+        "delete_occurrence" => DeleteOccurrence {
+            occurrence: String,
+        },
+        "insert_component" => InsertComponent {
+            /// A design file; or `library` (mitcad#64).
+            #[serde(default)]
+            path: Option<String>,
+            // Boxed: the command enum stays small (clippy large_enum_variant).
+            #[serde(default)]
+            library: Option<Box<super::libraries::LibraryInput>>,
+            #[serde(default = "yes")]
+            link: bool,
+            #[serde(default)]
+            transform: Option<TransformInput>,
+            #[serde(default)]
+            name: Option<String>,
+            #[serde(default)]
+            base: Option<String>,
+            /// Placed by a mount frame (mitcad#525).
+            #[serde(default)]
+            mount: Option<Box<mitcad_model::MountInput>>,
+            /// Linked with options (mitcad#801): values of the source's
+            /// user parameters, expressions of this design's parameters.
+            #[serde(default)]
+            parameters: Option<BTreeMap<String, ValueInput>>,
+            /// Linked from outside the project (mitcad#1719): the file,
+            /// and the designs it links outside too, are copied into the
+            /// project's `parts/` folder first and the copy is linked.
+            #[serde(default)]
+            copy_into_project: bool,
+            /// Linked parts of the design only (mitcad#2130): occurrence
+            /// paths from its root and body uids of its root.
+            #[serde(default)]
+            parts: Option<mitcad_model::LinkPartsInput>,
+        },
+        "update_links" => UpdateLinks {
+            #[serde(default)]
+            base: Option<String>,
+        },
+        // Moving an occurrence to another parent (mitcad#219).
+        "reparent_occurrence" => ReparentOccurrence {
+            /// Its path from the root.
+            occurrence: String,
+            /// The path of the new parent's occurrence; empty: the root.
+            #[serde(default)]
+            parent: String,
+            /// Other occurrences of the same parent that go with it in the
+            /// same step (mitcad#1847), by their paths from the root.
+            #[serde(default)]
+            with: Vec<String>,
+        },
+        // Options of an inserted component (mitcad#801).
+        "set_component_parameters" => SetComponentParameters {
+            component: String,
+            /// {option: expression or number}; null removes the
+            /// component's own value.
+            #[serde(default)]
+            parameters: BTreeMap<String, Option<ValueInput>>,
+            #[serde(default)]
+            config: Option<String>,
+        },
+        // Save Component as Design (mitcad#1057): the component written as
+        // a design of its own, optionally replaced by a link to it.
+        "save_component_as_design" => SaveComponentAsDesign {
+            component: String,
+            /// The design file to write.
+            path: String,
+            /// The component becomes a linked component of the file.
+            #[serde(default)]
+            replace: bool,
+            /// The folder of this design's file (relative link paths).
+            #[serde(default)]
+            base: Option<String>,
+            /// The kind written to the new file (CAD_CAT): "part", "product"
+            /// or "mixed" (the default).
+            #[serde(default)]
+            kind: mitcad_model::assembly::DesignKind,
+        },
+        // An occurrence drawn see-through with what it contains (mitcad#1093).
+        "set_occurrence_transparent" => SetOccurrenceTransparent {
+            occurrence: String,
+            transparent: bool,
+        },
+        // A linked component shown by its envelope (mitcad#1271).
+        "set_link_envelope" => SetLinkEnvelope {
+            occurrence: String,
+            /// The envelope, or the linked design's bodies again.
+            #[serde(default = "yes")]
+            envelope: bool,
+            /// mm; left out: the size it, or another component of the
+            /// file, is shown at, else 1 % of the design's diagonal, at
+            /// least 5 mm.
+            #[serde(default)]
+            detail: Option<f64>,
+            /// The folder of relative link paths; left out: the design
+            /// file's.
+            #[serde(default)]
+            base: Option<String>,
+            /// Every occurrence of its component (mitcad#1271); left out: only
+            /// this occurrence (mitcad#1276).
+            #[serde(default)]
+            all: bool,
+        },
+        // Find Repeated Parts (mitcad#1277): a base feature's copies of one
+        // body as occurrences of one component.
+        "find_repeated_parts" => FindRepeatedParts {
+            feature: FeatureUid,
+            /// mm; the design's join tolerance, else 0.01 mm.
+            #[serde(default)]
+            tolerance: Option<f64>,
+        },
+        // Linked designs read again while the design is open (mitcad#1416):
+        // Update Link and Update All Links, one undo step.
+        "update_link" => UpdateLink {
+            /// The linked component (uid or name); left out: every linked
+            /// design.
+            #[serde(default)]
+            component: Option<String>,
+            /// The folder of relative link paths; left out: the design
+            /// file's.
+            #[serde(default)]
+            base: Option<String>,
+        },
+        // An occurrence whose component's joints move in its parent
+        // (mitcad#1793).
+        "set_occurrence_flexible" => SetOccurrenceFlexible {
+            occurrence: String,
+            #[serde(default = "yes")]
+            flexible: bool,
+        },
+        // Folders of a component's occurrences and of its Bodies folder in
+        // the browser (mitcad#2103): organization only.
+        "set_occurrence_folder" => SetOccurrenceFolder {
+            occurrence: String,
+            /// The folder's name; null or left out: in no folder.
+            #[serde(default)]
+            folder: Option<String>,
+        },
+        "rename_occurrence_folder" => RenameOccurrenceFolder {
+            /// The component whose occurrences are in it (uid or name).
+            component: String,
+            folder: String,
+            name: String,
+        },
+        "rename_body_folder" => RenameBodyFolder {
+            /// The component whose bodies are in it (uid or name).
+            component: String,
+            folder: String,
+            name: String,
+        },
+        // An occurrence's place among its siblings (mitcad#2104).
+        "reorder_occurrence" => ReorderOccurrence {
+            occurrence: String,
+            /// Its new place among the occurrences of its parent.
+            index: usize,
+            /// Other occurrences of the same parent that go with it, after
+            /// it in this order.
+            #[serde(default)]
+            with: Vec<String>,
+        },
+        // Choose Linked Parts... (mitcad#2130): the parts of its design a
+        // linked component holds, one undo step.
+        "set_link_parts" => SetLinkParts {
+            /// The linked component (uid or name).
+            component: String,
+            /// Occurrence paths and root body uids of its design; null or
+            /// left out: the whole design.
+            #[serde(default)]
+            parts: Option<mitcad_model::LinkPartsInput>,
+            /// The folder of relative link paths; left out: the design
+            /// file's.
+            #[serde(default)]
+            base: Option<String>,
+        },
+    }
+}
+
+/// A link's chosen parts as the API shows them (mitcad#2130): occurrence
+/// paths (`O1/O4`) and root body uids; null for the whole design.
+pub(crate) fn link_parts_value(parts: Option<&[mitcad_model::assembly::LinkPart]>) -> Value {
+    let Some(parts) = parts else {
+        return Value::Null;
+    };
+    let occurrences: Vec<String> = parts
+        .iter()
+        .filter(|p| p.body.is_none())
+        .map(|p| {
+            p.occurrence
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .collect();
+    let bodies: Vec<String> = parts
+        .iter()
+        .filter_map(|p| p.body.map(|b| b.to_string()))
+        .collect();
+    let names: Vec<&str> = parts.iter().map(|p| p.name.as_str()).collect();
+    json!({"occurrences": occurrences, "bodies": bodies, "names": names})
+}
+
+/// The `link_parts` query (mitcad#2130): a design's occurrences and root
+/// bodies to choose from, and the parts a linked component holds.
+pub(crate) fn link_parts_json<K: Kernel>(
+    doc: &Document<K>,
+    component: Option<&str>,
+    path: Option<&str>,
+    base: Option<&str>,
+) -> Result<Value, ApiError> {
+    let component = component.map(|c| doc.component_ref(c)).transpose()?;
+    let base = base.map(PathBuf::from);
+    let tree = doc.link_parts_tree(component, path, base.as_deref())?;
+    fn node(n: &mitcad_model::LinkPartNode) -> Value {
+        let path: Vec<String> = n.path.iter().map(ToString::to_string).collect();
+        json!({"uid": n.uid, "name": n.name, "path": path.join("/"), "visible": n.visible,
+               "children": n.children.iter().map(node).collect::<Vec<_>>()})
+    }
+    let bodies: Vec<Value> = tree
+        .bodies
+        .iter()
+        .map(|(uid, name, visible)| json!({"uid": uid, "name": name, "visible": visible}))
+        .collect();
+    Ok(json!({
+        "file": tree.file,
+        "occurrences": tree.occurrences.iter().map(node).collect::<Vec<_>>(),
+        "bodies": bodies,
+        "chosen": link_parts_value(tree.chosen.as_deref()),
+    }))
+}
+
+/// The `links` query (mitcad#1416): the linked designs, the files they
+/// are followed to and whether those changed since they were read. `base`:
+/// the design file's folder; left out, the folder it was read from.
+pub(crate) fn links_json<K: Kernel>(doc: &Document<K>, base: Option<&str>) -> Value {
+    let base = base.map(PathBuf::from);
+    let links: Vec<Value> = doc
+        .link_states(base.as_deref())
+        .iter()
+        .map(|l| {
+            json!({"component": l.component, "name": l.name, "path": l.path,
+                   "file": l.file.as_ref().map(|f| f.to_string_lossy().into_owned()),
+                   "options": l.options, "changed": l.changed, "problem": l.problem})
+        })
+        .collect();
+    json!({"links": links})
+}
+
+/// Insert Component's copy into the project (mitcad#1719): for a linked
+/// insert of a file whose link would not be followed from `options.base`,
+/// the file (and the designs it links outside the project) copied into the
+/// project's `parts/` folder; the path to insert, the component named after
+/// the file asked for, and the copies made (`from`, `to`). A file the link
+/// follows, or a copy rather than a link, is inserted as it is.
+fn copied_into_project(
+    state: &mitcad_model::DocState,
+    path: &str,
+    options: &mut InsertOptions,
+) -> Result<(String, Vec<Value>), ApiError> {
+    if !options.link {
+        return Ok((path.to_owned(), Vec::new()));
+    }
+    let Some(base) = options.base.clone() else {
+        return Err(ApiError(
+            "the design is not saved yet, so there is no project to copy the file into; save \
+             the design first"
+                .to_owned(),
+        ));
+    };
+    let check = mitcad_model::check_link(path, Some(base.as_path()))?;
+    if check.followed {
+        return Ok((path.to_owned(), Vec::new()));
+    }
+    let made = mitcad_model::copy_link_into_project(path, &base)?;
+    // Named after the file asked for, not after a copy's free name (`plate`,
+    // `plate (1)` when taken, as an insert names it).
+    if options.name.is_none() {
+        options.name = std::path::Path::new(path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|stem| state.free_component_name(stem));
+    }
+    let copied = made
+        .copied
+        .iter()
+        .map(|(from, to)| json!({"from": from.to_string_lossy(), "to": to.to_string_lossy()}))
+        .collect();
+    Ok((made.file.to_string_lossy().into_owned(), copied))
+}
+
+/// The `link_check` query (mitcad#1719): whether a link to `path` from the
+/// design whose folder is `base` would be followed when the design opens
+/// again, and the folder a copy into the project would go into. With
+/// `design` (the open design's file, mitcad#2428) also `back`: the files
+/// from `path` to `design` along their links when `path` is that design or
+/// links back to it (inserting it would make the design a component of
+/// itself), else null.
+pub(crate) fn link_check_json(
+    path: &str,
+    base: Option<&str>,
+    design: Option<&str>,
+) -> Result<Value, ApiError> {
+    let base = base.map(PathBuf::from);
+    let check = mitcad_model::check_link(path, base.as_deref())?;
+    let back = match design {
+        Some(design) => mitcad_model::link_back(path, base.as_deref(), Path::new(design))?,
+        None => None,
+    };
+    Ok(json!({
+        "file": check.file.to_string_lossy(),
+        "followed": check.followed,
+        "folder": check.folder.as_ref().map(|f| f.to_string_lossy().into_owned()),
+        "back": back.map(|chain| chain
+            .iter()
+            .map(|f| f.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()),
+    }))
+}
+
+/// What Find Repeated Parts made (mitcad#1277), as `find_repeated_parts`
+/// and `import_file`'s `repeated_parts` answer it.
+pub(crate) fn repeated_parts_json(found: &mitcad_model::RepeatedParts) -> Value {
+    let parts: Vec<Value> = found
+        .parts
+        .iter()
+        .map(|p| {
+            json!({"component": p.component, "name": p.name, "feature": p.feature,
+                   "body": p.body, "occurrences": p.occurrences, "copies": p.copies})
+        })
+        .collect();
+    json!({"components": parts, "kept": found.kept, "combines": found.combines})
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// The `reparent_occurrence` query (mitcad#219): where an occurrence can
+/// go and, with `parent`, what moving it there does.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReparentQuery {
+    occurrence: String,
+    #[serde(default)]
+    parent: Option<String>,
+    /// Other occurrences of the same parent that go with it (mitcad#1847).
+    #[serde(default)]
+    with: Vec<String>,
+}
+
+/// The `save_component_as_design` query (mitcad#1057): what saving a
+/// component as a design of its own would freeze or leave out.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SaveComponentQuery {
+    component: String,
+}
+
+/// The references a saved component could not carry, as the command and
+/// the query list them.
+fn cut_references_json(references: &[mitcad_model::CutReference]) -> Value {
+    Value::Array(
+        references
+            .iter()
+            .map(|r| {
+                json!({"feature": r.feature, "feature_name": r.feature_name,
+                       "kind": r.kind.as_str(), "target": r.target, "frozen": r.frozen,
+                       "message": r.message()})
+            })
+            .collect(),
+    )
+}
+
+/// The `instances` query.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InstancesQuery {
+    /// World volume, area, centre of mass and bounding box of each.
+    #[serde(default)]
+    properties: bool,
+    /// Hidden ones too.
+    #[serde(default)]
+    hidden: bool,
+}
+
+impl InstancesQuery {
+    /// Every instance with its properties (the `report` query).
+    pub(crate) fn everything() -> Self {
+        Self {
+            properties: true,
+            hidden: true,
+        }
+    }
+}
+
+/// The document's methods of this module used across the model, as an
+/// extension trait (mitcad#777): the api can then live in a crate above
+/// the model.
+pub(crate) trait ComponentsCrateOps<K: Kernel> {
+    /// A component by uid (`C2`, `C0` the root) or name.
+    fn component_ref(&self, text: &str) -> Result<ComponentUid, ApiError>;
+
+    /// An occurrence by uid (`O3`), name (`Component1:2`) or path from the
+    /// root (`Arm:1/Pin:2`, `O1/O4`: its last occurrence).
+    fn occurrence_ref(&self, text: &str) -> Result<OccurrenceUid, ApiError>;
+
+    fn run_component_command(&mut self, command: ComponentCommand) -> Result<Value, ApiError>;
+
+    /// The `reparent_occurrence` query (mitcad#219): the occurrence, what
+    /// moves with it, every parent it could go into with the reason it
+    /// cannot, and with `parent` what the move there does.
+    fn reparent_json(&self, query: &ReparentQuery) -> Result<Value, ApiError>;
+
+    /// The `components` query: the components, the occurrence tree and
+    /// the active component.
+    fn components_json(&self) -> Value;
+
+    /// The `instances` query: the bodies as placed in the design.
+    fn instances_json(&self, query: &InstancesQuery) -> Result<Value, ApiError>;
+
+    /// The `save_component_as_design` query (mitcad#1057): the references
+    /// of the component to things outside it, or why it cannot be saved.
+    fn save_component_json(&self, query: &SaveComponentQuery) -> Result<Value, ApiError>;
+}
+
+impl<K: Kernel> ComponentsCrateOps<K> for Document<K> {
+    fn component_ref(&self, text: &str) -> Result<ComponentUid, ApiError> {
+        let a = self.assembly();
+        if let Ok(uid) = text.parse::<ComponentUid>()
+            && a.exists(uid)
+        {
+            return Ok(uid);
+        }
+        if text == a.root_name {
+            return Ok(ComponentUid::ROOT);
+        }
+        a.components
+            .iter()
+            .find(|c| c.name == text)
+            .map(|c| c.uid)
+            .ok_or_else(|| ApiError(format!("no component {text}")))
+    }
+
+    fn occurrence_ref(&self, text: &str) -> Result<OccurrenceUid, ApiError> {
+        let a = self.assembly();
+        if let Ok(uid) = text.parse::<OccurrenceUid>()
+            && a.occurrence(uid).is_some()
+        {
+            return Ok(uid);
+        }
+        if let Some(o) = a
+            .occurrences
+            .iter()
+            .find(|o| a.occurrence_name(o.uid) == text)
+        {
+            return Ok(o.uid);
+        }
+        a.find_path(text)
+            .and_then(|path| path.last().copied())
+            .ok_or_else(|| ApiError(format!("no occurrence {text}")))
+    }
+
+    fn run_component_command(&mut self, command: ComponentCommand) -> Result<Value, ApiError> {
+        Ok(match command {
+            ComponentCommand::CreateComponent {
+                name,
+                transform,
+                activate,
+                policy,
+            } => {
+                let transform = optional(transform.as_ref())?.unwrap_or(Transform::IDENTITY);
+                let base = mitcad_model::policy::Policy::GENERAL;
+                let policy = match &policy {
+                    None => base,
+                    Some(Value::String(preset)) => {
+                        super::policy::changed_policy(base, Some(preset.as_str()), None)?
+                    }
+                    Some(Value::Object(settings)) => {
+                        super::policy::changed_policy(base, None, Some(settings))?
+                    }
+                    Some(_) => {
+                        return Err(ApiError(
+                            "policy: a preset name or an object of settings".to_owned(),
+                        ));
+                    }
+                };
+                let requested = self.active_component();
+                let (component, occurrence) =
+                    self.create_component_with(name.as_deref(), transform, activate, policy)?;
+                let mut reply = json!({"component": component, "occurrence": occurrence,
+                                       "name": self.assembly().name(component)});
+                self.note_placed_beside(&mut reply, requested, component, "New Component");
+                reply
+            }
+            ComponentCommand::ComponentsFromBodies { bodies } => {
+                let made = self.components_from_bodies(&bodies)?;
+                let items: Vec<Value> = made
+                    .iter()
+                    .map(|(added, component)| {
+                        json!({"feature": added.uid, "component": component,
+                               "name": self.assembly().name(*component)})
+                    })
+                    .collect();
+                json!({"components": items})
+            }
+            ComponentCommand::ActivateComponent { component, opening } => {
+                let uid = self.component_ref(&component)?;
+                if opening {
+                    let previous = self.active_component();
+                    self.activate_component_on_open(uid)?;
+                    json!({"component": uid, "previous": previous})
+                } else {
+                    self.activate_component(uid)?;
+                    json!({"component": uid})
+                }
+            }
+            ComponentCommand::RenameComponent { component, name } => {
+                let uid = self.component_ref(&component)?;
+                // Its only body, default-named, is renamed with it (mitcad#291).
+                let body = self.rename_component(uid, &name)?;
+                let renamed = body.map(|b| json!({"uid": b, "name": self.body_name(b)}));
+                json!({"renamed_body": renamed})
+            }
+            ComponentCommand::GroundOccurrence {
+                occurrence,
+                grounded,
+            } => {
+                let uid = self.occurrence_ref(&occurrence)?;
+                self.set_occurrence_grounded(uid, grounded)?;
+                json!({})
+            }
+            ComponentCommand::SetOccurrenceVisible {
+                occurrence,
+                visible,
+                expression,
+            } => {
+                let uid = self.occurrence_ref(&occurrence)?;
+                match (visible, expression) {
+                    (Some(_), Some(_)) => {
+                        return Err(ApiError(
+                            "`visible` and `expression` are both given: give the value, or the \
+                             expression it follows"
+                                .to_owned(),
+                        ));
+                    }
+                    (None, None) => {
+                        return Err(ApiError(
+                            "set_occurrence_visible needs `visible` or `expression`".to_owned(),
+                        ));
+                    }
+                    (Some(visible), None) => self.set_occurrence_visible(uid, visible)?,
+                    (None, Some(expression)) => self.bind_occurrence_visible(uid, &expression)?,
+                }
+                json!({})
+            }
+            ComponentCommand::SetOccurrenceTransform {
+                occurrence,
+                transform,
+                capture,
+            } => {
+                let uid = self.occurrence_ref(&occurrence)?;
+                let added = self.set_occurrence_transform(uid, transform.transform()?, capture)?;
+                json!({"feature": added.map(|a| a.uid)})
+            }
+            ComponentCommand::CopyOccurrence {
+                occurrence,
+                transform,
+            } => {
+                let uid = self.occurrence_ref(&occurrence)?;
+                let copy = self.copy_occurrence(uid, optional(transform.as_ref())?)?;
+                json!({"occurrence": copy, "name": self.assembly().occurrence_name(copy)})
+            }
+            ComponentCommand::PasteNew {
+                occurrence,
+                transform,
+            } => {
+                let uid = self.occurrence_ref(&occurrence)?;
+                let (component, copy) = self.paste_new(uid, optional(transform.as_ref())?)?;
+                json!({"component": component, "occurrence": copy,
+                       "name": self.assembly().name(component)})
+            }
+            ComponentCommand::DeleteOccurrence { occurrence } => {
+                let uid = self.occurrence_ref(&occurrence)?;
+                let before = self.state().clone();
+                let deleted = self.delete_occurrence(uid)?;
+                let mut reply = json!({"deleted": deleted});
+                // The cut-scope exclusions it dropped (mitcad#1236).
+                let dropped = self.state().dropped_exclusions(&before);
+                if !dropped.is_empty() {
+                    reply["notices"] = mitcad_model::notice::to_json(&dropped);
+                }
+                reply
+            }
+            ComponentCommand::InsertComponent {
+                path,
+                library,
+                link,
+                transform,
+                name,
+                base,
+                mount,
+                parameters,
+                copy_into_project,
+                parts,
+            } => {
+                if parts.is_some() && library.is_some() {
+                    return Err(ApiError(
+                        "a library part is inserted whole; chosen parts are for a linked design \
+                         file"
+                            .to_owned(),
+                    ));
+                }
+                let mut options = InsertOptions {
+                    link,
+                    transform: optional(transform.as_ref())?.unwrap_or(Transform::IDENTITY),
+                    name,
+                    base: base.map(PathBuf::from),
+                    mount: mount.map(|m| *m),
+                    parameters,
+                    parts,
+                };
+                // A file the link would not follow, copied into the project
+                // first (mitcad#1719).
+                let (path, copied) = match (path, copy_into_project) {
+                    (Some(path), true) => {
+                        let (path, copied) =
+                            copied_into_project(self.state(), &path, &mut options)?;
+                        (Some(path), copied)
+                    }
+                    (path, _) => (path, Vec::new()),
+                };
+                // With its mount frames and the joint a mount placement made
+                // (mitcad#525).
+                let inserted = match (path, library) {
+                    (Some(path), None) => self.insert_file(&path, &options)?,
+                    (None, Some(library)) => self.insert_library(&library.part(), &options)?,
+                    _ => {
+                        return Err(ApiError(
+                            "insert_component needs a path or a library part, not both".to_owned(),
+                        ));
+                    }
+                };
+                let mut reply = super::mounts::inserted_json(self, &inserted);
+                // The parts it links (mitcad#2130).
+                if let Some(parts) = self
+                    .assembly()
+                    .component(inserted.component)
+                    .and_then(|c| c.link.as_ref())
+                    .and_then(|l| l.parts.as_deref())
+                {
+                    reply["parts"] = link_parts_value(Some(parts));
+                }
+                if copy_into_project {
+                    reply["copied"] = json!(copied);
+                }
+                reply
+            }
+            ComponentCommand::SetComponentParameters {
+                component,
+                parameters,
+                config,
+            } => {
+                let change = mitcad_model::OptionsChange {
+                    component: self.component_ref(&component)?,
+                    parameters,
+                    config,
+                };
+                let changed = self.set_component_parameters(&change)?;
+                super::component_options::changed_json(self, &changed)
+            }
+            ComponentCommand::SetDesignKind { kind } => {
+                self.set_design_kind(kind)?;
+                json!({"kind": kind.name()})
+            }
+            ComponentCommand::SaveComponentAsDesign {
+                component,
+                path,
+                replace,
+                base,
+                kind,
+            } => {
+                let uid = self.component_ref(&component)?;
+                let options = mitcad_model::SaveComponentOptions {
+                    replace,
+                    base: base.map(PathBuf::from),
+                    kind,
+                };
+                let saved =
+                    self.save_component_as_design(uid, std::path::Path::new(&path), &options)?;
+                json!({"component": uid, "path": saved.path.to_string_lossy(),
+                       "references": cut_references_json(&saved.references),
+                       "replaced": saved.link.is_some(), "link": saved.link})
+            }
+            ComponentCommand::UpdateLinks { base } => {
+                let base = base.map(PathBuf::from);
+                let messages = self.update_links(base.as_deref())?;
+                json!({"messages": messages})
+            }
+            ComponentCommand::ReparentOccurrence {
+                occurrence,
+                parent,
+                with,
+            } => {
+                let mut sources = vec![self.path_ref(&occurrence)?];
+                for other in &with {
+                    sources.push(self.path_ref(other)?);
+                }
+                let destination = self.path_ref(&parent)?;
+                let plan = self.reparent_occurrences(&sources, &destination)?;
+                let a = self.assembly();
+                let path = plan.path();
+                let features = self.carried_json(&plan);
+                // Every occurrence that moved, the first one first
+                // (mitcad#1847).
+                let moved: Vec<Value> = plan
+                    .moved
+                    .iter()
+                    .map(|m| {
+                        let path = plan.path_of(m);
+                        json!({"occurrence": m.occurrence, "component": m.component,
+                               "path": OccurrencePath(path.clone()),
+                               "path_name": a.path_name(&path)})
+                    })
+                    .collect();
+                json!({"occurrence": plan.first().occurrence,
+                       "component": plan.first().component,
+                       "path": OccurrencePath(path.clone()), "path_name": a.path_name(&path),
+                       "parent": plan.destination, "updated": plan.updates,
+                       "features": features, "moved": moved})
+            }
+            ComponentCommand::SetOccurrenceTransparent {
+                occurrence,
+                transparent,
+            } => {
+                let uid = self.occurrence_ref(&occurrence)?;
+                self.set_occurrence_transparent(uid, transparent)?;
+                json!({})
+            }
+            ComponentCommand::SetLinkEnvelope {
+                occurrence,
+                envelope,
+                detail,
+                base,
+                all,
+            } => {
+                let uid = self.occurrence_ref(&occurrence)?;
+                let base = base.map(PathBuf::from);
+                let switched =
+                    self.set_link_envelope(uid, envelope, detail, base.as_deref(), all)?;
+                let bodies: Vec<BodyUid> = self
+                    .bodies()
+                    .iter()
+                    .filter(|b| self.body_component(b.uid) == Some(switched.component))
+                    .map(|b| b.uid)
+                    .collect();
+                json!({"component": switched.component, "envelope": switched.detail.is_some(),
+                       "detail": switched.detail, "changed": switched.changed,
+                       "bodies": bodies})
+            }
+            ComponentCommand::FindRepeatedParts { feature, tolerance } => {
+                let found = self.find_repeated_parts(feature, tolerance)?;
+                repeated_parts_json(&found)
+            }
+            ComponentCommand::UpdateLink { component, base } => {
+                let uid = component.map(|c| self.component_ref(&c)).transpose()?;
+                let base = base.map(PathBuf::from);
+                let done = self.update_link(uid, base.as_deref())?;
+                json!({"updated": done.updated, "messages": done.messages})
+            }
+            ComponentCommand::SetOccurrenceFlexible {
+                occurrence,
+                flexible,
+            } => {
+                let uid = self.occurrence_ref(&occurrence)?;
+                self.set_occurrence_flexible(uid, flexible)?;
+                json!({"flexible": flexible})
+            }
+            ComponentCommand::SetOccurrenceFolder { occurrence, folder } => {
+                let uid = self.occurrence_ref(&occurrence)?;
+                self.set_occurrence_folder(uid, folder.as_deref())?;
+                json!({"folder": self.assembly().occurrence(uid).and_then(|o| o.folder.clone())})
+            }
+            ComponentCommand::RenameOccurrenceFolder {
+                component,
+                folder,
+                name,
+            } => {
+                let uid = self.component_ref(&component)?;
+                self.rename_occurrence_folder(uid, &folder, &name)?;
+                json!({"folder": name.trim()})
+            }
+            ComponentCommand::RenameBodyFolder {
+                component,
+                folder,
+                name,
+            } => {
+                let uid = self.component_ref(&component)?;
+                self.rename_body_folder(uid, &folder, &name)?;
+                json!({"folder": name.trim()})
+            }
+            ComponentCommand::ReorderOccurrence {
+                occurrence,
+                index,
+                with,
+            } => {
+                let mut moved = vec![self.occurrence_ref(&occurrence)?];
+                for other in &with {
+                    moved.push(self.occurrence_ref(other)?);
+                }
+                self.reorder_occurrences(&moved, index)?;
+                json!({"index": self.occurrence_index(moved[0])})
+            }
+            ComponentCommand::SetLinkParts {
+                component,
+                parts,
+                base,
+            } => {
+                let uid = self.component_ref(&component)?;
+                let base = base.map(PathBuf::from);
+                let set = self.set_link_parts(uid, parts.as_ref(), base.as_deref())?;
+                json!({"component": uid, "changed": set.changed,
+                       "parts": link_parts_value(set.parts.as_deref()),
+                       "messages": set.messages,
+                       "bodies": self.component_bodies(uid)})
+            }
+        })
+    }
+
+    fn reparent_json(&self, query: &ReparentQuery) -> Result<Value, ApiError> {
+        let a = self.assembly();
+        let source = self.path_ref(&query.occurrence)?;
+        // The occurrences that go with it (mitcad#1847).
+        let mut sources = vec![source.clone()];
+        for other in &query.with {
+            let path = self.path_ref(other)?;
+            if !sources.contains(&path) {
+                sources.push(path);
+            }
+        }
+        let label = |path: &[OccurrenceUid]| {
+            if path.is_empty() {
+                a.root_name.clone()
+            } else {
+                format!("{}/{}", a.root_name, a.path_name(path))
+            }
+        };
+        // An occurrence by its uid, name and path.
+        let row = |path: &[OccurrenceUid]| {
+            let uid = *path.last()?;
+            Some(json!({"occurrence": uid, "name": a.occurrence_name(uid),
+                        "path": OccurrencePath(path.to_vec()), "path_name": label(path)}))
+        };
+        let mut problems: Vec<String> = Vec::new();
+        for path in &sources {
+            if let Err(e) = self.reparent_source(path) {
+                problems.push(e.to_string());
+            }
+        }
+        let Some((&uid, parents)) = source.split_last() else {
+            let root = json!({"occurrence": null, "path": "", "path_name": a.root_name,
+                              "problems": problems, "destinations": []});
+            return Ok(root);
+        };
+        let occurrence = a
+            .occurrence(uid)
+            .ok_or_else(|| ApiError(format!("occurrence {uid} does not exist")))?;
+        // What moves with them: their components and everything placed in
+        // them (named from the occurrence when several move).
+        let several = sources.len() > 1;
+        let mut inside = Vec::new();
+        let mut components = Vec::new();
+        let mut listed = Vec::new();
+        for path in &sources {
+            let Some(moved) = path.last().and_then(|o| a.occurrence(*o)) else {
+                continue;
+            };
+            let top = if several {
+                format!("{}/", a.occurrence_name(moved.uid))
+            } else {
+                String::new()
+            };
+            listed.extend(row(path.as_slice()));
+            if !components.contains(&moved.component) {
+                components.push(moved.component);
+            }
+            let mut todo = vec![(moved.component, top)];
+            while let Some((component, prefix)) = todo.pop() {
+                if inside.len() > 4096 {
+                    break; // a guard against cycles in loaded data
+                }
+                for child in a.children(component) {
+                    let name = format!("{prefix}{}", a.occurrence_name(child.uid));
+                    inside.push(name.clone());
+                    if !components.contains(&child.component) {
+                        components.push(child.component);
+                    }
+                    todo.push((child.component, format!("{name}/")));
+                }
+            }
+        }
+        inside.sort();
+        let bodies: usize = components
+            .iter()
+            .map(|c| self.component_bodies(*c).len())
+            .sum();
+        let features = self
+            .features()
+            .filter(|f| components.contains(&f.component))
+            .count();
+        // The rest of the rigid groups that hold them, which Move to
+        // Component offers to move with them (mitcad#1847).
+        let group: Vec<Value> = self
+            .rigid_group_of(&sources)
+            .iter()
+            .filter_map(|path| row(path.as_slice()))
+            .collect();
+        let mut destinations = Vec::new();
+        for component in
+            std::iter::once(ComponentUid::ROOT).chain(a.components.iter().map(|c| c.uid))
+        {
+            for path in a.paths_to(component) {
+                // Each blocker on its own (mitcad#1847: the picker shows
+                // them under the row), and joined.
+                let reasons = self.plan_reparent_all(&sources, &path).err();
+                let reason = reasons.as_ref().map(|blockers| blockers.join("; "));
+                let parent_occurrence =
+                    OccurrencePath(path[..path.len().saturating_sub(1)].to_vec());
+                destinations.push(json!({
+                    "component": component, "name": a.name(component),
+                    "occurrence": OccurrencePath(path.clone()), "path": label(&path),
+                    "parent_occurrence": parent_occurrence,
+                    "current": path == parents,
+                    "eligible": reason.is_none(), "reason": reason.unwrap_or_default(),
+                    "reasons": reasons.unwrap_or_default(),
+                }));
+            }
+        }
+        let mut value = json!({
+            "occurrence": uid,
+            "name": a.occurrence_name(uid),
+            "path": OccurrencePath(source.clone()),
+            "path_name": label(&source),
+            "component": occurrence.component,
+            "component_name": a.name(occurrence.component),
+            "parent": occurrence.parent,
+            "parent_path": label(parents),
+            "grounded": occurrence.grounded,
+            "occurrences": listed,
+            "rigid_group": group,
+            "contents": {"occurrences": inside, "components": components.len(),
+                         "bodies": bodies, "features": features},
+            "problems": problems,
+            "destinations": destinations,
+        });
+        if let Some(parent) = &query.parent {
+            let destination = self.path_ref(parent)?;
+            value["plan"] = match self.plan_reparent_all(&sources, &destination) {
+                Ok(plan) => {
+                    let moved: Vec<Value> = plan
+                        .moved
+                        .iter()
+                        .map(|m| json!(OccurrencePath(plan.path_of(m))))
+                        .collect();
+                    json!({
+                        "eligible": true, "parent": plan.destination,
+                        "parent_path": label(&plan.destination_path),
+                        "from": plan.parent, "from_path": label(plan.from_path()),
+                        "path": OccurrencePath(plan.path()), "moved": moved,
+                        "transform": matrix_rows(&plan.first().transform),
+                        "updates": plan.updates, "features": self.carried_json(&plan),
+                        "problems": [],
+                    })
+                }
+                Err(blockers) => json!({"eligible": false, "problems": blockers, "updates": [],
+                                        "features": []}),
+            };
+        }
+        Ok(value)
+    }
+
+    fn components_json(&self) -> Value {
+        let a = self.assembly();
+        let component = |uid: ComponentUid| {
+            let def = a.component(uid);
+            let features: Vec<_> = self
+                .features()
+                .filter(|f| f.component == uid)
+                .map(|f| f.uid)
+                .collect();
+            let bodies = self.component_bodies(uid);
+            let mut value = json!({
+                "uid": uid,
+                "name": a.name(uid),
+                "created_by": def.and_then(|d| d.created_by),
+                "link": def.and_then(|d| d.link.as_ref()).map(|l| l.path.clone()),
+                "library": def.and_then(|d| d.library.as_ref()),
+                "features": features,
+                "bodies": bodies,
+                "occurrences": a.occurrences_of(uid).filter(|o| self.placement(o.uid).is_some()).count(),
+                // Design policy (mitcad#220).
+                "policy": super::policy::policy_json(&a.policy(uid)),
+            });
+            // A linked component shown by its envelope: its detail size
+            // (mitcad#1271).
+            if let Some(detail) = def.and_then(|d| d.link.as_ref()).and_then(|l| l.envelope) {
+                value["envelope"] = json!(detail);
+            }
+            // A link to chosen parts of its design (mitcad#2130).
+            if let Some(parts) = def
+                .and_then(|d| d.link.as_ref())
+                .and_then(|l| l.parts.as_deref())
+            {
+                value["link_parts"] = link_parts_value(Some(parts));
+            }
+            // A whole design linked with its components (mitcad#2209):
+            // the linked component says so, and each of its components
+            // names it.
+            if def
+                .and_then(|d| d.link.as_ref())
+                .is_some_and(|l| l.tree.is_some())
+            {
+                value["link_tree"] = json!(true);
+            }
+            if let Some(linked) = a.linked_in(uid) {
+                value["linked_in"] = json!(linked);
+            }
+            value
+        };
+        let mut components = vec![component(ComponentUid::ROOT)];
+        components.extend(a.components.iter().map(|c| component(c.uid)));
+        json!({
+            "active": a.active,
+            "kind": a.kind.name(),
+            "components": components,
+            "occurrences": self.occurrence_tree(ComponentUid::ROOT, &[], Transform::IDENTITY),
+        })
+    }
+
+    fn instances_json(&self, query: &InstancesQuery) -> Result<Value, ApiError> {
+        let a = self.assembly();
+        let kernel = self.kernel();
+        let mut out = Vec::new();
+        for i in self.instances() {
+            if !(i.visible || query.hidden) {
+                continue;
+            }
+            let mut value = json!({
+                "path": i.path,
+                "occurrence": i.path_name,
+                "component": i.component,
+                "component_name": a.name(i.component),
+                "body": i.body,
+                "name": i.name,
+                "visible": i.visible,
+                "transform": matrix4(&i.transform),
+            });
+            // The body or an occurrence on its path (mitcad#1093).
+            if i.transparent {
+                value["transparent"] = json!(true);
+            }
+            // A machined occurrence's piece (mitcad#2131): the body of
+            // the component it stands for.
+            if let Some(source) = self.machined_occurrences().replaced_by(i.body) {
+                value["machined_from"] = json!(source);
+            }
+            if query.properties {
+                let error =
+                    |e: mitcad_model::kernel::KernelError| ApiError(format!("{}: {e}", i.name));
+                let shape = self
+                    .body_shape(i.body)
+                    .ok_or_else(|| ApiError(format!("body {} has no shape", i.body)))?;
+                let placed = if i.transform.is_identity() {
+                    shape.clone()
+                } else {
+                    kernel
+                        .transform_shape(shape, &i.transform, None)
+                        .map_err(error)?
+                };
+                let mass = kernel.mass_properties(&placed).map_err(error)?;
+                value["volume"] = json!(mass.volume);
+                value["area"] = json!(mass.area);
+                value["center"] = json!(mass.center);
+                if let Some(bounds) = kernel.bounding_box(&placed).map_err(error)? {
+                    value["bbox"] = json!({"min": bounds.min, "max": bounds.max});
+                }
+            }
+            out.push(value);
+        }
+        Ok(Value::Array(out))
+    }
+
+    fn save_component_json(&self, query: &SaveComponentQuery) -> Result<Value, ApiError> {
+        let uid = self.component_ref(&query.component)?;
+        let name = self.assembly().name(uid);
+        Ok(match self.component_design_references(uid) {
+            Ok(references) => json!({"component": uid, "name": name,
+                                     "references": cut_references_json(&references),
+                                     "blocked": null}),
+            Err(e) => json!({"component": uid, "name": name, "references": [],
+                             "blocked": e.to_string()}),
+        })
+    }
+}
+
+/// The document's methods used only in this module, as an
+/// extension trait (mitcad#777): the api can then live in a crate above
+/// the model.
+trait ComponentsLocal<K: Kernel> {
+    /// An occurrence path from the root by uids (`O1/O4`) or names
+    /// (`Arm:1/Pin:2`); the empty text is the root.
+    fn path_ref(&self, text: &str) -> Result<Vec<OccurrenceUid>, ApiError>;
+
+    /// The features that place a moved occurrence and go with it
+    /// (mitcad#301): `name`, `from`/`from_name` (its component), `to`/
+    /// `to_name` (the new parent) and `split` (the new feature that takes
+    /// the occurrence's part of it, or null when it goes whole).
+    fn carried_json(&self, plan: &mitcad_model::internal::document::ReparentPlan) -> Vec<Value>;
+
+    fn occurrence_tree(
+        &self,
+        parent: ComponentUid,
+        path: &[OccurrenceUid],
+        at: Transform,
+    ) -> Vec<Value>;
+}
+
+impl<K: Kernel> ComponentsLocal<K> for Document<K> {
+    fn path_ref(&self, text: &str) -> Result<Vec<OccurrenceUid>, ApiError> {
+        self.assembly()
+            .find_path(text)
+            .ok_or_else(|| ApiError(format!("no occurrence path {text}")))
+    }
+
+    fn carried_json(&self, plan: &mitcad_model::internal::document::ReparentPlan) -> Vec<Value> {
+        let a = self.assembly();
+        plan.carried
+            .iter()
+            .map(|c| {
+                json!({"name": c.name, "from": c.from, "from_name": a.name(c.from),
+                       "to": c.to, "to_name": a.name(c.to), "split": c.split})
+            })
+            .collect()
+    }
+
+    fn occurrence_tree(
+        &self,
+        parent: ComponentUid,
+        path: &[OccurrenceUid],
+        at: Transform,
+    ) -> Vec<Value> {
+        let a = self.assembly();
+        if path.len() > 64 {
+            return Vec::new();
+        }
+        a.children(parent)
+            .filter(|o| self.placement(o.uid).is_some())
+            .map(|o| {
+                let mut path = path.to_vec();
+                path.push(o.uid);
+                // Inside flexible occurrences where it is for them (mitcad#1793,
+                // nested mitcad#1805).
+                let placement = self
+                    .placement_after(&path[..path.len() - 1], o.uid)
+                    .unwrap_or(o.transform);
+                let world = at.after(&placement);
+                let mut value = json!({
+                    "uid": o.uid,
+                    "name": a.occurrence_name(o.uid),
+                    "path": a.path_name(&path),
+                    "component": o.component,
+                    "transform": matrix_rows(&placement),
+                    "world": matrix4(&world),
+                    "grounded": o.grounded,
+                    "visible": o.visible,
+                    "children": self.occurrence_tree(o.component, &path, world),
+                });
+                // Drawn see-through with its contents (mitcad#1093).
+                if o.transparent {
+                    value["transparent"] = json!(true);
+                }
+                // Machined by assembly cuts here (mitcad#2131): the cuts
+                // and what the browser row says.
+                if let Some(machined) = self.machined_occurrences().at(&path) {
+                    value["machined"] = json!({
+                        "cuts": machined.cuts,
+                        "bodies": machined.replaced.keys().collect::<Vec<_>>(),
+                        "note": mitcad_model::assembly_cut::MACHINED_NOTE,
+                    });
+                }
+                // The folder of its parent's occurrences it is in
+                // (mitcad#2103).
+                if let Some(folder) = &o.folder {
+                    value["folder"] = json!(folder);
+                }
+                // Flexible in its parent (mitcad#1793), with the values of
+                // its component's joints for it.
+                if o.flexible.is_some() {
+                    value["flexible"] = json!(true);
+                    let values: Map<String, Value> = self
+                        .flexible_joint_values(o.uid)
+                        .iter()
+                        .map(|(uid, motions)| {
+                            let motions: Map<String, Value> = motions
+                                .iter()
+                                .map(|(m, v)| (m.as_str().to_owned(), json!(v)))
+                                .collect();
+                            (uid.to_string(), Value::Object(motions))
+                        })
+                        .collect();
+                    value["joint_values"] = Value::Object(values);
+                }
+                // The condition it is shown under (mitcad#800), the
+                // parameters it uses, and why it does not hold.
+                if let Some(text) = self.occurrence_visible_when(o.uid) {
+                    value["visible_when"] = json!(text);
+                    value["dependencies"] =
+                        json!(mitcad_model::DocState::expression_parameters([text]));
+                    if let Some(warning) = self.state().occurrence_binding_warning(o.uid) {
+                        value["warnings"] = json!([warning]);
+                    }
+                }
+                value
+            })
+            .collect()
+    }
+}

@@ -1,0 +1,1556 @@
+// SPDX-License-Identifier: MIT
+// The extrude options: two sides, start offsets and planes, tapers,
+// thin walls and extents up to planes, faces and bodies. Volumes follow
+// the T0 reference models (ext_*).
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <limits>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <BRepAdaptor_Curve.hxx>
+#include <BRepAdaptor_Surface.hxx>
+#include <BRepBndLib.hxx>
+#include <BRepBuilderAPI_MakeVertex.hxx>
+#include <BRepCheck_Analyzer.hxx>
+#include <BRepClass_FaceClassifier.hxx>
+#include <BRepExtrema_DistShapeShape.hxx>
+#include <BRepGProp.hxx>
+#include <BRepTools.hxx>
+#include <Bnd_Box.hxx>
+#include <GProp_GProps.hxx>
+#include <GeomAbs_SurfaceType.hxx>
+#include <IntCurvesFace_ShapeIntersector.hxx>
+#include <Precision.hxx>
+#include <TopAbs_State.hxx>
+#include <TopExp_Explorer.hxx>
+#include <TopoDS.hxx>
+#include <TopoDS_Face.hxx>
+#include <TopoDS_Wire.hxx>
+#include <gp_Lin.hxx>
+#include <gp_Pln.hxx>
+#include <gp_Pnt.hxx>
+#include <gp_Pnt2d.hxx>
+#include <gp_Vec2d.hxx>
+
+#include "check.hpp"
+#include "mitcad/geometry/user_error.hpp"
+
+namespace test {
+namespace {
+
+using namespace mitcad::geometry;
+
+ExtrudeSide distance(double d, double taper = 0.0) {
+  ExtrudeSide side;
+  side.distance = d;
+  side.taper = taper;
+  return side;
+}
+
+ExtrudeFeatureSpec spec_of(std::vector<Region> regions, double length) {
+  ExtrudeFeatureSpec spec;
+  spec.feature = "F2";
+  spec.regions = std::move(regions);
+  spec.side1 = distance(length);
+  return spec;
+}
+
+// The only face with the name lies in the plane z = `z`.
+bool face_at_z(const Shape& shape, const std::string& name, double z) {
+  const std::vector<int> found = shape.find_faces(name);
+  if (found.size() != 1) {
+    std::fprintf(stderr, "%zu faces named %s\n", found.size(), name.c_str());
+    return false;
+  }
+  const BoundingBox box = bounding_box(Shape(shape.face(found[0])));
+  return near(box.min.Z(), z) && near(box.max.Z(), z);
+}
+
+// Square frustum of base side a, top side b, height h.
+double frustum(double a, double b, double h) { return h / 3.0 * (a * a + b * b + a * b); }
+
+void test_two_sides_and_symmetric() {
+  // T0 ext_symmetric_full: 20 mm in total, z -10..10. The far cap of side
+  // one is the start (`startFaces` in .f3d).
+  ExtrudeFeatureSpec spec = spec_of({rectangle(1, 0, 0, 60, 40)}, 10);
+  spec.side2 = distance(10);
+  const ShapePtr symmetric = extrude_feature(spec);
+  CHECK(near(volume(*symmetric), 48000));
+  CHECK(face_at_z(*symmetric, start_cap("F2", 1), 10));
+  CHECK(face_at_z(*symmetric, end_cap("F2", 1), -10));
+  CHECK(faces_named(*symmetric, side("F2", 1, 0)) == 1);
+  CHECK(symmetric->face_count() == 6 && edge_names_unique(*symmetric));
+
+  // T0 ext_two_sides: 15 mm along the normal, 5 mm against it.
+  spec.side1 = distance(15);
+  spec.side2 = distance(5);
+  const ShapePtr two = extrude_feature(spec);
+  CHECK(near(volume(*two), 48000));
+  CHECK(near(bounding_box(*two).min.Z(), -5) && near(bounding_box(*two).max.Z(), 15));
+
+  // Along the reversed direction side one goes down.
+  spec.direction = gp_Dir(0, 0, -1);
+  CHECK(face_at_z(*extrude_feature(spec), start_cap("F2", 1), -15));
+}
+
+// mitcad#765: a negative side ends on the other side's side; the solid lies
+// between the two ends only, its cap there named as the short side's far
+// cap, and the side holding it is tapered from the start as without the
+// other's end (the short side's taper shapes nothing).
+void test_negative_side() {
+  // 50 along the normal and -30 against it: z 30..50.
+  ExtrudeFeatureSpec spec = spec_of({rectangle(1, 0, 0, 60, 40)}, 50);
+  spec.side2 = distance(-30);
+  const ShapePtr up = extrude_feature(spec);
+  CHECK(near(volume(*up), 60 * 40 * 20));
+  CHECK(face_at_z(*up, start_cap("F2", 1), 50) && face_at_z(*up, end_cap("F2", 1), 30));
+  CHECK(up->face_count() == 6 && edge_names_unique(*up));
+
+  // Mirrored, -30 and 50: z -50..-30.
+  spec.side1 = distance(-30);
+  spec.side2 = distance(50);
+  const ShapePtr down = extrude_feature(spec);
+  CHECK(near(volume(*down), 60 * 40 * 20));
+  CHECK(face_at_z(*down, start_cap("F2", 1), -30) && face_at_z(*down, end_cap("F2", 1), -50));
+
+  // Tapered by -5 degrees on side one: the frustum of 0..50 less that of
+  // 0..30, whatever side two's taper.
+  const double angle = 5.0 * kPi / 180.0;
+  const double k = std::tan(angle);
+  spec = spec_of({rectangle(1, 0, 0, 40, 40)}, 50);
+  spec.side1.taper = -angle;
+  spec.side2 = distance(-30, 0.2);
+  const ShapePtr tapered_part = extrude_feature(spec);
+  CHECK(near(volume(*tapered_part), frustum(40, 40 - 100 * k, 50) - frustum(40, 40 - 60 * k, 30)));
+  CHECK(face_at_z(*tapered_part, start_cap("F2", 1), 50) && face_at_z(*tapered_part, end_cap("F2", 1), 30));
+  CHECK(BRepCheck_Analyzer(tapered_part->occt()).IsValid());
+
+  // Ends that meet or cross are refused, as are two negative sides.
+  spec = spec_of({rectangle(1, 0, 0, 60, 40)}, 50);
+  spec.side2 = distance(-50);
+  CHECK(throws_with([&] { extrude_feature(spec); }, "overlap"));
+  spec.side1 = distance(-10);
+  spec.side2 = distance(-5);
+  CHECK(throws_with([&] { extrude_feature(spec); }, "both sides"));
+}
+
+void test_start() {
+  // T0 ext_start_offset: 10 mm up, then 20 mm: z 10..30.
+  ExtrudeFeatureSpec spec = spec_of({rectangle(1, 0, 0, 60, 40)}, 20);
+  spec.start_offset = 10;
+  const ShapePtr block = extrude_feature(spec);
+  CHECK(near(volume(*block), 48000));
+  CHECK(face_at_z(*block, start_cap("F2", 1), 10) && face_at_z(*block, end_cap("F2", 1), 30));
+
+  // From a plane parallel to the sketch: the same; its normal's sense does
+  // not matter.
+  Target plane;
+  plane.plane = gp_Pln(gp_Pnt(0, 0, 10), gp_Dir(0, 0, -1));
+  spec.start_offset = 0;
+  spec.start = plane;
+  CHECK(face_at_z(*extrude_feature(spec), start_cap("F2", 1), 10));
+
+  // From an oblique plane z = 5 + x/4: the slab between it and its copy
+  // 20 mm higher.
+  spec.start->plane = gp_Pln(gp_Pnt(0, 0, 5), gp_Dir(-0.25, 0, 1));
+  const ShapePtr slanted = extrude_feature(spec);
+  CHECK(near(volume(*slanted), 60 * 40 * 20));
+  const BoundingBox box = bounding_box(*slanted);
+  CHECK(near(box.min.Z(), 5) && near(box.max.Z(), 40));
+  CHECK(faces_named(*slanted, start_cap("F2", 1)) == 1 && faces_named(*slanted, end_cap("F2", 1)) == 1);
+  CHECK(faces_named(*slanted, side("F2", 1, 1)) == 1 && edge_names_unique(*slanted));
+  spec.side1.taper = 0.1;
+  CHECK(throws_with([&] { extrude_feature(spec); }, "parallel to the sketch"));
+}
+
+// A taper that closes the profile partway (mitcad#1186): a C of lines, a
+// 23 x 44 block less a 20 x 40 bite from its left side, which leaves
+// strips 2 wide at the bottom and the top and 3 wide at the right. Leaning
+// in by 45 degrees, the strips' walls move 1 mm in a millimetre: the bottom
+// and top strips close 1 mm up, before the end of an extrusion 3 mm long.
+// They end there and the right strip at 1.5 mm, so the whole profile
+// closes before the end (mitcad#1851): the error says so; the same profile tapered
+// less, or extruded less far, builds.
+Region c_profile() {
+  const double pts[8][2] = {{0, 0}, {23, 0}, {23, 44}, {0, 44}, {0, 42}, {20, 42}, {20, 2}, {0, 2}};
+  Region region;
+  Loop loop;
+  std::string key = "r{";
+  for (int i = 0; i < 8; ++i) {
+    const auto curve = [](int k) { return "c" + std::to_string((k + 8) % 8 + 1); };
+    Segment segment;
+    segment.kind = SegmentKind::Line;
+    segment.start = gp_Pnt2d(pts[i][0], pts[i][1]);
+    segment.end = gp_Pnt2d(pts[(i + 1) % 8][0], pts[(i + 1) % 8][1]);
+    segment.name = curve(i) + "[" + curve(i - 1) + "," + curve(i + 1) + "]";
+    key += (i == 0 ? "" : ",") + segment.name;
+    loop.segments.push_back(segment);
+  }
+  region.loops.push_back(loop);
+  region.name = key + "}";
+  return region;
+}
+
+void test_taper_closing_the_profile_partway() {
+  const double angle = 45.0 * kPi / 180.0;
+  ExtrudeFeatureSpec spec = spec_of({c_profile()}, 3);
+  spec.side1.taper = -angle;
+  std::string message;
+  try {
+    extrude_feature(spec);
+  } catch (const std::exception& error) {
+    message = error.what();
+  }
+  std::printf("test_taper_closing_the_profile_partway: %s\n", message.c_str());
+  // The strips 2 wide end where their walls meet 1 mm up (mitcad#1851),
+  // the right one 3 wide 1.5 mm up: the whole profile closes before the
+  // end, which the failure says in words, the heights in its detail.
+  CHECK(error_message(message) ==
+        "the taper closes the whole profile before the end of the extrusion; make the angle or the distance smaller");
+  CHECK(message.find("closes 1.5 mm from the sketch plane, before the extrusion's end 3 mm from it") !=
+        std::string::npos);
+  // Nearby profiles that do not close build: 15 degrees over 3 mm (the
+  // walls move 0.8 mm), and 45 degrees over 0.9 mm.
+  spec.side1.taper = -15.0 * kPi / 180.0;
+  const ShapePtr gentle = extrude_feature(spec);
+  CHECK(BRepCheck_Analyzer(gentle->occt()).IsValid());
+  CHECK(volume(*gentle) > 0.0);
+  spec.side1.taper = -angle;
+  spec.side1.distance = 0.9;
+  const ShapePtr short_one = extrude_feature(spec);
+  CHECK(BRepCheck_Analyzer(short_one->occt()).IsValid());
+  CHECK(volume(*short_one) > 0.0);
+}
+
+// A band of 52 lines (mitcad#1483): a curved strip 6 mm wide whose two
+// sides are 26 points each, 2 to 4 mm apart on arcs of radius 27 and 33
+// with a little waviness, joined by two end lines. Tapered over 2 mm by 5
+// or 45 degrees out or 5 degrees in, its walls move 0.17 to 2 mm, nowhere
+// near closing the band, yet OCCT's draft built it invalid from 5 degrees
+// on ("the extrusion produced an invalid shape").
+std::vector<gp_Pnt2d> band_points() {
+  constexpr int kSide = 26;
+  const double sweep = 150.0 * kPi / 180.0;
+  // Uneven steps along each side, and its radius a little wavy.
+  const auto point = [&](double radius, double wave, int waves, int steps, int i) {
+    const double u = static_cast<double>(i) / (kSide - 1);
+    const double theta = sweep * (u + 0.012 * std::sin(2.0 * kPi * steps * u));
+    const double r = radius + wave * std::sin(2.0 * kPi * waves * u);
+    return gp_Pnt2d(r * std::cos(theta), r * std::sin(theta));
+  };
+  std::vector<gp_Pnt2d> points;
+  for (int i = 0; i < kSide; ++i) {
+    points.push_back(point(33.0, 0.1, 5, 3, i));
+  }
+  for (int i = kSide - 1; i >= 0; --i) {
+    points.push_back(point(27.0, 0.08, 7, 4, i));
+  }
+  return points;
+}
+
+Region band_profile(const std::vector<gp_Pnt2d>& points) {
+  const int count = static_cast<int>(points.size());
+  const auto curve = [count](int k) { return "c" + std::to_string((k + count) % count + 1); };
+  Region region;
+  Loop loop;
+  std::string key = "r{";
+  for (int i = 0; i < count; ++i) {
+    Segment segment;
+    segment.kind = SegmentKind::Line;
+    segment.start = points[static_cast<std::size_t>(i)];
+    segment.end = points[static_cast<std::size_t>((i + 1) % count)];
+    segment.name = curve(i) + "[" + curve(i - 1) + "," + curve(i + 1) + "]";
+    key += (i == 0 ? "" : ",") + segment.name;
+    loop.segments.push_back(segment);
+  }
+  region.loops.push_back(loop);
+  region.name = key + "}";
+  return region;
+}
+
+// Each tapered band is a valid solid of the 52 leaned planes and two caps,
+// its volume that of the profile offset by z tan(angle) at height z with
+// mitred corners, whose area is A + P d + K d^2 for the offset d, the
+// perimeter P and K the sum of tan(turn / 2) over the corners' turns:
+// A h + P t h^2 / 2 + K t^2 h^3 / 3 for t = tan(angle).
+void test_taper_of_a_band_of_lines() {
+  const std::vector<gp_Pnt2d> points = band_points();
+  const std::size_t count = points.size();
+  CHECK(count == 52);
+  double twice = 0.0;
+  double perimeter = 0.0;
+  for (std::size_t i = 0; i < count; ++i) {
+    const gp_Pnt2d& a = points[i];
+    const gp_Pnt2d& b = points[(i + 1) % count];
+    twice += a.X() * b.Y() - a.Y() * b.X();
+    perimeter += a.Distance(b);
+  }
+  const double sense = twice > 0.0 ? 1.0 : -1.0;
+  double corners = 0.0;
+  for (std::size_t i = 0; i < count; ++i) {
+    const gp_Vec2d before(points[(i + count - 1) % count], points[i]);
+    const gp_Vec2d after(points[i], points[(i + 1) % count]);
+    corners += std::tan(sense * std::atan2(before.Crossed(after), before.Dot(after)) / 2.0);
+  }
+  const double area = std::abs(twice) / 2.0;
+  const double h = 2.0;
+  for (const double degrees : {5.0, 45.0, -5.0}) {
+    ExtrudeFeatureSpec spec = spec_of({band_profile(points)}, h);
+    spec.side1.taper = degrees * kPi / 180.0;
+    ShapePtr band;
+    try {
+      band = extrude_feature(spec);
+    } catch (const std::exception& error) {
+      std::fprintf(stderr, "the band tapered by %g degrees: %s\n", degrees, error.what());
+    }
+    CHECK(band != nullptr);
+    if (!band) {
+      continue;
+    }
+    const double t = std::tan(spec.side1.taper);
+    CHECK(BRepCheck_Analyzer(band->occt()).IsValid());
+    CHECK(band->face_count() == 54);
+    CHECK_NEAR(volume(*band), area * h + perimeter * t * h * h / 2.0 + corners * t * t * h * h * h / 3.0);
+    CHECK(faces_named(*band, "F2:side(c1[c52,c2])") == 1 && faces_named(*band, "F2:side(c27[c26,c28])") == 1);
+    CHECK(edge_names_unique(*band));
+    for (int i = 0; i < band->face_count(); ++i) {
+      CHECK(BRepAdaptor_Surface(band->face(i)).GetType() == GeomAbs_Plane);
+    }
+  }
+}
+
+void test_taper() {
+  // T0 ext_taper: 40 x 40, 10 high, -10 degrees: the sides lean in.
+  const double angle = 10.0 * kPi / 180.0;
+  ExtrudeFeatureSpec spec = spec_of({rectangle(1, 0, 0, 40, 40)}, 10);
+  spec.side1.taper = -angle;
+  const ShapePtr in = extrude_feature(spec);
+  CHECK(near(volume(*in), frustum(40, 40 - 20 * std::tan(angle), 10)));
+  CHECK(near(volume(*in), 14630.8, 1e-5));
+  CHECK(faces_named(*in, side("F2", 1, 0)) == 1 && in->face_count() == 6);
+  CHECK(face_at_z(*in, end_cap("F2", 1), 10) && edge_names_unique(*in));
+  spec.side1.taper = angle;
+  CHECK(near(volume(*extrude_feature(spec)), frustum(40, 40 + 20 * std::tan(angle), 10)));
+
+  // The hole shrinks as the outside grows.
+  const double five = 5.0 * kPi / 180.0;
+  const double k = std::tan(five);
+  Region holed = rectangle(1, 0, 0, 40, 40);
+  holed.loops.push_back(circle(5, 20, 20, 5).loops[0]);
+  spec.regions = {holed};
+  spec.side1.taper = five;
+  const double outer = (std::pow(40 + 20 * k, 3) - std::pow(40, 3)) / (6 * k);
+  const double hole = kPi * (std::pow(5, 3) - std::pow(5 - 10 * k, 3)) / (3 * k);
+  const ShapePtr holed_block = extrude_feature(spec);
+  CHECK(near(volume(*holed_block), outer - hole));
+  CHECK(faces_named(*holed_block, "F2:side(c5)") == 1);
+
+  // Symmetric: both halves narrow away from the sketch plane; each side
+  // face is two pieces.
+  spec = spec_of({rectangle(1, 0, 0, 40, 40)}, 10);
+  spec.side1.taper = -angle;
+  spec.side2 = distance(10, -angle);
+  const ShapePtr both = extrude_feature(spec);
+  CHECK(near(volume(*both), 2 * frustum(40, 40 - 20 * std::tan(angle), 10)));
+  CHECK(faces_named(*both, side("F2", 1, 0) + "#0") == 1 && faces_named(*both, side("F2", 1, 0) + "#1") == 1);
+  CHECK(both->find_faces(side("F2", 1, 0)).size() == 2);
+  CHECK(face_at_z(*both, start_cap("F2", 1), 10) && face_at_z(*both, end_cap("F2", 1), -10));
+  CHECK(edge_names_unique(*both));
+
+  spec.side1.taper = 1.5;
+  CHECK(throws_with([&] { extrude_feature(spec); }, "between -85 and 85"));
+
+  // A taper that shrinks a circle to nothing before the end of the
+  // extrusion ends in the apex of the cone: a circle of radius 5 leaning in
+  // by 20 degrees over 20 mm (OCCT's draft would intersect the cone past
+  // its apex, endlessly at times). A hole of radius 5 that a widening taper
+  // closes ends in its cone's apex (mitcad#235): the square's frustum less
+  // the cone.
+  const double twenty = 20.0 * kPi / 180.0;
+  spec = spec_of({circle(1, 0, 0, 5)}, 20);
+  spec.side1.taper = -twenty;
+  const ShapePtr cone = extrude_feature(spec);
+  const double apex = 5.0 / std::tan(twenty);
+  CHECK(near(volume(*cone), kPi * 25 * apex / 3.0, 1e-6));
+  CHECK(cone->face_count() == 2 && faces_named(*cone, "F2:side(c1)") == 1);
+  CHECK(faces_named(*cone, "F2:start(r{c1})") == 1 && near(bounding_box(*cone).max.Z(), apex, 1e-6));
+  spec.side1.distance = 10;
+  CHECK(near(volume(*extrude_feature(spec)), kPi * 10 / 3 * (25 + 5 * (5 - 10 * std::tan(twenty)) +
+                                                              std::pow(5 - 10 * std::tan(twenty), 2))));
+  Region ring = rectangle(1, -20, -20, 40, 40);
+  ring.loops.push_back(circle(5, 0, 0, 5).loops[0]);
+  spec = spec_of({ring}, 20);
+  spec.side1.taper = twenty;
+  const ShapePtr closed_hole = extrude_feature(spec);
+  const double grown = 40.0 + 40.0 * std::tan(twenty);
+  CHECK(near(volume(*closed_hole), frustum(40, grown, 20) - kPi * 25 * apex / 3.0, 1e-6));
+  CHECK(BRepCheck_Analyzer(closed_hole->occt()).IsValid());
+  CHECK(faces_named(*closed_hole, "F2:side(c5)") == 1 && edge_names_unique(*closed_hole));
+}
+
+void test_taper_closing_ring() {
+  // A ring whose walls a taper leans into each other (mitcad#235): radii
+  // 1.5 and 2.5, leaning in by 50 degrees over 2 mm. The outline narrows and
+  // the hole widens until they meet at (2.5 - 1.5) / (2 tan 50) from the
+  // start, in a ridge at the middle radius: the ring of a triangle's
+  // section, a cone less a cone.
+  const double fifty = 50.0 * kPi / 180.0;
+  const double t = std::tan(fifty);
+  Region ring = circle(1, 0, 0, 2.5);
+  ring.loops.push_back(circle(2, 0, 0, 1.5).loops[0]);
+  ExtrudeFeatureSpec spec = spec_of({ring}, 2);
+  spec.side1.taper = -fifty;
+  const ShapePtr ridge = extrude_feature(spec);
+  CHECK(BRepCheck_Analyzer(ridge->occt()).IsValid());
+  const double meet = 1.0 / (2.0 * t);
+  // Pappus: the triangle's area times the path of its centroid.
+  const double triangle = 0.5 * 1.0 * meet;
+  CHECK(near(volume(*ridge), 2.0 * kPi * 2.0 * triangle, 1e-6));
+  CHECK(near(bounding_box(*ridge).max.Z(), meet, 1e-6));
+  CHECK(faces_named(*ridge, "F2:side(c1)") == 1 && faces_named(*ridge, "F2:side(c2)") == 1);
+  CHECK(faces_named(*ridge, start_cap("F2", 1)) <= 1 && edge_names_unique(*ridge));
+  // Not closing within the length: the draft, as before.
+  spec.side1.distance = 0.2;
+  const ShapePtr open = extrude_feature(spec);
+  const double r1 = 2.5 - 0.2 * t;
+  const double r2 = 1.5 + 0.2 * t;
+  const double frustum_volume = [](double a, double b, double h) {
+    return kPi * h / 3.0 * (a * a + a * b + b * b);
+  }(2.5, r1, 0.2) - [](double a, double b, double h) {
+    return kPi * h / 3.0 * (a * a + a * b + b * b);
+  }(1.5, r2, 0.2);
+  CHECK(near(volume(*open), frustum_volume, 1e-6));
+}
+
+// A regular hexagon of circumradius r about (0, 0), lines c1..c6.
+Region hexagon(double r) {
+  Region region;
+  region.name = "r{c1[c6,c2],c2[c1,c3],c3[c2,c4],c4[c3,c5],c5[c4,c6],c6[c5,c1]}";
+  region.loops.emplace_back();
+  for (int i = 0; i < 6; ++i) {
+    const double a = kPi / 3.0 * i;
+    const double b = kPi / 3.0 * (i + 1);
+    Segment line;
+    line.name = "c" + std::to_string(i + 1);
+    line.kind = SegmentKind::Line;
+    line.start = gp_Pnt2d(r * std::cos(a), r * std::sin(a));
+    line.end = gp_Pnt2d(r * std::cos(b), r * std::sin(b));
+    region.loops.front().segments.push_back(line);
+  }
+  return region;
+}
+
+void test_taper_closing_profile() {
+  // A taper that leans the plane sides in until they meet ends the solid
+  // there: a hexagon with sides leaning in by 85 degrees closes into a
+  // pyramid whose apex is at (apothem / tan 85) from the start, well within
+  // the 10 mm asked for. OCCT's draft cannot build it.
+  const double eighty_five = 85.0 * kPi / 180.0;
+  const double apothem = 1.25;
+  const double r = apothem / std::cos(kPi / 6.0);
+  const double depth = apothem / std::tan(eighty_five);
+  ExtrudeFeatureSpec spec = spec_of({hexagon(r)}, 10);
+  spec.side1.taper = -eighty_five;
+  const ShapePtr pyramid = extrude_feature(spec);
+  const double hexagon_area = 3.0 * std::sqrt(3.0) / 2.0 * r * r;
+  CHECK(near(volume(*pyramid), hexagon_area * depth / 3.0, 1e-6));
+  CHECK(pyramid->face_count() == 7);
+  for (int i = 0; i < 6; ++i) {
+    CHECK(faces_named(*pyramid, "F2:side(c" + std::to_string(i + 1) + ")") == 1);
+  }
+  CHECK(faces_named(*pyramid, "F2:start(" + hexagon(r).name + ")") == 1);
+  CHECK(faces_named(*pyramid, "F2:end(" + hexagon(r).name + ")") == 0);
+  CHECK(edge_names_unique(*pyramid));
+  const BoundingBox box = bounding_box(*pyramid);
+  CHECK(near(box.max.Z(), depth, 1e-6) && near(box.min.Z(), 0.0));
+
+  // A rectangle closes into a roof with a ridge: 40 x 20, leaning in by 45
+  // degrees, closes after 10 mm into a ridge of 20 mm.
+  spec = spec_of({rectangle(1, 0, 0, 40, 20)}, 15);
+  spec.side1.taper = -kPi / 4.0;
+  const ShapePtr roof = extrude_feature(spec);
+  CHECK(near(volume(*roof), 8000.0 - 6000.0 + 4000.0 / 3.0, 1e-6));
+  CHECK(roof->face_count() == 5 && edge_names_unique(*roof));
+  CHECK(near(bounding_box(*roof).max.Z(), 10.0, 1e-6));
+
+  // Not closing within the length: the ordinary draft, with its far cap.
+  spec.side1.distance = 8;
+  const ShapePtr frustum_solid = extrude_feature(spec);
+  CHECK(frustum_solid->face_count() == 6 && face_at_z(*frustum_solid, end_cap("F2", 1), 8));
+}
+
+void test_thin() {
+  // T0 ext_thin_closed: a 2 mm wall centred on a 40 x 20 outline, 10 high.
+  ExtrudeFeatureSpec spec = spec_of({rectangle(1, 0, 0, 40, 20)}, 10);
+  spec.side1.thin = ThinWall{WallLocation::Center, 2, 0};
+  const ShapePtr frame = extrude_feature(spec);
+  CHECK(near(volume(*frame), (42 * 22 - 38 * 18) * 10));
+  CHECK(frame->face_count() == 10);
+  for (int i = 0; i < 4; ++i) {
+    CHECK(faces_named(*frame, "F2:outer(" + rectangle_segment(1, i) + ")") == 1);
+    CHECK(faces_named(*frame, "F2:inner(" + rectangle_segment(1, i) + ")") == 1);
+  }
+  CHECK(faces_named(*frame, start_cap("F2", 1)) == 1 && faces_named(*frame, end_cap("F2", 1)) == 1);
+  CHECK(edge_names_unique(*frame));
+  // Side 1 is outside the region, side 2 inside.
+  spec.side1.thin->location = WallLocation::Side1;
+  CHECK(near(volume(*extrude_feature(spec)), (44 * 24 - 40 * 20) * 10));
+  spec.side1.thin->location = WallLocation::Side2;
+  CHECK(near(volume(*extrude_feature(spec)), (40 * 20 - 36 * 16) * 10));
+  // Both sides: 2 outside, 1 inside (mitcad#463).
+  spec.side1.thin = ThinWall{WallLocation::Both, 2, 1};
+  CHECK(near(volume(*extrude_feature(spec)), (44 * 24 - 38 * 18) * 10));
+
+  // A disc with a hole: a ring on each loop; side 1 goes into the hole.
+  Region ring = circle(1, 0, 0, 20);
+  ring.loops.push_back(circle(2, 0, 0, 10).loops[0]);
+  spec = spec_of({ring}, 10);
+  spec.side1.thin = ThinWall{WallLocation::Side1, 2, 0};
+  CHECK(near(volume(*extrude_feature(spec)), kPi * ((22 * 22 - 20 * 20) + (10 * 10 - 8 * 8)) * 10));
+
+  // Different walls on the two sides meet in a step at the sketch plane.
+  spec = spec_of({rectangle(1, 0, 0, 40, 20)}, 10);
+  spec.side1.thin = ThinWall{WallLocation::Center, 2, 0};
+  spec.side2 = distance(5);
+  spec.side2->thin = ThinWall{WallLocation::Side2, 4, 0};
+  const ShapePtr stepped = extrude_feature(spec);
+  CHECK(near(volume(*stepped), (42 * 22 - 38 * 18) * 10 + (40 * 20 - 32 * 12) * 5));
+  CHECK(!stepped->find_faces("F2:mid(" + rectangle_region_name(1) + ")").empty());
+  spec.side2->thin.reset();
+  CHECK(throws_with([&] { extrude_feature(spec); }, "both sides of a thin extrusion"));
+}
+
+void test_to_planes() {
+  // T0 ext_to_object_plane: up to a plane 25 mm above the sketch.
+  ExtrudeFeatureSpec spec = spec_of({rectangle(1, 0, 0, 60, 40)}, 0);
+  Target plane;
+  plane.plane = gp_Pln(gp_Pnt(0, 0, 25), gp_Dir(0, 0, 1));
+  spec.side1.target = plane;
+  const ShapePtr block = extrude_feature(spec);
+  CHECK(near(volume(*block), 60000));
+  CHECK(face_at_z(*block, end_cap("F2", 1), 25) && face_at_z(*block, start_cap("F2", 1), 0));
+  CHECK(block->face_count() == 6 && edge_names_unique(*block));
+  // A positive offset makes it longer.
+  spec.side1.target->offset = 2;
+  CHECK(near(volume(*extrude_feature(spec)), 60 * 40 * 27));
+  // An oblique plane z = 20 + x/4: the end follows it.
+  spec.side1.target->offset = 0;
+  spec.side1.target->plane = gp_Pln(gp_Pnt(0, 0, 20), gp_Dir(-0.25, 0, 1));
+  CHECK(near(volume(*extrude_feature(spec)), 60 * 40 * 27.5));
+  // Behind the start: the side turns round to reach it (mitcad#2118). In
+  // the profile's plane, or along the plane, it is reached neither way.
+  spec.side1.target->plane = gp_Pln(gp_Pnt(0, 0, -5), gp_Dir(0, 0, 1));
+  const ShapePtr below = extrude_feature(spec);
+  CHECK(near(volume(*below), 60 * 40 * 5));
+  CHECK(face_at_z(*below, end_cap("F2", 1), -5) && face_at_z(*below, start_cap("F2", 1), 0));
+  spec.side1.target->plane = gp_Pln(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1));
+  CHECK(throws_with([&] { extrude_feature(spec); }, "where the sweep starts"));
+  spec.side1.target->plane = gp_Pln(gp_Pnt(0, 0, 0), gp_Dir(1, 0, 0));
+  CHECK(throws_with([&] { extrude_feature(spec); }, "parallel to the target plane"));
+  // Two sides: up to the plane, and 5 mm down.
+  spec.side1.target->plane = gp_Pln(gp_Pnt(0, 0, 25), gp_Dir(0, 0, 1));
+  spec.side2 = distance(5);
+  CHECK(near(volume(*extrude_feature(spec)), 60 * 40 * 30));
+}
+
+void test_to_faces_and_bodies() {
+  // T0 ext_to_object_face: a 20 mm circle on a plane 40 mm up extruded down
+  // to the block's top.
+  const ShapePtr base = extrude("F2", {rectangle(1, 0, 0, 60, 40)}, 0, 20);
+  ExtrudeFeatureSpec post;
+  post.feature = "F4";
+  post.frame.origin = gp_Pnt(0, 0, 40);
+  post.regions = {circle(5, 30, 20, 10)};
+  post.direction = gp_Dir(0, 0, -1);
+  Target top;
+  top.kind = Target::Kind::Face;
+  top.body = base;
+  top.face = end_cap("F2", 1);
+  post.side1.target = top;
+  const ShapePtr to_face = extrude_feature(post);
+  CHECK(near(volume(*to_face), kPi * 100 * 20));
+  CHECK(face_at_z(*to_face, "F4:end(r{c5})", 20) && face_at_z(*to_face, "F4:start(r{c5})", 40));
+  CHECK(to_face->face_count() == 3 && edge_names_unique(*to_face));
+  // Not extended (the face and its neighbours), with an offset.
+  post.side1.target->extend = false;
+  post.side1.target->offset = 2;
+  CHECK(near(bounding_box(*extrude_feature(post)).min.Z(), 18));
+  // A body: to its first face, or through it.
+  Target body;
+  body.kind = Target::Kind::Body;
+  body.body = base;
+  post.side1.target = body;
+  CHECK(near(bounding_box(*extrude_feature(post)).min.Z(), 20));
+  post.side1.target->through = true;
+  const ShapePtr through = extrude_feature(post);
+  CHECK(near(volume(*through), kPi * 100 * 40) && near(bounding_box(*through).min.Z(), 0));
+  CHECK(faces_named(*through, "F4:end(r{c5})") == 1);
+  // Half of the circle passes the block's edge: not everywhere ended.
+  post.side1.target->through = false;
+  post.regions = {circle(5, 60, 20, 10)};
+  CHECK(throws_with([&] { extrude_feature(post); }, "does not cut across the whole profile"));
+  // Behind the start: the side turns round to reach it, down to the block's
+  // top as before (mitcad#2118).
+  post.regions = {circle(5, 30, 20, 10)};
+  post.direction = gp_Dir(0, 0, 1);
+  post.side1.target = top;
+  const ShapePtr turned = extrude_feature(post);
+  CHECK(near(volume(*turned), kPi * 100 * 20));
+  CHECK(face_at_z(*turned, "F4:end(r{c5})", 20) && face_at_z(*turned, "F4:start(r{c5})", 40));
+
+  // Up to a curved face: a 4 x 4 bar along -x to a cylinder of radius 10
+  // standing on the origin.
+  const ShapePtr pillar = extrude("F6", {circle(9, 0, 0, 10)}, 0, 20);
+  ExtrudeFeatureSpec bar;
+  bar.feature = "F7";
+  bar.frame.origin = gp_Pnt(30, 0, 0);
+  bar.frame.x_axis = gp_Dir(0, 1, 0);
+  bar.frame.y_axis = gp_Dir(0, 0, 1);
+  bar.regions = {rectangle(1, -2, 8, 4, 4)};
+  bar.direction = gp_Dir(-1, 0, 0);
+  Target side_face;
+  side_face.kind = Target::Kind::Face;
+  side_face.body = pillar;
+  side_face.face = "F6:side(c9)";
+  bar.side1.target = side_face;
+  const double chord = 2 * std::sqrt(96.0) + 100 * std::asin(0.2);
+  CHECK(near(volume(*extrude_feature(bar)), 4 * (4 * 30 - chord), 1e-6));
+}
+
+void test_to_body_from_inside() {
+  // A stepped body: the block z = 0..20 with a step x = 30..60 up to z = 30.
+  const ShapePtr block = extrude("F2", {rectangle(1, 0, 0, 60, 40)}, 0, 20);
+  const ShapePtr step = extrude("F3", {rectangle(5, 30, 0, 30, 40)}, 20, 30);
+  const ShapePtr body = boolean(BooleanOp::Join, {block.get()}, *step).pieces.at(0).shape;
+  Target first;
+  first.kind = Target::Kind::Body;
+  first.body = body;
+
+  // A profile inside the body ends at the first face beyond it: a circle
+  // at z = 10 up to the top at z = 20.
+  ExtrudeFeatureSpec inside;
+  inside.feature = "F4";
+  inside.frame.origin = gp_Pnt(0, 0, 10);
+  inside.regions = {circle(9, 15, 20, 5)};
+  inside.side1.target = first;
+  const ShapePtr post = extrude_feature(inside);
+  CHECK(near(volume(*post), kPi * 25 * 10));
+  CHECK(face_at_z(*post, "F4:end(r{c9})", 20) && face_at_z(*post, "F4:start(r{c9})", 10));
+
+  // Partly inside: a 20 x 20 square at z = 25 across the step's side, down.
+  // Outside the step it ends on the lower top (z = 20), inside it at the
+  // bottom (z = 0).
+  ExtrudeFeatureSpec across;
+  across.feature = "F6";
+  across.frame.origin = gp_Pnt(0, 0, 25);
+  across.regions = {rectangle(10, 20, 10, 20, 20)};
+  across.direction = gp_Dir(0, 0, -1);
+  across.side1.target = first;
+  const ShapePtr partly = extrude_feature(across);
+  CHECK(near(volume(*partly), 10 * 20 * 5 + 10 * 20 * 25));
+  CHECK(near(bounding_box(*partly).min.Z(), 0) && near(bounding_box(*partly).max.Z(), 25));
+
+  // Through the body from there: each part runs to the body's far side, the
+  // part outside the step from above it and the part inside the step from
+  // within it, both to z = 0.
+  ExtrudeFeatureSpec through_spec = across;
+  Target through_body = first;
+  through_body.through = true;
+  through_spec.side1.target = through_body;
+  const ShapePtr through_all_parts = extrude_feature(through_spec);
+  CHECK(near(volume(*through_all_parts), 20 * 20 * 25));
+  CHECK(near(bounding_box(*through_all_parts).min.Z(), 0));
+
+  // On a face: the same square on the step's top (z = 30), down: 10 mm to
+  // the lower top beside the step, 30 mm through the step.
+  across.frame.origin = gp_Pnt(0, 0, 30);
+  CHECK(near(volume(*extrude_feature(across)), 10 * 20 * 10 + 10 * 20 * 30));
+
+  // Up to a curved face that crosses the profile: a 4 x 4 bar along -x from
+  // x = 9.9 to a cylinder of radius 10 on the z axis. Its middle (|y| < a)
+  // starts inside and runs to the far side, the rest to the near side.
+  const ShapePtr pillar = extrude("F7", {circle(9, 0, 0, 10)}, 0, 20);
+  ExtrudeFeatureSpec bar;
+  bar.feature = "F8";
+  bar.frame.origin = gp_Pnt(9.9, 0, 0);
+  bar.frame.x_axis = gp_Dir(0, 1, 0);
+  bar.frame.y_axis = gp_Dir(0, 0, 1);
+  bar.regions = {rectangle(1, -2, 8, 4, 4)};
+  bar.direction = gp_Dir(-1, 0, 0);
+  Target wall;
+  wall.kind = Target::Kind::Face;
+  wall.body = pillar;
+  wall.face = "F7:side(c9)";
+  bar.side1.target = wall;
+  // The integral of sqrt(100 - y^2) from 0 to y.
+  const auto arc = [](double y) { return y / 2 * std::sqrt(100 - y * y) + 50 * std::asin(y / 10); };
+  const double a = std::sqrt(100 - 9.9 * 9.9);
+  CHECK(near(volume(*extrude_feature(bar)), 4 * (9.9 * 4 + 4 * arc(a) - 2 * arc(2)), 1e-6));
+
+  // A plane that crosses the profile still leaves no end.
+  Target slanted;
+  slanted.plane = gp_Pln(gp_Pnt(30, 0, 25), gp_Dir(1, 0, 1));
+  across.side1.target = slanted;
+  CHECK(throws_with([&] { extrude_feature(across); }, "crosses the profile"));
+}
+
+void test_clockwise_loops() {
+  // Loops may run either way round: a clockwise outline with a
+  // counter-clockwise hole extrudes like the other way round.
+  Region region = rectangle(1, 0, 0, 40, 20);
+  std::vector<Segment>& lines = region.loops[0].segments;
+  std::reverse(lines.begin(), lines.end());
+  for (Segment& line : lines) {
+    std::swap(line.start, line.end);
+  }
+  Region hole = rectangle(5, 10, 5, 10, 10);
+  region.loops.push_back(hole.loops[0]);
+  const ShapePtr block = extrude_feature(spec_of({region}, 10));
+  CHECK(near(volume(*block), (40 * 20 - 10 * 10) * 10));
+  CHECK(faces_named(*block, side("F2", 1, 0)) == 1 && faces_named(*block, side("F2", 5, 0)) == 1);
+}
+
+// A circle whose one arc starts and ends where it touches another
+// profile's circle (a region `c2[c1,c1]`): its parameters run past a full
+// turn from there.
+Region touching_circle(int curve, double cx, double cy, double radius, double at) {
+  Segment arc;
+  arc.name = "c" + std::to_string(curve) + "[c1,c1]";
+  arc.kind = SegmentKind::Arc;
+  arc.center = gp_Pnt2d(cx, cy);
+  arc.radius = radius;
+  arc.start_angle = at;
+  arc.end_angle = at;
+  Region region;
+  region.name = "r{" + arc.name + "}";
+  region.loops.push_back(Loop{{arc}});
+  return region;
+}
+
+void test_circles_touching_at_a_point() {
+  // A circle of 5 mm and one of 3 mm touching it from outside at (5, 0),
+  // whose arc starts there (angle pi, and the same past 2 pi).
+  for (const double at : {kPi, 3.0 * kPi}) {
+    ExtrudeFeatureSpec spec = spec_of({circle(1, 0, 0, 5), touching_circle(2, 8, 0, 3, at)}, 10);
+    const ShapePtr shape = extrude_feature(spec);
+    CHECK(BRepCheck_Analyzer(shape->occt()).IsValid());
+    CHECK(near(volume(*shape), kPi * (25.0 + 9.0) * 10.0, 1e-6));
+    spec.side1.taper = 0.05;
+    const ShapePtr tapered = extrude_feature(spec);
+    CHECK(BRepCheck_Analyzer(tapered->occt()).IsValid());
+  }
+}
+
+void test_several_regions() {
+  // Touching regions with a taper still fuse into one solid.
+  ExtrudeFeatureSpec spec = spec_of({rectangle(1, 0, 0, 10, 10), rectangle(5, 10, 0, 10, 10)}, 5);
+  spec.side1.taper = -0.05;
+  const ShapePtr joined = extrude_feature(spec);
+  CHECK(solids(*joined).size() == 1);
+  spec.side1.taper = 0.0;
+  spec.side1.distance = 0.0;
+  CHECK(throws_with([&] { extrude_feature(spec); }, "greater than zero"));
+  spec.regions.clear();
+  CHECK(throws_with([&] { extrude_feature(spec); }, "no profiles"));
+}
+
+// Thin walls along chains of sketch curves (mitcad#463).
+
+PathCurve chain_line(const std::string& name, double x0, double y0, double x1, double y1) {
+  PathCurve piece;
+  piece.name = name;
+  piece.curve.kind = ModelCurveKind::Line;
+  piece.curve.start = gp_Pnt(x0, y0, 0);
+  piece.curve.end = gp_Pnt(x1, y1, 0);
+  return piece;
+}
+
+// An arc of `radius` about the origin from angle `first` to `last`,
+// counter-clockwise about +z.
+PathCurve chain_arc(const std::string& name, double radius, double first, double last) {
+  PathCurve piece;
+  piece.name = name;
+  piece.curve.kind = ModelCurveKind::Conic;
+  piece.curve.center = gp_Pnt(0, 0, 0);
+  piece.curve.normal = gp_Dir(0, 0, 1);
+  piece.curve.x_axis = gp_Dir(1, 0, 0);
+  piece.curve.major = piece.curve.minor = radius;
+  piece.curve.first = first;
+  piece.curve.last = last;
+  return piece;
+}
+
+ExtrudeFeatureSpec along(std::vector<Path> chains, WallLocation location, double thickness) {
+  ExtrudeFeatureSpec spec = spec_of({}, 10);
+  for (std::size_t i = 0; i < chains.size(); ++i) {
+    std::string key = "r{";
+    for (const PathCurve& piece : chains[i]) {
+      key += (key.size() > 2 ? "," : "") + piece.name;
+    }
+    spec.chain_keys.push_back(key + "}");
+  }
+  spec.chains = std::move(chains);
+  spec.side1.thin = ThinWall{location, thickness, 0};
+  return spec;
+}
+
+void test_thin_open_chains() {
+  // An L bending left: (0,0) to (40,0) to (40,30). Side 1 is to its right,
+  // round the outside of the corner, which the walls meet in a mitre.
+  const Path ell{chain_line("c1", 0, 0, 40, 0), chain_line("c2", 40, 0, 40, 30)};
+  ExtrudeFeatureSpec spec = along({ell}, WallLocation::Side1, 2);
+  const ShapePtr outside = extrude_feature(spec);
+  CHECK(near(volume(*outside), (2 * 40 + 2 * 30 + 2 * 2) * 10));
+  for (const char* face : {"F2:outer(c1)", "F2:outer(c2)", "F2:inner(c1)", "F2:inner(c2)",
+                           "F2:tip0(c1)", "F2:tip1(c2)", "F2:start(r{c1,c2})", "F2:end(r{c1,c2})"}) {
+    CHECK(faces_named(*outside, face) == 1);
+  }
+  CHECK(outside->face_count() == 8 && edge_names_unique(*outside));
+  CHECK(BRepCheck_Analyzer(outside->occt()).IsValid());
+  // Side 2, inside the corner; centred, half each way.
+  spec.side1.thin->location = WallLocation::Side2;
+  CHECK(near(volume(*extrude_feature(spec)), (2 * 40 + 2 * 30 - 2 * 2) * 10));
+  spec.side1.thin->location = WallLocation::Center;
+  const ShapePtr centred = extrude_feature(spec);
+  CHECK(near(volume(*centred), (2 * 40 + 2 * 30) * 10));
+  const BoundingBox box = bounding_box(*centred);
+  CHECK(near(box.min.X(), 0) && near(box.max.X(), 41) && near(box.min.Y(), -1) && near(box.max.Y(), 30));
+  // Both sides by their own thicknesses: 2 to the right, 1 to the left.
+  spec.side1.thin = ThinWall{WallLocation::Both, 2, 1};
+  CHECK(near(volume(*extrude_feature(spec)), (2 * 40 + 2 * 30 + 2 * 2 + 1 * 40 + 1 * 30 - 1 * 1) * 10));
+  spec.side1.thin->thickness2 = 0.0;
+  CHECK(throws_with([&] { extrude_feature(spec); }, "thickness on side 2"));
+  spec.side1.thin = ThinWall{WallLocation::Center, 2, 0};
+  // A taper widens the wall away from the start.
+  spec.side1.taper = 0.05;
+  const ShapePtr tapered = extrude_feature(spec);
+  CHECK(volume(*tapered) > (2 * 40 + 2 * 30) * 10 && BRepCheck_Analyzer(tapered->occt()).IsValid());
+  spec.side1.taper = 0.0;
+
+  // A straight line: side 2 to its left.
+  spec = along({{chain_line("c1", 0, 0, 10, 0)}}, WallLocation::Side2, 1);
+  const BoundingBox left = bounding_box(*extrude_feature(spec));
+  CHECK(near(volume(*extrude_feature(spec)), 10 * 1 * 10));
+  CHECK(near(left.min.Y(), 0) && near(left.max.Y(), 1));
+
+  // A half circle of radius 10, centred: a half ring 9 to 11.
+  spec = along({{chain_arc("c1", 10, 0, kPi)}}, WallLocation::Center, 2);
+  CHECK(near(volume(*extrude_feature(spec)), kPi / 2 * (11 * 11 - 9 * 9) * 10));
+  // Thicker inside than its radius: no wall.
+  spec.side1.thin = ThinWall{WallLocation::Side2, 12, 0};
+  CHECK(throws_with([&] { extrude_feature(spec); }, "thin wall"));
+
+  // A closed chain: side 1 outside the area it encloses.
+  const Path square{chain_line("c1", 0, 0, 40, 0), chain_line("c2", 40, 0, 40, 20),
+                    chain_line("c3", 40, 20, 0, 20), chain_line("c4", 0, 20, 0, 0)};
+  spec = along({square}, WallLocation::Side1, 2);
+  const ShapePtr frame = extrude_feature(spec);
+  CHECK(near(volume(*frame), (44 * 24 - 40 * 20) * 10));
+  CHECK(faces_named(*frame, "F2:outer(c3)") == 1 && faces_named(*frame, "F2:start(r{c1,c2,c3,c4})") == 1);
+
+  // Chains that meet in a T make one solid; two sides with their own walls.
+  spec = along({{chain_line("c1", 0, 0, 40, 0)}, {chain_line("c2", 20, 0, 20, 20)}}, WallLocation::Center, 2);
+  const ShapePtr tee = extrude_feature(spec);
+  CHECK(solids(*tee).size() == 1);
+  CHECK(near(volume(*tee), (40 * 2 + 2 * 19) * 10));
+  spec.side2 = distance(5);
+  spec.side2->thin = ThinWall{WallLocation::Center, 4, 0};
+  CHECK(near(volume(*extrude_feature(spec)), (40 * 2 + 2 * 19) * 10 + (40 * 4 + 4 * 18) * 5));
+
+  // Curves only with walls, each chain with its key.
+  spec = along({ell}, WallLocation::Center, 2);
+  spec.side1.thin.reset();
+  CHECK(throws_with([&] { extrude_feature(spec); }, "only a thin extrusion"));
+  spec = along({ell}, WallLocation::Center, 2);
+  spec.chain_keys.clear();
+  CHECK(throws_with([&] { extrude_feature(spec); }, "its key"));
+}
+
+// A closed periodic cubic B-spline through eight poles on an ellipse of
+// half-axes 25 and 15 about (cx, cy), scaled by `size`: a smooth convex blob
+// whose least radius of curvature is about 7.5 mm at size 1.
+Segment blob(const std::string& name, double cx, double cy, double size) {
+  Segment s;
+  s.name = name;
+  s.kind = SegmentKind::BSpline;
+  s.degree = 3;
+  s.periodic = true;
+  for (int i = 0; i < 8; ++i) {
+    const double t = i * kPi / 4.0;
+    s.poles.emplace_back(cx + size * 25.0 * std::cos(t), cy + size * 15.0 * std::sin(t));
+  }
+  for (int i = 0; i <= 8; ++i) {
+    s.knots.push_back(i);
+    s.multiplicities.push_back(1);
+  }
+  return s;
+}
+
+// How far the point lies from the shape.
+double distance_to(const TopoDS_Shape& shape, const gp_Pnt& point) {
+  BRepExtrema_DistShapeShape measure(BRepBuilderAPI_MakeVertex(point).Vertex(), shape);
+  return measure.IsDone() && measure.NbSolution() > 0 ? measure.Value() : -1.0;
+}
+
+// The area and the length of the outline of a loop's region in the sketch
+// plane.
+std::pair<double, double> area_and_length(const Loop& loop) {
+  const TopoDS_Face face = make_profile(Frame{}, Region{"r", {loop}}).face;
+  GProp_GProps area;
+  BRepGProp::SurfaceProperties(face, area);
+  GProp_GProps length;
+  BRepGProp::LinearProperties(BRepTools::OuterWire(face), length);
+  return {area.Mass(), length.Mass()};
+}
+
+// A blob of B-splines extruded h with a taper (mitcad#1749): a valid solid
+// with one wall per curve named as the straight prism's (`side(<curve>)`),
+// its end cap at z = h the profile offset by h tan(angle): every sampled
+// point of the end cap's outline lies that far from the profile's outline
+// below it (out of the profile where the taper widens, in it where it
+// narrows), of a hole's loop that far from the hole the other way (holes
+// shrink as the outline grows). The volume is the outline's minus the
+// holes' (a convex loop offset by d keeps the area A + P d + pi d^2,
+// Steiner, so its taper has h (A + P d / 2 + pi d^2 / 3)).
+void check_spline_taper(const Shape& solid, const Region& region, double h, double angle) {
+  CHECK(BRepCheck_Analyzer(solid.occt()).IsValid());
+  std::size_t curves = 0;
+  for (const Loop& loop : region.loops) {
+    for (const Segment& segment : loop.segments) {
+      ++curves;
+      CHECK(solid.find_faces("F2:side(" + segment.name + ")").size() == 1);
+    }
+  }
+  CHECK(static_cast<std::size_t>(solid.face_count()) == curves + 2);
+  CHECK(solid.find_faces("F2:start(" + region.name + ")").size() == 1);
+  const std::vector<int> ends = solid.find_faces("F2:end(" + region.name + ")");
+  CHECK(ends.size() == 1);
+  if (ends.size() != 1) {
+    return;
+  }
+  const double d = h * std::tan(angle);
+  const TopoDS_Face& end = solid.face(ends[0]);
+  const TopoDS_Face outline = make_profile(Frame{}, Region{"o", {region.loops[0]}}).face;
+  std::vector<TopoDS_Face> holes;
+  for (std::size_t i = 1; i < region.loops.size(); ++i) {
+    holes.push_back(make_profile(Frame{}, Region{"h", {region.loops[i]}}).face);
+  }
+  const TopoDS_Wire outer = BRepTools::OuterWire(end);
+  int loops = 0;
+  double worst = 0.0;
+  for (TopExp_Explorer w(end, TopAbs_WIRE); w.More(); w.Next(), ++loops) {
+    const bool is_outline = w.Current().IsSame(outer);
+    for (TopExp_Explorer e(w.Current(), TopAbs_EDGE); e.More(); e.Next()) {
+      const BRepAdaptor_Curve curve(TopoDS::Edge(e.Current()));
+      for (int k = 0; k <= 40; ++k) {
+        const gp_Pnt p = curve.Value(curve.FirstParameter() + k * (curve.LastParameter() - curve.FirstParameter()) / 40.0);
+        worst = std::max(worst, std::abs(p.Z() - h));
+        const gp_Pnt below(p.X(), p.Y(), 0.0);
+        double off = std::numeric_limits<double>::infinity();
+        bool in_hole = false;
+        if (is_outline) {
+          off = distance_to(BRepTools::OuterWire(outline), below);
+          const TopAbs_State state = BRepClass_FaceClassifier(outline, below, 1e-7).State();
+          CHECK(state == (d > 0.0 ? TopAbs_OUT : TopAbs_IN));
+        } else {
+          for (const TopoDS_Face& hole : holes) {
+            off = std::min(off, distance_to(BRepTools::OuterWire(hole), below));
+            in_hole = in_hole || BRepClass_FaceClassifier(hole, below, 1e-7).State() == TopAbs_IN;
+          }
+          CHECK(in_hole == (d > 0.0));
+        }
+        worst = std::max(worst, std::abs(off - std::abs(d)));
+      }
+    }
+  }
+  std::printf("check_spline_taper: %g degrees, %zu loops, end cap off the offset profile by %g mm at most\n",
+              angle * 180.0 / kPi, region.loops.size(), worst);
+  CHECK(loops == static_cast<int>(region.loops.size()));
+  CHECK(worst < 1e-6);
+  double expected = 0.0;
+  for (std::size_t i = 0; i < region.loops.size(); ++i) {
+    const auto [a, p] = area_and_length(region.loops[i]);
+    const double grow = i == 0 ? d : -d;
+    expected += (i == 0 ? 1.0 : -1.0) * h * (a + p * grow / 2.0 + kPi * grow * grow / 3.0);
+  }
+  CHECK_NEAR_TOL(volume(solid), expected, 1e-3);
+}
+
+Segment straight(const std::string& name, double x0, double y0, double x1, double y1) {
+  Segment s;
+  s.name = name;
+  s.kind = SegmentKind::Line;
+  s.start = gp_Pnt2d(x0, y0);
+  s.end = gp_Pnt2d(x1, y1);
+  return s;
+}
+
+// A quadratic Bezier curve by its three control points.
+Segment arch(const std::string& name, const gp_Pnt2d& a, const gp_Pnt2d& b, const gp_Pnt2d& c) {
+  Segment s;
+  s.name = name;
+  s.kind = SegmentKind::BSpline;
+  s.degree = 2;
+  s.poles = {a, b, c};
+  s.knots = {0, 1};
+  s.multiplicities = {3, 3};
+  return s;
+}
+
+// A profile of lines and a spline meeting at sharp corners, extruded h with
+// a taper (mitcad#1749): a valid solid with one wall per curve named as the
+// straight prism's, its end cap one loop at z = h, the profile offset by
+// d = h tan(angle) with its corners joined as a draft's planes meet: no
+// point of the end cap's loop nearer to the profile than |d| (a mitre's
+// points lie farther), most of them at |d| (the offsets), on the side of
+// the profile the taper moves to. The sections of ruled walls between two
+// loops change area steadily: the volume lies between h times the near
+// cap's area and h times the end cap's.
+void check_cornered_taper(const Shape& solid, const Region& region, double h, double angle) {
+  CHECK(BRepCheck_Analyzer(solid.occt()).IsValid());
+  const std::vector<Segment>& segments = region.loops[0].segments;
+  for (const Segment& segment : segments) {
+    CHECK(solid.find_faces("F2:side(" + segment.name + ")").size() == 1);
+  }
+  CHECK(static_cast<std::size_t>(solid.face_count()) == segments.size() + 2);
+  CHECK(solid.find_faces("F2:start(" + region.name + ")").size() == 1);
+  const std::vector<int> ends = solid.find_faces("F2:end(" + region.name + ")");
+  CHECK(ends.size() == 1);
+  if (ends.size() != 1) {
+    return;
+  }
+  const double d = h * std::tan(angle);
+  const TopoDS_Face& end = solid.face(ends[0]);
+  const TopoDS_Face profile = make_profile(Frame{}, region).face;
+  const TopoDS_Wire outline = BRepTools::OuterWire(profile);
+  int samples = 0;
+  int on_offset = 0;
+  double nearest = std::numeric_limits<double>::infinity();
+  double height_off = 0.0;
+  bool sides = true;
+  for (TopExp_Explorer e(end, TopAbs_EDGE); e.More(); e.Next()) {
+    const BRepAdaptor_Curve curve(TopoDS::Edge(e.Current()));
+    for (int k = 0; k <= 40; ++k) {
+      const gp_Pnt p = curve.Value(curve.FirstParameter() + k * (curve.LastParameter() - curve.FirstParameter()) / 40.0);
+      height_off = std::max(height_off, std::abs(p.Z() - h));
+      const gp_Pnt below(p.X(), p.Y(), 0.0);
+      const double off = distance_to(outline, below);
+      nearest = std::min(nearest, off);
+      ++samples;
+      if (std::abs(off - std::abs(d)) < 1e-6) {
+        ++on_offset;
+      }
+      sides = sides && BRepClass_FaceClassifier(profile, below, 1e-7).State() == (d > 0.0 ? TopAbs_OUT : TopAbs_IN);
+    }
+  }
+  std::printf("check_cornered_taper: %g degrees, %d of %d end cap points at the offset, the nearest %.9g from the "
+              "profile (offset %.9g)\n",
+              angle * 180.0 / kPi, on_offset, samples, nearest, std::abs(d));
+  CHECK(height_off < 1e-6);
+  CHECK(nearest > std::abs(d) - 1e-6);
+  CHECK(2 * on_offset > samples);
+  CHECK(sides);
+  GProp_GProps near_area;
+  BRepGProp::SurfaceProperties(profile, near_area);
+  GProp_GProps end_area;
+  BRepGProp::SurfaceProperties(end, end_area);
+  const double low = h * std::min(near_area.Mass(), end_area.Mass());
+  const double high = h * std::max(near_area.Mass(), end_area.Mass());
+  CHECK(volume(solid) > low * (1.0 - 1e-4) && volume(solid) < high * (1.0 + 1e-4));
+  CHECK(d > 0.0 ? end_area.Mass() > near_area.Mass() : end_area.Mass() < near_area.Mass());
+}
+
+// A taper on a closed B-spline profile (mitcad#1749, GitHub #307): OCCT's
+// draft leans planes, cylinders and cones only, so a spline's wall is ruled
+// from the profile to its offset. 10 mm at -25 degrees (the walls move in
+// 4.66 mm, less than the blob's least radius of curvature) and at +5
+// degrees; with a hole of a smaller blob, which shrinks as the outline
+// grows; and symmetric, each half as one side.
+void test_taper_of_a_spline_profile() {
+  const Region single{"r{c1}", {Loop{{blob("c1", 0, 0, 1)}}}};
+  for (const double degrees : {-25.0, 5.0}) {
+    ExtrudeFeatureSpec spec = spec_of({single}, 10);
+    spec.side1.taper = degrees * kPi / 180.0;
+    const ShapePtr solid = extrude_feature(spec);
+    check_spline_taper(*solid, single, 10, spec.side1.taper);
+  }
+
+  const Region holed{"r{c1}", {Loop{{blob("c1", 0, 0, 1)}}, Loop{{blob("c2", 0, 0, 0.3)}}}};
+  ExtrudeFeatureSpec spec = spec_of({holed}, 10);
+  spec.side1.taper = 5.0 * kPi / 180.0;
+  const ShapePtr holed_solid = extrude_feature(spec);
+  check_spline_taper(*holed_solid, holed, 10, spec.side1.taper);
+
+  // Symmetric, 10 each way at -10 degrees: twice one side's volume, the
+  // wall in two pieces.
+  spec = spec_of({single}, 10);
+  spec.side1.taper = -10.0 * kPi / 180.0;
+  const double one = volume(*extrude_feature(spec));
+  spec.side2 = distance(10, -10.0 * kPi / 180.0);
+  const ShapePtr both = extrude_feature(spec);
+  CHECK(BRepCheck_Analyzer(both->occt()).IsValid());
+  CHECK_NEAR_TOL(volume(*both), 2.0 * one, 1e-5);
+  CHECK(both->find_faces("F2:side(c1)").size() == 2);
+  CHECK(both->find_faces("F2:start(r{c1})").size() == 1 && both->find_faces("F2:end(r{c1})").size() == 1);
+
+  // Sharp corners where a spline meets a line, at -10 and +5 degrees. A D
+  // of a line and a parabolic arch: two convex corners, where the offsets
+  // of a narrowing taper cross and those of a widening one part to a
+  // mitre. A notch: a block whose top-left is cut away by an arch leaving a
+  // line at a reflex corner, where it is the other way round.
+  const Region d_shape{"r{c1,c2}", {Loop{{straight("c1", 0, 0, 40, 0),
+                                          arch("c2", gp_Pnt2d(40, 0), gp_Pnt2d(20, 24), gp_Pnt2d(0, 0))}}}};
+  const Region notch{"r{c1,c2,c3,c4,c5}",
+                     {Loop{{straight("c1", 0, 0, 30, 0), straight("c2", 30, 0, 30, 20), straight("c3", 30, 20, 15, 20),
+                            arch("c4", gp_Pnt2d(15, 20), gp_Pnt2d(10, 30), gp_Pnt2d(0, 35)),
+                            straight("c5", 0, 35, 0, 0)}}}};
+  for (const Region* shape : {&d_shape, &notch}) {
+    for (const double degrees : {-10.0, 5.0}) {
+      ExtrudeFeatureSpec cornered = spec_of({*shape}, 10);
+      cornered.side1.taper = degrees * kPi / 180.0;
+      const ShapePtr solid = extrude_feature(cornered);
+      check_cornered_taper(*solid, *shape, 10, cornered.side1.taper);
+    }
+  }
+}
+
+// An extrusion from a curved face (mitcad#1848, GitHub #341).
+
+// A closed polygon of lines c<first>, c<first + 1>, ... through the points.
+Region polygon(int first, const std::vector<gp_Pnt2d>& points) {
+  const std::size_t count = points.size();
+  const auto curve = [first, count](std::size_t k) {
+    return "c" + std::to_string(first + static_cast<int>((k + count) % count));
+  };
+  Region region;
+  Loop loop;
+  std::string key = "r{";
+  for (std::size_t i = 0; i < count; ++i) {
+    Segment segment;
+    segment.kind = SegmentKind::Line;
+    segment.start = points[i];
+    segment.end = points[(i + 1) % count];
+    segment.name = curve(i) + "[" + curve(i + count - 1) + "," + curve(i + 1) + "]";
+    key += (i == 0 ? "" : ",") + segment.name;
+    loop.segments.push_back(segment);
+  }
+  region.loops.push_back(loop);
+  region.name = key + "}";
+  return region;
+}
+
+// Where the line along -y through (x, *, z) crosses the shape's faces, the
+// highest first.
+std::vector<double> crossings_along_y(const TopoDS_Shape& shape, double x, double z) {
+  IntCurvesFace_ShapeIntersector hits;
+  hits.Load(shape, Precision::Confusion());
+  hits.Perform(gp_Lin(gp_Pnt(x, 30.0, z), gp_Dir(0.0, -1.0, 0.0)), 0.0, 60.0);
+  std::vector<double> ys;
+  if (hits.IsDone()) {
+    for (int i = 1; i <= hits.NbPnt(); ++i) {
+      ys.push_back(hits.Pnt(i).Y());
+    }
+  }
+  std::sort(ys.begin(), ys.end(), [](double a, double b) { return a > b; });
+  return ys;
+}
+
+// The first and the last crossing are at `top` and `bottom` (within
+// 1e-6 mm).
+bool crossed_at(const TopoDS_Shape& shape, double x, double z, double top, double bottom) {
+  const std::vector<double> ys = crossings_along_y(shape, x, z);
+  const bool ok = !ys.empty() && std::abs(ys.front() - top) < 1e-6 && std::abs(ys.back() - bottom) < 1e-6;
+  if (!ok) {
+    // Every crossing, on stdout as well, so that a test run's report shows
+    // them.
+    std::string all;
+    for (const double y : ys) {
+      char text[32];
+      std::snprintf(text, sizeof text, " %.9g", y);
+      all += text;
+    }
+    std::fprintf(stderr, "crossed_at: at x = %g, z = %g: %zu crossings at y =%s; expected %.9g to %.9g\n", x, z,
+                 ys.size(), all.c_str(), top, bottom);
+    std::printf("crossed_at: at x = %g, z = %g: %zu crossings at y =%s; expected %.9g to %.9g\n", x, z, ys.size(),
+                all.c_str(), top, bottom);
+  }
+  return ok;
+}
+
+// Letters engraved into a cylinder of radius 10 about the z axis (z 0..40)
+// from a sketch on the plane y = 15, parallel to the axis (its x along -x,
+// its y along z): an I, an L and an O (a ring) along the axis around the
+// line where the cylinder is highest in y, cut 0.1 mm deep from the
+// cylinder's face. Every line along -y through a letter runs 0.1 mm in the
+// cut: its floor lies 0.1 mm below the face, at the radius minus 0.1 mm on
+// the top line; beside the letters and in the O's hole the face is left.
+// Also two sides, an offset, a join outwards from the face, and the
+// refusals: a letter the face does not lie under, a taper.
+void test_from_a_curved_face() {
+  const double r = 10.0;
+  const ShapePtr cylinder = extrude("F6", {circle(9, 0, 0, r)}, 0, 40);
+  Region ring = rectangle(20, -2, 27, 4, 8);
+  ring.loops.push_back(rectangle(30, -1, 28, 2, 6).loops[0]);
+  const std::vector<Region> letters{
+      rectangle(1, -0.5, 5, 1, 8),
+      polygon(5, {gp_Pnt2d(-2, 16), gp_Pnt2d(2, 16), gp_Pnt2d(2, 17), gp_Pnt2d(-1, 17), gp_Pnt2d(-1, 24),
+                  gp_Pnt2d(-2, 24)}),
+      ring};
+  const double area = 8.0 + 11.0 + (32.0 - 12.0);
+  ExtrudeFeatureSpec spec;
+  spec.feature = "F7";
+  spec.frame.origin = gp_Pnt(0, 15, 0);
+  spec.frame.x_axis = gp_Dir(-1, 0, 0);
+  spec.frame.y_axis = gp_Dir(0, 0, 1);
+  spec.regions = letters;
+  spec.direction = gp_Dir(0, -1, 0);
+  spec.side1 = distance(0.1);
+  Target face;
+  face.kind = Target::Kind::Face;
+  face.body = cylinder;
+  face.face = "F6:side(c9)";
+  spec.start = face;
+  // The face's height in y above the sketch's point (u, v), at x = -u.
+  const auto height = [r](double u) { return std::sqrt(r * r - u * u); };
+  // Points of the letters, and points beside them and in the O's hole.
+  const std::vector<gp_Pnt2d> in{gp_Pnt2d(0, 9),     gp_Pnt2d(0.3, 6),  gp_Pnt2d(-1.5, 20), gp_Pnt2d(1.5, 16.5),
+                                 gp_Pnt2d(-1.5, 31), gp_Pnt2d(1.5, 31), gp_Pnt2d(0, 27.5),  gp_Pnt2d(0, 34.5)};
+  const std::vector<gp_Pnt2d> out{gp_Pnt2d(0, 14.5), gp_Pnt2d(0, 31), gp_Pnt2d(0, 2)};
+
+  for (const bool extend : {true, false}) {
+    spec.start->extend = extend;
+    const ShapePtr cut = extrude_feature(spec);
+    CHECK(BRepCheck_Analyzer(cut->occt()).IsValid());
+    // The same length along every line: the letters' area times 0.1.
+    CHECK_NEAR(volume(*cut), area * 0.1);
+    for (const gp_Pnt2d& p : in) {
+      CHECK(crossed_at(cut->occt(), -p.X(), p.Y(), height(p.X()), height(p.X()) - 0.1));
+    }
+    CHECK(faces_named(*cut, start_cap("F7", 1)) == 1 && faces_named(*cut, end_cap("F7", 1)) == 1);
+    CHECK(!cut->find_faces(side("F7", 1, 0)).empty() && !cut->find_faces("F7:side(c30[c33,c31])").empty());
+    CHECK(!cut->find_faces("F7:start(" + letters[1].name + ")").empty());
+
+    // Cut from the cylinder: the floor 0.1 mm below the face under every
+    // letter, at the radius minus 0.1 mm on the top line.
+    const BooleanResult engraved = boolean(BooleanOp::Cut, {cylinder.get()}, *cut);
+    CHECK(engraved.pieces.size() == 1);
+    if (engraved.pieces.size() != 1) {
+      continue;
+    }
+    const ShapePtr body = engraved.pieces[0].shape;
+    CHECK(BRepCheck_Analyzer(body->occt()).IsValid());
+    CHECK_NEAR(volume(*body), kPi * r * r * 40 - area * 0.1);
+    for (const gp_Pnt2d& p : in) {
+      CHECK(crossed_at(body->occt(), -p.X(), p.Y(), height(p.X()) - 0.1, -height(p.X())));
+    }
+    CHECK(crossed_at(body->occt(), 0, 9, r - 0.1, -r));
+    for (const gp_Pnt2d& p : out) {
+      CHECK(crossed_at(body->occt(), -p.X(), p.Y(), height(p.X()), -height(p.X())));
+    }
+  }
+
+  // Two sides: 0.1 into the cylinder and 0.2 out of it.
+  spec.side2 = distance(0.2);
+  const ShapePtr both = extrude_feature(spec);
+  CHECK_NEAR(volume(*both), area * 0.3);
+  CHECK(crossed_at(both->occt(), 0, 9, r + 0.2, r - 0.1));
+  CHECK(faces_named(*both, start_cap("F7", 1)) == 1 && faces_named(*both, end_cap("F7", 1)) == 1);
+  spec.side2.reset();
+
+  // Offset 0.5 along the sketch normal: the face moved up before the cut.
+  spec.start->offset = 0.5;
+  const ShapePtr moved = extrude_feature(spec);
+  CHECK_NEAR(volume(*moved), area * 0.1);
+  CHECK(crossed_at(moved->occt(), 0, 9, r + 0.5, r + 0.4));
+  spec.start->offset = 0.0;
+
+  // Outwards (a join): 0.5 from the face along the sketch normal.
+  spec.direction = gp_Dir(0, 1, 0);
+  spec.side1 = distance(0.5);
+  const ShapePtr raised = extrude_feature(spec);
+  CHECK_NEAR(volume(*raised), area * 0.5);
+  // The L's sketch point (-1.5, 20) lies at x = 1.5 (the sketch's x runs
+  // along -x); x = -1.5 is the sketch's (1.5, 20), beside the L.
+  CHECK(crossed_at(raised->occt(), 1.5, 20, height(1.5) + 0.5, height(1.5)));
+  CHECK(faces_named(*raised, start_cap("F7", 1)) == 1 && faces_named(*raised, end_cap("F7", 1)) == 1);
+
+  // A letter partly past the cylinder's side, and a taper.
+  spec.direction = gp_Dir(0, -1, 0);
+  spec.side1 = distance(0.1);
+  spec.regions.push_back(rectangle(40, 9, 5, 2, 4));
+  CHECK(throws_with([&] { extrude_feature(spec); }, "does not lie under the whole profile"));
+  spec.regions = letters;
+  spec.side1.taper = 0.1;
+  CHECK(throws_with([&] { extrude_feature(spec); }, "cannot start from a curved face"));
+}
+
+// The parameters where the line from `from` along `along` crosses the
+// shape's faces, in order along the line.
+std::vector<double> crossings_along(const TopoDS_Shape& shape, const gp_Pnt& from, const gp_Dir& along) {
+  IntCurvesFace_ShapeIntersector hits;
+  hits.Load(shape, Precision::Confusion());
+  hits.Perform(gp_Lin(from, along), 0.0, 100.0);
+  std::vector<double> ts;
+  if (hits.IsDone()) {
+    for (int i = 1; i <= hits.NbPnt(); ++i) {
+      ts.push_back(hits.WParameter(i));
+    }
+  }
+  std::sort(ts.begin(), ts.end());
+  return ts;
+}
+
+// The line from `from` along `along` enters the shape at `first` and
+// leaves it at `last` (within 1e-6 mm), crossing nothing else.
+bool runs_in(const TopoDS_Shape& shape, const gp_Pnt& from, const gp_Dir& along, double first, double last) {
+  const std::vector<double> ts = crossings_along(shape, from, along);
+  const bool ok = ts.size() == 2 && std::abs(ts.front() - first) < 1e-6 && std::abs(ts.back() - last) < 1e-6;
+  if (!ok) {
+    std::fprintf(stderr, "from (%g, %g, %g): %zu crossings, from %.9g to %.9g; expected %.9g to %.9g\n", from.X(),
+                 from.Y(), from.Z(), ts.size(), ts.empty() ? 0.0 : ts.front(), ts.empty() ? 0.0 : ts.back(), first,
+                 last);
+  }
+  return ok;
+}
+
+// A whole cylinder's side, which every line through the profile crosses
+// twice (mitcad#1852): the extrusion starts where the line meets the face
+// on the profile's side, whichever side of the cylinder the sketch lies
+// on, whichever way the extrusion runs, and also along a direction off the
+// sketch normal whose sketch origin lies far along the axis from the
+// cylinder's middle (the side was once chosen by the direction from that
+// origin to the face, which then ran against the normal's and cut the far
+// side).
+void test_from_a_curved_face_crossed_twice() {
+  const double r = 10.0;
+  const ShapePtr cylinder = extrude("F6", {circle(9, 0, 0, r)}, 0, 40);
+  Target face;
+  face.kind = Target::Kind::Face;
+  face.body = cylinder;
+  face.face = "F6:side(c9)";
+  face.extend = true;
+  const auto height = [r](double x) { return std::sqrt(r * r - x * x); };
+  const auto cut_body = [&cylinder](const ShapePtr& cut) -> ShapePtr {
+    const BooleanResult engraved = boolean(BooleanOp::Cut, {cylinder.get()}, *cut);
+    CHECK(engraved.pieces.size() == 1);
+    return engraved.pieces.size() == 1 ? engraved.pieces[0].shape : nullptr;
+  };
+
+  // Below the cylinder: the sketch on y = -15 (its normal -y), a letter
+  // 1 x 8 at x 1..2, z 10..18, cut 0.1 towards the cylinder (+y): the
+  // floor 0.1 above the bottom of the face, the top untouched.
+  ExtrudeFeatureSpec below;
+  below.feature = "F7";
+  below.frame.origin = gp_Pnt(0, -15, 0);
+  below.frame.x_axis = gp_Dir(1, 0, 0);
+  below.frame.y_axis = gp_Dir(0, 0, 1);
+  below.regions = {rectangle(1, 1, 10, 1, 8)};
+  below.direction = gp_Dir(0, 1, 0);
+  below.side1 = distance(0.1);
+  below.start = face;
+  CHECK(below.frame.normal().IsEqual(gp_Dir(0, -1, 0), 1e-12));
+  for (const bool extend : {true, false}) {
+    below.start->extend = extend;
+    const ShapePtr cut = extrude_feature(below);
+    CHECK(BRepCheck_Analyzer(cut->occt()).IsValid());
+    CHECK_NEAR(volume(*cut), 8.0 * 0.1);
+    CHECK(runs_in(cut->occt(), gp_Pnt(1.5, -15, 14), gp_Dir(0, 1, 0), 15 - height(1.5), 15 - height(1.5) + 0.1));
+    if (const ShapePtr body = cut_body(cut)) {
+      CHECK_NEAR(volume(*body), kPi * r * r * 40 - 8.0 * 0.1);
+      CHECK(crossed_at(body->occt(), 1.5, 14, height(1.5), -height(1.5) + 0.1));
+    }
+  }
+
+  // The same sketch, joined 0.5 outwards (along its normal, away from the
+  // cylinder): from the bottom of the face down.
+  below.start->extend = true;
+  below.direction = gp_Dir(0, -1, 0);
+  below.side1 = distance(0.5);
+  const ShapePtr hung = extrude_feature(below);
+  CHECK_NEAR(volume(*hung), 8.0 * 0.5);
+  CHECK(runs_in(hung->occt(), gp_Pnt(1.5, -15, 14), gp_Dir(0, 1, 0), 15 - height(1.5) - 0.5, 15 - height(1.5)));
+
+  // Above the cylinder on y = 15 (its normal +y), its origin 40 below the
+  // cylinder's middle along the axis, cut 0.1 along a direction off the
+  // normal, (0, -1, -0.5): every line along it through the letter runs 0.1
+  // from where it meets the top of the face.
+  ExtrudeFeatureSpec above;
+  above.feature = "F8";
+  above.frame.origin = gp_Pnt(0, 15, -20);
+  above.frame.x_axis = gp_Dir(-1, 0, 0);
+  above.frame.y_axis = gp_Dir(0, 0, 1);
+  above.regions = {rectangle(1, -0.5, 36, 1, 8)};
+  const gp_Dir along(0, -1, -0.5);
+  above.direction = along;
+  above.side1 = distance(0.1);
+  above.start = face;
+  CHECK(above.frame.normal().IsEqual(gp_Dir(0, 1, 0), 1e-12));
+  for (const bool extend : {true, false}) {
+    above.start->extend = extend;
+    const ShapePtr cut = extrude_feature(above);
+    CHECK(BRepCheck_Analyzer(cut->occt()).IsValid());
+    Bnd_Box box;
+    BRepBndLib::Add(cut->occt(), box);
+    double x0 = 0, y0 = 0, z0 = 0, x1 = 0, y1 = 0, z1 = 0;
+    box.Get(x0, y0, z0, x1, y1, z1);
+    // On the top of the cylinder, nowhere near its bottom (y = -10).
+    CHECK(y0 > r - 0.5 && y1 < r + 0.1);
+    // From the sketch point (u, v) = (0.25, 40), at x = -0.25, z = 20: the
+    // line meets the top of the face after (15 - h) / |y| of its length.
+    const double first = (15 - height(0.25)) / std::abs(along.Y());
+    CHECK(runs_in(cut->occt(), gp_Pnt(-0.25, 15, 20), along, first, first + 0.1));
+    if (const ShapePtr body = cut_body(cut)) {
+      CHECK(BRepCheck_Analyzer(body->occt()).IsValid());
+      CHECK_NEAR(volume(*body), kPi * r * r * 40 - volume(*cut));
+      // The bottom under the letter untouched.
+      const std::vector<double> ys = crossings_along_y(body->occt(), -0.25, 18);
+      CHECK(!ys.empty() && std::abs(ys.back() + height(0.25)) < 1e-6);
+    }
+  }
+}
+
+} // namespace
+
+// Along a direction off the sketch normal (mitcad#539): a 20 x 10 rectangle
+// 10 along (1, 0, 2), its far cap at the height h = 10 cos (20 / sqrt 5)
+// moved 10 / sqrt 5 along x. Without a taper a slanted prism of the
+// profile's area times h. With a taper of 5 degrees the profile grows in
+// its plane by t tan 5 at t along the direction (each side face ruled from
+// its edge to the edge's offset moved along the direction): a prismatoid
+// of rectangles grown evenly with the height, whose faces stay planes. A
+// circle grows into an oblique cone whose sections are circles: the volume
+// of the upright frustum of the same radii and height.
+void test_oblique() {
+  const double root5 = std::sqrt(5.0);
+  const double h = 20 / root5;
+  const double five = 5.0 * kPi / 180.0;
+  const double grow = 10 * std::tan(five);
+  ExtrudeFeatureSpec spec = spec_of({rectangle(1, 0, 0, 20, 10)}, 10);
+  spec.direction = gp_Dir(1, 0, 2);
+  const ShapePtr slanted = extrude_feature(spec);
+  CHECK_NEAR(volume(*slanted), 200 * h);
+  CHECK(face_at_z(*slanted, end_cap("F2", 1), h));
+
+  spec.side1.taper = five;
+  const ShapePtr tapered = extrude_feature(spec);
+  const auto area = [](double g) { return (20 + 2 * g) * (10 + 2 * g); };
+  CHECK_NEAR(volume(*tapered), h / 6 * (area(0) + 4 * area(grow / 2) + area(grow)));
+  CHECK(face_at_z(*tapered, end_cap("F2", 1), h));
+  const std::vector<int> far = tapered->find_faces(end_cap("F2", 1));
+  CHECK(far.size() == 1);
+  if (far.size() == 1) {
+    const BoundingBox cap = bounding_box(Shape(tapered->face(far[0])));
+    CHECK(near(cap.min.X(), 10 / root5 - grow) && near(cap.max.X(), 20 + 10 / root5 + grow));
+    CHECK(near(cap.min.Y(), -grow) && near(cap.max.Y(), 10 + grow));
+  }
+  CHECK(faces_named(*tapered, side("F2", 1, 0)) == 1 && tapered->face_count() == 6);
+  CHECK(edge_names_unique(*tapered));
+  for (int i = 0; i < tapered->face_count(); ++i) {
+    CHECK(BRepAdaptor_Surface(tapered->face(i)).GetType() == GeomAbs_Plane);
+  }
+
+  spec.regions = {circle(1, 0, 0, 5)};
+  const double r1 = 5 + grow;
+  const ShapePtr cone = extrude_feature(spec);
+  CHECK_NEAR(volume(*cone), kPi * h / 3 * (25 + 5 * r1 + r1 * r1));
+  CHECK(faces_named(*cone, "F2:side(c1)") == 1 && faces_named(*cone, "F2:end(r{c1})") == 1);
+  CHECK(BRepCheck_Analyzer(cone->occt()).IsValid());
+
+  // Not up to an object.
+  Target plane;
+  plane.plane = gp_Pln(gp_Pnt(0, 0, 8), gp_Dir(0, 0, 1));
+  spec.side1.target = plane;
+  CHECK(throws_with([&] { extrude_feature(spec); }, "unsupported: a taper up to an object"));
+}
+
+void test_to_an_object_behind_the_start() {
+  // A one-sided extrusion up to an object goes toward it (mitcad#2118): a
+  // slot sketched on a 3.175 mm plate's top face, whose normal points out
+  // of the plate, cut up to the plate's bottom face (the reported cut
+  // through a rail's leg). The side turns round and runs down through the
+  // plate, the same whichever way it was set to go.
+  const double t = 3.175;
+  const ShapePtr plate = extrude("F2", {rectangle(1, 0, 0, 60, 40)}, 0, t);
+  ExtrudeFeatureSpec slot;
+  slot.feature = "F4";
+  slot.frame.origin = gp_Pnt(0, 0, t);
+  slot.regions = {rectangle(5, 20, 10, 20, 8)};
+  Target bottom;
+  bottom.kind = Target::Kind::Face;
+  bottom.body = plate;
+  bottom.face = start_cap("F2", 1);
+  for (const bool extend : {true, false}) {
+    bottom.extend = extend;
+    slot.side1.target = bottom;
+    for (const gp_Dir& way : {gp_Dir(0, 0, 1), gp_Dir(0, 0, -1)}) {
+      slot.direction = way;
+      const ShapePtr tool = extrude_feature(slot);
+      CHECK(near(volume(*tool), 20 * 8 * t));
+      CHECK(near(bounding_box(*tool).min.Z(), 0) && near(bounding_box(*tool).max.Z(), t));
+      CHECK(!extend || (face_at_z(*tool, end_cap("F4", 5), 0) && face_at_z(*tool, start_cap("F4", 5), t)));
+      const BooleanResult cut = boolean(BooleanOp::Cut, {plate.get()}, *tool);
+      CHECK(cut.pieces.size() == 1);
+      if (cut.pieces.size() == 1) {
+        CHECK(near(volume(*cut.pieces[0].shape), (60 * 40 - 20 * 8) * t));
+        CHECK(BRepCheck_Analyzer(cut.pieces[0].shape->occt()).IsValid());
+      }
+    }
+  }
+  // Up to the plate's bottom plane, offset 1 mm past it: 1 mm longer.
+  Target plane;
+  plane.plane = gp_Pln(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1));
+  plane.offset = 1;
+  slot.side1.target = plane;
+  slot.direction = gp_Dir(0, 0, 1);
+  CHECK(near(volume(*extrude_feature(slot)), 20 * 8 * (t + 1)));
+  // Two sides keep their directions: side one up to the bottom stays
+  // behind its start.
+  slot.side1.target = bottom;
+  slot.side2 = distance(5);
+  CHECK(throws_with([&] { extrude_feature(slot); }, "behind the start"));
+}
+
+// Each test named on stdout before it runs, flushed, so that a crash
+// shows where it was (the suite crashed with no output in a scheduled run,
+// mitcad#1851).
+static void traced(const char* name, void (*test)()) {
+  std::printf("%s\n", name);
+  std::fflush(stdout);
+  guarded(name, test);
+}
+
+void extrude_feature_tests() {
+  traced("test_two_sides_and_symmetric", test_two_sides_and_symmetric);
+  // Along a direction off the sketch normal (mitcad#539).
+  traced("test_oblique", test_oblique);
+  traced("test_start", test_start);
+  traced("test_taper", test_taper);
+  traced("test_taper_closing_the_profile_partway", test_taper_closing_the_profile_partway);
+  traced("test_taper_of_a_band_of_lines", test_taper_of_a_band_of_lines);
+  traced("test_taper_closing_profile", test_taper_closing_profile);
+  traced("test_taper_closing_ring", test_taper_closing_ring);
+  traced("test_thin", test_thin);
+  traced("test_to_planes", test_to_planes);
+  traced("test_to_faces_and_bodies", test_to_faces_and_bodies);
+  traced("test_to_body_from_inside", test_to_body_from_inside);
+  // Up to an object behind the start (mitcad#2118).
+  traced("test_to_an_object_behind_the_start", test_to_an_object_behind_the_start);
+  traced("test_clockwise_loops", test_clockwise_loops);
+  traced("test_circles_touching_at_a_point", test_circles_touching_at_a_point);
+  traced("test_several_regions", test_several_regions);
+  traced("test_thin_open_chains", test_thin_open_chains);
+  // A negative side of two (mitcad#765).
+  traced("test_negative_side", test_negative_side);
+  // A taper on a closed B-spline profile (mitcad#1749).
+  traced("test_taper_of_a_spline_profile", test_taper_of_a_spline_profile);
+  // An extrusion from a curved face (mitcad#1848).
+  traced("test_from_a_curved_face", test_from_a_curved_face);
+  // A curved start face crossed twice by the projection (mitcad#1852).
+  traced("test_from_a_curved_face_crossed_twice", test_from_a_curved_face_crossed_twice);
+}
+
+} // namespace test

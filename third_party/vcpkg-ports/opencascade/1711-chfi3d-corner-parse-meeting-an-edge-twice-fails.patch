@@ -1,0 +1,75 @@
+Mitcad's patch to OCCT 8.0.1, under OCCT's licence:
+SPDX-License-Identifier: LGPL-2.1-only WITH OCCT-exception-1.0
+
+Fillet: a corner of more than two blends whose parse round the vertex
+meets an edge twice fails instead of reading past its stripes' surfdata
+(mitcad#1926).
+
+A fin's foot rounded with 3 and its top's edges with 0.5 in one fillet:
+at the vertex where an arm's outer side, its top and the plate meet, the
+rounding of 3 consumes the outer side (patch 1700), and the parse of the
+edges and faces round the vertex in PerformMoreThreeCorner met the top's
+outer edge twice, so that one stripe stood at two places of the corner.
+The first intersection of the stripes trimmed that stripe's surfdata;
+its index at the second place still named the surfdata it had before, one
+past its end, and the search for the stripes' intersection
+(ChFi3d_SearchFD, ChFi3d_IsInFront) read past the sequence's end and did
+not return (no result within 15 minutes).
+
+- PerformMoreThreeCorner: an edge met twice in the parse throws the
+  parse's construction error, so that the corner fails at its vertex
+  (Failure_Corner, the vertex a faulty one) at once.
+
+Test: none, because no small body reaches the parse's repeat. The parse
+starts from the face that the first stripe's surfdata at the vertex
+holds on its second side (SurfIndex FACE2) and goes on round the vertex
+with ChFi3d_cherche_edge, which leaves Enext as it was where the face has
+no edge at the vertex not met yet. An edge is met twice only where that
+starting face is a face at the vertex that is not a face of the stripe's
+own edge: the stripe's end leans on a face beyond one its blend consumed,
+which the run-on of patch 1700 makes (a rounding of 3 over a curved wall's
+flat stretch lower than the radius). Every face round the vertex then
+takes the parse once at most, and it stops short. Tried by reading the
+code (mitcad#2121), not by runs: a box corner of three roundings, whose
+stripes' ends lean on the faces of their own edges, so the parse closes;
+a corner with a face narrower than the radius, whose stripe would lean
+on the face beyond only through the overflow and ride routes (0013, the
+tangent rides of 1720-1729, the corners of three stripes of 1781), which
+reach the corner by other code first, so a small body there cannot be
+said to reach the repeat. Patch 1700 itself has no synthetic body (a U
+of cubic B-spline sides went another way at its ends), and at the port's
+tip the reported body's corner no longer reaches the repeat either:
+geometry.fillet_top_chains (test_reported_body, the stored case
+`fillet-wall-run-on` of MITCAD_GEOMETRY_CASES, the top's chains with the
+foot's rounding of 3: the fillet returns, valid) passes without the patch
+(shown 2026-11-20 by tools/occt-port-proof.py). The patch stays as a guard:
+without it such a parse reads past a stripe's surfdata and does not
+return.
+
+diff --git a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_CnCrn.cxx b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_CnCrn.cxx
+index cadeacc3..4308830a 100644
+--- a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_CnCrn.cxx
++++ b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_CnCrn.cxx
+@@ -1658,6 +1658,22 @@ void ChFi3d_Builder::PerformMoreThreeCorner(const int Jndex, const int nconges)
+       SummarizeNormal(V1, Fcur, Ecur, SumFaceNormalAtV1);
+     }
+   }
++  // An edge met twice in the parse round the vertex (the faces round it no
++  // longer close, as where a stripe's face at the vertex is consumed by
++  // another stripe's blend): the corner cannot be built from this parse,
++  // and the indices of a stripe met twice would no longer follow its
++  // surfdata once the first meeting has trimmed them.
++  for (ic = 0; ic < nedge; ic++)
++  {
++    for (ind = ic + 1; ind < nedge; ind++)
++    {
++      if (Evive.Value(ic).IsSame(Evive.Value(ind)))
++      {
++        throw Standard_ConstructionError(
++          "PerformMoreThreeCorner: an edge met twice in the parsing of edges and faces");
++      }
++    }
++  }
+   // mise a jour du tableau regul
+   for (ic = 0; ic < nedge; ic++)
+   {

@@ -1,0 +1,66 @@
+Mitcad's patch to OCCT 8.0.1, under OCCT's licence:
+SPDX-License-Identifier: LGPL-2.1-only WITH OCCT-exception-1.0
+
+Fillets: past the end of a spine, where a contact leaves its face and no
+face follows, the blend rolls on the face's own surface (unbounded) when
+that surface is a cylinder, cone, sphere or torus (mitcad#121, with 0075).
+
+ChFi3d_BuildPlane continued the walk on the plane tangent to the face at
+the point where the previous piece's contact crossed the face's edge ("till
+the output on the other face"). The previous piece rolled on the surface
+itself, often past that edge already (with the overflow patches), so the
+two pieces solved for different balls where they meet: a gap between their
+sections (0.03 in a rounding round a chamfered bar with radius 3, which
+made the face builder drop part of a planar face with the rolling ball of
+0075; 0.015 before it). On an elementary surface the face's own surface,
+made into a face without edges, continues exactly; other surfaces keep the
+tangent plane (their natural bounds could stop the walk).
+
+Test:
+geometry/tests/port/p0076-extension-rolls-on-the-faces-own-surface.cpp
+(ctest geometry.port.0076),
+test_cut_of_the_extension_past_the_sphere_is_a_rolling_ball: a cap of a
+sphere of radius 5 on a plate, cut by a flat face leaning over the plate,
+its foot rounded with 2 (walked): at both ends the sphere contact leaves
+the sphere across the cap's edge past the spine's end (at 5.8 degrees)
+before the plate contact reaches the flat face (13.2), so the blend's cut
+on the flat face is made of the extension's sections; valid with its
+tolerances raised to the tests' 1e-6 (the cap's edge on the trimmed
+sphere keeps 1e-7 for a curve 1.17e-7 off), and the
+cuts and the blend lie within 2e-4 of the ball's radius from the circle
+its centre runs on (on the tangent plane the extension's centre leaves
+that circle by up to 0.057).
+test_cut_before_the_sphere_edge_is_a_rolling_ball, the boundary: the flat
+face leaning further, the plate contact reaching it first, the cut made
+of sections on the sphere face. (The tests of
+0075 to 0077 in geometry/tests/test_fillet_rolling_ball.cpp round closed
+edges, whose blends have no ends and never come here.) Its failure
+without the patch is still to be shown in the port's before/after run
+(mitcad#1986).
+diff --git a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_2.cxx b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_2.cxx
+index 25eb8c8..5e6b1d6 100644
+--- a/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_2.cxx
++++ b/src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_2.cxx
+@@ -1969,6 +1969,22 @@ static void ChFi3d_BuildPlane(TopOpeBRepDS_DataStructure&         DStr,
+     const occ::handle<Geom2d_Curve> Hc =
+       BRep_Tool::CurveOnSurface(SD->Vertex(isfirst, ons).Arc(), F, u, v);
+     Hc->Value(SD->Vertex(isfirst, ons).ParameterOnArc()).Coord(u, v);
++    // On an elementary surface the ball rolls on past the face's boundary on
++    // the face's own surface, unbounded: the blend before it rolled on that
++    // surface, and on its tangent plane the two would not meet.
++    const GeomAbs_SurfaceType aType = HS->GetType();
++    if (aType == GeomAbs_Cylinder || aType == GeomAbs_Cone || aType == GeomAbs_Sphere
++        || aType == GeomAbs_Torus)
++    {
++      TopoDS_Face NewF = BRepLib_MakeFace(BRep_Tool::Surface(F), Precision::Confusion());
++      if (!NewF.IsNull())
++      {
++        NewF.Orientation(F.Orientation());
++        pons.SetCoord(u, v);
++        HS->Initialize(NewF);
++        return;
++      }
++    }
+     BRepLProp_SLProps theProp(*HS, u, v, 1, 1.e-12);
+     if (theProp.IsNormalDefined())
+     {

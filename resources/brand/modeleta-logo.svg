@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>Modeleta</title>
+  <polygon points="128.00,18.50 222.83,73.25 128.00,128.00 33.17,73.25" fill="#C4B5FD"/>
+  <polygon points="33.17,73.25 128.00,128.00 128.00,237.50 33.17,182.75" fill="#8B5CF6"/>
+  <polygon points="222.83,73.25 222.83,182.75 128.00,237.50 128.00,128.00" fill="#6D28D9"/>
+  <polyline points="33.17,182.75 33.17,73.25 128.00,128.00 222.83,73.25 222.83,182.75" fill="none" stroke="#84CC16" stroke-width="24.32" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

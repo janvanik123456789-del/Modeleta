@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: MIT
+//! Tests of the Mitcad model through its JSON api (mitcad#777): Drawings:
+//! the sheet, stored drawings, templates and revisions, tables, the .dwg
+//! export and cut sheets (mitcad#853).
+//!
+//! A test crate of its own, so that a test added here recompiles only
+//! this crate (core/model-tests/README.md).
+#![cfg(test)]
+
+mod drawing_tests;
+mod dwg_tests;
+mod stored_tests;
+mod table_tests;
+mod template_tests;
+// Cut sheets (mitcad#853).
+mod cut_sheet_tests;
+// Export Face as DXF (mitcad#1049).
+mod face_dxf_tests;
+// The DXF exports' length unit (mitcad#1408).
+mod dxf_units_tests;
+// Custom sheet sizes, title block images and the title block editor
+// (mitcad#1625).
+mod title_block_tests;
+// model_render's line art, projected as drawings' views are (mitcad#1736).
+mod render_lines_tests;
+// The BOM Structure acting on the Bill of Materials' views and a drawing's
+// parts list (mitcad#1985).
+mod bom_structure_tests;
+// A laid-out drawing of an assembly: every shown placement drawn and
+// counted (mitcad#2147).
+mod placements_tests;
+// A drawing's own hole callout in the exported files (mitcad#2054).
+mod hole_callout_export_tests;
+// A drawing view of an explode view (mitcad#2113).
+mod explode_view_tests;
+// Sheets without a frame or a title block: the Blank template (mitcad#2325).
+mod blank_template_tests;
+// The drawing book: drawings of the design and of its linked designs
+// printed as one job (mitcad#2448).
+mod drawing_book_tests;
+// Drawing in a view as a sketch with a solver (docs/VYKRESY-NACRT.md): trial.
+mod view_sketch_solver_tests;
