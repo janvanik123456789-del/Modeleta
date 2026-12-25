@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! A carriage's travel limits (mitcad#2088; `commands.md`, "BUILD: drags
+//! A carriage's travel limits (mitcad#2088; `reference/build.md`, "BUILD: drags
 //! and travel limits"). A part placed by its `linear.mate` (a carriage on
 //! its rail, a slider in a slot) slides on its joint; that slide gets
 //! `limits`: by default from where the part is flush with the rail's end A
@@ -59,6 +59,7 @@ impl Travel {
                 min: Some(self.min.clone()),
                 max: Some(self.max.clone()),
                 rest: None,
+                return_on_release: false,
             },
         )])
     }

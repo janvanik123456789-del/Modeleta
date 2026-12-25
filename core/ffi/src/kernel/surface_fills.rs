@@ -32,7 +32,9 @@ pub mod ffi {
 
     /// A curve of a boundary surface: `kind` 0 sketch curves (`count`
     /// curves of the shared list from `first`, on the plane `plane`:
-    /// origin, normal), 1 a chain of edges, 2 the point `point`.
+    /// origin, normal), 1 a chain of edges, 2 the point `point`. Sketch
+    /// curves of a network may meet the face `face` of `bodies[face_body]`
+    /// (mitcad#4571; `face` empty for none).
     struct BoundaryData {
         kind: u8,
         first: usize,
@@ -41,6 +43,8 @@ pub mod ffi {
         chain: ChainData,
         point: [f64; 3],
         continuity: u8,
+        face_body: usize,
+        face: String,
     }
 
     unsafe extern "C++" {
@@ -52,15 +56,18 @@ pub mod ffi {
         type ShapeList = crate::kernel::shape::ffi::ShapeList;
         type SweepCurve = crate::kernel::sweeps::ffi::SweepCurve;
 
-        /// A surface bridging two chains of edges.
+        /// A surface bridging two chains of edges; `reverse_pairing` meets
+        /// the other corners of two open chains (mitcad#3464).
         fn blend_surface(
             feature: &str,
             bodies: &ShapeList,
             from: &BlendEndData,
             to: &BlendEndData,
+            reverse_pairing: bool,
         ) -> Result<SharedPtr<Shape>>;
-        /// A surface filling a loop of curves (`fill`, the loop in `u`) or
-        /// through a network.
+        /// A surface filling a loop of curves (`fill`, the loop in `u`,
+        /// running through the sketch curves of `guides`, mitcad#2526) or
+        /// through a network (`guides` empty).
         fn boundary_surface(
             feature: &str,
             bodies: &ShapeList,
@@ -68,6 +75,7 @@ pub mod ffi {
             fill: bool,
             u: &[BoundaryData],
             v: &[BoundaryData],
+            guides: &[BoundaryData],
         ) -> Result<SharedPtr<Shape>>;
         /// The body's face (its only one when `face` is empty) rebuilt
         /// against the target's chain.
@@ -108,10 +116,21 @@ pub(crate) fn boundary_data<'a, S>(
                 origin,
                 normal,
                 continuity: c,
+                face,
             } => {
                 let first = pieces.len();
                 pieces.extend(chain.iter().map(crate::kernel::sweeps::curve));
+                // The face a network's curve meets (mitcad#4571).
+                let (face_body, face) = match face {
+                    Some(face) => {
+                        bodies.push(face.body);
+                        (bodies.len() - 1, face.face.to_string())
+                    }
+                    None => (0, String::new()),
+                };
                 ffi::BoundaryData {
+                    face_body,
+                    face,
                     kind: 0,
                     first,
                     count: chain.len(),
@@ -136,6 +155,8 @@ pub(crate) fn boundary_data<'a, S>(
                     chain: chain(edges, bodies.len() - 1),
                     point: [0.0; 3],
                     continuity: continuity(*c),
+                    face_body: 0,
+                    face: String::new(),
                 }
             }
             BoundaryCurve::Point(point) => ffi::BoundaryData {
@@ -146,6 +167,8 @@ pub(crate) fn boundary_data<'a, S>(
                 chain: no_chain(),
                 point: *point,
                 continuity: 0,
+                face_body: 0,
+                face: String::new(),
             },
         })
         .collect()

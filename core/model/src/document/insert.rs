@@ -31,22 +31,39 @@ impl<K: Kernel> Document<K> {
         let component = component.unwrap_or(self.state.assembly.active);
         self.state.editable(component)?;
         // Faceted Convert Mesh hides its mesh body (mitcad#1082).
-        if let Some(mesh) = super::mesh_convert::hidden_mesh(def) {
-            return self.add_hiding_mesh(def, name, component, Some(position), mesh);
+        if let Some(meshes) = super::mesh_convert::hidden_mesh(def) {
+            return self.add_hiding_mesh(def, name, component, Some(position), meshes);
         }
         self.check_profiles(def)?;
+        // A rigid group holds its members where they are at the marker
+        // (mitcad#2946).
+        let grouped = self.with_group_placements(def, None);
+        let def = grouped.as_ref();
         // A new component of a component that takes none goes beside it
         // (mitcad#292).
         let beside = self.component_parent_beside(component);
         // An Envelope's body takes its source's appearance (mitcad#1271).
         let appearance = self.made_appearance(def, component);
-        self.apply(|state| {
-            state.marker = position;
-            let added = state.add_feature_in(def, name, component)?;
-            state.marker = marker + 1;
-            state.place_made_beside(added.uid, None, beside);
-            state.take_appearance(added.uid, appearance.as_deref());
-            Ok((format!("Add {}", added.name), added))
-        })
+        // Setback Corners the geometry refuses refuse the command
+        // (mitcad#4000).
+        let checked = super::setback_refusal::lists_setbacks(def);
+        let added_uid = std::cell::Cell::new(None);
+        self.apply_checked(
+            |state| {
+                state.marker = position;
+                let added = state.add_feature_in(def, name, component)?;
+                state.marker = marker + 1;
+                state.place_made_beside(added.uid, None, beside);
+                state.take_appearance(added.uid, appearance.as_deref());
+                added_uid.set(Some(added.uid));
+                Ok((format!("Add {}", added.name), added))
+            },
+            |state, result| match added_uid.get() {
+                Some(uid) if checked => {
+                    super::setback_refusal::refuse_failed_setbacks(state, result, uid)
+                }
+                _ => Ok(()),
+            },
+        )
     }
 }

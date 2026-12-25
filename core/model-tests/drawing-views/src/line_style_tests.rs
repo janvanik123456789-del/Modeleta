@@ -468,7 +468,7 @@ fn the_exports_draw_the_chosen_lines_with_their_line_types_and_weights() {
     for path in [&svg, &pdf, &dxf] {
         command(
             &mut doc,
-            json!({"cmd": "export_drawing", "drawing": "D1", "path": path.to_string_lossy()}),
+            json!({"cmd": "export_drawing", "text_as_lines": false, "drawing": "D1", "path": path.to_string_lossy()}),
         );
     }
     // SVG (and so print) and PDF: 0.35 mm wide, long dash double dotted.

@@ -167,7 +167,7 @@ fn split_at_an_existing_point_makes_it_the_shared_end() {
     let c = line(&mut edit, [0.0, 0.0], [30.0, 0.0]);
     let q = edit.add_point([12.0, 0.0]);
     edit.add_constraint(ConstraintKind::Coincident {
-        point: q,
+        point: Ref::Point(q),
         entity: Ref::Curve(c),
     });
     let pieces = edit
@@ -178,7 +178,7 @@ fn split_at_an_existing_point_makes_it_the_shared_end() {
     // The point on the curve is its end now: nothing more holds it there.
     assert!(!has_constraint(&edit, |k| matches!(
         *k,
-        ConstraintKind::Coincident { point, entity: Ref::Curve(_) } if point == q
+        ConstraintKind::Coincident { point, entity: Ref::Curve(_) } if point == Ref::Point(q)
     )));
 }
 
@@ -192,13 +192,16 @@ fn constraints_and_dimensions_go_to_the_piece_they_belong_to() {
     // end from a point above it.
     let q = edit.add_point([25.0, 0.0]);
     edit.add_constraint(ConstraintKind::Coincident {
-        point: q,
+        point: Ref::Point(q),
         entity: Ref::Curve(c),
     });
     let above = edit.add_point([30.0, 8.0]);
     let distance = edit
         .add_dimension(
-            DimensionKind::Distance { a: end, b: above },
+            DimensionKind::Distance {
+                a: crate::Ref::Point(end),
+                b: crate::Ref::Point(above),
+            },
             Some(&ValueInput::Number(8.0)),
             false,
             None,
@@ -218,7 +221,8 @@ fn constraints_and_dimensions_go_to_the_piece_they_belong_to() {
     // The point on the line now lies on the second piece.
     assert!(has_constraint(&edit, |k| matches!(
         *k,
-        ConstraintKind::Coincident { point, entity: Ref::Curve(on) } if point == q && on == pieces[1]
+        ConstraintKind::Coincident { point, entity: Ref::Curve(on) }
+            if point == Ref::Point(q) && on == pieces[1]
     )));
     // The dimension on the end measures the same point, the second
     // piece's end.
@@ -228,11 +232,23 @@ fn constraints_and_dimensions_go_to_the_piece_they_belong_to() {
         .iter()
         .find(|d| d.id == distance)
         .unwrap();
-    assert_eq!(d.kind, DimensionKind::Distance { a: end, b: above });
+    assert_eq!(
+        d.kind,
+        DimensionKind::Distance {
+            a: crate::Ref::Point(end),
+            b: crate::Ref::Point(above)
+        }
+    );
     assert_eq!(ends(&edit, pieces[1]).1, end);
     // The length measures the whole, between the old ends, driven.
     let d = edit.def.dimensions.iter().find(|d| d.id == length).unwrap();
-    assert_eq!(d.kind, DimensionKind::Distance { a: start, b: end });
+    assert_eq!(
+        d.kind,
+        DimensionKind::Distance {
+            a: crate::Ref::Point(start),
+            b: crate::Ref::Point(end)
+        }
+    );
     assert!(d.value.is_none(), "driven");
     assert!(
         notes(&edit).contains("driven dimension"),

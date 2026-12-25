@@ -7,6 +7,10 @@
 //! sharp on that edge. Every other edge between two of those faces is a
 //! rip (mitcad#1949): the faces are cut apart there, a corner gap between
 //! them, as the walls of a flange on several edges meet at a corner.
+//! Without bends, across the bends the body has formed, walls that meet
+//! without a bend are ripped the same way, hardware and formed features
+//! are set aside and countersunk holes developed at one diameter
+//! (mitcad#4088).
 
 use super::face_refs::add_faces;
 use super::mapping::map_params;
@@ -45,7 +49,52 @@ pub struct SheetConvertDef<P = ParamId> {
     /// How the faces meet at the rips; none: `bisect`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub miter: Option<SheetMiter>,
+    /// How a curved face is laid flat (mitcad#2442); none: `exact`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub development: Option<SheetDevelopment>,
+    /// The triangles of a `triangulated` development; none: 64.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triangles: Option<P>,
+    /// Further faces developed with `face` by triangulation, each joined
+    /// to the one before it along a whole edge across the strip.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub faces: Vec<FaceName>,
+    /// The diameter a countersunk hole through the sheet is developed at
+    /// (mitcad#4088); none: `smallest`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub countersinks: Option<SheetCountersinks>,
 }
+
+/// The diameter Convert to Sheet Metal develops a countersunk hole at
+/// (mitcad#4088): a sheet's holes are cut square to it, so a hole whose
+/// wall is a cone (with or without a straight part) becomes a round hole of
+/// the cone's smallest or largest diameter within the sheet.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SheetCountersinks {
+    /// The hole's smallest diameter within the sheet (the drilled hole).
+    #[default]
+    Smallest,
+    /// The cone's largest diameter, where it opens on the sheet's face.
+    Largest,
+}
+
+/// How Convert to Sheet Metal lays a curved face flat (mitcad#2442).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SheetDevelopment {
+    /// Exactly, without stretching: flat, cylindrical and conical faces.
+    Exact,
+    /// Approximately, by triangulation between two edges of the face (a
+    /// transition): the pattern says how far its lengths are from the
+    /// face's.
+    Triangulated,
+}
+
+/// The triangles of a triangulated development unless the feature names
+/// another number, and the most it takes.
+pub const DEFAULT_TRIANGLES: f64 = 64.0;
+pub const MAX_TRIANGLES: f64 = 4000.0;
 
 impl<P> SheetConvertDef<P> {
     pub const TYPE: &'static str = "sheet_convert";
@@ -60,6 +109,10 @@ impl<P> SheetConvertDef<P> {
             rips: clone,
             corner_gap: option,
             miter: copy,
+            development: copy,
+            triangles: option,
+            faces: clone,
+            countersinks: copy,
         }
     }
 }
@@ -70,6 +123,7 @@ impl FeatureInfo for SheetConvertDef {
         r.body(self.body);
         r.features.insert(self.rules);
         add_faces(&mut r, [&self.face]);
+        add_faces(&mut r, &self.faces);
         for edge in self.bends.iter().chain(&self.rips) {
             r.features.extend(edge.features());
         }
@@ -100,6 +154,15 @@ impl FeatureInfo for SheetConvertDef {
                 ));
             }
         }
+        for (i, face) in self.faces.iter().enumerate() {
+            if self.faces[..i].contains(face) || *face == self.face {
+                return Err(crate::notice::placed(
+                    "a face is picked more than once",
+                    crate::notice::NoticePlace::face(face.to_string()),
+                    format!("face {face} is picked more than once"),
+                ));
+            }
+        }
         for f in self.references().features {
             ctx.feature(f)?;
         }
@@ -115,6 +178,13 @@ impl FeatureInfo for SheetConvertDef {
             && !(g.is_finite() && g >= 0.0)
         {
             return Err(format!("the corner gap must not be negative, got {g}"));
+        }
+        if let Some(n) = self.triangles.map(value)
+            && !(n.fract() == 0.0 && (2.0..=MAX_TRIANGLES).contains(&n))
+        {
+            return Err(format!(
+                "the number of triangles must be a whole number from 2 to {MAX_TRIANGLES}, got {n}"
+            ));
         }
         Ok(())
     }

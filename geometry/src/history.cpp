@@ -253,15 +253,21 @@ TopoDS_Shape InputCopy::copied(const TopoDS_Shape& shape) {
   return found->second.Located(shape.Location()).Oriented(shape.Orientation());
 }
 
-ShapePtr working_copy(const Shape& shape) {
+ShapePtr working_copy(const Shape& shape, bool own_curves) {
   const InputCopy copy(shape.occt());
+  if (own_curves) {
+    own_pcurves(copy.shape());
+  }
   std::vector<Shape::NamedFace> faces;
   for (int i = 0; i < shape.face_count(); ++i) {
     if (!shape.face_names(i).empty()) {
       faces.push_back({copy.of(shape.face(i)), shape.face_names(i)});
     }
   }
-  auto result = std::make_shared<Shape>(copy.shape(), faces);
+  // The copy has the original's faces, edges and vertices in the same order
+  // and the same face names: its edge and vertex names are the original's,
+  // not worked out again (mitcad#2719: the display's copy of every preview).
+  auto result = std::make_shared<Shape>(copy.shape(), faces, shape.derived_names());
   if (shape.has_open_edge_names()) {
     std::vector<Shape::NamedOpenEdge> edges;
     for (int i = 0; i < shape.edge_count(); ++i) {
@@ -304,6 +310,12 @@ void FaceNamer::add(const TopoDS_Shape& face, const std::string& name) {
   const int index = m_faces.FindIndex(face);
   if (index > 0) {
     m_names[static_cast<std::size_t>(index - 1)].push_back(name);
+  }
+}
+
+void FaceNamer::edit_names(const std::function<void(const TopoDS_Face&, NameList&)>& edit) {
+  for (int i = 1; i <= m_faces.Extent(); ++i) {
+    edit(TopoDS::Face(m_faces(i)), m_names[static_cast<std::size_t>(i - 1)]);
   }
 }
 
@@ -400,26 +412,18 @@ void FaceNamer::adopt(const FaceNamer& other, const std::function<TopoDS_Shape(c
 
 void FaceNamer::carry_face(BRepBuilderAPI_MakeShape& operation, const TopoDS_Shape& face,
                            const NameList& carried, int source) {
-  if (operation.IsDeleted(face)) {
+  const auto& modified = operation.Modified(face);
+  if (modified.IsEmpty()) {
+    if (!operation.IsDeleted(face)) {
+      add(face, carried, source);
+    }
     return;
   }
-  const NCollection_List<TopoDS_Shape>& modified = operation.Modified(face);
-  std::vector<TopoDS_Shape> images;
-  if (modified.IsEmpty()) {
-    images.push_back(face);
-  } else {
-    images.assign(modified.begin(), modified.end());
-  }
-  for (const TopoDS_Shape& image : images) {
-    const int index = m_faces.FindIndex(image);
-    if (index <= 0) {
-      continue;
-    }
-    NameList& names = m_names[static_cast<std::size_t>(index - 1)];
-    names.insert(names.end(), carried.begin(), carried.end());
-    if (source >= 0) {
-      m_sources[static_cast<std::size_t>(index - 1)].insert(source);
-    }
+  // OCCT's merged boolean history can mark a face deleted when the
+  // simplifier discards a generated edge, even if a modified face remains.
+  // add() carries names only to faces present in the result.
+  for (const TopoDS_Shape& image : modified) {
+    add(image, carried, source);
   }
 }
 
@@ -427,10 +431,21 @@ void FaceNamer::carry(const BRepTools_History& history, const Shape& input,
                       const std::vector<int>& except) {
   for (int i = 0; i < input.face_count(); ++i) {
     const TopoDS_Face& face = input.face(i);
-    if (history.IsRemoved(face) || std::find(except.begin(), except.end(), i) != except.end()) {
+    if (std::find(except.begin(), except.end(), i) != except.end()) {
       continue;
     }
     const NCollection_List<TopoDS_Shape>& modified = history.Modified(face);
+    // A merged history can mark a face removed and still give it an image
+    // in the result, as carry_face notes of a boolean's: the names go to
+    // that image (mitcad#4342: the defeaturing that takes a chamfer's
+    // corner pieces away rebuilt a face far from them, its history marked
+    // it removed and modified at once, and the face lost its names, so a
+    // later chamfer found none of the edges along it). A face removed
+    // without an image keeps none, and only images that are faces of the
+    // result get names.
+    if (history.IsRemoved(face) && modified.IsEmpty()) {
+      continue;
+    }
     std::vector<TopoDS_Shape> images;
     if (modified.IsEmpty()) {
       images.push_back(face);
@@ -632,6 +647,59 @@ std::vector<Shape::NamedFace> FaceNamer::named_faces() const {
 
 ShapePtr FaceNamer::shape() const {
   auto shape = std::make_shared<Shape>(m_result, named_faces());
+  shape->set_open_edge_names(m_openEdges);
+  shape->set_unified(m_unified);
+  if (m_valid) {
+    shape->set_checked_valid(true);
+  }
+  return shape;
+}
+
+ShapePtr FaceNamer::shape(Shape::DerivedNames derived) const {
+  auto shape = std::make_shared<Shape>(m_result, named_faces(), std::move(derived));
+  shape->set_open_edge_names(m_openEdges);
+  shape->set_unified(m_unified);
+  if (m_valid) {
+    shape->set_checked_valid(true);
+  }
+  return shape;
+}
+
+bool FaceNamer::same_face_names(const Shape& input) const {
+  ShapeMap faces;
+  TopExp::MapShapes(m_result, TopAbs_FACE, faces);
+  if (faces.Extent() != input.face_count()) {
+    return false;
+  }
+  for (int i = 0; i < faces.Extent(); ++i) {
+    const int index = m_faces.FindIndex(faces(i + 1));
+    NameList names;
+    if (index > 0) {
+      names = m_names[static_cast<std::size_t>(index - 1)];
+    }
+    std::sort(names.begin(), names.end());
+    NameList own = input.face_names(i);
+    std::sort(own.begin(), own.end());
+    if (names != own) {
+      return false;
+    }
+  }
+  return true;
+}
+
+ShapePtr FaceNamer::shape_with_face_names() const {
+  // Derived names of the right counts, all empty: the shape takes them in
+  // place of working its edges' and vertices' names out.
+  ShapeMap edges;
+  ShapeMap vertices;
+  TopExp::MapShapes(m_result, TopAbs_EDGE, edges);
+  TopExp::MapShapes(m_result, TopAbs_VERTEX, vertices);
+  Shape::DerivedNames none;
+  none.edge_faces.assign(static_cast<std::size_t>(edges.Extent()), {-1, -1});
+  none.edge_names.assign(static_cast<std::size_t>(edges.Extent()), std::string());
+  none.vertex_faces.assign(static_cast<std::size_t>(vertices.Extent()), std::vector<int>());
+  none.vertex_names.assign(static_cast<std::size_t>(vertices.Extent()), std::string());
+  auto shape = std::make_shared<Shape>(m_result, named_faces(), std::move(none));
   shape->set_open_edge_names(m_openEdges);
   shape->set_unified(m_unified);
   if (m_valid) {

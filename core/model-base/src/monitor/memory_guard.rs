@@ -160,6 +160,32 @@ pub fn refusal_at_start(work: GuardedWork, reading: &MemoryReading) -> Option<St
     }
 }
 
+/// The commands the memory guard of model commands does not stop
+/// (`mitcad-ffi`'s `command_answer`): undo and redo, which take back
+/// states whose results the cache mostly keeps and put back what a refused
+/// command array changed (mitcad#689, mitcad#1480); the bookkeeping of the
+/// document's file (`mark_saved`, `set_version_release`), which takes no
+/// memory and whose callers have already written the file (mitcad#4281: a
+/// refused `mark_saved` after Save ended the application); and the
+/// commands that take work back or free memory (`restore_command`,
+/// `discard_command`, `clear_cache`), which a cancelled panel and a tight
+/// memory need most when the memory is short.
+pub const UNGUARDED_COMMANDS: [&str; 7] = [
+    "undo",
+    "redo",
+    "mark_saved",
+    "set_version_release",
+    "restore_command",
+    "discard_command",
+    "clear_cache",
+];
+
+/// Whether the command named `cmd` runs without the memory guard
+/// ([`UNGUARDED_COMMANDS`]).
+pub fn unguarded(cmd: &str) -> bool {
+    UNGUARDED_COMMANDS.contains(&cmd)
+}
+
 /// Whether memory at `share` of the tightest limit, growing by `growth`
 /// (shares of the limit a second, [`MemoryGrowth`]), would reach
 /// [`MEMORY_LOW`] within [`MEMORY_AHEAD`]; also the imports' memory guard's
@@ -672,12 +698,21 @@ mod tests {
         let monitor = Arc::new(RecomputeMonitor::new());
         let calls = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&calls);
+        let seen = Arc::clone(&calls);
         let measure = move || {
             let n = counted.fetch_add(1, Ordering::SeqCst);
             reading(0.3 + 0.0005 * n as f64, 0)
         };
-        let value = guarded(&monitor, measure, || {
-            std::thread::sleep(Duration::from_millis(300));
+        // At least 300 ms and until the guard measured a few times: on a
+        // loaded machine its thread may not run within a fixed 300 ms
+        // (0.94.0-rc8 on Windows: fewer than 3 measurements).
+        let value = guarded(&monitor, measure, move || {
+            let start = Instant::now();
+            while (start.elapsed() < Duration::from_millis(300) || seen.load(Ordering::SeqCst) < 3)
+                && start.elapsed() < Duration::from_secs(30)
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             7
         });
         assert_eq!(value, 7);
@@ -746,5 +781,37 @@ mod tests {
         parent.cancel_because("second");
         assert!(child.is_cancelled());
         assert_eq!(child.cancel_reason().as_deref(), Some("out of memory"));
+    }
+
+    /// The commands that take no memory, free it or take work back run
+    /// without the guard (mitcad#4281: Save's `mark_saved` refused at
+    /// 2.2 GiB of 2.6 GiB ended the application); modelling, sketch and
+    /// import commands do not.
+    #[test]
+    fn unguarded_commands() {
+        for cmd in [
+            "undo",
+            "redo",
+            "mark_saved",
+            "set_version_release",
+            "restore_command",
+            "discard_command",
+            "clear_cache",
+        ] {
+            assert!(unguarded(cmd), "{cmd} is guarded");
+        }
+        for cmd in [
+            "add_feature",
+            "recompute",
+            "begin_command",
+            "merge_undo",
+            "import_file",
+            "sketch.line",
+            "sketch.delete",
+            "export",
+            "",
+        ] {
+            assert!(!unguarded(cmd), "{cmd} is not guarded");
+        }
     }
 }

@@ -13,7 +13,7 @@ use super::extrude::{
     Operation, ProfileRef, apply_operation, check_participants, participant_bodies,
     profile_references, profile_regions,
 };
-use super::geom_ref::{GeomRef, Want};
+use super::geom_ref::AxisRef;
 use super::path::SketchCurves;
 use super::surface_sweeps;
 use super::{
@@ -36,9 +36,10 @@ pub struct HelixDef<P = ParamId> {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub profiles: Vec<ProfileRef>,
-    /// A sketch line, an origin or construction axis, a straight edge or a
-    /// fixed axis: the profiles move along its direction.
-    pub axis: GeomRef,
+    /// A sketch line, an origin or construction axis, a straight edge, a
+    /// fixed axis, or a straight free edge of a surface body (mitcad#2889):
+    /// the profiles move along its direction.
+    pub axis: AxisRef,
     /// The rise per turn along the axis.
     pub pitch: P,
     /// The turns (need not be whole).
@@ -103,7 +104,7 @@ fn is_zero(value: &f64) -> bool {
     *value == 0.0
 }
 
-/// A flat end of a helix (mitcad#235), as a coil's: over `transition_angle` (an
+/// A flat end of a helix (mitcad#235), and of a coil (mitcad#3361): over `transition_angle` (an
 /// angle) the pitch changes linearly between the helix's and zero at the
 /// outer end, and over `flat_angle` (an angle) the profiles turn without rising,
 /// beyond the transition. Both come in addition to the helix's turns (its
@@ -117,8 +118,9 @@ pub struct HelixEnd<P = ParamId> {
 }
 
 impl<P> HelixEnd<P> {
-    // Written by hand: the slots take the end (`start.flat_angle`).
-    fn map_params<Q, E>(
+    // Written by hand: the slots take the end (`start.flat_angle`). Also a
+    // coil's ends (mitcad#3361).
+    pub(super) fn map_params<Q, E>(
         &self,
         f: &mut dyn FnMut(&str, &P) -> Result<Q, E>,
         side: &str,
@@ -152,6 +154,23 @@ pub enum HelixConstruction {
     /// spiral; a narrowing helix whose profiles sit at the axis' origin
     /// runs the other way).
     Freecad,
+    /// FreeCAD 0.21's construction of the same helices (mitcad#2818), for
+    /// files that version saved: the profiles move along that far spiral
+    /// in one piece per turn, raised along the axis by 10000 times their
+    /// offset from the axis' origin, their frame turned towards the same
+    /// spiral lowered along the axis (an auxiliary spine).
+    #[serde(rename = "freecad_0_21")]
+    Freecad021,
+}
+
+impl HelixConstruction {
+    /// One of FreeCAD's constructions (any version).
+    pub fn is_freecad(self) -> bool {
+        matches!(
+            self,
+            HelixConstruction::Freecad | HelixConstruction::Freecad021
+        )
+    }
 }
 
 impl<P> HelixDef<P> {
@@ -198,6 +217,11 @@ impl<P> HelixDef<P> {
             self.construction = Some(construction);
         }
     }
+
+    /// Built by one of FreeCAD's constructions (any version).
+    fn freecad_construction(&self) -> bool {
+        self.construction.is_some_and(HelixConstruction::is_freecad)
+    }
 }
 
 fn positive(value: f64, what: &str) -> Result<f64, String> {
@@ -243,16 +267,15 @@ impl FeatureInfo for HelixDef {
             &self.profiles,
             self.curves.as_ref(),
             "helix",
+            false,
         )?;
         // A surface helix grows and has flat ends as a solid one does
         // (mitcad#1797), by MitCad's construction only.
-        if self.surface
-            && (self.construction == Some(HelixConstruction::Freecad) || self.piece_shift != 0.0)
-        {
+        if self.surface && (self.freecad_construction() || self.piece_shift != 0.0) {
             return Err("a surface helix is built by MitCad's construction".to_owned());
         }
         check_participants(ctx, self.operation, &self.participants)?;
-        self.axis.check(ctx, Want::Line)
+        self.axis.check(ctx)
     }
 
     fn check_values(&self, value: &dyn Fn(ParamId) -> f64) -> Result<(), String> {
@@ -267,9 +290,7 @@ impl FeatureInfo for HelixDef {
                 end_angle(value(e.flat_angle), &format!("{side} flat"))?;
             }
         }
-        if self.construction == Some(HelixConstruction::Freecad)
-            && (self.start.is_some() || self.end.is_some())
-        {
+        if self.freecad_construction() && (self.start.is_some() || self.end.is_some()) {
             return Err("a helix with flat ends is built by MitCad's construction".to_owned());
         }
         if !(0.0..1.0 / 3.0).contains(&self.piece_shift) {
@@ -309,7 +330,7 @@ impl<K: Kernel> Evaluate<K> for HelixDef {
         }
         let (sketch, regions) = profile_regions(ctx, &self.profiles)?;
         let participants = participant_bodies(ctx, self.operation, &self.participants)?;
-        let line = ctx.axis(&self.axis)?;
+        let line = self.axis.resolve(ctx)?;
         let length = line.direction.iter().map(|v| v * v).sum::<f64>().sqrt();
         if length.is_nan() || length <= 1e-12 {
             return Err("the helix's axis has no direction".to_owned());
@@ -335,7 +356,8 @@ impl<K: Kernel> Evaluate<K> for HelixDef {
             left_handed: self.left_handed,
             growth,
             flip: self.flip,
-            freecad: self.construction == Some(HelixConstruction::Freecad),
+            freecad: self.freecad_construction(),
+            freecad_0_21: self.construction == Some(HelixConstruction::Freecad021),
             bodies: &bodies,
             ends,
             piece_shift: self.piece_shift,
@@ -423,7 +445,7 @@ impl HelixDef {
             Some(curves) => Some(surface_sweeps::chains(ctx, curves, &frame)?),
             None => None,
         };
-        let line = ctx.axis(&self.axis)?;
+        let line = self.axis.resolve(ctx)?;
         let length = line.direction.iter().map(|v| v * v).sum::<f64>().sqrt();
         if length.is_nan() || length <= 1e-12 {
             return Err("the helix's axis has no direction".to_owned());
@@ -446,6 +468,7 @@ impl HelixDef {
             growth,
             flip: self.flip,
             freecad: false,
+            freecad_0_21: false,
             bodies: &[],
             ends,
             piece_shift: 0.0,

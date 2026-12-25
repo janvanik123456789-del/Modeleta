@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Fasteners swapped in place (mitcad#497; `commands.md`, "BUILD:
+//! Fasteners swapped in place (mitcad#497; `reference/build.md`, "BUILD:
 //! choosing and swapping fasteners"): the fasteners of a design made from
 //! another fastener, each component keeping its place, its joint and its
 //! junction, in one undo step. A wood screw or nail becomes another wood
@@ -84,11 +84,8 @@ impl<K: Kernel> SwapBuild<K> for Document<K> {
             return Err(refuse(format!("{label} is no fastener")));
         }
         let wood = source.meta.wood.is_some();
-        let kind = source
-            .meta
-            .wood
-            .as_ref()
-            .map_or("screw", |w| if w.kind == "nail" { "nail" } else { "screw" });
+        // A nail or a screw, for its warnings' whole messages (mitcad#4616).
+        let nail = source.meta.wood.as_ref().is_some_and(|w| w.kind == "nail");
         // The new part's frames, for a nut's or a screw's own frame.
         let mounts = if wood {
             BTreeMap::new()
@@ -195,7 +192,7 @@ impl<K: Kernel> SwapBuild<K> for Document<K> {
                     used.config = size.config.clone();
                     let mut driven = size.clone();
                     driven.length += self.wood_seat(&used)?.2;
-                    self.fastener_warnings(fastening, &driven, i, point, kind, &mut warnings);
+                    self.fastener_warnings(fastening, &driven, i, point, nail, &mut warnings);
                 }
                 (size.config.clone(), Some(size))
             } else {
@@ -340,6 +337,7 @@ impl<K: Kernel> SwapCrateOps<K> for Document<K> {
             config: part.config.clone(),
             source: None,
             parameters: part.parameters.clone(),
+            section: None,
         }
     }
 
@@ -358,9 +356,18 @@ impl<K: Kernel> SwapCrateOps<K> for Document<K> {
 }
 
 /// The design's source of `source`: added the first time.
-fn source_id(state: &mut DocState, source: &SourceUse) -> SourceId {
+pub(crate) fn source_id(state: &mut DocState, source: &SourceUse) -> SourceId {
     if !source.new {
         return source.def.id;
+    }
+    // A sketch's section (mitcad#5762): the design's source of that region.
+    if let Some(section) = &source.def.section
+        && let Some(kept) = state
+            .library_sources
+            .iter()
+            .find(|s| s.section.as_ref() == Some(section))
+    {
+        return kept.id;
     }
     let library = &source.def.library;
     if let Some(id) = state

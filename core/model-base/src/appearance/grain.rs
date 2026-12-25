@@ -26,8 +26,23 @@
 //! 5. A point p's coordinates are (p · u, p · v) in mm: faces in one plane
 //!    with the same directions continue each other's image. The texture's
 //!    rotation and size then apply as in every projection.
+//! 6. Each placed body adds an offset of its own to its points' grain
+//!    coordinates ([`grain_offset`], mitcad#2605), so neighbouring bodies
+//!    of one wood do not read as one board.
+//! 7. A body whose grain runs one way (a Build panel whose Grain is set,
+//!    mitcad#2604; the `bodies` query's `grain`, a unit vector in the
+//!    body's coordinates) lays it on every face that runs along it: where
+//!    that direction, seen in the plane of u and v from 1. to 4., keeps
+//!    at least [`ALONG`] of its length, u is it seen in that plane and
+//!    v = (u × v) × u as in 4. The faces across it (the panel's ends, its
+//!    end grain) keep u and v from 1. to 4. ([`grain_axes_along`]).
 
 use mitcad_vec3::{add, cross, dot, norm, scale, sub};
+
+/// The share of a body's grain direction that must lie in a face's plane
+/// for the face to take it ([module documentation](self), 7.): the
+/// direction within 60° of the plane.
+pub const ALONG: f64 = 0.5;
 
 /// A face whose middle second moment is more than this share of its
 /// largest one has no longest side ([module documentation](self), 4.).
@@ -101,9 +116,93 @@ pub fn grain_axes(triangles: impl IntoIterator<Item = [[f64; 3]; 3]>) -> ([f64; 
     (u, v)
 }
 
+/// The grain's directions of a face of a body whose grain runs along
+/// `along` (a unit vector in the body's coordinates; None: the face's
+/// longest side, as [`grain_axes`]): u along it where it runs along the
+/// face ([module documentation](self), 7.), else as [`grain_axes`].
+pub fn grain_axes_along(
+    triangles: impl IntoIterator<Item = [[f64; 3]; 3]>,
+    along: Option<[f64; 3]>,
+) -> ([f64; 3], [f64; 3]) {
+    let (u, v) = grain_axes(triangles);
+    match along {
+        Some(direction) => turned_along(u, v, direction),
+        None => (u, v),
+    }
+}
+
+/// u and v of a face turned so that u is `direction` seen in their plane,
+/// when it keeps at least [`ALONG`] of its length there.
+fn turned_along(u: [f64; 3], v: [f64; 3], direction: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let length = norm(direction);
+    if length.is_nan() || length <= 1e-12 {
+        return (u, v);
+    }
+    let direction = scale(direction, 1.0 / length);
+    let w = cross(u, v);
+    let seen = sub(direction, scale(w, dot(direction, w)));
+    let kept = norm(seen);
+    if kept.is_nan() || kept < ALONG {
+        return (u, v);
+    }
+    let u = scale(seen, 1.0 / kept);
+    (u, cross(w, u))
+}
+
 /// The grain coordinates (mm) of a point: along u and along v.
 pub fn grain_point(axes: &([f64; 3], [f64; 3]), p: [f64; 3]) -> [f64; 2] {
     [dot(p, axes.0), dot(p, axes.1)]
+}
+
+/// The span (mm) a body's grain offset lies in along u and along v
+/// ([`grain_offset`]): several repeats of every built-in set, so the offset
+/// modulo the repeat spreads over the whole image.
+pub const OFFSET_SPAN: f64 = 10_000.0;
+
+/// What names a placed body for its grain offset ([`grain_offset`]): the
+/// body's uid (`F3.b0`), with `@` and the path of occurrence uids that
+/// places it (`F3.b0@O1/O4`) when an occurrence does; as the shaded view
+/// and the rendered view name their bodies.
+pub fn grain_key(body: &str, occurrence: &str) -> String {
+    if occurrence.is_empty() {
+        body.to_owned()
+    } else {
+        format!("{body}@{occurrence}")
+    }
+}
+
+/// A placed body's offset into the images it lays along the grain
+/// (mitcad#2605), in mm along u and along v: added to each of its points'
+/// grain coordinates before the rotation and the repeat apply, so separate
+/// bodies of one wood show different parts of its images instead of one
+/// board's, while each keeps its repeat size and grain directions. It
+/// depends on the body's key ([`grain_key`]) only, so a body keeps it when
+/// it is drawn again, moved or the design reopened; all maps of a set and
+/// every face of the body take the same one, so faces in one plane still
+/// continue each other's image.
+///
+/// The key's UTF-8 bytes by 64-bit FNV-1a, mixed by MurmurHash3's final
+/// step (FNV-1a alone moves little for keys differing in their last
+/// character, `F1.b0` and `F1.b1`); the low 32 bits over 2³² times
+/// [`OFFSET_SPAN`] along u, the high 32 bits along v. The application
+/// (`app/render/GrainProjection.hpp`, `grainOffset`) follows it exactly.
+pub fn grain_offset(key: &str) -> [f64; 2] {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in key.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    hash ^= hash >> 33;
+    let low = (hash & 0xffff_ffff) as f64;
+    let high = (hash >> 32) as f64;
+    [
+        low / 4_294_967_296.0 * OFFSET_SPAN,
+        high / 4_294_967_296.0 * OFFSET_SPAN,
+    ]
 }
 
 /// Whether the component of largest magnitude is negative.
@@ -272,5 +371,96 @@ mod tests {
         }
         let (u, _) = grain_axes(triangles);
         assert!(close(u, [0.0, 0.0, 1.0]), "{u:?}");
+    }
+
+    /// A panel 800 wide and 300 high whose grain is set along its height
+    /// (mitcad#2604): its big faces and its long edges' faces take the
+    /// grain across their longest side, along Y; its ends across Y keep
+    /// their own rule, as without a grain; a face not mirrored either way.
+    #[test]
+    fn a_panels_own_grain_runs_its_way_on_the_faces_along_it() {
+        let (w, h, t) = (800.0, 300.0, 18.0);
+        let along = Some([0.0, 1.0, 0.0]);
+        let top = rectangle([0.0, 0.0, t], [w, 0.0, 0.0], [0.0, h, 0.0]);
+        let (u, v) = grain_axes_along(top.clone(), along);
+        assert!(close(u, [0.0, 1.0, 0.0]), "{u:?}");
+        assert!(close(v, [-1.0, 0.0, 0.0]), "{v:?}");
+        assert!(close(cross(u, v), [0.0, 0.0, 1.0]), "{u:?} {v:?}");
+        // Without a grain of its own, as grain_axes.
+        assert_eq!(grain_axes_along(top.clone(), None), grain_axes(top.clone()));
+        // The bottom, seen from below.
+        let bottom = rectangle([0.0, 0.0, 0.0], [0.0, h, 0.0], [w, 0.0, 0.0]);
+        let (u, v) = grain_axes_along(bottom, along);
+        assert!(close(u, [0.0, 1.0, 0.0]), "{u:?}");
+        assert!(close(cross(u, v), [0.0, 0.0, -1.0]), "{v:?}");
+        // A side edge (facing +X, 300 × 18): along Y as before.
+        let side = rectangle([w, 0.0, 0.0], [0.0, h, 0.0], [0.0, 0.0, t]);
+        let (u, _) = grain_axes_along(side, along);
+        assert!(close(u, [0.0, 1.0, 0.0]), "{u:?}");
+        // The front edge (facing -Y, 800 × 18) is across the grain: its
+        // end grain keeps its longest side, X.
+        let front = rectangle([0.0, 0.0, 0.0], [w, 0.0, 0.0], [0.0, 0.0, t]);
+        let (u, v) = grain_axes_along(front.clone(), along);
+        assert_eq!((u, v), grain_axes(front));
+        assert!(close(u, [1.0, 0.0, 0.0]), "{u:?}");
+        // A direction 45° out of a face's plane still runs along it (its
+        // seen length 0.71 > ALONG); 80° out does not (0.17).
+        let tilted = [0.0, 45f64.to_radians().cos(), 45f64.to_radians().sin()];
+        let (u, _) = grain_axes_along(top.clone(), Some(tilted));
+        assert!(close(u, [0.0, 1.0, 0.0]), "{u:?}");
+        let steep = [0.0, 80f64.to_radians().cos(), 80f64.to_radians().sin()];
+        let (u, _) = grain_axes_along(top, Some(steep));
+        assert!(close(u, [1.0, 0.0, 0.0]), "{u:?}");
+    }
+
+    /// Two bodies of one wood side by side (mitcad#2605: two pine boards
+    /// of a reported design, `F3.b0` and `F4.b0`, read as one board): each
+    /// takes its own part of the images. The values are fixed (the
+    /// application's `grainProjectionTests` checks the same ones), so a
+    /// body keeps its part on every redraw, placement and reopening, and
+    /// keys that differ only in their last character, or by the occurrence
+    /// that places a body, still get far-apart parts.
+    #[test]
+    fn separate_bodies_take_different_parts_of_the_grain() {
+        let near =
+            |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6;
+        let first = grain_offset("F3.b0");
+        let second = grain_offset("F4.b0");
+        assert!(
+            near(first, [8159.940994810313, 5121.577237732708]),
+            "{first:?}"
+        );
+        assert!(
+            near(second, [1406.768704764545, 9617.54277581349]),
+            "{second:?}"
+        );
+        assert!(near(grain_offset("F3.b0"), first));
+        assert_eq!(grain_key("F3.b0", ""), "F3.b0");
+        assert_eq!(grain_key("F3.b0", "O1/O4"), "F3.b0@O1/O4");
+        let placed = grain_offset(&grain_key("F3.b0", "O1/O4"));
+        assert!(
+            near(placed, [6916.328517254442, 6243.558961432427]),
+            "{placed:?}"
+        );
+        // Within one repeat of the woods (800 mm) the parts are far apart:
+        // the distance modulo the repeat, the shorter way round.
+        let apart = |a: [f64; 2], b: [f64; 2], repeat: f64| {
+            (0..2)
+                .map(|k| {
+                    let d = (a[k] - b[k]).rem_euclid(repeat);
+                    d.min(repeat - d)
+                })
+                .fold(0.0, f64::max)
+        };
+        assert!(apart(first, second, 800.0) > 100.0);
+        let keys = ["F1.b0", "F1.b1", "F2.b0", "F3.b0@O1", "F3.b0@O2"];
+        for (i, a) in keys.iter().enumerate() {
+            for b in &keys[i + 1..] {
+                let d = apart(grain_offset(a), grain_offset(b), 800.0);
+                assert!(d > 50.0, "{a} and {b}: {d} mm");
+            }
+            let [u, v] = grain_offset(a);
+            assert!((0.0..OFFSET_SPAN).contains(&u) && (0.0..OFFSET_SPAN).contains(&v));
+        }
     }
 }

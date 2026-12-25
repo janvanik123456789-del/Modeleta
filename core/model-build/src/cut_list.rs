@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::parts::{PartInfo, designation, part_number, part_values, typed_section};
 use crate::prelude::*;
-use crate::{BuildItem, MaterialMeta, SourceId};
+use crate::{BuildItem, BuildRole, MaterialMeta, SourceId};
 use mitcad_model::Document;
 use mitcad_model::features::FeatureDef;
 use mitcad_model::features::derived_part::Tilt;
@@ -59,6 +59,10 @@ pub struct TimberColumns {
     /// The part's own grade, else its row's.
     pub grade: String,
     pub nominal: Option<[f64; 2]>,
+    /// The nominal section's name as it is sold (`2x4`, mitcad#3210), when
+    /// the part's nominal has one.
+    #[serde(default)]
+    pub nominal_name: Option<String>,
     pub section: [f64; 2],
     pub availability: Option<String>,
     /// Over the row's quantity.
@@ -153,6 +157,8 @@ pub struct CutList {
     pub timber: Option<TimberTotals>,
     /// The end caps' plates (mitcad#2243).
     pub plates: Vec<PlateRow>,
+    /// The panels, by their size as cut (mitcad#2604).
+    pub sheets: Vec<crate::wood_list::SheetRow>,
 }
 
 /// The document's BUILD methods of this block, as an extension trait
@@ -240,6 +246,12 @@ impl<K: Kernel> CutListBuild<K> for Document<K> {
                     plane: mitcad_model::features::GeomRef::Mount { name, .. },
                     ..
                 } => name.clone(),
+                // A mounted component's hole (mitcad#4345): at its linked
+                // point on the profile's side frame.
+                mitcad_model::features::HolePlacement::At { at } => match &at.plane {
+                    Some(mitcad_model::features::GeomRef::Mount { name, .. }) => name.clone(),
+                    _ => String::new(),
+                },
                 _ => String::new(),
             };
             let depth = match &hole.extent {
@@ -299,11 +311,22 @@ impl<K: Kernel> CutListBuild<K> for Document<K> {
                 .map(|(_, m)| m)
                 .collect();
             let joinery = self.part_joinery(&info);
-            let holes: Vec<FeatureUid> = self
+            let mut holes: Vec<FeatureUid> = self
                 .part_machining(&info)
                 .into_iter()
                 .map(|(f, _)| f)
                 .collect();
+            // The points a mounted component's holes are linked to
+            // (mitcad#4345) are its, not the profile's own features: they
+            // keep identical profiles grouped.
+            for c in &self.assembly().components {
+                if let Some(record) = c.build.as_ref().filter(|r| r.role == BuildRole::Mounted) {
+                    holes.extend(record.adds.iter().filter_map(|item| match item {
+                        BuildItem::Feature(f) => Some(*f),
+                        BuildItem::Component(_) => None,
+                    }));
+                }
+            }
             // Its own features, with their values, for the grouping.
             let own: Vec<String> = self
                 .features()
@@ -407,6 +430,7 @@ impl<K: Kernel> CutListBuild<K> for Document<K> {
                     material: info.meta.material.clone().unwrap_or_default(),
                     grade: grade.clone(),
                     nominal: info.meta.nominal_size(),
+                    nominal_name: info.meta.nominal_name(),
                     section: section.unwrap_or([0.0; 2]),
                     availability: info.meta.availability.clone(),
                     running_metres: 0.0,
@@ -613,12 +637,16 @@ impl<K: Kernel> CutListBuild<K> for Document<K> {
                 row.members.push(cap.member);
             }
         }
+        // The panels, by their size as cut (mitcad#2604).
+        let (sheets, sheet_parts) = crate::wood_list::sheet_rows(self, &quantities);
+        cut.extend(sheet_parts);
         CutList {
             rows,
             stock,
             cut,
             timber,
             plates: plates.into_values().collect(),
+            sheets,
         }
     }
 }

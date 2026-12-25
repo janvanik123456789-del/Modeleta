@@ -26,7 +26,7 @@ traces of the import (the backup corpus repeats some designs of
   unsettled patterns and mirrors have such objects (35 settled ones too,
   where the dressups made no difference to the state). Done in
   mitcad#105: patterns and mirrors repeat fillets and chamfers among their
-  features on the copies' edges (`commands.md`, *Fillets and chamfers
+  features on the copies' edges (`reference/solid-features.md`, *Fillets and chamfers
   among the features*), and the import tries them (*What the history
   settles*). Over both private corpora the patterns and mirrors with such
   objects came in parametric 30 → 39 of 72 (the rest: the copies'
@@ -777,7 +777,7 @@ the ezf3d project's format notes (MIT licence, copyright its authors,
 information only: the layouts below are written in our own words, no
 text or code was taken over, and nothing depends on either project. Each
 decode taken over was checked on the reference models' dumps
-(`MITCAD_F3D_MODELS`, `core/f3d/tests/design_models.rs`) and, where the
+(`MITCAD_F3D_MODELS`, `core/f3d/tests/read/design_models.rs`) and, where the
 history settles the input, on the corpora (the learning dump, *Learning
 the undecoded inputs*). Where a layout below was found by comparing the
 reference models' records with their dumps and neither description gives
@@ -794,7 +794,7 @@ it ([*What the history settles*](f3d-history.md#what-the-history-settles)).
 | What the descriptions give (source) | Decoder | Notes |
 |---|---|---|
 | Container: ZIP with stored, deflated and zstd entries, `.f3z` packages (both) | read | `core/f3d-file/src/container.rs`; `.f3z` members as separate designs |
-| Segment registry `Manifest.dat`, external references `RedirectionsStream.dat`, component reference slot (cadmpeg) | not read | the import names inserted documents' occurrences from the design stream only |
+| Segment registry `Manifest.dat`, external references `RedirectionsStream.dat`, component reference slot (cadmpeg) | partly read | `Manifest.dat`'s GUIDs tell a referenced document's file; `RedirectionsStream.dat` resolves the role GUIDs of the older references into other documents to the documents' URNs (`stream::redirections`, `Segment::redirect`, mitcad#2492); the newer designs' occurrences are named from the design stream only |
 | `MetaStream.dat`: header, type table (GUID, base GUID, version, module, ids), primary and secondary record index, named ids, version contexts, property block (both) | read | the whole stream (`MetaStream::parse`); the secondary index is our sub-chunk table, the version contexts our external references, the property block our feature versions; the two `u32` after the module name, which we called a segment version, are a segment type code by cadmpeg (1 design) |
 | Reference encoding: present flag, id, same/other segment, cross-document form with link name and version; the inline type GUID of one writer generation (cadmpeg) | read | `stream::ref_at`; the cross-document form as an assembly context (`Ref::context`) |
 | Members written one class level at a time in name order; leading block and property block flags (cadmpeg) | read differently | we read the root part (references, attributes) and then fixed layouts per class and version found on the files; the name ordering explains why a member added in a later version shifts a layout, which matches the version-keyed layouts we keep |
@@ -816,7 +816,7 @@ it ([*What the history settles*](f3d-history.md#what-the-history-settles)).
 | Extrude: operation, direction (one side, two sides, symmetric), face-extend option, direction reversal, geometry kind, start support, profile normal, per-side extent kinds (both; ezf3d the first three) | read; **solid, per-side kinds, thin-wall block and the intersect code now** | the reversal is our flag (mitcad#96), the normal our stored vector; `_f3d.extrude.solid`, `start`, `sides` (mitcad#154): every corpus extrusion where read is a solid, sides agree with the parameters and slots; corpora have no "up to next"; `isSolid` checked on 243 ref. model extrusions (4 surfaces); `thin`, `thin_location`, `thin_holder` (mitcad#186: see [*Extrusion options from one-option variants*](f3d-learning.md#extrusion-options-from-one-option-variants-mitcad186)) |
 | Extrude: groups by role (profile 0x41, existing bodies 0x04/0x08, termination 0x11/0x12, start face, shape target 0x05) (cadmpeg) | read differently | our input slots and their role numbers (65, 8, 5, 17, 18) are these roles' high words |
 | Extrude profile selection by points and history transitions (cadmpeg) | read differently | we read the loops directly (mitcad#96) |
-| Revolve: operation, extent kind, direction kind, profile and axis groups, angle scalars (cadmpeg) | read (operation, profile, sketch-line axis) | axes that are faces or edges stay history guesses |
+| Revolve: operation, extent kind, direction kind, profile and axis groups, angle scalars (cadmpeg) | read (operation, profile, sketch-line axis); **the turning sense of one angle** (mitcad#4648) **and of two sides, about any axis, now** (mitcad#4779) | the record has no sense byte: the angle's sign is the flip, and the file turns a positive angle (a two-sided revolve its first side) so that the profile moves toward the sketch's normal, which the import reads from where MitCad's axis turns the profile: its side of an axis in the sketch plane ([f3d-history.md](f3d-history.md#the-turning-sense-of-one-angle-revolves-mitcad4648)), the turn's direction at its centroid for an edge, a face or an axis off the plane ([f3d-history.md](f3d-history.md#the-turning-sense-about-axes-off-the-sketch-plane-and-of-two-sided-revolves-mitcad4779)). Checked on the files: no one-angle revolve about an edge, a face or an axis off the plane and no two-sided revolve in either corpus (one two-sided reference model, profile on the line's right); the two backup designs without dumps hold full turns only, one side of 360 degrees about the origin Z axis and about a line of the profile's own sketch, read without a sense ([f3d-history.md](f3d-history.md#the-two-backup-designs-revolves-full-turns-mitcad4860), mitcad#4860), so they cannot check the rule either. A two-sided revolve with its profile on the line's left is still missing |
 | Fillet and chamfer sizes, fixed scalar lanes, full round, variable law, chamfer forms (cadmpeg) | **read now** except fixed lanes and full round | see the next table |
 | Hole: point and direction carrier, support face selection, parameters (cadmpeg) | read (points, type, sizes) | the direction and the support face are not read; two corpus holes, both parametric |
 | Thread: designation, size, profile, pitch, modelled flag (cadmpeg) | read | mitcad#35 |
@@ -828,7 +828,7 @@ it ([*What the history settles*](f3d-history.md#what-the-history-settles)).
 | Shell: thickness, outward flag, removed faces or target bodies (cadmpeg) | **faces, bodies, outside thickness now** | inside or outside is the parameter's role; faces checked on the ref. models; tangent chain not read |
 | Offset faces: signed distance, face group (cadmpeg) | **faces now** | |
 | Thicken, surface patch, extend, offset, stitch, trim, ruled, boundary fill, delete face (cadmpeg) | not read | not translated by the import |
-| Draft: angle, drafted faces, neutral plane or parting tool (cadmpeg) | **read now** (mitcad#1363) | the groups are our input slots of roles 16 (drafted faces) and 33 (neutral face or plane; two for a parting line), the angles the parameters of roles `Angle1` and `Angle2`; the tangent-chain byte is ours (0 on the controlled model made without it, 1 on the corpus' draft); a face draft is MitCad's `draft` with `flip` (the controlled model's volume); the corpus has one draft, about a face; no WorkPlane or parting-line draft in the corpora |
+| Draft: angle, drafted faces, neutral plane or parting tool (cadmpeg) | **read now** (mitcad#1363) | the groups are our input slots of roles 16 (drafted faces) and 33 (neutral face or plane; two for a parting line), the angles the parameters of roles `Angle1` and `Angle2`; the tangent-chain byte is ours (0 on the controlled model made without it, 1 on the corpus' draft); a face draft is MitCad's `draft` with `flip` (the controlled model's volume); the corpus has one draft, about a face; no WorkPlane or parting-line draft in the corpora; a parting-line draft (pull plane and parting tool) is MitCad's draft from a parting line, its edges where the drafted faces meet the tool's faces (mitcad#4618) |
 | Split body, split face: tool and target groups (cadmpeg) | read (split body) | |
 | Cylinder, sphere, box, torus primitives: operation, placement matrix, sizes (cadmpeg) | **read** (mitcad#25) | the matrix is in the frame of the plane or face the primitive stands on (that frame carries the plane's origin): `frame * placement`; two cylinders and both spheres of the corpus' one design come in, four cylinders on faces of an inserted component do not |
 | Coil: operation, clockwise, extent kind, section, position, placement (cadmpeg) | **read** (mitcad#25) | type, section, position, rotation and placement; the corpus' coil (four copies) comes in parametric |
@@ -842,7 +842,7 @@ it ([*What the history settles*](f3d-history.md#what-the-history-settles)).
 | Sheet metal base flange, edge flange, hem (cadmpeg) | read (mitcad#211, hems mitcad#1364) | [*Sheet metal*](f3d-sheet-metal.md#sheet-metal): the edge flange's flip byte and height datum 3 are ours, and so is the hem's form code (the description takes the form from its parameters and its result) |
 | ACT segment, browser segment (both) | not read | |
 | Mesh containers `ParaMeshGeometry.<uuid>.paramesh`: header, registry, name table, stream chunks with their descriptors, raw LZMA and stored streams, vertex positions, terminal-delta triangle corners and feature edges (cadmpeg) | **read** (mitcad#1366) | `core/f3d-file/src/paramesh.rs`, `lzma.rs`; the attribute channels (normals, texture coordinates, colours, face groups) are not read: a mesh body takes its triangles; feature edges are read and checked, a mesh body keeps no edges |
-| Mesh bodies in the design: entry-name, GUID and mesh body records, the mesh body's two placements, its item (`MeshFeature`), body holder and name (cadmpeg) | **read** (mitcad#1366) | `core/f3d-decode/src/mesh.rs`: each placement is a flag byte, `1` for none (the container's coordinates are the design's centimetres), `0` before the description's matrix; the corpus's one mesh body stores none (its record is the 256 bytes of two matrices shorter, its scene bounds the container's coordinates); its name is read between the two presentation envelopes, and the envelopes' physical material and appearance (mitcad#1376: names as a body record's, each `u32 0` before its preset); the collection, wrapper, texture table and scene records are not read. The mesh body item comes in as a base feature of its meshes in its component |
+| Mesh bodies in the design: entry-name, GUID and mesh body records, the mesh body's two placements, its item (`MeshFeature`), body holder and name (cadmpeg) | **read** (mitcad#1366) | `core/f3d-decode/src/mesh.rs`: the placements follow a prologue of 22 bytes after the object header (the description's and the older files') or 26 (newer files, mitcad#2899: four bytes more before the reference the prologue ends with; the two placements are equal in both, and the layout whose prologue ends in a reference is read first); each placement is a flag byte, `1` for none (the container's coordinates are the design's centimetres), `0` before the description's matrix; the corpus's one mesh body stores none (its record is the 256 bytes of two matrices shorter, its scene bounds the container's coordinates); its name is read between the two presentation envelopes, and the envelopes' physical material and appearance (mitcad#1376: names as a body record's, each `u32 0` before its preset); the collection, wrapper, texture table and scene records are not read. The mesh body item comes in as a base feature of its meshes in its component. The later items that take a mesh body as an input (mitcad#2899: a selection record whose first reference is the body, or the body or its GUID record named) are its `steps`; a step that stores a new version of its triangles (grouped into faces) names the earlier container beside the body's, which the body's record no longer names (`versions`); a step on the one body that refers to a move's transform object (`84E6245F`: after its root part and zeros `u32 5`, a flag byte and for `0` the row-major 4×4 matrix in cm, for `1` none, the identity) moved the body by that rigid motion (`moves`): in the reported design (an undecoded `Modify` row after an inserted mesh) the step stores no new container, and the body record's placement is the container's millimetres scaled to centimetres followed by the step's matrix (within 1.5e-9, the scale being stored as a 32-bit 0.1), so before the step the mesh stood at the container's own coordinates |
 | Form control cages (`TSplines.BlobParts/*.tsm`, `TS0200`): topology records, grips and the grip map, creases, the serializer's entry name and surface reference (cadmpeg, `docs/formats/f3d.md`, *Form control cages*) | **read** (mitcad#1365) | `_f3d.cages`; kept with the Form bodies ([*Form bodies and their control cages*](f3d-fallbacks.md#form-bodies-and-their-control-cages-mitcad1365)); the class-keyed cage lists, cage tables and cage-object chains are not read (the entry name joins without them); symmetry and selections kept as written; no corpus file holds a cage |
 
 ### Fillets and chamfers against the descriptions
@@ -865,7 +865,7 @@ the reference models (one model per option, against their dumps):
 | asymmetric offsets | `EdgeOffset1`, `EdgeOffset2` | not read (fell back) | read, verified |
 | which face takes which asymmetric offset | the set's options object (`4A557CE2`): flipped byte | not read (both tried) | read, verified (flipped and not) |
 | G2 continuity | the set's options object: curvature byte | not read (built G1) | read, verified |
-| tangency weight | `TangencyWeight` parameter, one per set | not given to the import | read, verified |
+| tangency weight | `TangencyWeight` parameter, one per set | not given to the import | read, verified; on a tangent set other than 1 it shapes the rounding's conic (mitcad#4862) |
 | tangent chain | the set's options object: tangent chain byte | not read (the import chained) | read, verified (on and off) |
 | rolling-ball or setback corners | the fillet object: the byte after its set list | not read (built rolling) | read, verified |
 | what a set selects (edges, faces, a face's edges) | the set input (mitcad#96) | read | read |
@@ -899,7 +899,7 @@ kernel's.
 | Surface extrusions tried as solids | yes: the geometry kind | read now |
 | Extents up to the next face | yes: per-side kind 3 | read now (none in the corpora) |
 | Rectangular patterns: spacing or whole extent | the description takes the stored distance for the extent; our reference models (spacing) store the spacing: see *Where the descriptions and our reading disagree* | not done |
-| Patterns and revolves about edges or faces | yes: the analytic carrier's axis in the history | not done (the history settles them) |
+| Patterns and revolves about edges or faces | yes: the analytic carrier's axis in the history | patterns not done (the history settles them); a partial revolve's turning sense read from where MitCad's axis turns the profile (mitcad#4779; the corpora's six revolves about faces are full turns) |
 | Revolves about construction axes not imported (5 in the backup corpus) | yes: the solved axis carrier | read now: construction axes come in as fixed axes |
 | A hole's direction and extent up to an object | direction yes (point-and-direction carrier), extent by parameters | not done (two corpus holes, both parametric) |
 | Sweeps' orientation, direction and scaling; a pipe's section and hollow | no | — |
@@ -1044,8 +1044,14 @@ Found by importing real designs one at a time; each rule is general.
   list names the face as it does for edges) now decode. A face whose point
   lies on its surface but off the replay's trimmed face is not found.
 - **Copies and cut and paste of bodies** (`CopyPasteBodies`): the source
-  bodies are decoded (`sourceBody`). A copy stays in its component: a
-  `move` with `copy` and an identity transform. A cut and paste into
+  bodies are decoded (`sourceBody`). A copy of bodies of the component
+  the item is in stays there: a `move` with `copy` and an identity
+  transform. A copy of bodies of another component (mitcad#4471) makes
+  new bodies of the item's component where the bodies are in the design:
+  a `derive` of them, each linked from its component's one placement to
+  the item's component's (the copy of a body of a component placed
+  elsewhere is not at the body's own coordinates; a component placed more
+  than once is refused in words, as for a cut). A cut and paste into
   another component is the Move to Component command with an existing
   destination (`pasting.rs`): the bodies and the features that made them go
   into the component the item is in, an existing one placed once like the

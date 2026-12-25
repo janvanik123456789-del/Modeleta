@@ -40,6 +40,7 @@
 #include "mitcad/geometry/intersection_curve.hpp"
 #include "mitcad/geometry/shape.hpp"
 #include "mitcad/geometry/surface_sweeps.hpp"
+#include "bundled_test.hpp"
 
 namespace {
 
@@ -134,7 +135,7 @@ void test_growing_helix_lies_on_its_cone() {
     CHECK_NEAR_TOL(std::hypot(p.X(), p.Y()), 10.0 + p.Z() / 5.0, 1e-6);
     CHECK(std::abs(wrapped(std::atan2(p.Y(), p.X()) - 2.0 * kPi * p.Z() / 5.0)) <= 1e-6);
   }
-  // Narrowing to the axis before the last turn is refused.
+  // Narrowing to the axis before the last turn goes on through the apex (an hourglass, Modeleta).
   helix.growth = -3.0;
   bool thrown = false;
   try {
@@ -142,7 +143,7 @@ void test_growing_helix_lies_on_its_cone() {
   } catch (const std::exception&) {
     thrown = true;
   }
-  CHECK(thrown);
+  CHECK(!thrown);
 }
 
 // The line from the Z axis out to 15 on X, moved 4 turns of pitch 5 about
@@ -320,7 +321,7 @@ void test_missing_face_refused() {
 
 } // namespace
 
-int main() {
+MITCAD_BUNDLED_TEST(curve_tools) {
   test::guarded("growing helix lies on its cone", test_growing_helix_lies_on_its_cone);
   test::guarded("helix of a line is a helicoid", test_helix_of_a_line_is_a_helicoid);
   test::guarded("helicoid and cylinder meet in a helix", test_helicoid_and_cylinder_meet_in_a_helix);

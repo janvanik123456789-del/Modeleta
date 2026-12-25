@@ -5,7 +5,8 @@
 //! once, and the report names the bodies kept and replaced. The other base
 //! features that bring the bodies to a state keep them alike (mitcad#285).
 
-use std::sync::Mutex;
+use std::sync::{Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use mitcad_model::FilletSize;
 
@@ -84,6 +85,7 @@ fn fillet_on_stored_edges(
         tangent_chain: true,
         curvature: false,
         weight: 0.0,
+        two_span: false,
     };
     let filleted = exact()
         .fillet(FeatureUid(10), &stored, &[set], true)
@@ -274,6 +276,98 @@ fn the_application_asks_once_and_the_answer_holds() {
     assert_eq!(report.retry_question, None);
 }
 
+/// Uses the same one-answer mailbox as the import worker and records every question.
+struct MonitoredQuestion {
+    monitor: Arc<RecomputeMonitor>,
+    questions: mpsc::Sender<String>,
+}
+
+impl AskUser for MonitoredQuestion {
+    fn ask(&self, question: &str) {
+        self.monitor.ask(question);
+        self.questions.send(question.to_owned()).unwrap();
+    }
+
+    fn answer(&self) -> Option<String> {
+        self.monitor.take_answer()
+    }
+}
+
+fn monitored_choice() -> (RetryChoice, Arc<RecomputeMonitor>, mpsc::Receiver<String>) {
+    let monitor = Arc::new(RecomputeMonitor::new());
+    let (questions, asked) = mpsc::channel();
+    let choice = RetryChoice::ask(Box::new(MonitoredQuestion {
+        monitor: Arc::clone(&monitor),
+        questions,
+    }));
+    (choice, monitor, asked)
+}
+
+#[test]
+fn concurrent_retries_share_one_answer_and_report_the_first_item() {
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    let (choice, monitor, asked) = monitored_choice();
+    let choice = Arc::new(choice);
+    let answers = std::thread::scope(|scope| {
+        let (entered, waiting) = mpsc::channel();
+        let start_retry = |item: &'static str, question: &'static str| {
+            let choice = Arc::clone(&choice);
+            let mut entered = Some(entered.clone());
+            scope.spawn(move || {
+                let deadline = Instant::now() + TIMEOUT;
+                choice.decide(item, question, || {
+                    if let Some(entered) = entered.take() {
+                        entered.send(()).unwrap();
+                    }
+                    Instant::now() < deadline
+                })
+            })
+        };
+
+        // Both linked imports reach the pending decision before the user answers.
+        let first = start_retry("FirstFillet", "First linked import question");
+        waiting
+            .recv_timeout(TIMEOUT)
+            .expect("first retry is waiting");
+        let second = start_retry("SecondFillet", "Second linked import question");
+        waiting
+            .recv_timeout(TIMEOUT)
+            .expect("second retry is waiting");
+        monitor.answer("replace");
+
+        (first.join().unwrap(), second.join().unwrap())
+    });
+
+    assert_eq!(answers, (RetryBodies::Replace, RetryBodies::Replace));
+    let questions: Vec<_> = asked.try_iter().collect();
+    assert_eq!(questions, ["First linked import question"]);
+    let report = choice.asked().expect("the answer is reported");
+    assert_eq!(report.item, "FirstFillet");
+    assert_eq!(report.answer, RetryBodies::Replace);
+}
+
+#[test]
+fn an_abandoned_retry_leaves_the_same_question_for_a_later_retry() {
+    let (choice, monitor, asked) = monitored_choice();
+    assert_eq!(
+        choice.decide("FirstFillet", "First linked import question", || false),
+        RetryBodies::Keep
+    );
+    assert_eq!(choice.chosen(), None);
+
+    // The answer arrives after the first retry gave up and before the next.
+    monitor.answer("replace");
+    assert_eq!(
+        choice.decide("SecondFillet", "Second linked import question", || false),
+        RetryBodies::Replace
+    );
+    let questions: Vec<_> = asked.try_iter().collect();
+    assert_eq!(questions, ["First linked import question"]);
+    let report = choice.asked().expect("the answer is reported");
+    assert_eq!(report.item, "FirstFillet");
+    assert_eq!(report.answer, RetryBodies::Replace);
+}
+
 /// Extrude1 of the smaller rectangle on a kernel whose extrusions come out
 /// 3e-4 larger than the file's, with faces it tells to lie on the file's
 /// within the geometric tolerance: imported correctly. Then `item` (index
@@ -417,6 +511,7 @@ fn noisy_rounding(noise: f64, slack: Option<f64>) -> DesignReport {
         tangent_chain: true,
         curvature: false,
         weight: 0.0,
+        two_span: false,
     };
     let stored = TestKernel {
         noisy_fillets: true,
@@ -463,4 +558,93 @@ fn a_roundings_change_beyond_the_volumes_but_within_its_faces_slack_is_its_faces
         let note = report.items[2].note.clone().unwrap_or_default();
         assert!(note.contains("off the file's"), "{text}");
     }
+}
+
+/// Extrude1 of the smaller rectangle on an exact kernel, against the
+/// file's history: the block alone, or with `second` a last state that
+/// adds a second body no item makes (mitcad#3318).
+fn exact_extrusion_against(second: bool) -> DesignReport {
+    let items = vec![
+        two_rectangles(0),
+        extrude(1, 0, "NewBodyFeatureOperation", "d2"),
+    ];
+    let mut states = vec![Vec::new(), shapes(&reference(vec![extrusion_of(SMALL)]))];
+    if second {
+        states.push(shapes(&reference(vec![
+            extrusion_of(SMALL),
+            extrusion_of(LARGE),
+        ])));
+    }
+    let mut geometry = TestGeometry {
+        states,
+        items: HashMap::from([(1, 1)]),
+        ..TestGeometry::default()
+    };
+    let mut doc = Document::new(TestKernel::default());
+    import_design(
+        &mut doc,
+        &timeline_dump(items),
+        &mut geometry,
+        &Options::default(),
+    )
+}
+
+#[test]
+fn a_replay_that_matches_the_stored_bodies_is_reported_as_matching() {
+    // (mitcad#3318) The block replayed exactly is the file's one body: the
+    // replay matches on its own, nothing replaced.
+    let report = exact_extrusion_against(false);
+    let text = report.text();
+    assert_eq!(report.items[1].outcome, Outcome::Parametric, "{text}");
+    assert_eq!(report.body_differences(), None, "{text}");
+    assert_eq!(report.replay_result, ReplayResult::Matching, "{text}");
+    assert_eq!(report.replaced, None, "{text}");
+    assert!(report.bodies.iter().all(|b| !b.stored), "{text}");
+    assert!(
+        text.contains(
+            "2 timeline items: 2 parametric, 0 partial, 0 fallback, 0 skipped; replay matches\n"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_replay_whose_body_the_stored_one_replaces_is_not_reported_as_replayed() {
+    // (mitcad#3318) The file's design ends with a second body no item of
+    // the replay makes: the last step brings it in as stored, after which
+    // every body matches the file's. The replay is reported as replaced,
+    // with the stored body's place, never as matching.
+    let report = exact_extrusion_against(true);
+    let text = report.text();
+    assert_eq!(report.items[1].outcome, Outcome::Parametric, "{text}");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("replaces the bodies that differ")),
+        "{text}"
+    );
+    // The final comparison alone would call it a full replay.
+    assert_eq!(report.body_differences(), None, "{text}");
+    assert_eq!(report.replay_result, ReplayResult::Replaced, "{text}");
+    let replaced = report.replaced.as_ref().expect("where it was replaced");
+    assert_eq!(replaced.bodies, vec![2], "{text}");
+    assert!(replaced.fallbacks.is_empty(), "{text}");
+    let stored: Vec<bool> = report.bodies.iter().map(|b| b.stored).collect();
+    assert_eq!(stored, vec![false, true], "{text}");
+    assert!(
+        report.replay_message.starts_with(
+            "Replayed, but the file's stored bodies replace results that differed: at the \
+             end, stored body 2 of 2 came in."
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("0 fallback, 0 skipped; replay replaced by stored bodies\n"),
+        "{text}"
+    );
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["replay_result"], "replaced", "{text}");
+    assert_eq!(json["bodies"][1]["stored"], true, "{text}");
+    assert!(json["bodies"][0].get("stored").is_none(), "{text}");
 }

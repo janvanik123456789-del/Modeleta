@@ -308,4 +308,324 @@ if(BUILD_TESTING AND TARGET mitcad AND TARGET mitcad-cli AND Python3_Interpreter
   if(selection_ui_platform STREQUAL "linux")
     set_property(TEST "${tutorials_ui_test}" APPEND PROPERTY ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1")
   endif()
+  # The example tutorial opened over the Start page (mitcad#2168): at
+  # launch, after the last design closed and over a modified design, in the
+  # Floating and the Docked layout; each time the page's Tutorials button
+  # shows its card and its Start starts it (mitcad#2346) in an empty design
+  # of its own, its card In progress (Done over the modified design), and it
+  # is done to its end. Six
+  # runs of the application, each stopped after
+  # 300 s (ui-tutorials-test.py's RUN_TIMEOUT, the macOS wrapper's
+  # UI_TIMEOUT): the test's TIMEOUT leaves room for all six at that length
+  # and the example's preparation, so that a run that hangs is reported with
+  # its log before CTest kills the test (mitcad#2311).
+  set(tutorials_start_ui_test "app.ui-${selection_ui_platform}-tutorials-start-page")
+  if(APPLE)
+    add_test(NAME "${tutorials_start_ui_test}"
+      COMMAND "${BASH_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/ui-macos-tutorials-start-page-test.sh"
+              "$<TARGET_FILE:mitcad>" "$<TARGET_FILE:mitcad-cli>"
+              "${CMAKE_BINARY_DIR}/ui-macos-tutorials-start-page" "${selection_ui_web_browser}"
+              "${CMAKE_SOURCE_DIR}/docs/examples/tutorials")
+  else()
+    selection_ui_command_prefix(450)
+    add_test(NAME "${tutorials_start_ui_test}"
+      COMMAND ${selection_ui_prefix} "${Python3_EXECUTABLE}"
+              "${CMAKE_SOURCE_DIR}/tools/ui-tutorials-test.py" start-page
+              "$<TARGET_FILE:mitcad>" "$<TARGET_FILE:mitcad-cli>"
+              "${CMAKE_BINARY_DIR}/ui-${selection_ui_platform}-tutorials-start-page"
+              "$<TARGET_FILE_DIR:Qt6::Core>" "${selection_ui_web_browser}"
+              "${CMAKE_SOURCE_DIR}/docs/examples/tutorials")
+  endif()
+  set_tests_properties("${tutorials_start_ui_test}" PROPERTIES TIMEOUT 1860 ${selection_ui_alone}
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+  if(selection_ui_platform STREQUAL "linux")
+    set_property(TEST "${tutorials_start_ui_test}" APPEND PROPERTY ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1")
+  endif()
+endif()
+
+# Work that arrives while a command is open (mitcad#2281): a Component from
+# Web download (its test command, no web browser) and a STEP file dropped on
+# the 3D view come in at once beside Measure, which stays open (Move on the
+# download once it closes), and wait while Extrude is open, said, coming in
+# after its Cancel.
+if(BUILD_TESTING AND TARGET mitcad AND TARGET mitcad-cli AND Python3_Interpreter_FOUND
+   AND selection_ui_platform)
+  set(insert_during_command_ui_test "app.ui-${selection_ui_platform}-insert-during-command")
+  if(APPLE)
+    add_test(NAME "${insert_during_command_ui_test}"
+      COMMAND "${BASH_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/ui-macos-insert-during-command-test.sh"
+              "$<TARGET_FILE:mitcad>" "$<TARGET_FILE:mitcad-cli>"
+              "${CMAKE_BINARY_DIR}/ui-macos-insert-during-command")
+  else()
+    selection_ui_command_prefix(460)
+    add_test(NAME "${insert_during_command_ui_test}"
+      COMMAND ${selection_ui_prefix} "${Python3_EXECUTABLE}"
+              "${CMAKE_SOURCE_DIR}/tools/ui-insert-during-command-test.py"
+              "$<TARGET_FILE:mitcad>" "$<TARGET_FILE:mitcad-cli>"
+              "${CMAKE_BINARY_DIR}/ui-${selection_ui_platform}-insert-during-command"
+              "$<TARGET_FILE_DIR:Qt6::Core>")
+  endif()
+  set_tests_properties("${insert_during_command_ui_test}" PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77
+    ${selection_ui_alone} ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+  if(selection_ui_platform STREQUAL "linux")
+    set_property(TEST "${insert_during_command_ui_test}" APPEND PROPERTY ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1")
+  endif()
+endif()
+
+# Quitting with a tutorial open (mitcad#2394): the example tutorial started
+# from the Start page's card at launch, its page loaded with the bridge and
+# its first step started, then MitCad quits with the tutorial pane open (in
+# the Docked layout with the Start page shown again over it). CEF ends
+# before the window goes; the run must end with exit code 0 and no fatal
+# check of the browser component in its log. Two runs of the application,
+# each stopped after 300 s (ui-tutorials-test.py's RUN_TIMEOUT). Linux and
+# Windows; only where the web browser component is built.
+if(BUILD_TESTING AND TARGET mitcad AND TARGET mitcad-cli AND Python3_Interpreter_FOUND
+   AND selection_ui_platform AND selection_ui_web_browser AND NOT APPLE)
+  set(tutorials_quit_ui_test "app.ui-${selection_ui_platform}-tutorials-quit")
+  selection_ui_command_prefix(470)
+  add_test(NAME "${tutorials_quit_ui_test}"
+    COMMAND ${selection_ui_prefix} "${Python3_EXECUTABLE}"
+            "${CMAKE_SOURCE_DIR}/tools/ui-tutorials-test.py" quit
+            "$<TARGET_FILE:mitcad>" "$<TARGET_FILE:mitcad-cli>"
+            "${CMAKE_BINARY_DIR}/ui-${selection_ui_platform}-tutorials-quit"
+            "$<TARGET_FILE_DIR:Qt6::Core>" "${selection_ui_web_browser}"
+            "${CMAKE_SOURCE_DIR}/docs/examples/tutorials")
+  set_tests_properties("${tutorials_quit_ui_test}" PROPERTIES TIMEOUT 660 ${selection_ui_alone}
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+  if(selection_ui_platform STREQUAL "linux")
+    set_property(TEST "${tutorials_quit_ui_test}" APPEND PROPERTY ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1")
+  endif()
+endif()
+
+# The web browser refused on a Windows that Chromium reads as older than
+# Windows 10 (mitcad#2802, GitHub mitcad/Mitcad#867): CEF's start would end
+# MitCad with a fatal check there. With Windows' version given as Windows
+# 8's (MITCAD_TEST_WEB_WINDOWS_VERSION), the example tutorial and Component
+# from Web are refused in words before CEF starts, over a modified design
+# that keeps its block and changes and is worked on after; exit code 0. One
+# run of the application, stopped after 300 s (ui-tutorials-test.py's
+# RUN_TIMEOUT). Windows only: the version is Windows'.
+if(BUILD_TESTING AND TARGET mitcad AND TARGET mitcad-cli AND Python3_Interpreter_FOUND
+   AND selection_ui_platform STREQUAL "windows" AND selection_ui_web_browser)
+  set(tutorials_old_windows_ui_test "app.ui-windows-tutorials-old-windows")
+  add_test(NAME "${tutorials_old_windows_ui_test}"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/ui-tutorials-test.py" old-windows
+            "$<TARGET_FILE:mitcad>" "$<TARGET_FILE:mitcad-cli>"
+            "${CMAKE_BINARY_DIR}/ui-windows-tutorials-old-windows"
+            "$<TARGET_FILE_DIR:Qt6::Core>" "${selection_ui_web_browser}"
+            "${CMAKE_SOURCE_DIR}/docs/examples/tutorials")
+  set_tests_properties("${tutorials_old_windows_ui_test}" PROPERTIES TIMEOUT 360 ${selection_ui_alone}
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+endif()
+
+# A tutorial step with hold (mitcad#2368): done while the rectangle tool is
+# open, the page hears it once; clicks in the view add no geometry and a
+# command is refused during the hold; the page's next step releases it and
+# its rectangle is drawn; Leave Tutorial during the hold frees all input.
+# One run of the application, stopped after 300 s (ui-tutorials-test.py's
+# RUN_TIMEOUT). Linux and Windows; only where the web browser component is
+# built.
+if(BUILD_TESTING AND TARGET mitcad AND TARGET mitcad-cli AND Python3_Interpreter_FOUND
+   AND selection_ui_platform AND selection_ui_web_browser AND NOT APPLE)
+  set(tutorials_hold_ui_test "app.ui-${selection_ui_platform}-tutorials-hold")
+  selection_ui_command_prefix(480)
+  add_test(NAME "${tutorials_hold_ui_test}"
+    COMMAND ${selection_ui_prefix} "${Python3_EXECUTABLE}"
+            "${CMAKE_SOURCE_DIR}/tools/ui-tutorials-test.py" hold
+            "$<TARGET_FILE:mitcad>" "$<TARGET_FILE:mitcad-cli>"
+            "${CMAKE_BINARY_DIR}/ui-${selection_ui_platform}-tutorials-hold"
+            "$<TARGET_FILE_DIR:Qt6::Core>" "${selection_ui_web_browser}")
+  set_tests_properties("${tutorials_hold_ui_test}" PROPERTIES TIMEOUT 360 ${selection_ui_alone}
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+  if(selection_ui_platform STREQUAL "linux")
+    set_property(TEST "${tutorials_hold_ui_test}" APPEND PROPERTY ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1")
+  endif()
+endif()
+
+# The tutorial pane's places (mitcad#2367): a tutorial of the test's own
+# whose page moves its pane with window.mitcad.place: centred for its
+# introduction, at the left, at the right with a step whose Browser row is
+# picked there, centred for the review, at the right for the next step; in
+# the Floating and the Docked layout, animated, and in the Floating layout
+# once more at once with reduced motion. Leave Tutorial in sight in every
+# place, the page never loaded again, the pane back at the left when the
+# tutorial is left. Three runs of the application, each stopped after 300 s
+# (ui-tutorials-test.py's RUN_TIMEOUT). Linux and Windows; only where the
+# web browser component is built.
+if(BUILD_TESTING AND TARGET mitcad AND TARGET mitcad-cli AND Python3_Interpreter_FOUND
+   AND selection_ui_platform AND selection_ui_web_browser AND NOT APPLE)
+  set(tutorials_placement_ui_test "app.ui-${selection_ui_platform}-tutorials-placement")
+  selection_ui_command_prefix(487)
+  add_test(NAME "${tutorials_placement_ui_test}"
+    COMMAND ${selection_ui_prefix} "${Python3_EXECUTABLE}"
+            "${CMAKE_SOURCE_DIR}/tools/ui-tutorials-test.py" placement
+            "$<TARGET_FILE:mitcad>" "$<TARGET_FILE:mitcad-cli>"
+            "${CMAKE_BINARY_DIR}/ui-${selection_ui_platform}-tutorials-placement"
+            "$<TARGET_FILE_DIR:Qt6::Core>" "${selection_ui_web_browser}")
+  set_tests_properties("${tutorials_placement_ui_test}" PROPERTIES TIMEOUT 960 ${selection_ui_alone}
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+  if(selection_ui_platform STREQUAL "linux")
+    set_property(TEST "${tutorials_placement_ui_test}" APPEND PROPERTY ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1")
+  endif()
+endif()
+
+# The tutorials' hints (mitcad#2366, docs/tutorials.md "Demonstrations"): a
+# tutorial of the test's own reads the learner's keys and navigation gestures
+# (the run's settings choose Alt + left to orbit), the mouse's and the
+# trackpad's each on its own, and again after the scheme and View Front's
+# key changed while it runs (mitcad#2439); on a Browser-row step its
+# page plays its demonstration (its own pictures of a mouse) over the row
+# after a delay of its own, a click held back on the timeline reaches the
+# page as `held` and starts the hint at once, the page stops it, and only
+# the learner's own click on the row, through the playing demonstration,
+# completes the step; an orbit step's demonstration shows the configured
+# gesture with its modifier until Leave Tutorial ends it. One run of the
+# application, stopped after 300 s (ui-tutorials-test.py's RUN_TIMEOUT).
+# Linux and Windows; only where the web browser component is built.
+if(BUILD_TESTING AND TARGET mitcad AND TARGET mitcad-cli AND Python3_Interpreter_FOUND
+   AND selection_ui_platform AND selection_ui_web_browser AND NOT APPLE)
+  set(tutorials_hints_ui_test "app.ui-${selection_ui_platform}-tutorials-hints")
+  selection_ui_command_prefix(493)
+  add_test(NAME "${tutorials_hints_ui_test}"
+    COMMAND ${selection_ui_prefix} "${Python3_EXECUTABLE}"
+            "${CMAKE_SOURCE_DIR}/tools/ui-tutorials-test.py" hints
+            "$<TARGET_FILE:mitcad>" "$<TARGET_FILE:mitcad-cli>"
+            "${CMAKE_BINARY_DIR}/ui-${selection_ui_platform}-tutorials-hints"
+            "$<TARGET_FILE_DIR:Qt6::Core>" "${selection_ui_web_browser}")
+  set_tests_properties("${tutorials_hints_ui_test}" PROPERTIES TIMEOUT 420 ${selection_ui_alone}
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+  if(selection_ui_platform STREQUAL "linux")
+    set_property(TEST "${tutorials_hints_ui_test}" APPEND PROPERTY ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1")
+  endif()
+endif()
+
+# A tutorial left and continued (mitcad#2610, GitHub mitcad/Mitcad#758):
+# the example tutorial left after its sketch, and left during its Extrude
+# with the panel then closed; each time Help › Tutorials… shows its card in
+# progress, Continue goes on in the design it was left in (no new design)
+# and its page offers the step that design is ready for, Extrude, whose
+# part is then finished. After the first one's end, Back to Tutorials shows
+# the card Done, and Start Again starts it from its first step in a design
+# of its own. Two runs of the application, each stopped after 300 s
+# (ui-tutorials-test.py's RUN_TIMEOUT). Linux and Windows; only where the
+# web browser component is built.
+if(BUILD_TESTING AND TARGET mitcad AND TARGET mitcad-cli AND Python3_Interpreter_FOUND
+   AND selection_ui_platform AND selection_ui_web_browser AND NOT APPLE)
+  set(tutorials_resume_ui_test "app.ui-${selection_ui_platform}-tutorials-resume")
+  selection_ui_command_prefix(497)
+  add_test(NAME "${tutorials_resume_ui_test}"
+    COMMAND ${selection_ui_prefix} "${Python3_EXECUTABLE}"
+            "${CMAKE_SOURCE_DIR}/tools/ui-tutorials-test.py" resume
+            "$<TARGET_FILE:mitcad>" "$<TARGET_FILE:mitcad-cli>"
+            "${CMAKE_BINARY_DIR}/ui-${selection_ui_platform}-tutorials-resume"
+            "$<TARGET_FILE_DIR:Qt6::Core>" "${selection_ui_web_browser}"
+            "${CMAKE_SOURCE_DIR}/docs/examples/tutorials")
+  set_tests_properties("${tutorials_resume_ui_test}" PROPERTIES TIMEOUT 660 ${selection_ui_alone}
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+  if(selection_ui_platform STREQUAL "linux")
+    set_property(TEST "${tutorials_resume_ui_test}" APPEND PROPERTY ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1")
+  endif()
+endif()
+
+# A tutorial page's demonstration on a command panel's input scrolled out of
+# view (mitcad#3841, follow-up of mitcad#3801): the page's step on
+# Extrude's Operation, below the panel's page in a low window, brings the
+# field into view once and its demonstration plays on it; scrolled out of
+# the page's view by the learner, the demonstration waits with no frame
+# drawn and does not end; scrolled back, it plays on the field again. In the
+# Floating and the Docked layout, two runs of the application, each stopped
+# after 300 s (ui-tutorials-test.py's RUN_TIMEOUT). Linux and Windows; only
+# where the web browser component is built.
+if(BUILD_TESTING AND TARGET mitcad AND TARGET mitcad-cli AND Python3_Interpreter_FOUND
+   AND selection_ui_platform AND selection_ui_web_browser AND NOT APPLE)
+  set(tutorials_input_hint_ui_test "app.ui-${selection_ui_platform}-tutorials-input-hint")
+  selection_ui_command_prefix(501)
+  add_test(NAME "${tutorials_input_hint_ui_test}"
+    COMMAND ${selection_ui_prefix} "${Python3_EXECUTABLE}"
+            "${CMAKE_SOURCE_DIR}/tools/ui-tutorials-test.py" input-hint
+            "$<TARGET_FILE:mitcad>" "$<TARGET_FILE:mitcad-cli>"
+            "${CMAKE_BINARY_DIR}/ui-${selection_ui_platform}-tutorials-input-hint"
+            "$<TARGET_FILE_DIR:Qt6::Core>" "${selection_ui_web_browser}")
+  set_tests_properties("${tutorials_input_hint_ui_test}" PROPERTIES TIMEOUT 660 ${selection_ui_alone}
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+  if(selection_ui_platform STREQUAL "linux")
+    set_property(TEST "${tutorials_input_hint_ui_test}" APPEND PROPERTY ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1")
+  endif()
+endif()
+
+# A tutorial step that holds the panel's OK (mitcad#3862, GitHub
+# mitcad/Mitcad#1316): the page reads Extrude's Distance, Extent and
+# Operation (state().panel) before OK; OK and Enter with Join are held
+# without a change to the design or its undo history, Esc clears the hold,
+# the outline on OK and the callout stay apart after a resize, the page's
+# release alone makes nothing and the next OK makes one cut through all. In
+# the Floating and the Docked layout, two runs of the application, each
+# stopped after 300 s (ui-tutorials-test.py's RUN_TIMEOUT). Linux and
+# Windows; only where the web browser component is built.
+if(BUILD_TESTING AND TARGET mitcad AND TARGET mitcad-cli AND Python3_Interpreter_FOUND
+   AND selection_ui_platform AND selection_ui_web_browser AND NOT APPLE)
+  set(tutorials_hold_commit_ui_test "app.ui-${selection_ui_platform}-tutorials-hold-commit")
+  selection_ui_command_prefix(505)
+  add_test(NAME "${tutorials_hold_commit_ui_test}"
+    COMMAND ${selection_ui_prefix} "${Python3_EXECUTABLE}"
+            "${CMAKE_SOURCE_DIR}/tools/ui-tutorials-test.py" hold-commit
+            "$<TARGET_FILE:mitcad>" "$<TARGET_FILE:mitcad-cli>"
+            "${CMAKE_BINARY_DIR}/ui-${selection_ui_platform}-tutorials-hold-commit"
+            "$<TARGET_FILE_DIR:Qt6::Core>" "${selection_ui_web_browser}")
+  set_tests_properties("${tutorials_hold_commit_ui_test}" PROPERTIES TIMEOUT 660 ${selection_ui_alone}
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+  if(selection_ui_platform STREQUAL "linux")
+    set_property(TEST "${tutorials_hold_commit_ui_test}" APPEND PROPERTY ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1")
+  endif()
+endif()
+
+# The selection card's totals, Mass and Material (mitcad#4624, MitCad Cloud
+# feedback report 1821): the reported pair of edges' Total length 5736 mm,
+# totals past the card's eight blocks, faces, bodies and a component with
+# its own body, then Mass and Material from saved settings (a body, a
+# component of two materials, totals, a material changed and undone); in
+# the Docked and the Floating layout, four runs of the application.
+if(BUILD_TESTING AND TARGET mitcad AND TARGET mitcad-cli AND Python3_Interpreter_FOUND
+   AND selection_ui_platform)
+  set(selection_totals_ui_test "app.ui-${selection_ui_platform}-selection-totals")
+  selection_ui_command_prefix(509)
+  add_test(NAME "${selection_totals_ui_test}"
+    COMMAND ${selection_ui_prefix} "${Python3_EXECUTABLE}"
+            "${CMAKE_SOURCE_DIR}/tools/ui-selection-totals-test.py"
+            "$<TARGET_FILE:mitcad>" "$<TARGET_FILE:mitcad-cli>"
+            "${CMAKE_BINARY_DIR}/ui-${selection_ui_platform}-selection-totals"
+            "$<TARGET_FILE_DIR:Qt6::Core>")
+  set_tests_properties("${selection_totals_ui_test}" PROPERTIES TIMEOUT 420 ${selection_ui_alone}
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+  if(selection_ui_platform STREQUAL "linux")
+    set_property(TEST "${selection_totals_ui_test}" APPEND PROPERTY ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1")
+  endif()
+endif()
+
+# A tutorial replaced or left while its page is being made (mitcad#5139,
+# MitCad Cloud feedback report 1977): a tutorial started and, at once, a
+# second one over it while the first one's browser is made and its page
+# loads; the second one left with its page shown; the first one started
+# again and left at once. Each closed tutorial page's private request
+# context is let go once, CEF ends at the quit with no browser left open or
+# being made, exit code 0, no fatal check of the browser component. One run
+# of the application, stopped after 300 s (ui-tutorials-test.py's
+# RUN_TIMEOUT). Linux and Windows; only where the web browser component is
+# built.
+if(BUILD_TESTING AND TARGET mitcad AND TARGET mitcad-cli AND Python3_Interpreter_FOUND
+   AND selection_ui_platform AND selection_ui_web_browser AND NOT APPLE)
+  set(tutorials_reopen_ui_test "app.ui-${selection_ui_platform}-tutorials-reopen")
+  selection_ui_command_prefix(513)
+  add_test(NAME "${tutorials_reopen_ui_test}"
+    COMMAND ${selection_ui_prefix} "${Python3_EXECUTABLE}"
+            "${CMAKE_SOURCE_DIR}/tools/ui-tutorials-test.py" reopen
+            "$<TARGET_FILE:mitcad>" "$<TARGET_FILE:mitcad-cli>"
+            "${CMAKE_BINARY_DIR}/ui-${selection_ui_platform}-tutorials-reopen"
+            "$<TARGET_FILE_DIR:Qt6::Core>" "${selection_ui_web_browser}")
+  set_tests_properties("${tutorials_reopen_ui_test}" PROPERTIES TIMEOUT 360 ${selection_ui_alone}
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+  if(selection_ui_platform STREQUAL "linux")
+    set_property(TEST "${tutorials_reopen_ui_test}" APPEND PROPERTY ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1")
+  endif()
 endif()

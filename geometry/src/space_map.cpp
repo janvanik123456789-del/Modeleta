@@ -19,6 +19,7 @@
 #include <BRepLib.hxx>
 #include <BRepTools.hxx>
 #include <BRepTools_Modification.hxx>
+#include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
 #include <Bnd_Box.hxx>
 #include <Geom2dAPI_Interpolate.hxx>
@@ -41,7 +42,9 @@
 #include <TopLoc_Location.hxx>
 #include <TopTools_ShapeMapHasher.hxx>
 #include <TopoDS.hxx>
+#include <TopoDS_Compound.hxx>
 #include <TopoDS_Edge.hxx>
+#include <TopoDS_Iterator.hxx>
 #include <TopoDS_Solid.hxx>
 #include <TopoDS_Vertex.hxx>
 #include <gp_Vec.hxx>
@@ -300,8 +303,8 @@ occ::handle<Geom2d_Curve> fitted(const std::function<gp_Pnt2d(double)>& exact, d
 // BRepTools_Modifier.
 class Bend : public BRepTools_Modification {
 public:
-  Bend(const Mapper& mapper, const LaidFaces& laid, double tolerance)
-      : m_mapper(mapper), m_laid(laid), m_tolerance(tolerance) {}
+  Bend(const Mapper& mapper, const LaidFaces& laid, double tolerance, const LaidCurves& laid_curves = {})
+      : m_mapper(mapper), m_laid(laid), m_laid_curves(laid_curves), m_tolerance(tolerance) {}
 
   // Every face's and edge's image; false where one cannot be made.
   bool prepare(const TopoDS_Shape& shape) {
@@ -339,6 +342,17 @@ public:
       }
       if (!location.IsIdentity()) {
         curve = occ::down_cast<Geom_Curve>(curve->Transformed(location.Transformation()));
+      }
+      // An exact image with the same parameters where the caller knows one
+      // (mitcad#5024: Wrap Body's lines along its axis).
+      if (m_laid_curves) {
+        if (const occ::handle<Geom_Curve> exact = m_laid_curves(curve); !exact.IsNull()) {
+          CurveImage mapped;
+          mapped.curve = exact;
+          mapped.stretch = m_mapper.jacobian(curve->Value(first)).stretch();
+          m_curves.Bind(edge, mapped);
+          continue;
+        }
       }
       const occ::handle<MappedCurve> image =
           new MappedCurve(curve, &m_mapper, first, last, 1.0e-4 * (last - first));
@@ -559,6 +573,7 @@ private:
   std::string m_failure;
   const Mapper& m_mapper;
   LaidFaces m_laid;
+  LaidCurves m_laid_curves;
   double m_tolerance;
   bool m_inside_out = false;
   NCollection_DataMap<TopoDS_Shape, FaceImage, TopTools_ShapeMapHasher> m_faces;
@@ -595,6 +610,31 @@ std::string check_report(const TopoDS_Shape& shape) {
   return report.empty() ? "(no sub-shape status)" : report;
 }
 
+// The shape with each solid's material inside it: a solid turned where
+// BRepLib::OrientClosedSolid finds it inside-out, the solids of a compound
+// each so. OrientClosedSolid reverses the handle it is given, so the turned
+// handles are put back (as orient_solids in brep_import.cpp does). The
+// faces stay the same faces (IsSame), so their names are found in the
+// result. (Not analysis::oriented_solids, which makes a compound of any
+// shape.)
+TopoDS_Shape material_inside(const TopoDS_Shape& shape) {
+  if (shape.ShapeType() == TopAbs_SOLID) {
+    TopoDS_Solid solid = TopoDS::Solid(shape);
+    BRepLib::OrientClosedSolid(solid);
+    return solid;
+  }
+  if (shape.ShapeType() != TopAbs_COMPOUND) {
+    return shape;
+  }
+  BRep_Builder builder;
+  TopoDS_Compound out;
+  builder.MakeCompound(out);
+  for (TopoDS_Iterator it(shape); it.More(); it.Next()) {
+    builder.Add(out, material_inside(it.Value()));
+  }
+  return out;
+}
+
 // BRepBuilderAPI_ModifyShape's history over Bend's modification.
 class Bending final : public BRepBuilderAPI_ModifyShape {
 public:
@@ -606,7 +646,8 @@ public:
 
 } // namespace
 
-ShapePtr mapped_solid(const Shape& shape, const SpaceMap& map, const LaidFaces& laid, double tolerance) {
+ShapePtr mapped_solid(const Shape& shape, const SpaceMap& map, const LaidFaces& laid, double tolerance,
+                      const LaidCurves& curves) {
   if (shape.occt().IsNull()) {
     trace("no shape to bend");
     return nullptr;
@@ -621,7 +662,7 @@ ShapePtr mapped_solid(const Shape& shape, const SpaceMap& map, const LaidFaces& 
     }
     const double size = std::max(1.0, std::sqrt(box.SquareExtent()));
     const Mapper mapper(map, 1.0e-5 * size);
-    const occ::handle<Bend> bend = new Bend(mapper, laid, tolerance);
+    const occ::handle<Bend> bend = new Bend(mapper, laid, tolerance, curves);
     if (!bend->prepare(shape.occt())) {
       trace("not prepared: " + bend->failure());
       return nullptr;
@@ -632,15 +673,13 @@ ShapePtr mapped_solid(const Shape& shape, const SpaceMap& map, const LaidFaces& 
       trace("the modifier failed");
       return nullptr;
     }
-    const TopoDS_Shape result = bending.Shape();
-    BRepLib::SameParameter(result, tolerance, true);
-    BRepLib::UpdateTolerances(result);
+    const TopoDS_Shape bent = bending.Shape();
+    BRepLib::SameParameter(bent, tolerance, true);
+    BRepLib::UpdateTolerances(bent);
     // (The faces turned over as the map turns space; each solid's material
-    // made sure to lie inside it.)
-    for (TopExp_Explorer it(result, TopAbs_SOLID); it.More(); it.Next()) {
-      TopoDS_Solid solid = TopoDS::Solid(it.Current());
-      BRepLib::OrientClosedSolid(solid);
-    }
+    // made sure to lie inside it. OrientClosedSolid turns the handle it is
+    // given, so the turned solids make up the result.)
+    const TopoDS_Shape result = material_inside(bent);
     if (!is_valid(result)) {
       trace("the result is not valid: " + check_report(result));
       return nullptr;

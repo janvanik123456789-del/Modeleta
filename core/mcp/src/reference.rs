@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use serde_json::{Value, json};
 
-use crate::COMMANDS_REFERENCE;
+use crate::REFERENCE_FILES;
 
 /// The line under a heading of the reference that hides its section from
 /// agents (mitcad#1509): it is about how the code works inside, not the
@@ -196,6 +196,8 @@ struct Heading {
     line: usize,
     /// The line after its section, subsections included.
     end: usize,
+    /// The topic file it is in (`core.md`, mitcad#5291).
+    file: &'static str,
 }
 
 struct Reference {
@@ -327,7 +329,7 @@ struct ItemEntry {
 /// The whole reference, as the developers' document has it.
 fn reference() -> &'static Reference {
     static PARSED: OnceLock<Reference> = OnceLock::new();
-    PARSED.get_or_init(|| Reference::parse(COMMANDS_REFERENCE))
+    PARSED.get_or_init(|| Reference::parse(REFERENCE_FILES))
 }
 
 /// The reference as the agents of a vocabulary see it (mitcad#1509),
@@ -594,8 +596,18 @@ fn excerpt(line: &str, wanted: &str) -> String {
 }
 
 impl Reference {
-    fn parse(text: &str) -> Self {
-        let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    /// The reference of files read one after another, each its name and
+    /// text (mitcad#5291).
+    fn parse(files: &[(&'static str, &str)]) -> Self {
+        let mut lines: Vec<String> = Vec::new();
+        // The file of each line.
+        let mut file_of: Vec<&'static str> = Vec::new();
+        for &(file, text) in files {
+            for line in text.lines() {
+                lines.push(line.to_owned());
+                file_of.push(file);
+            }
+        }
         let mut code = Vec::with_capacity(lines.len());
         let mut headings = Vec::new();
         let mut fenced = false;
@@ -618,6 +630,7 @@ impl Reference {
                     title,
                     line: i,
                     end: lines.len(),
+                    file: file_of[i],
                 });
             }
         }
@@ -694,6 +707,7 @@ impl Reference {
                         full: heading.full.clone(),
                         line: lines.len(),
                         end: 0,
+                        file: heading.file,
                     });
                     lines.push(format!("{} {title}", "#".repeat(heading.level)));
                     code.push(false);
@@ -835,13 +849,23 @@ impl Reference {
         Vec::new()
     }
 
-    /// The section of a feature type: the heading that lists it, else the
-    /// section of the first example definition of that type.
+    /// The section of a feature type: the heading that lists it (one under
+    /// `Feature definitions` first: the topic files keep that section's
+    /// subsections in their topics, which can come after another section
+    /// that lists the type, mitcad#5291), else the section of the first
+    /// example definition of that type.
     fn feature_section(&self, name: &str) -> Option<&Heading> {
         let wanted = normal(name);
+        let lists = |heading: &&Heading| listed(&heading.title).contains(&wanted);
+        let defined = |heading: &&Heading| {
+            self.path(heading.line)
+                .starts_with("Feature definitions > ")
+        };
         if let Some(heading) = self
             .sections()
-            .find(|heading| listed(&heading.title).contains(&wanted))
+            .filter(lists)
+            .find(defined)
+            .or_else(|| self.sections().find(lists))
         {
             return Some(heading);
         }
@@ -960,11 +984,34 @@ impl Reference {
         }
     }
 
-    /// The blocks that name a query or a command, in order.
+    /// The blocks that name a query or a command, in order. One that no
+    /// block names in backticks or in a code example: the prose blocks
+    /// with an inline example of it (`` `{"query": "sketch_loop", …}` ``,
+    /// mitcad#5406).
     fn naming(&self, kind: &str, name: &str) -> Vec<usize> {
-        (0..self.blocks.len())
+        let named: Vec<usize> = (0..self.blocks.len())
             .filter(|&k| self.block_names(&self.blocks[k], kind, name))
+            .collect();
+        if !named.is_empty() {
+            return named;
+        }
+        (0..self.blocks.len())
+            .filter(|&k| self.block_shows(&self.blocks[k], kind, name))
             .collect()
+    }
+
+    /// Whether a prose block shows a query or a command in an inline
+    /// example, as its key's value (`"query": "sketch_loop"`).
+    fn block_shows(&self, block: &Block, kind: &str, name: &str) -> bool {
+        if block.kind == BlockKind::Code {
+            return false;
+        }
+        let key = Self::key(kind);
+        let spaced = format!("\"{key}\": \"{name}\"");
+        let tight = format!("\"{key}\":\"{name}\"");
+        self.lines[block.lines.clone()]
+            .iter()
+            .any(|line| line.contains(&spaced) || line.contains(&tight))
     }
 
     /// The innermost heading of a block, by its index.
@@ -1373,7 +1420,7 @@ fn shorten(item: &str) -> String {
 
 /// Text without its parenthesized issue numbers: `(mitcad#714)`,
 /// `(mitcad#547; mitcad#539)`.
-fn without_issue_numbers(text: &str) -> String {
+pub(crate) fn without_issue_numbers(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(open) = rest.find('(') {
@@ -1611,6 +1658,19 @@ fn item(
     };
     let (text, next) = cut(whole, offset, LIMIT)?;
     let mut answer = json!({kind: name, "text": text, "sections": sections, "brief": brief});
+    // What a query is for, in a sentence or two (mitcad#2636).
+    if kind == "query"
+        && let Some(purpose) = crate::query_purposes::query_purpose(name)
+    {
+        answer["purpose"] = json!(purpose);
+    }
+    // An example request where the topic file has none (mitcad#5594).
+    if kind == "query"
+        && let Some(example) = crate::query_examples::query_example(name)
+        && let Ok(example) = serde_json::from_str::<Value>(example)
+    {
+        answer["example"] = example;
+    }
     if let Some((title, path)) = &entry.section {
         answer["section"] = json!(title);
         answer["path"] = json!(path);
@@ -1839,3 +1899,184 @@ pub(crate) fn explain_refusal(arguments: &Value, value: &mut Value, vocabulary: 
     value["error"] = json!(format!("{error}; {hint}"));
     value["reference"] = entry;
 }
+
+// What the generated API reference (mitcad#2606, `crate::api_reference`)
+// reads of the reference as a vocabulary's agents see it.
+
+/// A section: its level, its heading as shown and in full (with its issue
+/// numbers, which the reference's own links use), the path of the
+/// sections it is in (`Commands > Timeline and parameters`), its own
+/// text, up to its first subsection, and the topic file it is in
+/// (mitcad#5291).
+pub(crate) struct SectionSource {
+    pub(crate) level: usize,
+    pub(crate) title: String,
+    pub(crate) full: String,
+    pub(crate) path: String,
+    pub(crate) own: String,
+    pub(crate) file: &'static str,
+}
+
+/// The sections in order, without the document's title.
+pub(crate) fn section_sources(vocabulary: &Vocabulary) -> Vec<SectionSource> {
+    let reference = view(vocabulary);
+    reference
+        .headings
+        .iter()
+        .enumerate()
+        .filter(|(_, heading)| heading.level >= 2)
+        .map(|(i, heading)| SectionSource {
+            level: heading.level,
+            title: heading.title.clone(),
+            full: heading.full.clone(),
+            path: reference.path(heading.line),
+            own: reference.lines[heading.line + 1..reference.own_end(i)].join("\n"),
+            file: heading.file,
+        })
+        .collect()
+}
+
+/// What the reference says of a query or a command.
+pub(crate) struct ItemSource {
+    /// The path of the section that describes it.
+    pub(crate) path: Option<String>,
+    /// Its table rows: each one's table header line and its own line.
+    pub(crate) rows: Vec<(String, String)>,
+    /// Without rows: the section that describes it in prose (from its
+    /// heading line), or the paragraphs, lists and examples of it that do.
+    pub(crate) prose: Option<String>,
+    /// With rows: the paragraphs, lists and examples of the rows' own
+    /// sections that name it.
+    pub(crate) nearby: String,
+    /// The paths of the other sections that name it.
+    pub(crate) also_in: Vec<String>,
+}
+
+/// A query's (`kind` `query`) or a command's (`command`) source; None when
+/// the reference names it nowhere.
+pub(crate) fn item_source(vocabulary: &Vocabulary, kind: &str, name: &str) -> Option<ItemSource> {
+    let reference = view(vocabulary);
+    let entry = reference.item_entry(kind, name)?;
+    let tables = reference.row_lines(kind, name);
+    let rows = tables
+        .iter()
+        .flat_map(|(header, rows)| {
+            rows.iter().map(|&row| {
+                (
+                    reference.lines[*header].clone(),
+                    reference.lines[row].clone(),
+                )
+            })
+        })
+        .collect();
+    let nearby = if entry.rows {
+        let homes: Vec<Option<usize>> = tables
+            .iter()
+            .map(|(header, _)| {
+                reference
+                    .headings
+                    .partition_point(|heading| heading.line <= *header)
+                    .checked_sub(1)
+            })
+            .collect();
+        let row_lines: std::collections::BTreeSet<usize> = tables
+            .iter()
+            .flat_map(|(_, rows)| rows.iter().copied())
+            .collect();
+        let near: Vec<usize> = reference
+            .naming(kind, name)
+            .into_iter()
+            .filter(|&block| {
+                homes.contains(&reference.owner(block))
+                    && !reference.blocks[block]
+                        .lines
+                        .clone()
+                        .any(|line| row_lines.contains(&line))
+            })
+            .collect();
+        reference
+            .entry_blocks(&near)
+            .into_iter()
+            .filter(|&block| reference.blocks[block].kind != BlockKind::Table)
+            .map(|block| reference.lines[reference.blocks[block].lines.clone()].join("\n"))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    } else {
+        String::new()
+    };
+    Some(ItemSource {
+        path: entry.section.map(|(_, path)| path),
+        rows,
+        prose: (!entry.rows).then_some(entry.text),
+        nearby,
+        also_in: entry.also_in,
+    })
+}
+
+/// The examples that name a query or a command: its code blocks (without
+/// their fences) and inline code that starts as its object
+/// (`{"query": "bodies", …}`), in the reference's order.
+pub(crate) fn item_examples(vocabulary: &Vocabulary, kind: &str, name: &str) -> Vec<String> {
+    let reference = view(vocabulary);
+    let key = Reference::key(kind);
+    let spaced = format!("{{\"{key}\": \"{name}\"");
+    let tight = format!("{{\"{key}\":\"{name}\"");
+    // The name in quotes, which every example of it has.
+    let quoted = format!("\"{name}\"");
+    let mut examples = Vec::new();
+    for block in &reference.blocks {
+        let lines = &reference.lines[block.lines.clone()];
+        if block.kind == BlockKind::Code {
+            if reference.block_names(block, kind, name) {
+                let inner: Vec<&str> = lines
+                    .iter()
+                    .filter(|line| !line.trim_start().starts_with("```"))
+                    .map(String::as_str)
+                    .collect();
+                examples.push(inner.join("\n"));
+            }
+            continue;
+        }
+        if !lines.iter().any(|line| line.contains(&quoted)) {
+            continue;
+        }
+        let joined = lines
+            .iter()
+            .map(|line| line.trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        for (i, span) in joined.split('`').enumerate() {
+            if i % 2 == 1 && (span.starts_with(&spaced) || span.starts_with(&tight)) {
+                examples.push(span.to_owned());
+            }
+        }
+    }
+    examples
+}
+
+/// A feature type's section: its path, its whole text (from its heading
+/// line, subsections included) and its example definition of the type.
+pub(crate) struct FeatureSource {
+    pub(crate) path: String,
+    pub(crate) text: String,
+    pub(crate) example: Option<String>,
+}
+
+/// A feature type's source; None when the reference has no section of it.
+pub(crate) fn feature_source(vocabulary: &Vocabulary, name: &str) -> Option<FeatureSource> {
+    let reference = view(vocabulary);
+    let heading = reference.feature_section(name)?;
+    Some(FeatureSource {
+        path: reference.path(heading.line),
+        text: reference.text(heading),
+        example: reference.example(heading, name),
+    })
+}
+
+#[cfg(test)]
+#[path = "reference_entries_tests.rs"]
+mod entries_tests;
+
+#[cfg(test)]
+#[path = "reference_tickets_tests.rs"]
+mod tickets_tests;

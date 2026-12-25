@@ -53,9 +53,8 @@ impl SketchEdit<'_> {
             EntityKind::Spline { .. } | EntityKind::FittedSpline { .. }
         ) {
             return Err(format!(
-                "c{} is a {}: points are inserted into splines only",
-                id.0,
-                kind.type_name()
+                "c{} is not a spline: points are inserted into splines only",
+                id.0
             ));
         }
         self.shape_editable(id)?;
@@ -70,7 +69,7 @@ impl SketchEdit<'_> {
         };
         let (t, _) = curve.closest(at);
         match kind {
-            EntityKind::FittedSpline { points, closed } => {
+            EntityKind::FittedSpline { points, closed, .. } => {
                 self.insert_fit_point(id, &solved, spline, &points, closed, t)
             }
             EntityKind::Spline { control, .. } => {
@@ -233,9 +232,8 @@ impl SketchEdit<'_> {
             EntityKind::Spline { control, .. } => control.clone(),
             _ => {
                 return Err(format!(
-                    "c{} is a {}: points are removed from splines only",
-                    id.0,
-                    kind.type_name()
+                    "c{} is not a spline: points are removed from splines only",
+                    id.0
                 ));
             }
         };
@@ -288,10 +286,13 @@ impl SketchEdit<'_> {
         }
         match kind {
             EntityKind::FittedSpline { .. } => {
-                if let Some(EntityKind::FittedSpline { points, .. }) =
-                    self.def.entity_mut(id).map(|e| &mut e.kind)
+                if let Some(EntityKind::FittedSpline {
+                    points, tangents, ..
+                }) = self.def.entity_mut(id).map(|e| &mut e.kind)
                 {
                     points.retain(|p| *p != point);
+                    // Its own tangent goes with it (mitcad#2627).
+                    tangents.retain(|t| t.point != point);
                 }
             }
             EntityKind::Spline { control, .. } => {

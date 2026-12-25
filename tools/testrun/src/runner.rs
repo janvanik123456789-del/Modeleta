@@ -4,7 +4,7 @@
 //! mode decides, measures and classifies each as it ends, reports failures
 //! at once, adds the runs to the profiles and writes the end report.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -13,15 +13,24 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::changed;
+use crate::cluster::{self, Cluster, Host, Movable};
 use crate::concurrency;
 use crate::corpus::{self, Demand, FileRun, Room};
+use crate::crash;
+use crate::crates::{self, Script, Watch};
 use crate::ctest::{self, TestDef};
 use crate::fingerprint;
+use crate::gate::{self, Gate};
 use crate::options::{self, Budget, Mode, Options};
 use crate::profile::{self, Defaults, Machine, Prediction, Profiles, ResultKind};
+use crate::queue::{self, Link};
+use crate::remote::{self, Remote};
 use crate::report::{self, Outcome, Summary};
 use crate::schedule::{self, Candidate, LimitFacts, Limits, Now, Running, Seen};
+use crate::scratch;
+use crate::slow_steps;
 use crate::sys;
+use crate::time_scale::TimeScale;
 
 /// How often running tests are polled.
 const POLL: Duration = Duration::from_millis(100);
@@ -33,6 +42,10 @@ const SAVE_EVERY: Duration = Duration::from_secs(60);
 const DEFAULT_TIMEOUT: f64 = 1500.0;
 /// How long after its timeout ctest gets before the runner stops it.
 const GRACE: f64 = 120.0;
+/// How long, in seconds, a test that waits for an empty host may wait with
+/// nothing else of the run running before the run starts it here itself
+/// (`last_left`, mitcad#5652).
+const LAST_WAIT: f64 = 60.0;
 
 /// The tests each test waits for, and the fixture setups whose failure
 /// keeps it from running: DEPENDS (those in the run), the setup tests of
@@ -115,14 +128,71 @@ fn file_name(name: &str) -> String {
         .collect()
 }
 
+/// Whether a cut ssh (`remote::End::Cut`: exit 255, nothing said) keeps
+/// its node in the run (mitcad#3451): when the node's agent still answers
+/// and the test's ssh was not cut before (a second cut is a lost node, so
+/// that a cut that keeps coming never reruns a test for ever).
+fn cut_keeps_node(agent_answers: bool, cuts_before: u32) -> bool {
+    agent_answers && cuts_before == 0
+}
+
 fn unix_now() -> u64 {
     let since = SystemTime::now().duration_since(UNIX_EPOCH);
     since.map_or(0, |d| d.as_secs())
 }
 
+/// A running test's process: here, or on a cluster node (mitcad#2843).
+enum Proc {
+    Here(sys::Process),
+    Node(Box<Remote>),
+}
+
+/// How a test's process ended: with its exit and what it used, or with
+/// its node lost (no result came back).
+enum Ended {
+    Exit(sys::Exit, sys::Usage),
+    Lost(String),
+    /// Its ssh was cut here (`remote::End::Cut`, mitcad#3451).
+    Cut(String),
+}
+
+impl Proc {
+    /// The end once the process has ended; never blocks.
+    fn poll(&mut self) -> Option<Ended> {
+        match self {
+            Proc::Here(process) => {
+                let exit = process.poll()?;
+                Some(Ended::Exit(exit, process.usage()))
+            }
+            Proc::Node(remote) => remote.poll().cloned().map(|end| match end {
+                remote::End::Done { exit, usage } => Ended::Exit(exit, usage),
+                remote::End::Lost(reason) => Ended::Lost(reason),
+                remote::End::Cut(reason) => Ended::Cut(reason),
+            }),
+        }
+    }
+
+    /// The working set at the last poll (not known of a test on a node).
+    fn current(&self) -> Option<u64> {
+        match self {
+            Proc::Here(process) => process.current(),
+            Proc::Node(_) => None,
+        }
+    }
+
+    fn kill(&mut self) {
+        match self {
+            Proc::Here(process) => process.kill(),
+            Proc::Node(remote) => remote.kill(),
+        }
+    }
+}
+
 /// A running test.
 struct Active {
-    process: sys::Process,
+    process: Proc,
+    /// Where it runs: 0 here, `n + 1` on the cluster's node `n`.
+    host: usize,
     start: Instant,
     /// Seconds from the run's start.
     started_at: f64,
@@ -134,6 +204,14 @@ struct Active {
     stopped: bool,
     /// A UI entry: the most other UI entries that ran beside it.
     beside: u32,
+    /// A test here: its own temporary folder (mitcad#4615), removed with
+    /// the running test's state once the test has ended.
+    #[allow(dead_code)]
+    scratch: Option<scratch::Scratch>,
+    /// The tag of its processes and when it started, for a crash's
+    /// backtrace (mitcad#5742, `crate::crash`).
+    core_tag: String,
+    begun: SystemTime,
 }
 
 enum State {
@@ -172,9 +250,33 @@ struct Test {
     corpus: bool,
     /// Its files' last runs, from the profiles.
     files: BTreeMap<String, FileRun>,
+    /// The cores one of its children keeps busy, from its runs and files
+    /// (`corpus::child_cores`, mitcad#4839); 1 for a test that is not a
+    /// corpus test.
+    child_cores: f64,
     /// Variables for its ctest: a planned corpus test's children at once
     /// and their memory limit (`plan_corpus`).
     env: Vec<(String, String)>,
+    /// The cluster node it ran on when that node was lost (mitcad#2843): it
+    /// runs again, alone on an idle node, or here (mitcad#2870).
+    lost: Option<String>,
+    /// How many of its nodes were lost: after two it runs here.
+    losses: u32,
+    /// How many times its ssh was cut while its node still answered
+    /// (`cut_keeps_node`, mitcad#3451).
+    cuts: u32,
+    /// Its work runs beside the run (`--built-beside`, mitcad#2886):
+    /// predicted light, its runs not recorded in its profile.
+    built_beside: bool,
+    /// A crate's test (mitcad#2906, `crates`): its cargo test build (the
+    /// fixture's setup) and its package; it may start once that build has
+    /// linked the package's test binaries.
+    crate_run: Option<(usize, String)>,
+    /// A crate's test that may start before the caller's build step has
+    /// passed (`--build-gate`, mitcad#2964, `gate::early`): its crate does
+    /// not link the C++ bridge and none of its variables names the build
+    /// folder. It still waits for its crate's test binaries.
+    early: bool,
 }
 
 impl Test {
@@ -206,14 +308,53 @@ impl Test {
             ui: self.ui,
             ui_room: self.ui_room,
             alone: self.alone(),
+            serial: self.def.serial_across(),
             locks: &self.def.resource_locks,
         }
     }
 
-    /// Runs alone: RUN_SERIAL as ctest reports it, or a rerun after its
-    /// memory limit or after failing beside other UI entries.
+    /// Runs alone on its host: RUN_SERIAL as ctest reports it (across all
+    /// the hosts, `Candidate::serial`, but a timed test's only on its own
+    /// host, `TestDef::timed`, mitcad#2953), or a rerun after its memory limit
+    /// or after failing beside other UI entries, or after its node was lost
+    /// while it runs on another node (mitcad#2870).
     fn alone(&self) -> bool {
-        self.def.run_serial || self.rerun.is_some() || self.again.is_some()
+        let on_node = self.host().is_some_and(|host| host > 0);
+        self.def.run_serial
+            || self.rerun.is_some()
+            || self.again.is_some()
+            || (self.lost.is_some() && on_node)
+    }
+
+    /// Whether it is a rerun (`cluster::Movable::rerun`, mitcad#2870).
+    fn is_rerun(&self) -> bool {
+        self.rerun.is_some() || self.again.is_some() || self.lost.is_some()
+    }
+
+    /// What decides whether it may run on a cluster node (`cluster::may_leave`).
+    fn movable(&self) -> Movable {
+        let fixture = !self.def.fixtures_setup.is_empty() || !self.def.fixtures_cleanup.is_empty();
+        let lost_twice = self.losses >= 2;
+        Movable {
+            // Back from a node left out: an idle node, else here
+            // (mitcad#3517).
+            node_lost: self.lost.is_some(),
+            ..cluster::movable(
+                &self.prediction,
+                self.def.serial_across(),
+                fixture,
+                lost_twice,
+                self.is_rerun(),
+            )
+        }
+    }
+
+    /// The host it runs on (0 here), None while it does not run.
+    fn host(&self) -> Option<usize> {
+        match &self.state {
+            State::Running(active) => Some(active.host),
+            _ => None,
+        }
     }
 
     /// Its outcome with what every kind of end shares; `at`: the start
@@ -227,6 +368,7 @@ impl Test {
             end: at,
             predicted_wall: self.predicted.wall,
             predicted_memory: self.predicted.memory,
+            predicted_cores: self.predicted.cores,
             lane: self.lane,
             before: self.before.clone(),
             alone: self.alone(),
@@ -243,16 +385,48 @@ impl Test {
 /// tests without such a history keep their caller's settings and
 /// predictions, which are kept out of the room the planned ones share.
 /// `floor`: the caller's limit per child; `ceiling`: the most a limit is.
-fn plan_corpus(tests: &mut [Test], room: Room, margin: f64, factor: f64, floor: u64, ceiling: u64) {
-    let mut planned: Vec<(usize, Demand)> = Vec::new();
+/// `per_test`: the room one test's children must fit in, the smallest
+/// node's when the tests wait for nodes (`--node-only`, mitcad#4802,
+/// `corpus::fit_children`). Each child counts the cores its test's
+/// children kept busy (`corpus::child_cores`, mitcad#4839), in the
+/// children's share of the cores and in the test's predicted cores, which
+/// it books on its host (`schedule::books_cpu`).
+fn plan_corpus(
+    tests: &mut [Test],
+    room: Room,
+    per_test: Option<Room>,
+    margin: f64,
+    factor: f64,
+    floor: u64,
+    ceiling: u64,
+) {
+    // Each with its files now (mitcad#4852): a dealt part's by the keys it
+    // names (`corpus::dealt`, over the dealt parts' newest runs), else by
+    // its newest runs (`corpus::current`), not every file its older deals
+    // gave it.
+    let pool = corpus::newest(
+        tests
+            .iter()
+            .filter(|t| t.corpus && corpus::declared_keys(&t.def.environment).is_some())
+            .map(|t| &t.files),
+    );
+    let mut planned: Vec<(usize, Demand, Vec<u64>)> = Vec::new();
     let mut reserved_cores = 0.0_f64;
     let mut reserved_memory = 0_u64;
     for (i, t) in tests.iter().enumerate() {
         if !t.corpus {
             continue;
         }
-        match Demand::of(&t.files) {
-            Some(demand) => planned.push((i, demand)),
+        let declared = corpus::declared_count(&t.def.environment);
+        let files = corpus::declared_keys(&t.def.environment)
+            .and_then(|keys| corpus::dealt(&keys, &pool))
+            .unwrap_or_else(|| corpus::current(&t.files, declared));
+        match corpus::demand_of(&files, declared) {
+            Some(demand) => planned.push((
+                i,
+                demand.with_child_cores(t.child_cores),
+                corpus::peaks(&files),
+            )),
             None => {
                 reserved_cores += t.prediction.cores;
                 reserved_memory = reserved_memory.saturating_add(t.prediction.memory);
@@ -262,22 +436,30 @@ fn plan_corpus(tests: &mut [Test], room: Room, margin: f64, factor: f64, floor: 
     if planned.is_empty() {
         return;
     }
-    let demands: Vec<Demand> = planned.iter().map(|(_, demand)| *demand).collect();
+    let demands: Vec<Demand> = planned.iter().map(|(_, demand, _)| *demand).collect();
     let child_memory: Vec<u64> = demands.iter().map(|d| d.child_memory(margin)).collect();
     let shared = Room {
         cores: room.cores.saturating_sub(reserved_cores.ceil() as usize),
         memory: room.memory.saturating_sub(reserved_memory),
     };
     let children = corpus::allocate(&demands, &child_memory, shared);
-    let rows = planned.iter().zip(&children).zip(&child_memory);
-    for (((i, demand), count), memory) in rows {
-        let count = *count;
+    for ((i, demand, peaks), count) in planned.iter().zip(&children) {
+        // Its children at once take its largest files' peaks, each once
+        // (mitcad#4852, `corpus::children_memory`); each child's limit
+        // stays its largest file's, which any of them may import.
+        let count = per_test.map_or(*count, |one| {
+            corpus::fit_children(*count, peaks, margin, demand.child_cores, one)
+        });
         let limit = demand.child_limit(factor, floor, ceiling);
-        let raw = corpus::PARENT_MEMORY + count as u64 * demand.peak;
+        let raw = corpus::PARENT_MEMORY
+            + peaks
+                .iter()
+                .take(count.max(1))
+                .fold(0_u64, |sum, &peak| sum.saturating_add(peak));
         let prediction = Prediction {
             wall: demand.wall(count),
-            cores: count as f64,
-            memory: corpus::PARENT_MEMORY + count as u64 * *memory,
+            cores: count as f64 * demand.child_cores,
+            memory: corpus::children_memory(peaks, count, margin),
             memory_raw: raw,
             known: true,
         };
@@ -360,12 +542,11 @@ pub struct Runner<'o> {
     limits: Limits,
     jobs: usize,
     /// The bound of the UI entries at once (`concurrency::bound`); None:
-    /// the scheduler holds UI entries to no room and reruns none (the cap
-    /// is then `concurrency::DEFAULT_BOUND`).
+    /// the scheduler holds UI entries to no cap or room and reruns none.
     ui_bound: Option<usize>,
-    /// The machine's cap (`concurrency::machine_cap`): the scheduler's
-    /// `Limits::ui_max` and the report's.
-    ui_cap: usize,
+    /// The machine's cap (`concurrency::machine_cap`; None without a
+    /// bound): the scheduler's `Limits::ui_max` and the report's.
+    ui_cap: Option<usize>,
     ceiling: u64,
     /// The budget's basis came from MITCAD_TEST_MEMORY (not re-read).
     fixed_basis: bool,
@@ -395,6 +576,149 @@ pub struct Runner<'o> {
     /// A release gate's run: the geometry tests left out by their
     /// fingerprints, and those whose passes are kept (`fingerprint`).
     release: Option<fingerprint::Plan>,
+    /// The tests whose first claim on memory held others back
+    /// (`schedule::claimant`, mitcad#2177), and since when (seconds from
+    /// the run's start).
+    claims: BTreeMap<usize, f64>,
+    /// The time scale of a slower machine: this run's and the one the
+    /// build's timeouts carry (`time_scale`, mitcad#2683).
+    time_scale: TimeScale,
+    /// The cluster nodes that take tests beside this machine (mitcad#2843);
+    /// None while its switch is off (the run is as without nodes).
+    cluster: Option<Cluster>,
+    /// The old placement, this machine first (`cluster::local_first`,
+    /// mitcad#2870).
+    local_first: bool,
+    /// The working folder the nodes run their tests in.
+    cwd: PathBuf,
+    /// The cluster's test queue (mitcad#2906) while it answers, and the
+    /// run's line on its placement through it.
+    queue: Option<Link>,
+    queue_note: Option<String>,
+    /// The crates' tests by crate (mitcad#2906): each cargo test build's
+    /// watch of its messages (by the build test), the tables of the
+    /// packages it has linked, and the run's line on it.
+    watches: BTreeMap<usize, Watch>,
+    tables: BTreeMap<usize, BTreeMap<String, PathBuf>>,
+    /// The packages each build's messages name complete whose binaries
+    /// this machine does not see yet (mitcad#3021): their tests wait.
+    held: BTreeMap<usize, BTreeSet<String>>,
+    crates_note: Option<String>,
+    /// The caller's build step beside the run (`--build-gate`,
+    /// mitcad#2964): its state at the last look (`Gate::Open` without the
+    /// option), and whether its failure has stopped the run.
+    gate: Gate,
+    gate_failed: bool,
+    /// The caller's crates' test build beside the run still builds
+    /// (`--built-beside-phase`, mitcad#3025, `gate::beside_read`): the
+    /// tests named `--built-beside` wait until it has ended, so that the
+    /// same build never runs twice at once.
+    beside_held: bool,
+    /// Since when (seconds from the run's start) nothing of the run runs
+    /// while a test that waits for an empty host is ready (`last_left`,
+    /// mitcad#5652); None while that is not so.
+    last_since: Option<f64>,
+}
+
+/// The folder a cargo test build of the run writes its messages into
+/// (`crates::MESSAGES`).
+fn messages_dir(out: &Path, name: &str) -> PathBuf {
+    out.join("cargo").join(file_name(name))
+}
+
+/// The crates' tests by crate (mitcad#2906, `crates`): each crate test's
+/// build test and package, where its build is in the run and the
+/// workspace's metadata names the package's test targets; a watch of each
+/// such build's messages (its own folder in the run's output, and the
+/// folders of the builds beside the run, `--cargo-messages`); and the
+/// run's line on it.
+fn crate_watches(
+    o: &Options,
+    tests: &mut [Test],
+    out: &Path,
+) -> (BTreeMap<usize, Watch>, Option<String>) {
+    let scripts: Vec<Option<Script>> = tests
+        .iter()
+        .map(|t| crates::script(&t.def.command))
+        .collect();
+    let mut watches: BTreeMap<usize, Watch> = BTreeMap::new();
+    let mut metadata: Option<Result<crates::Workspace, String>> = None;
+    let mut early = 0;
+    let mut packages = BTreeSet::new();
+    // The build folder's spellings, for the variables that name it
+    // (`gate::early`, mitcad#2964).
+    let mut builds = vec![o.build.to_string_lossy().into_owned()];
+    if let Ok(real) = fs::canonicalize(&o.build) {
+        builds.push(real.to_string_lossy().into_owned());
+    }
+    let mut before_build = 0;
+    for (i, script) in scripts.iter().enumerate() {
+        let Some(Script::Run { list, package }) = script else {
+            continue;
+        };
+        let build =
+            tests[i].setups.iter().copied().find(
+                |&b| matches!(&scripts[b], Some(Script::Build { list: of, .. }) if of == list),
+            );
+        let Some(b) = build else {
+            continue;
+        };
+        let Some(Script::Build {
+            profile,
+            cargo,
+            manifest,
+            ..
+        }) = &scripts[b]
+        else {
+            continue;
+        };
+        if let std::collections::btree_map::Entry::Vacant(slot) = watches.entry(b) {
+            let expected = metadata
+                .get_or_insert_with(|| crates::metadata(cargo.as_deref(), manifest.as_deref()));
+            let Ok(expected) = expected else {
+                continue;
+            };
+            let mut watch = Watch::new(profile, expected.targets.clone());
+            let file = format!("{profile}.json");
+            // The run's own build's file, emptied now: what an earlier run
+            // left there is not this run's build (mitcad#3021).
+            watch.follow_fresh(messages_dir(out, &tests[b].def.name).join(&file));
+            for dir in &o.cargo_messages {
+                watch.follow(dir.join(&file));
+            }
+            slot.insert(watch);
+        }
+        if watches[&b].knows(package) {
+            tests[i].crate_run = Some((b, package.clone()));
+            early += 1;
+            packages.insert(package.clone());
+            if let Some(Ok(workspace)) = &metadata {
+                let environment = &tests[i].def.environment;
+                tests[i].early = gate::early(package, &workspace.bridged, environment, &builds);
+                before_build += usize::from(tests[i].early);
+            }
+        }
+    }
+    let note = match &metadata {
+        None => None,
+        Some(Err(e)) => Some(format!(
+            "Crates' tests: each waits for the whole cargo test build ({e})"
+        )),
+        Some(Ok(_)) => {
+            let mut line = format!(
+                "Crates' tests by crate: {early} tests of {} crates start as soon as their crate's test binaries are linked (mitcad#2906)",
+                packages.len()
+            );
+            // The caller's build step beside the run (mitcad#2964).
+            if o.build_gate.is_some() {
+                line.push_str(&format!(
+                    "; {before_build} of them may start before the build step beside the run has passed, the other tests wait for it (mitcad#2964)"
+                ));
+            }
+            Some(line)
+        }
+    };
+    (watches, note)
 }
 
 /// ctest's listing of the build tree's tests (`--show-only=json-v1`) with
@@ -419,9 +743,69 @@ fn ctest_listing(o: &Options, select: &[String]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// The tests of the build tree as ctest selects them.
+/// The tests of the build tree as ctest selects them; with `--tests-from`
+/// only those the list names and their fixtures' tests (mitcad#2579: the
+/// names go through a file, never as one `-R` expression, which ctest
+/// refuses past its size); the `extra-slow` tests only on request.
 fn list_tests(o: &Options) -> Result<Vec<TestDef>, String> {
-    ctest::parse_tests(&ctest_listing(o, &o.select)?)
+    let defs = ctest::parse_tests(&ctest_listing(o, &o.select)?)?;
+    let defs = select_named_from(o, defs)?;
+    // The extra-slow tests (mitcad#5264): left out unless asked for, also
+    // when a list names them, and said so in one line; never counted as
+    // tests that did not run.
+    let named = o.tests_from.is_some() && !defs.is_empty();
+    let (defs, left_out) = ctest::split_extra_slow(defs, o.extra_slow);
+    if let Some(note) = ctest::extra_slow_note(&left_out) {
+        println!("testrun: {note}");
+    }
+    let label = ctest::EXTRA_SLOW_LABEL;
+    if named && defs.is_empty() {
+        // A list to run that runs none: an error, never a run that passes.
+        return Err(if left_out.is_empty() {
+            format!("no test of the test list is labelled {label} (--only-extra-slow)")
+        } else {
+            format!(
+                "every test of the test list is labelled {label} and left out (--extra-slow runs them)"
+            )
+        });
+    }
+    if o.extra_slow == ctest::ExtraSlow::Only && defs.is_empty() {
+        println!("testrun: no test of the selection is labelled {label}");
+    }
+    Ok(defs)
+}
+
+/// With `--tests-from`, the tests of the listing that the list names and
+/// their fixtures' tests; without it the listing as it is.
+fn select_named_from(o: &Options, defs: Vec<TestDef>) -> Result<Vec<TestDef>, String> {
+    let Some(path) = &o.tests_from else {
+        return Ok(defs);
+    };
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("cannot read the test list {}: {e}", path.display()))?;
+    let names = ctest::read_names(&text);
+    let named =
+        ctest::select_named(defs, &names).map_err(|e| format!("{e} ({})", path.display()))?;
+    if !named.missing.is_empty() {
+        let shown: Vec<&str> = named.missing.iter().take(10).map(String::as_str).collect();
+        let more = named.missing.len() - shown.len();
+        let rest = if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        };
+        eprintln!(
+            "testrun: {} of the list's tests are not in the build tree's selection: {}{rest}",
+            named.missing.len(),
+            shown.join(", ")
+        );
+    }
+    println!(
+        "testrun: {} tests from the list {} (with their fixtures' tests)",
+        named.tests.len(),
+        path.display()
+    );
+    Ok(named.tests)
 }
 
 /// A release gate's run (`--release-passed`, mitcad#1822): which of the
@@ -471,6 +855,7 @@ fn release_plan(o: &Options, base: &Path, selected: &[TestDef]) -> fingerprint::
 impl<'o> Runner<'o> {
     /// Lists and predicts the tests.
     pub fn prepare(o: &'o Options) -> Result<Runner<'o>, String> {
+        let time_scale = TimeScale::read(&o.build)?;
         let defs = list_tests(o)?;
         let mut skipped = Vec::new();
         let mut selected = Vec::new();
@@ -480,6 +865,14 @@ impl<'o> Runner<'o> {
             } else {
                 selected.push(def);
             }
+        }
+        // A list of tests to run whose tests are all disabled or have no
+        // command here runs none: an error, never a run that passes.
+        if o.tests_from.is_some() && selected.is_empty() {
+            return Err(format!(
+                "none of the {} tests of the test list can run here (disabled or without a command)",
+                skipped.len()
+            ));
         }
         // A release gate's run leaves out the geometry tests that passed
         // with their fingerprints in an earlier release gate (mitcad#1822).
@@ -497,13 +890,42 @@ impl<'o> Runner<'o> {
         let memory = options::budget_basis(variable, physical, sys::commit_limit());
         let machine = Machine { cores, memory };
         let profiles_path = o.profiles.clone().or_else(profile::default_path);
-        let profiles = match &profiles_path {
+        let mut profiles = match &profiles_path {
             Some(path) => profile::load(path).unwrap_or_else(|e| {
                 eprintln!("testrun: {e}; starting without profiles");
                 Profiles::default()
             }),
             None => Profiles::default(),
         };
+        // The selected tests' newer histories of a second profile file
+        // (`--profiles-also`, mitcad#4759): the corpus run on a node predicts
+        // its tests and sets its children's limits by this machine's
+        // newest runs too. Only read: the run records into `--profiles`.
+        if let Some(path) = &o.profiles_also {
+            match profile::load(path) {
+                Ok(also) => {
+                    let mut fresher = 0;
+                    for def in &selected {
+                        let Some(theirs) = also.tests.get(&def.name) else {
+                            continue;
+                        };
+                        let own = profiles.tests.entry(def.name.clone()).or_default();
+                        let before = own.clone();
+                        profile::fresher(own, theirs);
+                        if *own != before {
+                            fresher += 1;
+                        }
+                    }
+                    if fresher > 0 {
+                        println!(
+                            "testrun: {fresher} tests with newer runs or files in {} (mitcad#4759)",
+                            path.display()
+                        );
+                    }
+                }
+                Err(e) => eprintln!("testrun: {e}; the tests by --profiles alone"),
+            }
+        }
         let defaults = Defaults {
             wall: o.default_wall,
             cores: o.default_cores,
@@ -511,8 +933,8 @@ impl<'o> Runner<'o> {
             margin: o.margin,
         };
         let scheduling = o.mode == Mode::Schedule;
-        // The bound of the UI entries at once; without one the default cap
-        // applies, but no room (a machine opts in, `concurrency`).
+        // The bound of the UI entries at once; without one no cap or room
+        // is applied (a machine opts in, `concurrency`).
         let ui_jobs = std::env::var("MITCAD_UI_JOBS").ok();
         let ui_bound = concurrency::bound(o.ui_max, ui_jobs.as_deref());
         let (before, setups) = link(&selected);
@@ -548,6 +970,14 @@ impl<'o> Runner<'o> {
             .zip(predictions);
         for ((((def, before), setups), prediction), own) in rows.zip(own) {
             let prediction = crate::macos_policy::prediction(&def, prediction);
+            // The caller runs its work beside the run (check-all's crates'
+            // test build started with the build step, mitcad#2886).
+            let built_beside = o.built_beside.contains(&def.name);
+            let prediction = if built_beside {
+                profile::built_beside(prediction)
+            } else {
+                prediction
+            };
             let history = profiles.tests.get(&def.name).cloned().unwrap_or_default();
             let harness = crate::macos_policy::labelled(&def, crate::macos_policy::HARNESS_LABEL);
             let headless = crate::macos_policy::labelled(&def, crate::macos_policy::HEADLESS_LABEL);
@@ -569,7 +999,14 @@ impl<'o> Runner<'o> {
                 rank: prediction.wall,
                 score,
                 lane: schedule::in_lane(scheduling, score, o.lane_score),
-                sensitive: (!harness && !headless && history.sensitive) || seeded,
+                // A corpus test's history marks no timing sensitivity
+                // (`profile::keeps_timing_mark`, mitcad#5631).
+                sensitive: (!harness
+                    && !headless
+                    && profile::keeps_timing_mark(kind)
+                    && history.sensitive)
+                    || seeded
+                    || def.timed(),
                 ui: kind == profile::Kind::Ui && !headless,
                 ui_room: concurrency::scheduled_room(history.ui_room, ui_bound),
                 again: None,
@@ -582,7 +1019,21 @@ impl<'o> Runner<'o> {
                 outcome: None,
                 corpus: kind == profile::Kind::Corpus,
                 files: history.files.clone(),
+                // Over its files now (mitcad#4852): a dealt part's runs'
+                // CPU time over every file it ever ran read as one core.
+                child_cores: if kind == profile::Kind::Corpus {
+                    let declared = corpus::declared_count(&def.environment);
+                    corpus::child_cores(&history.runs, &corpus::current(&history.files, declared))
+                } else {
+                    1.0
+                },
                 env: Vec::new(),
+                lost: None,
+                losses: 0,
+                cuts: 0,
+                built_beside,
+                crate_run: None,
+                early: false,
                 def,
             });
         }
@@ -616,6 +1067,15 @@ impl<'o> Runner<'o> {
             budget = free.first;
         }
         let ceiling = (memory as f64 * 0.95) as u64;
+        let out = o.out.clone().unwrap_or_else(|| o.build.join("testrun"));
+        let logs = out.join("logs");
+        // The cluster nodes, in a scheduled run while the cluster's switch
+        // is on (mitcad#2843); a dry run asks none. Before the corpus plan:
+        // a run whose tests wait for nodes (`--node-only`) plans them within
+        // the smallest node's room (mitcad#4802).
+        let cluster = cluster::folder(o.cluster.as_deref())
+            .filter(|_| scheduling && !o.dry_run && !o.no_cluster)
+            .and_then(|dir| Cluster::start(&dir, &o.ctest, &out, o.node_reserve, &o.no_nodes));
         // The corpus tests' children at once from their files' history.
         if o.corpus_children {
             let floor = std::env::var(corpus::MEMORY)
@@ -627,7 +1087,24 @@ impl<'o> Runner<'o> {
                 cores,
                 memory: budget,
             };
-            plan_corpus(&mut tests, room, o.margin, o.limit_factor, floor, ceiling);
+            let per_test = o.node_only.and(cluster.as_ref()).and_then(|c| {
+                let readings: Vec<cluster::Reading> = c
+                    .nodes
+                    .iter()
+                    .filter(|n| n.up())
+                    .filter_map(|n| n.reading().map(|(_, r)| r))
+                    .collect();
+                cluster::smallest_room(&readings, c.reserve)
+            });
+            plan_corpus(
+                &mut tests,
+                room,
+                per_test,
+                o.margin,
+                o.limit_factor,
+                floor,
+                ceiling,
+            );
         }
         // Longest first counts the chains waiting behind a test.
         let walls: Vec<f64> = tests.iter().map(|t| t.prediction.wall).collect();
@@ -647,7 +1124,7 @@ impl<'o> Runner<'o> {
             cpu_gate: o.cpu_gate,
             sensitive_load: o.sensitive_load,
             sensitive_max: o.sensitive_max,
-            ui_max: ui_cap,
+            ui_max: concurrency::scheduled_cap(ui_cap),
             lane_share: o.lane_share,
             max_parallel: o
                 .jobs
@@ -655,9 +1132,72 @@ impl<'o> Runner<'o> {
             pair_window: 0.6,
             pair_weight: 0.5,
             memory_floor: o.memory_floor,
+            full_cores: crate::processor::whole_cores_here(cores),
+            // mitcad#4906: here the long entries only keep a whole core
+            // (`schedule::LONG_WALL`); the nodes' from the cluster folder.
+            whole_core_from: 0.0,
         };
-        let out = o.out.clone().unwrap_or_else(|| o.build.join("testrun"));
-        let logs = out.join("logs");
+        let cwd = std::env::current_dir().unwrap_or_default();
+        // The crates' tests by crate (mitcad#2906): a dry run asks no cargo.
+        let (watches, crates_note) = if o.dry_run {
+            (BTreeMap::new(), None)
+        } else {
+            crate_watches(o, &mut tests, &out)
+        };
+        // The cluster's test queue (mitcad#2906): a scheduled run that asks
+        // for it, as the client named by its output folder within its check
+        // (the caller's, else the build tree).
+        let (queue, queue_note) = if scheduling && o.queue && !o.no_queue && !o.dry_run {
+            let client = out
+                .file_name()
+                .map_or_else(|| "run".to_owned(), |n| n.to_string_lossy().into_owned());
+            let check = fs::canonicalize(&o.build)
+                .unwrap_or_else(|_| o.build.clone())
+                .to_string_lossy()
+                .into_owned();
+            match Link::open(o, &client, &check) {
+                // A queue that does not keep node-only entries (its program
+                // older than mitcad#4759) would read this run's as plain
+                // ones and start them here: the run places its own tests by
+                // the nodes' readings then, as without a queue (mitcad#4802).
+                // The same for a run with tests labelled node-only
+                // (mitcad#5268).
+                Ok(link)
+                    if (o.node_only.is_some() || tests.iter().any(|t| t.def.node_only()))
+                        && !link.keeps(queue::NODE_ONLY) =>
+                {
+                    let why = if o.node_only.is_some() {
+                        "--node-only"
+                    } else {
+                        "its tests labelled node-only"
+                    };
+                    (
+                        None,
+                        Some(format!(
+                            "Placement: the cluster's test queue keeps no node-only entries (its program is older than mitcad#4759); this run places its own tests ({why})"
+                        )),
+                    )
+                }
+                Ok(link) => {
+                    let mut line = link.line();
+                    // The run's tests wait for nodes (mitcad#4802).
+                    if let Some(seconds) = o.node_only {
+                        line.push_str(&format!(
+                            "; its tests only on nodes for its first {seconds} s (--node-only), each within the smallest node's room"
+                        ));
+                    }
+                    (Some(link), Some(line))
+                }
+                Err(e) => (
+                    None,
+                    Some(format!(
+                        "Placement: the cluster's test queue does not answer ({e}); this run places its own tests"
+                    )),
+                ),
+            }
+        } else {
+            (None, None)
+        };
         Ok(Runner {
             o,
             build: o.build.to_string_lossy().into_owned(),
@@ -691,6 +1231,29 @@ impl<'o> Runner<'o> {
             stop: None,
             skipped,
             release,
+            claims: BTreeMap::new(),
+            time_scale,
+            cluster,
+            local_first: cluster::local_first(o.local_first),
+            cwd,
+            queue,
+            queue_note,
+            watches,
+            tables: BTreeMap::new(),
+            held: BTreeMap::new(),
+            crates_note,
+            // Held until the first look at the state file (`watch_gate`,
+            // the run's first tick, before any test starts).
+            gate: if o.build_gate.is_some() {
+                Gate::Held
+            } else {
+                Gate::Open
+            },
+            gate_failed: false,
+            // Held until the first look at its state file (`watch_beside`,
+            // the run's first tick, before any test starts).
+            beside_held: o.built_beside_phase.is_some(),
+            last_since: None,
         })
     }
 
@@ -699,6 +1262,34 @@ impl<'o> Runner<'o> {
             Mode::Measure => "measure",
             Mode::Schedule => "schedule",
         }
+    }
+
+    /// `--memory-need` (mitcad#4759): what the selected tests need on one
+    /// host to end as early as with all of them at once
+    /// (`step_node::need`, by their predictions), with the runner's own
+    /// process (`step_node::RUNNER_MEMORY`): a line of what it is from, then
+    /// the bytes alone on the last line, which the check script reads as the
+    /// corpus step's claim on a node.
+    pub fn memory_need(&self) -> String {
+        let tests: Vec<(u64, f64)> = self
+            .tests
+            .iter()
+            .map(|t| (t.prediction.memory, t.prediction.wall))
+            .collect();
+        let need = crate::step_node::need(&tests);
+        let largest = tests.iter().map(|t| t.0).max().unwrap_or(0);
+        let all = tests.iter().fold(0_u64, |sum, t| sum.saturating_add(t.0));
+        let longest = tests.iter().map(|t| t.1).fold(0.0_f64, f64::max);
+        let total = need.saturating_add(crate::step_node::RUNNER_MEMORY);
+        format!(
+            "Memory need: {} for {} tests to end within their longest one's {:.0} s (the largest {}, all at once {}), {} with the runner's own\n{total}\n",
+            report::size(need),
+            tests.len(),
+            longest,
+            report::size(largest),
+            report::size(all),
+            report::size(total)
+        )
     }
 
     /// The tests in the order they would start on an empty machine, with
@@ -723,6 +1314,14 @@ impl<'o> Runner<'o> {
         );
         if let Some(free) = &self.free {
             out.push_str(&free.line(None));
+            out.push('\n');
+        }
+        if let Some(line) = self.time_scale.line() {
+            out.push_str(&line);
+            out.push('\n');
+        }
+        if let Some(line) = self.cluster_dry_line() {
+            out.push_str(&line);
             out.push('\n');
         }
         out.push_str("  rank_s  wall_s  cores    memory  score  name  [flags]\n");
@@ -774,12 +1373,259 @@ impl<'o> Runner<'o> {
         out
     }
 
-    fn running_now(&self) -> Running {
+    /// A dry run's line on the cluster's switch (no node is asked).
+    fn cluster_dry_line(&self) -> Option<String> {
+        if self.o.mode != Mode::Schedule || self.o.no_cluster {
+            return None;
+        }
+        let dir = cluster::folder(self.o.cluster.as_deref())?;
+        let (nodes, kept) = cluster::switched_on_with_kept_out(&dir)?;
+        let kept = if kept.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ", {} more kept out by the cluster's watch ({})",
+                kept.len(),
+                cluster::KEPT_OUT
+            )
+        };
+        Some(format!(
+            "Cluster switched on: {} nodes listed{kept} (a run asks them; tests that fit a node and set up no fixture may run there)",
+            nodes.len()
+        ))
+    }
+
+    /// What runs on a host (0 here, `n + 1` the cluster's node `n`): its
+    /// tests by prediction, and the tests on the other hosts for the rules
+    /// that hold across them (`Running::add_elsewhere`). Without a cluster
+    /// every test runs here.
+    fn running_on(&self, host: usize) -> Running {
         let mut running = Running::default();
-        for t in self.tests.iter().filter(|t| t.running()) {
-            running.add(&t.candidate());
+        for t in &self.tests {
+            match t.host() {
+                Some(h) if h == host => running.add(&t.candidate()),
+                Some(_) => running.add_elsewhere(&t.candidate()),
+                None => {}
+            }
         }
         running
+    }
+
+    /// The name of a host, for the logs and the report.
+    fn host_name(&self, host: usize) -> Option<String> {
+        let n = host.checked_sub(1)?;
+        let cluster = self.cluster.as_ref()?;
+        cluster.nodes.get(n).map(|node| node.listed.host.clone())
+    }
+
+    /// The cluster's nodes at a decision (`cluster::place`): each node that
+    /// is up, not kept out by the cluster's watch (`Node::takes_new`) and
+    /// has a reading of its agent, with its tests, its machine
+    /// now and its limits; and what a test there may predict at most.
+    fn node_hosts(&self) -> (Vec<Option<Host>>, Vec<u64>) {
+        let Some(cluster) = &self.cluster else {
+            return (Vec::new(), Vec::new());
+        };
+        let lane_waiting = self.lane_waiting();
+        cluster
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(n, node)| {
+                let Some((at, reading)) = node.reading().filter(|_| node.takes_new()) else {
+                    return (None, 0);
+                };
+                let host = n + 1;
+                let running = self.running_on(host);
+                // The tests started there since shortly before the reading
+                // are not in its available memory yet.
+                let edge = at.checked_sub(cluster::AGENT_LAG);
+                let unseen: u64 = self
+                    .tests
+                    .iter()
+                    .filter_map(|t| match &t.state {
+                        State::Running(active)
+                            if active.host == host
+                                && edge.is_none_or(|edge| active.start >= edge) =>
+                        {
+                            Some(t.candidate().prediction.memory)
+                        }
+                        _ => None,
+                    })
+                    .sum();
+                let budget =
+                    cluster::node_budget(&reading, cluster.reserve, running.memory, unseen);
+                let now = Now {
+                    load: reading.cpu_share(),
+                    available: Some(reading.available),
+                    lane_waiting,
+                };
+                let limits = cluster::node_limits(&self.limits, budget, &reading);
+                let cap = cluster::node_cap(reading.total, cluster.reserve);
+                (
+                    Some(Host {
+                        running,
+                        now,
+                        limits,
+                    }),
+                    cap,
+                )
+            })
+            .unzip()
+    }
+
+    /// Whether the nodes are asked first at each decision (mitcad#2870):
+    /// in a scheduled run with nodes that take tests, unless
+    /// `--local-first` or `MITCAD_CLUSTER_LOCAL_FIRST` keeps the old order.
+    fn nodes_first(&self) -> bool {
+        self.o.mode == Mode::Schedule && !self.local_first && self.nodes_up()
+    }
+
+    /// Whether a node of the run takes tests (it is not left out).
+    fn nodes_up(&self) -> bool {
+        self.cluster
+            .as_ref()
+            .is_some_and(|c| c.nodes.iter().any(cluster::Node::up))
+    }
+
+    /// What a test may predict at most on each node that takes tests now
+    /// (up, not kept out by the cluster's watch, with a reading of its
+    /// agent), for `cluster::stays_here`.
+    fn node_caps(&self) -> Vec<u64> {
+        let Some(cluster) = &self.cluster else {
+            return Vec::new();
+        };
+        cluster
+            .nodes
+            .iter()
+            .filter(|node| node.takes_new())
+            .filter_map(|node| node.reading())
+            .map(|(_, reading)| cluster::node_cap(reading.total, cluster.reserve))
+            .collect()
+    }
+
+    /// What decides whether the test may run on a node now (`Test::movable`):
+    /// a test of `cluster::node_wall` or more waits for a node while this
+    /// machine is above its CPU gate (mitcad#3963) or one of the nodes
+    /// (`hosts`, `caps`: `node_hosts`) will take it (`cluster::for_a_node`,
+    /// mitcad#4067, mitcad#4906).
+    fn movable_now(&self, i: usize, hosts: &[Option<Host>], caps: &[u64]) -> Movable {
+        let t = &self.tests[i];
+        let movable = t.movable();
+        let long = t.prediction.wall >= cluster::node_wall(t.ui);
+        let node_will_take = long && cluster::will_take_any(&t.candidate(), &movable, hosts, caps);
+        // A test labelled node-only (mitcad#5268) waits for a node whatever
+        // its wall and this machine's load: it starts here only when no
+        // node could take it (`cluster::here_first`, `stays_here`).
+        let labelled = waits_for_a_node(t.def.node_only(), t.ui, &movable);
+        Movable {
+            for_a_node: labelled
+                || cluster::for_a_node(
+                    t.prediction.wall,
+                    t.ui,
+                    self.load,
+                    self.limits.cpu_gate,
+                    node_will_take,
+                ),
+            ..movable
+        }
+    }
+
+    /// Starts a ready test on a cluster node where one takes it
+    /// (`cluster::place`); whether one started.
+    fn start_on_node(&mut self, ready: &[usize]) -> bool {
+        if self.cluster.is_none() || ready.is_empty() {
+            return false;
+        }
+        let (hosts, caps) = self.node_hosts();
+        let candidates: Vec<Candidate> = ready.iter().map(|&i| self.tests[i].candidate()).collect();
+        let movable: Vec<Movable> = ready
+            .iter()
+            .map(|&i| self.movable_now(i, &hosts, &caps))
+            .collect();
+        let Some((k, n)) = cluster::place(&candidates, &movable, &hosts, &caps) else {
+            return false;
+        };
+        self.start(ready[k], n + 1);
+        true
+    }
+
+    /// Leaves a node out for the rest of the run: no test starts there
+    /// again, and its running tests are given up (each comes back lost and
+    /// runs again here, `lost`).
+    fn leave_out(&mut self, n: usize, reason: &str) {
+        let at = self.started.elapsed().as_secs_f64();
+        let Some(node) = self.cluster.as_mut().and_then(|c| c.nodes.get_mut(n)) else {
+            return;
+        };
+        if node.down.is_some() {
+            return;
+        }
+        node.down = Some((at, reason.to_owned()));
+        let name = node.listed.host.clone();
+        println!("testrun: node {name} left out: {reason}; its tests run here");
+        self.append_status(&format!("node\t{name} left out\t\t\t{reason}"));
+        for t in &mut self.tests {
+            if let State::Running(active) = &mut t.state
+                && active.host == n + 1
+                && let Proc::Node(remote) = &mut active.process
+            {
+                remote.abandon();
+            }
+        }
+    }
+
+    /// A test whose node was lost (no result came back): the node is left
+    /// out, the test runs again, alone on an idle node or here (after its
+    /// second lost node here, mitcad#2870); its attempt counts for nothing.
+    /// It starts here as soon as no idle node takes it (`Movable::node_lost`,
+    /// mitcad#3517), never waiting only for a node to become idle.
+    fn lost(&mut self, i: usize, host: usize, reason: &str) {
+        let name = self.host_name(host).unwrap_or_default();
+        self.leave_out(host - 1, reason);
+        if let Some(node) = self
+            .cluster
+            .as_mut()
+            .and_then(|c| c.nodes.get_mut(host - 1))
+        {
+            node.again_here += 1;
+        }
+        let t = &mut self.tests[i];
+        t.state = State::Waiting;
+        t.lost = Some(name.clone());
+        t.losses += 1;
+        let test = t.def.name.clone();
+        println!(
+            "  {test}: its node {name} was lost ({reason}); running it again, alone on an idle node or here"
+        );
+    }
+
+    /// A test whose ssh was cut (exit 255 with nothing said,
+    /// `remote::End::Cut`, mitcad#3451): ssh was signalled on this machine
+    /// (a stop of the run's caller reaching ssh before the runner), the
+    /// node did not fail. While the node's agent answers, the node stays in
+    /// the run and the test runs again, its attempt counting for nothing;
+    /// otherwise, or when the same test's ssh is cut a second time, it is a
+    /// lost node (`lost`).
+    fn cut(&mut self, i: usize, host: usize, reason: &str) {
+        let now = Instant::now();
+        let answers = self
+            .cluster
+            .as_ref()
+            .and_then(|c| c.nodes.get(host.wrapping_sub(1)))
+            .is_some_and(|node| node.up() && !node.silent(now));
+        if !cut_keeps_node(answers, self.tests[i].cuts) {
+            self.lost(i, host, reason);
+            return;
+        }
+        let name = self.host_name(host).unwrap_or_default();
+        let t = &mut self.tests[i];
+        t.state = State::Waiting;
+        t.cuts += 1;
+        let test = t.def.name.clone();
+        println!(
+            "  {test}: its ssh to {name} was cut ({reason}) while the node answers; the node stays, running it again"
+        );
     }
 
     fn disk_free(&self) -> Option<u64> {
@@ -819,6 +1665,46 @@ impl<'o> Runner<'o> {
         if let Some(free) = &self.free {
             println!("{}", free.line(None));
         }
+        if let Some(line) = self.time_scale.line() {
+            println!("{line}");
+        }
+        if let Some(cluster) = &self.cluster {
+            println!("{}", cluster.line());
+            println!("{}", cluster::placement_line(self.local_first));
+            // The tests labelled node-only (mitcad#5268).
+            let labelled: Vec<&str> = self
+                .tests
+                .iter()
+                .filter(|t| t.def.node_only())
+                .map(|t| t.def.name.as_str())
+                .collect();
+            if !labelled.is_empty() {
+                println!(
+                    "Node-only ({}): {}: each waits for a node; one no node could take runs here",
+                    ctest::NODE_ONLY_LABEL,
+                    labelled.join(", ")
+                );
+            }
+        }
+        for note in [&self.queue_note, &self.crates_note].into_iter().flatten() {
+            println!("{note}");
+        }
+        // The caller's build step beside the run (mitcad#2964); its state is
+        // read at the first tick.
+        if let Some(path) = &self.o.build_gate {
+            println!(
+                "Build step beside the run ({}): until it has passed only the crates' tests whose binaries are linked start",
+                path.display()
+            );
+        }
+        // The crates' test build beside the run (mitcad#3025); its state is
+        // read at the first tick.
+        if let Some(path) = &self.o.built_beside_phase {
+            println!(
+                "Crates' test build beside the run ({}): the tests built beside start once it has ended",
+                path.display()
+            );
+        }
         if let Some(plan) = &self.release {
             println!("Release fingerprints: {}", plan.summary());
         }
@@ -844,7 +1730,13 @@ impl<'o> Runner<'o> {
                 };
                 let jobs = value(corpus::JOBS).unwrap_or("?");
                 let limit = value(corpus::MEMORY).unwrap_or("?");
-                format!("{} {jobs} ({limit} each)", t.def.name)
+                // mitcad#4839: children of several cores say so.
+                let cores = if t.child_cores > 1.0 {
+                    format!(", {:.1} cores", t.child_cores)
+                } else {
+                    String::new()
+                };
+                format!("{} {jobs} ({limit}{cores} each)", t.def.name)
             })
             .collect();
         if !planned.is_empty() {
@@ -878,6 +1770,9 @@ impl<'o> Runner<'o> {
                 last_save = Instant::now();
             }
             thread::sleep(POLL);
+        }
+        if let Some(link) = &self.queue {
+            link.done();
         }
         self.save();
         self.record_release();
@@ -931,7 +1826,7 @@ impl<'o> Runner<'o> {
             let State::Running(active) = &mut self.tests[i].state else {
                 continue;
             };
-            let Some(exit) = active.process.poll() else {
+            let Some(end) = active.process.poll() else {
                 let late = active.deadline.is_some_and(|d| Instant::now() >= d);
                 if late && !active.stopped {
                     active.process.kill();
@@ -941,7 +1836,13 @@ impl<'o> Runner<'o> {
             };
             let state = std::mem::replace(&mut self.tests[i].state, State::Done);
             if let State::Running(active) = state {
-                self.finish(i, *active, exit);
+                match end {
+                    Ended::Exit(exit, usage) => self.finish(i, *active, exit, usage),
+                    // A test on a node that was lost runs again here.
+                    Ended::Lost(reason) => self.lost(i, active.host, &reason),
+                    // An ssh cut here: the node stays while it answers.
+                    Ended::Cut(reason) => self.cut(i, active.host, &reason),
+                }
                 ended = true;
             }
         }
@@ -980,14 +1881,216 @@ impl<'o> Runner<'o> {
             s.budget_time += dt;
             s.budget_sum += budget as f64 * dt;
         }
+        // Each test's load is its host's: a node's from its agent.
+        let loads: Vec<f64> = match &self.cluster {
+            Some(cluster) => cluster
+                .nodes
+                .iter()
+                .map(|n| n.reading().map_or(0.0, |(_, r)| r.load))
+                .collect(),
+            None => Vec::new(),
+        };
         let load = self.load;
         for t in &mut self.tests {
             if let State::Running(active) = &mut t.state {
-                active.load_sum += load;
+                let host_load = match active.host.checked_sub(1) {
+                    Some(n) => loads.get(n).copied().unwrap_or(0.0),
+                    None => load,
+                };
+                active.load_sum += host_load;
                 active.samples += 1;
             }
         }
         self.refresh_budget(physical);
+        self.watch_nodes();
+        self.watch_crates();
+        self.watch_gate();
+        self.watch_beside();
+    }
+
+    /// Reads the state of the caller's crates' test build beside the run
+    /// (`--built-beside-phase`, mitcad#3025, `beside_held`) while it holds
+    /// the tests named `--built-beside`: once it no longer builds they may
+    /// start, and find the build done (or build again after it failed).
+    fn watch_beside(&mut self) {
+        let Some(path) = &self.o.built_beside_phase else {
+            return;
+        };
+        if !self.beside_held || gate::beside_read(path) {
+            return;
+        }
+        self.beside_held = false;
+        // A group that failed or was killed (2.12.2026, check pipeline plan
+        // G3): its builds are not run again in this run; their rows say why,
+        // and the crates' tests that need them are not run either.
+        if gate::beside_failed_read(path) {
+            let held: Vec<usize> = (0..self.tests.len())
+                .filter(|&i| self.tests[i].built_beside && self.tests[i].waiting())
+                .collect();
+            let at = report::clock(self.started.elapsed().as_secs_f64());
+            println!(
+                "testrun: the crates' test build beside the run failed or was killed at {at}; \
+                 its builds are not run again in this run"
+            );
+            for i in held {
+                self.not_run(
+                    i,
+                    "the crates' test build beside the run failed or was killed (check-logs/cargo-tests.log); \
+                     not built again in this run"
+                        .into(),
+                );
+            }
+            return;
+        }
+        let names: Vec<&str> = self
+            .tests
+            .iter()
+            .filter(|t| t.built_beside)
+            .map(|t| t.def.name.as_str())
+            .collect();
+        if !names.is_empty() {
+            let at = report::clock(self.started.elapsed().as_secs_f64());
+            println!(
+                "testrun: the crates' test build beside the run has ended at {at}; {} may start",
+                names.join(", ")
+            );
+        }
+    }
+
+    /// Reads the caller's build step's state (`--build-gate`, mitcad#2964,
+    /// `gate`) while it holds the tests: once it has passed every test may
+    /// start; when it has failed the running tests are stopped and the
+    /// waiting ones are not run, as a run of the build's tests would not
+    /// start after a failed build.
+    fn watch_gate(&mut self) {
+        let Some(path) = &self.o.build_gate else {
+            return;
+        };
+        if self.gate != Gate::Held {
+            return;
+        }
+        self.gate = gate::read(path);
+        let at = report::clock(self.started.elapsed().as_secs_f64());
+        match self.gate {
+            Gate::Held => {}
+            Gate::Open => {
+                println!(
+                    "testrun: the build step beside the run has passed at {at}; every test may start"
+                );
+                self.append_status("build\tpassed");
+            }
+            Gate::Failed => {
+                let reason = "the build step beside the run failed".to_owned();
+                println!(
+                    "testrun: {reason} at {at}; its early tests are stopped, no more tests start"
+                );
+                self.append_status(&format!("stopped\t{reason}"));
+                self.gate_failed = true;
+                self.stop = Some(reason);
+                for t in &mut self.tests {
+                    if let State::Running(active) = &mut t.state
+                        && !active.stopped
+                    {
+                        active.process.kill();
+                        active.stopped = true;
+                    }
+                }
+                for i in 0..self.tests.len() {
+                    if self.tests[i].waiting() {
+                        self.not_run(i, "not started: the build step failed".into());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reads the cargo test builds' messages (mitcad#2906, `crates`): a
+    /// crate whose test binaries are all linked gets its table, and its
+    /// tests may start before the build has ended. A build that has ended
+    /// is no longer read: its list is complete then.
+    fn watch_crates(&mut self) {
+        let builds: Vec<usize> = self.watches.keys().copied().collect();
+        for b in builds {
+            if self.tests[b].done() {
+                continue;
+            }
+            let Some(watch) = self.watches.get_mut(&b) else {
+                continue;
+            };
+            let mut linked = watch.poll();
+            let profile = watch.profile;
+            // Those held at an earlier look, looked at again.
+            let earlier = self.held.remove(&b).unwrap_or_default();
+            linked.extend(earlier.iter().cloned());
+            for package in linked {
+                let table = self.watches[&b].table(&package);
+                // A binary the messages name that this machine does not
+                // see (mitcad#3021): the package's tests wait for it, not
+                // start and fail on a missing file.
+                if let Some(binary) = crates::unlinked(&table, &package) {
+                    if !earlier.contains(&package) {
+                        println!(
+                            "  {package}: its test binaries are linked by the messages, but {} is not there yet; its tests wait for it",
+                            binary.display()
+                        );
+                    }
+                    self.held.entry(b).or_default().insert(package);
+                    continue;
+                }
+                let dir = self.out.join("cargo").join(profile);
+                let path = dir.join(format!("{}.tsv", file_name(&package)));
+                if fs::create_dir_all(&dir).is_err() || fs::write(&path, table).is_err() {
+                    continue;
+                }
+                let waiting = self
+                    .tests
+                    .iter()
+                    .filter(|t| t.waiting())
+                    .filter(|t| {
+                        t.crate_run
+                            .as_ref()
+                            .is_some_and(|(of, p)| *of == b && *p == package)
+                    })
+                    .count();
+                if waiting > 0 {
+                    println!(
+                        "  {package}: its test binaries are linked; its {waiting} tests may start before {} ends",
+                        self.tests[b].def.name
+                    );
+                }
+                self.tables.entry(b).or_default().insert(package, path);
+            }
+        }
+    }
+
+    /// Leaves out the nodes that have stopped answering (their agent
+    /// silent for `cluster::SILENT`): their running tests run again here.
+    /// The nodes the cluster's watch keeps out (`cluster::KEPT_OUT`, read
+    /// again every 30 s, mitcad_private#374) take no new test; their running
+    /// tests end there.
+    fn watch_nodes(&mut self) {
+        let now = Instant::now();
+        let kept = self
+            .cluster
+            .as_mut()
+            .map(|c| c.refresh_kept_out(now))
+            .unwrap_or_default();
+        for line in kept {
+            println!("testrun: {line}");
+        }
+        let Some(cluster) = &self.cluster else {
+            return;
+        };
+        let silent: Vec<usize> = (0..cluster.nodes.len())
+            .filter(|&n| cluster.nodes[n].up() && cluster.nodes[n].silent(now))
+            .collect();
+        for n in silent {
+            let reason = format!(
+                "its agent has not answered for {} s",
+                cluster::SILENT.as_secs()
+            );
+            self.leave_out(n, &reason);
+        }
     }
 
     /// A VM with dynamic memory gets more as it needs it: the basis of a
@@ -1022,7 +2125,10 @@ impl<'o> Runner<'o> {
         let mut memory = 0_u64;
         let mut pending = 0_u64;
         for t in &self.tests {
-            if let State::Running(active) = &t.state {
+            // The tests on cluster nodes take none of this machine's memory.
+            if let State::Running(active) = &t.state
+                && active.host == 0
+            {
                 memory = memory.saturating_add(t.candidate().prediction.memory);
                 let grows = schedule::pending(t.prediction.memory, active.process.current());
                 pending = pending.saturating_add(grows);
@@ -1031,10 +2137,36 @@ impl<'o> Runner<'o> {
         schedule::free_budget(free.cap, memory, pending, available, free.reserve)
     }
 
-    /// Whether a waiting test's dependencies are done.
+    /// Whether a waiting test's dependencies are done (a crate's test's
+    /// cargo test build: or its crate's test binaries linked, `linked`);
+    /// while the caller's build step runs beside the run, only an early
+    /// test may be (`--build-gate`, mitcad#2964); while the caller's crates'
+    /// test build beside the run still builds, a test built beside is not
+    /// (`--built-beside-phase`, mitcad#3025).
     fn ready(&self, i: usize) -> bool {
         let t = &self.tests[i];
-        t.waiting() && t.before.iter().all(|&b| self.tests[b].done())
+        t.waiting()
+            && !(self.beside_held && t.built_beside)
+            && gate::may_start(self.gate, t.early)
+            && t.before
+                .iter()
+                .all(|&b| self.tests[b].done() || self.linked(i, b))
+    }
+
+    /// Whether `b` is the crate test's cargo test build and has linked its
+    /// crate's test binaries (mitcad#2906): the test may start before the
+    /// build has ended.
+    fn linked(&self, i: usize, b: usize) -> bool {
+        self.tests[i]
+            .crate_run
+            .as_ref()
+            .is_some_and(|(build, package)| {
+                *build == b
+                    && self
+                        .tables
+                        .get(&b)
+                        .is_some_and(|tables| tables.contains_key(package))
+            })
     }
 
     /// Marks the waiting tests whose fixture setup failed as not run.
@@ -1099,6 +2231,225 @@ impl<'o> Runner<'o> {
             }
             return;
         }
+        // Through the cluster's test queue (mitcad#2906): it decides what
+        // starts where over every check that runs; when it does not answer,
+        // this run places its own tests by the rules below.
+        let queued =
+            self.o.mode == Mode::Schedule && self.queue.is_some() && self.start_through_queue();
+        if !queued {
+            self.start_by_own_rules();
+        }
+        self.start_last_left();
+        // Nothing runs and nothing can start: the rest wait in a cycle
+        // (not while they wait for the caller's build step, mitcad#2964, or
+        // for its crates' test build beside the run, mitcad#3025).
+        let idle = !self.tests.iter().any(Test::running);
+        if idle
+            && self.gate != Gate::Held
+            && !self.beside_held
+            && !(0..self.tests.len()).any(|i| self.ready(i))
+        {
+            for i in 0..self.tests.len() {
+                if self.tests[i].waiting() {
+                    self.not_run(i, "waits in a cycle of dependencies".into());
+                }
+            }
+        }
+    }
+
+    /// The last tests left (mitcad#5652): a ready test that waits for an
+    /// empty host (it runs alone, or it is a rerun) starts here once it has
+    /// waited `LAST_WAIT` with nothing else of the run running on any host,
+    /// whatever the placement says (`last_left`, `last_left_due`). It runs
+    /// alone within its run by then. Through the queue, such a test started
+    /// only on a node or a machine of the runs with no other check's entry
+    /// on it, and with other checks keeping every host busy that moment
+    /// never came: a check whose last test went over its memory limit
+    /// waited hours with nothing running.
+    fn start_last_left(&mut self) {
+        if self.stop.is_some() {
+            self.last_since = None;
+            return;
+        }
+        let left: Vec<Left> = (0..self.tests.len())
+            .map(|i| {
+                let t = &self.tests[i];
+                Left {
+                    running: t.running(),
+                    ready: self.ready(i),
+                    alone: t.alone() || t.is_rerun(),
+                    rank: t.rank,
+                }
+            })
+            .collect();
+        let now = self.started.elapsed().as_secs_f64();
+        let Some(i) = last_left_due(&mut self.last_since, last_left(&left), now) else {
+            return;
+        };
+        let line = last_left_line(&self.tests[i].def.name);
+        println!("  {line}");
+        self.append_status(&format!("alone\t{line}"));
+        self.start(i, 0);
+    }
+
+    /// Asks the cluster's test queue which ready tests start now and where
+    /// (mitcad#2906, `queue`) and starts them; false when it does not
+    /// answer: this run then places its own tests from now on.
+    fn start_through_queue(&mut self) -> bool {
+        let Some(link) = &self.queue else {
+            return false;
+        };
+        let ready: Vec<usize> = (0..self.tests.len()).filter(|&i| self.ready(i)).collect();
+        let running: Vec<usize> = (0..self.tests.len())
+            .filter(|&i| self.tests[i].running())
+            .collect();
+        let entries = |list: &[usize]| -> Vec<queue::Entry> {
+            list.iter().map(|&i| self.queue_entry(i)).collect()
+        };
+        let hosts: Vec<String> = self.cluster.as_ref().map_or_else(Vec::new, |c| {
+            c.nodes
+                .iter()
+                .filter(|n| n.takes_new())
+                .map(|n| n.listed.host.clone())
+                .collect()
+        });
+        let answer = link.ask(
+            hosts,
+            self.queue_rules(),
+            entries(&ready),
+            entries(&running),
+        );
+        let (grants, beside) = match answer {
+            Ok(answer) => answer,
+            Err(e) => {
+                let at = report::clock(self.started.elapsed().as_secs_f64());
+                println!(
+                    "testrun: the cluster's test queue stopped answering ({e}); this run places its own tests from now on"
+                );
+                self.queue_note = Some(format!(
+                    "Placement: through the cluster's test queue until it stopped answering at {at} ({e}), then by this run's own rules"
+                ));
+                self.queue = None;
+                return false;
+            }
+        };
+        for grant in grants {
+            let Some(&i) = ready
+                .iter()
+                .find(|&&i| self.tests[i].def.name == grant.name && self.tests[i].waiting())
+            else {
+                continue;
+            };
+            let host = if grant.host == queue::LOCAL {
+                Some(0)
+            } else {
+                self.cluster.as_ref().and_then(|c| {
+                    c.nodes
+                        .iter()
+                        .position(|n| {
+                            n.takes_new()
+                                && (n.listed.host == grant.host || n.listed.ip == grant.host)
+                        })
+                        .map(|n| n + 1)
+                })
+            };
+            if let Some(host) = host {
+                self.start(i, host);
+            }
+        }
+        // The UI entries beside each on its host over every check
+        // (mitcad#2953): its room's update counts the other checks' too.
+        for t in self.tests.iter_mut().filter(|t| t.ui) {
+            if let (State::Running(active), Some(&others)) = (&mut t.state, beside.get(&t.def.name))
+            {
+                let others = u32::try_from(others).unwrap_or(u32::MAX);
+                active.beside = active.beside.max(others);
+            }
+        }
+        true
+    }
+
+    /// A test as the queue sees it: its prediction and what keeps it from
+    /// a node or from other tests, and where it runs (`queue::Entry`). A UI
+    /// rerun runs only on this machine (mitcad#2886); a UI entry with a room
+    /// below the cap may go to a node within its room (mitcad#2953).
+    fn queue_entry(&self, i: usize) -> queue::Entry {
+        let t = &self.tests[i];
+        let c = t.candidate();
+        let m = t.movable();
+        let host = t
+            .host()
+            .map(|h| self.host_name(h).unwrap_or_else(|| queue::LOCAL.to_owned()));
+        let current = match &t.state {
+            State::Running(active) => active.process.current(),
+            _ => None,
+        };
+        // The run's tests wait for nodes (`--node-only`, mitcad#4802)
+        // within its first seconds, but a rerun, a test lost twice and a
+        // fixture's, which keep their placement rules. One that no node
+        // could take starts here at once (mitcad#4852). A test labelled
+        // node-only waits so over the whole run (mitcad#5268).
+        let node_only = waits_for_a_node(
+            node_only_now(self.o.node_only, self.started.elapsed()) || t.def.node_only(),
+            t.ui,
+            &m,
+        );
+        queue::Entry {
+            name: t.def.name.clone(),
+            memory: c.prediction.memory,
+            cores: c.prediction.cores,
+            wall: c.prediction.wall,
+            rank: c.rank,
+            score: c.score,
+            lane: c.lane,
+            sensitive: c.sensitive,
+            ui: c.ui,
+            ui_room: c.ui_room,
+            alone: c.alone,
+            serial: c.serial,
+            locks: t.def.resource_locks.clone(),
+            fixture: m.fixture,
+            lost: m.lost,
+            rerun: m.rerun,
+            node_lost: m.node_lost,
+            here: t.ui && t.again.is_some(),
+            node_only,
+            here_if_no_node: node_only,
+            host,
+            current,
+            ago: None,
+            placed_wall: None,
+        }
+    }
+
+    /// This run's rules for the queue (`queue::Rules`): its limits, its
+    /// budget (the free budget's cap and reserve) and the machine now.
+    fn queue_rules(&self) -> queue::Rules {
+        queue::Rules {
+            budget: self.free.map_or(self.limits.budget, |free| free.cap),
+            free_reserve: self.free.map(|free| free.reserve),
+            available: sys::available_memory(),
+            load: self.load,
+            cores: self.limits.cores,
+            cpu_gate: self.limits.cpu_gate,
+            sensitive_load: self.limits.sensitive_load,
+            sensitive_max: self.limits.sensitive_max,
+            ui_max: self.limits.ui_max,
+            lane_share: self.limits.lane_share,
+            max_parallel: self.limits.max_parallel,
+            memory_floor: self.limits.memory_floor,
+            node_reserve: self
+                .cluster
+                .as_ref()
+                .map_or(self.o.node_reserve, |c| c.reserve),
+            local_first: self.local_first,
+            full_cores: self.limits.full_cores,
+        }
+    }
+
+    /// Starts what this run's own rules allow now: on the nodes first (with
+    /// cluster nodes), else here.
+    fn start_by_own_rules(&mut self) {
         loop {
             let harnesses = self
                 .tests
@@ -1121,9 +2472,15 @@ impl<'o> Runner<'o> {
             if ready.is_empty() {
                 break;
             }
-            let running = self.running_now();
+            // Nodes first (mitcad#2870): a node that admits a ready test
+            // takes it before this machine is asked.
+            let nodes_first = self.nodes_first();
+            if nodes_first && self.start_on_node(&ready) {
+                continue;
+            }
+            let running = self.running_on(0);
             let chosen = match self.o.mode {
-                Mode::Measure => ready.into_iter().find(|&i| {
+                Mode::Measure => ready.iter().copied().find(|&i| {
                     let c = self.tests[i].candidate();
                     schedule::admit_fixed(&c, &running, self.jobs).is_ok()
                 }),
@@ -1141,13 +2498,70 @@ impl<'o> Runner<'o> {
                         available,
                         lane_waiting: self.lane_waiting(),
                     };
-                    let admissible: Vec<usize> = ready
-                        .into_iter()
-                        .filter(|&i| {
+                    let refusals: Vec<_> = ready
+                        .iter()
+                        .map(|&i| {
                             let c = self.tests[i].candidate();
-                            schedule::admit(&c, &running, &now, &self.limits).is_ok()
+                            schedule::admit(&c, &running, &now, &self.limits)
                         })
                         .collect();
+                    // The first claim on memory (mitcad#2177): the tests
+                    // ranked below the claimant leave it its room.
+                    let all: Vec<Candidate> =
+                        ready.iter().map(|&i| self.tests[i].candidate()).collect();
+                    let cap = self.free.map_or(self.limits.budget, |free| free.cap);
+                    let claim = schedule::claimant(&all, &refusals, cap);
+                    let mut held = false;
+                    let admissible: Vec<usize> = ready
+                        .iter()
+                        .enumerate()
+                        .filter(|&(k, _)| refusals[k].is_ok())
+                        .filter(|&(k, _)| match claim {
+                            Some(h) if h != k => {
+                                let room =
+                                    schedule::leaves_room(&all[k], &all[h], &running, &self.limits);
+                                held |= !room;
+                                room
+                            }
+                            _ => true,
+                        })
+                        .map(|(_, &i)| i)
+                        .collect();
+                    // Reported only for a claimant that waits (one that may
+                    // start now goes in this decision).
+                    if let Some(h) = claim.filter(|&h| held && refusals[h].is_err()) {
+                        let at = self.started.elapsed().as_secs_f64();
+                        self.claims.entry(ready[h]).or_insert(at);
+                    }
+                    // With the nodes first, what only this machine can run
+                    // goes before what no node takes now (mitcad#2870).
+                    let admissible = if nodes_first {
+                        let (hosts, caps) = self.node_hosts();
+                        let movable: Vec<Movable> = admissible
+                            .iter()
+                            .map(|&i| self.movable_now(i, &hosts, &caps))
+                            .collect();
+                        cluster::here_first(&movable, &self.node_caps())
+                            .into_iter()
+                            .map(|k| admissible[k])
+                            .collect()
+                    } else if self.nodes_up() {
+                        // With this machine first (`--local-first`) a test
+                        // labelled node-only still waits for a node, unless
+                        // none could take it (mitcad#5268).
+                        let caps = self.node_caps();
+                        admissible
+                            .into_iter()
+                            .filter(|&i| {
+                                let t = &self.tests[i];
+                                let m = t.movable();
+                                !waits_for_a_node(t.def.node_only(), t.ui, &m)
+                                    || cluster::stays_here(&m, &caps)
+                            })
+                            .collect()
+                    } else {
+                        admissible
+                    };
                     let candidates: Vec<Candidate> = admissible
                         .iter()
                         .map(|&i| self.tests[i].candidate())
@@ -1157,23 +2571,50 @@ impl<'o> Runner<'o> {
                 }
             };
             let Some(i) = chosen else {
+                // Nothing more starts here: with this machine first
+                // (`--local-first`) a cluster node may take one of the
+                // ready tests now (mitcad#2843).
+                if !nodes_first && self.o.mode == Mode::Schedule && self.start_on_node(&ready) {
+                    continue;
+                }
                 break;
             };
-            self.start(i);
-        }
-        // Nothing runs and nothing can start: the rest wait in a cycle.
-        let idle = !self.tests.iter().any(Test::running);
-        if idle && !(0..self.tests.len()).any(|i| self.ready(i)) {
-            for i in 0..self.tests.len() {
-                if self.tests[i].waiting() {
-                    self.not_run(i, "waits in a cycle of dependencies".into());
-                }
-            }
+            self.start(i, 0);
         }
     }
 
-    fn start(&mut self, i: usize) {
+    /// Starts a test on a host: 0 here, `n + 1` on the cluster's node `n`
+    /// (through ssh, `remote`).
+    fn start(&mut self, i: usize, host: usize) {
         self.seq += 1;
+        // A test labelled node-only that starts here in a run with nodes
+        // says why in one line (mitcad#5268).
+        let t = &self.tests[i];
+        if host == 0
+            && t.def.node_only()
+            && !t.ui
+            && self.cluster.as_ref().is_some_and(|c| !c.nodes.is_empty())
+        {
+            let largest = self.node_caps().into_iter().max().unwrap_or(0);
+            let line = node_only_here_line(&t.def.name, &t.movable(), self.nodes_up(), largest);
+            println!("{line}");
+        }
+        // A cargo test build's messages are read from its start on
+        // (mitcad#2906): its file is emptied first.
+        let messages = messages_dir(&self.out, &self.tests[i].def.name);
+        if let Some(watch) = self.watches.get_mut(&i) {
+            let file = messages.join(format!("{}.json", watch.profile));
+            if fs::create_dir_all(&messages).is_ok() && fs::write(&file, "").is_ok() {
+                watch.restart(&file);
+            }
+        }
+        // A node's tests are limited within its memory.
+        let node = host.checked_sub(1).and_then(|n| {
+            let node = self.cluster.as_ref()?.nodes.get(n)?;
+            let total = node.reading().map_or(0, |(_, r)| r.total);
+            Some((node.listed.ip.clone(), (total as f64 * 0.95) as u64))
+        });
+        let ceiling = node.as_ref().map_or(self.ceiling, |(_, ceiling)| *ceiling);
         let t = &self.tests[i];
         let limit = match self.o.mode {
             Mode::Schedule => {
@@ -1181,7 +2622,7 @@ impl<'o> Runner<'o> {
                     rerun: t.rerun.is_some(),
                     ..t.limit_facts
                 };
-                schedule::memory_limit(&facts, self.o.limit_factor, self.ceiling)
+                schedule::memory_limit(&facts, self.o.limit_factor, ceiling)
             }
             Mode::Measure => None,
         };
@@ -1190,18 +2631,75 @@ impl<'o> Runner<'o> {
             .logs
             .join(format!("{}{suffix}.log", file_name(&t.def.name)));
         let config = self.o.config.as_deref();
-        let spec = sys::Spec {
+        let mut spec = sys::Spec {
             program: self.o.ctest.clone(),
             args: ctest::run_args(&self.build, config, &t.def.name),
             log: log.clone(),
             limit,
             seq: self.seq,
-            cgroup: self.cgroup,
-            env: self.test_env(i),
+            cgroup: self.cgroup || node.is_some(),
+            env: self.test_env(i, host),
+            cwd: None,
         };
-        let timeout = t.def.timeout.unwrap_or(DEFAULT_TIMEOUT);
-        match sys::spawn(&spec) {
+        // Its processes' tag: a crash's core dump is found by it, here or
+        // on the node (mitcad#5742).
+        let core_tag = crash::new_tag(self.seq);
+        spec.env.push((crash::TAG.to_owned(), core_tag.clone()));
+        let begun = SystemTime::now();
+        // A TIMEOUT carries the build's time scale already (cmake/TestTimeScale.cmake).
+        let timeout = t
+            .def
+            .timeout
+            .unwrap_or(DEFAULT_TIMEOUT * f64::from(self.time_scale.configured));
+        // A test here gets a temporary folder of its own (Linux), removed
+        // when the test has ended (mitcad#4615, `scratch`); a test on a node
+        // gets one from the node's side.
+        let scratch = match &node {
+            None => scratch::for_a_test_here(self.seq),
+            Some(_) => None,
+        };
+        if let Some(scratch) = &scratch {
+            spec.env.extend(scratch.vars());
+            // ctest's `Testing/` in that folder too, not in the build tree
+            // (mitcad#5011: a corpus step's runner on a node runs its tests
+            // here, on the shared file system); the node's side does the
+            // same for a test on a node. When it cannot be made, the test
+            // runs as before, as it does without a folder of its own.
+            if let Ok(Some(args)) =
+                ctest::own_test_dir(&spec.program, &spec.args, &self.cwd, scratch.path())
+            {
+                spec.args = args;
+            }
+        }
+        let spawned = match &node {
+            None => sys::spawn(&spec).map(Proc::Here),
+            Some((address, _)) => {
+                let mut job = remote::Job::of(&spec, self.cwd.clone());
+                // What the node waits to see before it starts the test
+                // (mitcad#2906): a crate's test's binaries, linked here a
+                // moment ago, and the program; each at least as new as
+                // seen here (mitcad#3021).
+                let program = Path::new(&spec.program);
+                if program.is_absolute() && program.exists() {
+                    job.need(program.to_owned());
+                }
+                for file in crates::reads(&t.def.command, &spec.env) {
+                    job.need(file);
+                }
+                let mut reply = log.clone().into_os_string();
+                reply.push(".node");
+                Remote::spawn(address, &job, Path::new(&reply))
+                    .map(|remote| Proc::Node(Box::new(remote)))
+            }
+        };
+        match spawned {
             Ok(process) => {
+                if let Some(node) = host
+                    .checked_sub(1)
+                    .and_then(|n| self.cluster.as_mut()?.nodes.get_mut(n))
+                {
+                    node.started += 1;
+                }
                 let start = Instant::now();
                 let deadline = if timeout > 0.0 {
                     Some(start + Duration::from_secs_f64(timeout + GRACE))
@@ -1210,6 +2708,7 @@ impl<'o> Runner<'o> {
                 };
                 let active = Active {
                     process,
+                    host,
                     start,
                     started_at: self.started.elapsed().as_secs_f64(),
                     limit,
@@ -1219,11 +2718,23 @@ impl<'o> Runner<'o> {
                     deadline,
                     stopped: false,
                     beside: 0,
+                    scratch,
+                    core_tag,
+                    begun,
                 };
                 self.tests[i].state = State::Running(Box::new(active));
                 if self.tests[i].ui {
                     self.count_ui_beside();
                 }
+            }
+            Err(e) if host > 0 => {
+                // ssh did not start: the node is left out, the test waits
+                // to run again (mitcad#2870).
+                let reason = format!("cannot start ssh: {e}");
+                self.leave_out(host - 1, &reason);
+                let name = self.host_name(host).unwrap_or_default();
+                self.tests[i].lost = Some(name);
+                self.tests[i].losses += 1;
             }
             Err(e) => {
                 // ctest did not start: the environment's fault.
@@ -1260,7 +2771,7 @@ impl<'o> Runner<'o> {
     /// The variables of a test's ctest: a planned corpus test's children
     /// and their limit, and for every corpus test the tables of its files
     /// (written here, the record emptied).
-    fn test_env(&self, i: usize) -> Vec<(String, String)> {
+    fn test_env(&self, i: usize, host: usize) -> Vec<(String, String)> {
         let t = &self.tests[i];
         let mut env = t.env.clone();
         if crate::macos_policy::labelled(&t.def, crate::macos_policy::CARGO_LABEL) {
@@ -1275,6 +2786,26 @@ impl<'o> Runner<'o> {
                 crate::macos_policy::cargo_jobs(caller.as_deref(), room).to_string(),
             ));
         }
+        // The crates' tests by crate (mitcad#2906): a cargo test build of
+        // the run writes its messages into a folder of its own, read while
+        // it runs; a crate's test that starts before its build has ended
+        // reads its crate's table of test binaries.
+        if self.watches.contains_key(&i) {
+            let dir = messages_dir(&self.out, &t.def.name);
+            env.push((
+                crates::MESSAGES.to_owned(),
+                dir.to_string_lossy().into_owned(),
+            ));
+        }
+        if let Some((b, package)) = &t.crate_run
+            && !self.tests[*b].done()
+            && let Some(table) = self.tables.get(b).and_then(|tables| tables.get(package))
+        {
+            env.push((
+                crates::BINARIES.to_owned(),
+                table.to_string_lossy().into_owned(),
+            ));
+        }
         if !t.corpus {
             return env;
         }
@@ -1282,7 +2813,15 @@ impl<'o> Runner<'o> {
         // against the available memory before it starts (unless the caller
         // set one).
         let caller_reserve = std::env::var_os(corpus::RESERVE).is_some();
-        if let Some(free) = self.free.as_ref().filter(|_| !caller_reserve) {
+        let node_reserve = self
+            .cluster
+            .as_ref()
+            .map(|c| c.reserve)
+            .filter(|_| host > 0);
+        if let Some(reserve) = node_reserve {
+            // On a node its children keep the node's reserve.
+            env.push((corpus::RESERVE.to_owned(), reserve.to_string()));
+        } else if let Some(free) = self.free.as_ref().filter(|_| !caller_reserve) {
             env.push((corpus::RESERVE.to_owned(), free.reserve.to_string()));
         }
         let (files, runs) = self.corpus_tables(i);
@@ -1317,8 +2856,7 @@ impl<'o> Runner<'o> {
     }
 
     /// Measures, classifies and records a test that ended.
-    fn finish(&mut self, i: usize, mut active: Active, exit: sys::Exit) {
-        let usage = active.process.usage();
+    fn finish(&mut self, i: usize, active: Active, exit: sys::Exit, usage: sys::Usage) {
         let wall = active.start.elapsed().as_secs_f64();
         let end = self.started.elapsed().as_secs_f64();
         let output = fs::read_to_string(&active.log).unwrap_or_default();
@@ -1349,8 +2887,16 @@ impl<'o> Runner<'o> {
             limit: active.limit,
             beside: ui.then_some(beside),
         };
-        self.records.push((name.clone(), run));
+        // A test built beside the run measured the wait for that work, not
+        // its own: its profile keeps the runs that did the work
+        // (mitcad#2886). One stopped because the build step beside the run
+        // failed (mitcad#2964) measured nothing of its own either.
+        let stopped_by_build = self.gate_failed && active.stopped;
+        if !self.tests[i].built_beside && !stopped_by_build {
+            self.records.push((name.clone(), run));
+        }
         let scheduling = self.o.mode == Mode::Schedule;
+        let host = self.host_name(active.host);
         let t = &mut self.tests[i];
         let change = profile::big_change(&t.predicted, wall, usage.peak);
         if let Some(change) = change.filter(|_| kind.ok()) {
@@ -1394,10 +2940,53 @@ impl<'o> Runner<'o> {
             note = "the disk was full".to_owned();
         }
         if seen.stopped {
-            note = "stopped by the runner after its timeout".to_owned();
+            note = if stopped_by_build {
+                "stopped by the runner: the build step beside the run failed".to_owned()
+            } else {
+                "stopped by the runner after its timeout".to_owned()
+            };
         }
         if let Some(others) = t.again {
             note = format!("rerun alone after failing beside {others} other UI entries");
+        }
+        if let Some(node) = &t.lost {
+            let ran = match &host {
+                Some(other) => format!("ran again alone on {other} after its node {node} was lost"),
+                None => format!("ran again here after its node {node} was lost"),
+            };
+            note = if note.is_empty() {
+                ran
+            } else {
+                format!("{note}; {ran}")
+            };
+        }
+        let mut quotes = if kind.ok() {
+            Vec::new()
+        } else {
+            ctest::failure_lines(&output, ctest::QUOTED_FAILURE_LINES)
+        };
+        // A crash's backtrace of every thread beside the log (mitcad#5742):
+        // read here from the core dump of a test that ran here (a node's
+        // side writes its own before it answers), named in the summary.
+        if !exit.success && !active.stopped {
+            let prefix = crash::prefix_of(&active.log);
+            if active.host == 0 {
+                let mut dirs = vec![self.cwd.clone()];
+                dirs.extend(active.scratch.as_ref().map(|s| s.path().to_owned()));
+                crash::collect(
+                    &active.core_tag,
+                    active.begun,
+                    &dirs,
+                    &prefix,
+                    crash::names_a_crash(&output),
+                );
+            }
+            for file in crash::written_since(&prefix, active.begun) {
+                quotes.push(format!(
+                    "the backtrace of every thread at a crash: {}",
+                    file.display()
+                ));
+            }
         }
         t.outcome = Some(Outcome {
             start: active.started_at,
@@ -1408,6 +2997,8 @@ impl<'o> Runner<'o> {
             limit: active.limit,
             log: Some(active.log.clone()),
             note,
+            quotes,
+            host,
             ..t.base_outcome(kind, end)
         });
         self.finished += 1;
@@ -1420,19 +3011,23 @@ impl<'o> Runner<'o> {
             Some(bound) => format!(
                 "UI entries at most {bound} at once (the bound; each within its room and the memory budget)"
             ),
-            None => format!(
-                "UI entries at most {} at once (the default, no --ui-max or MITCAD_UI_JOBS; no rooms, no rerun alone)",
-                self.ui_cap
-            ),
+            None => "UI entries not capped: memory budget only, no rooms (no bound)".to_owned(),
         }
     }
 
     /// A UI entry started: each running UI entry has the others beside it.
+    /// On a cluster (mitcad#2843) the UI entries of the same host only.
     fn count_ui_beside(&mut self) {
-        let running = self.tests.iter().filter(|t| t.ui && t.running()).count();
-        let others = u32::try_from(running.saturating_sub(1)).unwrap_or(u32::MAX);
+        let mut per_host: HashMap<usize, usize> = HashMap::new();
+        for t in self.tests.iter().filter(|t| t.ui) {
+            if let Some(host) = t.host() {
+                *per_host.entry(host).or_default() += 1;
+            }
+        }
         for t in self.tests.iter_mut().filter(|t| t.ui) {
             if let State::Running(active) = &mut t.state {
+                let running = per_host.get(&active.host).copied().unwrap_or(1);
+                let others = u32::try_from(running.saturating_sub(1)).unwrap_or(u32::MAX);
                 active.beside = active.beside.max(others);
             }
         }
@@ -1475,6 +3070,9 @@ impl<'o> Runner<'o> {
         if !log.is_empty() {
             println!("       log: {log}");
         }
+        for quote in &o.quotes {
+            println!("       | {quote}");
+        }
         let kind = o.kind.label();
         let line = format!("{kind}\t{}\t{lane}\t{log}\t{}", o.name, o.note);
         self.append_status(&line);
@@ -1492,7 +3090,14 @@ impl<'o> Runner<'o> {
         if self.saved < self.records.len() {
             let runs = &self.records[self.saved..];
             let load = self.o.sensitive_load;
-            match profile::save_runs(path, runs, &self.machine, load) {
+            // The corpus tests keep no timing-sensitive mark (mitcad#5631).
+            let untimed: Vec<String> = self
+                .tests
+                .iter()
+                .filter(|t| t.corpus)
+                .map(|t| t.def.name.clone())
+                .collect();
+            match profile::save_runs(path, runs, &self.machine, load, &untimed) {
                 Ok(()) => self.saved = self.records.len(),
                 Err(e) => eprintln!("testrun: {e}"),
             }
@@ -1525,6 +3130,8 @@ impl<'o> Runner<'o> {
             free.line(mean)
         });
         let budget = self.free.map_or(self.limits.budget, |free| free.cap);
+        let claims: Vec<(usize, f64)> = self.claims.iter().map(|(&i, &at)| (i, at)).collect();
+        let claims = report::claims_line(&outcomes, &claims);
         // The release's skipped tests (a stale table of an earlier run goes).
         let release = self.release.as_ref().map(fingerprint::Plan::text);
         let table = self.out.join(fingerprint::SKIPPED_TABLE);
@@ -1536,10 +3143,31 @@ impl<'o> Runner<'o> {
                 let _ = fs::remove_file(&table);
             }
         }
+        let elapsed = self.started.elapsed().as_secs_f64();
+        // Each host's tests, CPU time and busy share (mitcad#2870).
+        let cluster = self.cluster.as_ref().map(|cluster| {
+            let nodes: Vec<String> = cluster
+                .nodes
+                .iter()
+                .map(|n| n.listed.host.clone())
+                .collect();
+            format!(
+                "{}\n{}\n{}",
+                cluster.report(),
+                cluster::placement_line(self.local_first),
+                report::hosts_lines(&outcomes, elapsed, &nodes)
+            )
+        });
+        // The placement through the cluster's test queue (mitcad#2906).
+        let cluster = match (cluster, &self.queue_note) {
+            (Some(text), Some(note)) => Some(format!("{text}\n{note}")),
+            (None, Some(note)) => Some(note.clone()),
+            (text, None) => text,
+        };
         let summary = Summary {
             mode: self.mode_name(),
             method: sys::method(self.cgroup),
-            elapsed: self.started.elapsed().as_secs_f64(),
+            elapsed,
             cores: self.machine.cores,
             memory: self.machine.memory,
             budget,
@@ -1552,21 +3180,205 @@ impl<'o> Runner<'o> {
             ui,
             free: free.as_deref(),
             release: release.as_deref(),
+            claims: claims.as_deref(),
+            cluster: cluster.as_deref(),
         };
         let text = report::render(&summary);
         println!("\n{text}");
         let _ = fs::write(self.out.join("report.txt"), &text);
-        let table = report::results_tsv(&outcomes);
+        // With cluster nodes each test's host (mitcad#2843).
+        let table = report::results_tsv(&outcomes, self.cluster.is_some());
         let _ = fs::write(self.out.join("results.tsv"), table);
+        let failures = report::failures_tsv(&outcomes);
+        let _ = fs::write(self.out.join("failures.tsv"), failures);
+        // The UI entries' steps over 1 s from their logs (mitcad#5740).
+        let slow: Vec<(String, slow_steps::SlowStep)> = outcomes
+            .iter()
+            .filter(|o| profile::kind_of(&o.name, &[]) == profile::Kind::Ui)
+            .filter_map(|o| o.log.as_ref().map(|log| (o, log)))
+            .flat_map(|(o, log)| {
+                let text = fs::read(log).unwrap_or_default();
+                slow_steps::parse_log(&String::from_utf8_lossy(&text))
+                    .into_iter()
+                    .map(|step| (o.name.clone(), step))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let _ = fs::write(
+            self.out.join(slow_steps::RUN_TABLE),
+            slow_steps::table(&slow),
+        );
         let ok = outcomes.iter().all(|o| o.kind.ok());
         self.append_status(&format!("finished\t{}", report::counts(&outcomes)));
         if ok { 0 } else { 1 }
     }
 }
 
+/// Whether a run's tests are node-only entries of the queue now
+/// (`--node-only`, mitcad#4802): within its first `limit` seconds. After
+/// them the machine of the runs may take the tests no node took, so that a
+/// run never waits for a node without end.
+fn node_only_now(limit: Option<u64>, elapsed: Duration) -> bool {
+    limit.is_some_and(|seconds| elapsed < Duration::from_secs(seconds))
+}
+
+/// Whether a test waits for a node and never starts on the machine of the
+/// run (`queue::Entry::node_only`): the run's tests within its node-only
+/// seconds (`--node-only`, mitcad#4802) or a test labelled node-only
+/// (`node_only`, mitcad#5268), but a UI entry, a fixture's setup or
+/// cleanup, a rerun and a test lost twice, which keep their own placement
+/// rules (`cluster::Movable`).
+fn waits_for_a_node(node_only: bool, ui: bool, m: &Movable) -> bool {
+    node_only && !ui && !m.fixture && !m.lost && !m.rerun && !m.node_lost
+}
+
+/// The line of a test labelled node-only that starts on the machine of the
+/// run in a run with nodes (mitcad#5268): why. A node that could take it
+/// gets it; so it starts here only when none could (the strand rule,
+/// mitcad#4852) or it keeps to this machine anyway.
+fn node_only_here_line(name: &str, m: &Movable, nodes_up: bool, largest_room: u64) -> String {
+    let why = if m.fixture {
+        "it sets up or cleans up a fixture".to_owned()
+    } else if m.lost {
+        "it lost its node twice".to_owned()
+    } else if m.alone {
+        "it runs alone across the hosts (RUN_SERIAL)".to_owned()
+    } else if !nodes_up {
+        "no node of the run takes tests".to_owned()
+    } else if m.node_lost || m.rerun {
+        "a rerun no idle node took".to_owned()
+    } else {
+        format!(
+            "no node could take it ({} predicted, the largest node's room {})",
+            report::size(m.memory),
+            report::size(largest_room)
+        )
+    };
+    format!("testrun: {name} is labelled node-only but runs on this machine: {why}")
+}
+
+/// A test as the rule of the last tests left sees it (`last_left`,
+/// mitcad#5652).
+#[derive(Clone, Copy, Debug, Default)]
+struct Left {
+    running: bool,
+    /// Waiting, with what it waits for done (`Runner::ready`).
+    ready: bool,
+    /// It waits for an empty host: it runs alone (RUN_SERIAL, a rerun
+    /// after its memory limit or after failing beside other UI entries) or
+    /// it is a rerun that waits for an idle node.
+    alone: bool,
+    rank: f64,
+}
+
+/// The last tests left (mitcad#5652): when nothing of the run runs on any
+/// host, the ready test that waits for an empty host ranked highest (the
+/// first of equals); None while anything of the run runs or no such test
+/// is ready. The other tests keep their placement: they need no empty host.
+fn last_left(tests: &[Left]) -> Option<usize> {
+    if tests.iter().any(|t| t.running) {
+        return None;
+    }
+    let mut best: Option<usize> = None;
+    for (i, t) in tests.iter().enumerate() {
+        if t.ready && t.alone && best.is_none_or(|b| t.rank > tests[b].rank) {
+            best = Some(i);
+        }
+    }
+    best
+}
+
+/// The waiting clock of the last tests left (mitcad#5652): `since` (seconds
+/// from the run's start) is set at the first decision that finds such a
+/// test (`found`, `last_left`) and cleared at one that finds none; once it
+/// has waited `LAST_WAIT`, the test to start here now (and the clock is
+/// cleared).
+fn last_left_due(since: &mut Option<f64>, found: Option<usize>, now: f64) -> Option<usize> {
+    let Some(i) = found else {
+        *since = None;
+        return None;
+    };
+    let start = *since.get_or_insert(now);
+    if now - start < LAST_WAIT {
+        return None;
+    }
+    *since = None;
+    Some(i)
+}
+
+/// The run's line when it starts one of its last tests left here itself
+/// (mitcad#5652).
+fn last_left_line(name: &str) -> String {
+    format!(
+        "{name}: waited {LAST_WAIT:.0} s for a host to run it alone with nothing else of the run running; starting it here"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tests_wait_for_nodes_only_within_the_node_only_seconds() {
+        assert!(!node_only_now(None, Duration::ZERO));
+        assert!(node_only_now(Some(300), Duration::from_secs(299)));
+        assert!(!node_only_now(Some(300), Duration::from_secs(300)));
+        assert!(!node_only_now(Some(0), Duration::ZERO));
+    }
+
+    #[test]
+    fn a_test_labelled_node_only_waits_for_a_node_but_keeps_its_own_rules() {
+        // mitcad#5268: the label makes a plain test a node-only entry over
+        // the whole run; a UI entry, a fixture's test, a rerun and a test
+        // lost twice keep their placement rules, as under --node-only.
+        let plain = Movable::default();
+        assert!(waits_for_a_node(true, false, &plain));
+        assert!(!waits_for_a_node(false, false, &plain));
+        assert!(!waits_for_a_node(true, true, &plain));
+        let fixture = Movable {
+            fixture: true,
+            ..plain
+        };
+        let lost = Movable {
+            lost: true,
+            ..plain
+        };
+        let rerun = Movable {
+            rerun: true,
+            ..plain
+        };
+        let node_lost = Movable {
+            node_lost: true,
+            ..plain
+        };
+        for m in [fixture, lost, rerun, node_lost] {
+            assert!(!waits_for_a_node(true, false, &m), "{m:?}");
+        }
+    }
+
+    #[test]
+    fn a_node_only_test_that_runs_here_says_why_in_one_line() {
+        // mitcad#5268: the strand rule's case names the memory it needs and
+        // the largest node's room; the other cases say what keeps it here.
+        let big = Movable {
+            memory: 20 << 30,
+            ..Movable::default()
+        };
+        let line = node_only_here_line("cli.big", &big, true, 13 << 30);
+        assert!(line.starts_with("testrun: cli.big is labelled node-only but runs on this machine: no node could take it ("), "{line}");
+        assert!(!line.contains('\n'), "{line}");
+        let line = node_only_here_line("cli.big", &big, false, 0);
+        assert!(line.ends_with("no node of the run takes tests"), "{line}");
+        let fixture = Movable {
+            fixture: true,
+            ..big
+        };
+        let line = node_only_here_line("cli.big", &fixture, true, 13 << 30);
+        assert!(
+            line.ends_with("it sets up or cleans up a fixture"),
+            "{line}"
+        );
+    }
 
     fn def(name: &str) -> TestDef {
         TestDef {
@@ -1621,5 +3433,195 @@ mod tests {
             "core.model.sketch-refs"
         );
         assert_eq!(file_name("a/b c:d"), "a_b_c_d");
+    }
+
+    #[test]
+    fn a_cut_ssh_keeps_an_answering_node_once() {
+        // mitcad#3451: ssh exit 255 with an empty reply while the node's
+        // agent answers: the node stays and the test runs again.
+        let end = remote::parse_reply("", Some(255));
+        assert!(matches!(end, remote::End::Cut(_)), "{end:?}");
+        assert!(cut_keeps_node(true, 0));
+        // The same test cut again, or the agent silent too: a lost node.
+        assert!(!cut_keeps_node(true, 1));
+        assert!(!cut_keeps_node(false, 0));
+        // ssh's own words with exit 255 stay a lost node as before.
+        let end = remote::parse_reply("Timeout, server 192.0.2.5 not responding.\n", Some(255));
+        assert!(matches!(end, remote::End::Lost(_)), "{end:?}");
+    }
+
+    #[test]
+    fn a_test_killed_for_memory_as_the_last_one_left_starts_and_the_run_ends() {
+        // mitcad#5652: the check's last test went over its memory limit
+        // of 12.2 GiB and was set to rerun alone, its prediction raised to
+        // that limit. The queue never placed it: a node could hold it by
+        // its cap (85 % of 16 GiB), so the machine of the runs left it to
+        // the nodes (`cluster::here_first`), but an idle node's budget is
+        // its free memory less its reserve (13.3 less 2 GiB), below the
+        // prediction, so no node admitted it either; and another check's
+        // entry on the machine of the runs refuses a test that runs alone
+        // there. The run slept for hours with nothing running.
+        const GIB: u64 = 1 << 30;
+        let rerun = queue::Entry {
+            name: "fake.last".to_owned(),
+            memory: 12 * GIB + GIB / 5,
+            cores: 1.0,
+            wall: 120.0,
+            rank: 120.0,
+            alone: true,
+            rerun: true,
+            ..queue::Entry::default()
+        };
+        let ours = queue::Ask {
+            format: queue::FORMAT,
+            check: "older".to_owned(),
+            since: 100,
+            client: "ctest".to_owned(),
+            pid: 0,
+            hosts: vec!["node-a".to_owned()],
+            rules: queue::Rules {
+                budget: 48 * GIB,
+                available: Some(37 * GIB),
+                cores: 16.0,
+                max_parallel: 16,
+                ..queue::Rules::default()
+            },
+            ready: vec![rerun],
+            running: Vec::new(),
+        };
+        let node = queue::NodeView {
+            name: "node-a".to_owned(),
+            ip: "10.0.0.6".to_owned(),
+            reading: Some(cluster::Reading {
+                total: 16 * GIB,
+                available: 13 * GIB + 3 * GIB / 10,
+                threads: 20,
+                load: 0.0,
+                cores: 20.0,
+                full_cores: 20.0,
+                whole_core_from: 0.0,
+            }),
+            age: Duration::ZERO,
+            // No idle reading kept (`decide` without the service): the
+            // placement by the node's cap alone. The service's idle reading
+            // starts it here at once (mitcad#5656, the queue's tests).
+            idle_available: None,
+        };
+        // The node idle and no other check: still not placed.
+        let placed = queue::decide(std::slice::from_ref(&ours), std::slice::from_ref(&node));
+        assert!(placed.is_empty(), "{placed:?}");
+        // Without nodes, another check's entry here keeps it waiting too.
+        let mut alone_here = ours.clone();
+        alone_here.hosts.clear();
+        let mut other = alone_here.clone();
+        other.check = "newer".to_owned();
+        other.since = 200;
+        other.ready.clear();
+        other.running = vec![queue::Entry {
+            name: "other.running".to_owned(),
+            memory: GIB,
+            cores: 1.0,
+            wall: 600.0,
+            host: Some(queue::LOCAL.to_owned()),
+            ..queue::Entry::default()
+        }];
+        let placed = queue::decide(&[alone_here, other], &[]);
+        assert!(placed.is_empty(), "{placed:?}");
+
+        // The run, one decision every half second as its loop makes them:
+        // the other tests have ended, the rerun is ready and nothing of the
+        // run runs. The placement starts nothing; the rule of the last
+        // tests left starts it here after `LAST_WAIT`, and the run ends
+        // when it has.
+        let mut tests = vec![
+            Left {
+                rank: 300.0,
+                ..Left::default()
+            },
+            Left {
+                ready: true,
+                alone: true,
+                rank: 120.0,
+                ..Left::default()
+            },
+        ];
+        let mut since = None;
+        let mut started_at = None;
+        let mut now = 0.0;
+        let mut ended = false;
+        while now < 3600.0 {
+            if let Some(at) = started_at
+                && now - at >= 120.0
+            {
+                tests[1].running = false;
+                ended = true;
+                break;
+            }
+            if let Some(i) = last_left_due(&mut since, last_left(&tests), now) {
+                assert_eq!(i, 1);
+                tests[i].ready = false;
+                tests[i].running = true;
+                started_at = Some(now);
+            }
+            now += 0.5;
+        }
+        assert!(ended, "the run never ended");
+        assert_eq!(started_at, Some(LAST_WAIT));
+        assert_eq!(
+            last_left_line("fake.last"),
+            "fake.last: waited 60 s for a host to run it alone with nothing else of the run running; starting it here"
+        );
+    }
+
+    #[test]
+    fn the_last_tests_left_wait_only_while_nothing_of_the_run_runs() {
+        // mitcad#5652: a test of the run running anywhere, or no ready test
+        // that waits for an empty host, keeps the clock stopped; the
+        // highest rank goes first; a test that needs no empty host keeps
+        // its placement.
+        let ready_alone = |rank: f64| Left {
+            ready: true,
+            alone: true,
+            rank,
+            ..Left::default()
+        };
+        let running = Left {
+            running: true,
+            ..Left::default()
+        };
+        assert_eq!(last_left(&[ready_alone(1.0), running]), None);
+        let plain = Left {
+            ready: true,
+            rank: 9.0,
+            ..Left::default()
+        };
+        assert_eq!(last_left(&[plain]), None);
+        let waiting_on_dependency = Left {
+            alone: true,
+            ..Left::default()
+        };
+        assert_eq!(last_left(&[waiting_on_dependency]), None);
+        assert_eq!(
+            last_left(&[plain, ready_alone(2.0), ready_alone(5.0), ready_alone(5.0)]),
+            Some(2)
+        );
+
+        // The clock: set at the first finding, cleared by a decision that
+        // finds none, due after `LAST_WAIT` of findings in a row.
+        let mut since = None;
+        assert_eq!(last_left_due(&mut since, Some(0), 10.0), None);
+        assert_eq!(since, Some(10.0));
+        assert_eq!(
+            last_left_due(&mut since, Some(0), 10.0 + LAST_WAIT - 0.5),
+            None
+        );
+        assert_eq!(last_left_due(&mut since, None, 69.8), None);
+        assert_eq!(since, None);
+        assert_eq!(last_left_due(&mut since, Some(1), 80.0), None);
+        assert_eq!(
+            last_left_due(&mut since, Some(1), 80.0 + LAST_WAIT),
+            Some(1)
+        );
+        assert_eq!(since, None);
     }
 }

@@ -39,7 +39,7 @@ use gix::ObjectId;
 use gix::objs::tree::EntryKind;
 use gix::refs::Target;
 use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
-use mitcad_model::file::brep_path;
+use mitcad_model::file::{DRAFTING_DIR, brep_path, chunk_path};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -47,7 +47,7 @@ use super::{
     ahead_behind, failure, head_of, reference_id,
 };
 use crate::commit::user_message;
-use crate::tree::brep_sha256;
+use crate::tree::{brep_sha256, chunk_sha256};
 use crate::{Identity, ProjectRepo, VcsError};
 
 /// Where a sync keeps the project's history from before it.
@@ -315,6 +315,10 @@ pub struct Incoming {
     /// ... and whether the project's versions the remote lacks changed it
     /// too: a sync then asks what to keep.
     pub changed_here: bool,
+    /// The paths the remote's latest version has otherwise than the
+    /// project's (mitcad#2348): what taking the newer versions changes in
+    /// the folder when the project has none of its own.
+    pub changed_paths: Vec<String>,
 }
 
 /// The two sides of a sync, read from the local references.
@@ -372,9 +376,10 @@ enum Round {
     Again,
 }
 
-/// Whether a path is a file of the B-rep store.
+/// Whether a path is a file of the B-rep store, or of the drawings' 2D
+/// drafting chunks (mitcad#4734).
 fn in_store(path: &str) -> bool {
-    brep_sha256(path).is_some()
+    brep_sha256(path).is_some() || chunk_sha256(path).is_some()
 }
 
 /// Whether a path may be saved as a copy: not the project's own files in
@@ -571,15 +576,22 @@ impl ProjectRepo {
         if blocked.is_empty() {
             return Ok(());
         }
+        // One whole message for one file and for several (mitcad#3005):
+        // no English word put in as a value.
+        let files = listed(&blocked);
         Err(failure(
             ErrorClass::LocalChanges,
-            format!(
-                "the sync would change {} in the folder, which {} changes no version holds: \
-                 record {} as versions (or undo the changes), then sync again",
-                listed(&blocked),
-                if blocked.len() == 1 { "has" } else { "have" },
-                if blocked.len() == 1 { "it" } else { "them" },
-            ),
+            if blocked.len() == 1 {
+                format!(
+                    "the sync would change {files} in the folder, which has changes no version \
+                     holds: record it as a version (or undo the changes), then sync again"
+                )
+            } else {
+                format!(
+                    "the sync would change {files} in the folder, which have changes no version \
+                     holds: record them as versions (or undo the changes), then sync again"
+                )
+            },
         ))
     }
 
@@ -1307,6 +1319,45 @@ impl ProjectRepo {
                 unreadable.join(", ")
             ));
         }
+        // The drawings' 2D drafting chunk files the same way (mitcad#4734).
+        let mut drafted = BTreeSet::new();
+        let mut readable = true;
+        for (_, id) in self.design_files(tree)? {
+            match self.chunk_references_with(id, || Ok(self.repo.find_blob(id)?.take_data())) {
+                Some(references) => drafted.extend(references),
+                None => readable = false,
+            }
+        }
+        let present: BTreeSet<String> = self.store_files(tree, DRAFTING_DIR)?.into_iter().collect();
+        for sha256 in &drafted {
+            let path = chunk_path(sha256);
+            if present.contains(&path) {
+                continue;
+            }
+            let mut found = None;
+            for source in sources {
+                found = self.blob_entry(*source, &path)?;
+                if found.is_some() {
+                    break;
+                }
+            }
+            match found {
+                Some(blob) => {
+                    editor.upsert(path.as_str(), EntryKind::Blob, blob)?;
+                }
+                None => warn(format!(
+                    "the drafting file {path} is in neither version, so the replayed version \
+                     lacks it"
+                )),
+            }
+        }
+        if readable {
+            for path in present {
+                if chunk_sha256(&path).is_some_and(|sha256| !drafted.contains(&sha256)) {
+                    editor.remove(path.as_str())?;
+                }
+            }
+        }
         Ok(editor.write()?.detach())
     }
 
@@ -1484,6 +1535,12 @@ impl ProjectRepo {
         incoming.behind = theirs.len();
         for id in theirs.iter().take(LIST_LIMIT) {
             incoming.versions.push(self.sync_version(*id)?);
+        }
+        if !theirs.is_empty() {
+            incoming.changed_paths = self
+                .changed_between(head, Some(remote))?
+                .into_iter()
+                .collect();
         }
         let Some(path) = incoming.path.clone() else {
             return Ok(incoming);

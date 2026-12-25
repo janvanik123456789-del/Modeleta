@@ -197,7 +197,7 @@ fn changing_the_standard_is_one_undo_step_that_every_dimension_follows() {
     let svg = dir.join("asme.svg");
     command(
         &mut doc,
-        json!({"cmd": "export_drawing", "drawing": drawing, "path": svg.to_string_lossy()}),
+        json!({"cmd": "export_drawing", "text_as_lines": false, "drawing": drawing, "path": svg.to_string_lossy()}),
     );
     let text = std::fs::read_to_string(&svg).unwrap();
     let line = text

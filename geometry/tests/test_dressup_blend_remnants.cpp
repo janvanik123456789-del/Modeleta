@@ -69,6 +69,8 @@
 #include "../src/remnant_patch.hpp"
 #include "check.hpp"
 #include "mitcad/geometry/dressup.hpp"
+#include "bundled_test.hpp"
+#include "test_time_scale.hpp"
 
 namespace test {
 namespace {
@@ -419,7 +421,7 @@ void round_chain(const char* what, const Shape& body, const std::vector<int>& ch
   CHECK(result->notes().empty());
   CHECK(remnants(*result, "R:", limit) == 0);
   CHECK(faces_starting(*result, "R:fillet(") >= static_cast<int>(chain.size()));
-  CHECK(seconds < 20.0);
+  CHECK(mitcad::test_time::within(seconds, 20.0, "the fillet of the chain"));
 }
 
 // A block 80 x 80 x 40, its top edge along x at y = 40 rounded with 20 (a
@@ -507,7 +509,7 @@ void corner_cut_across_a_rounding() {
 } // namespace
 } // namespace test
 
-int main() {
+MITCAD_BUNDLED_TEST(dressup_blend_remnants) {
   test::guarded("patch at a corner", test::patch_at_a_corner);
   test::guarded("patch at a corner past an edge end", test::patch_at_a_corner_past_an_edge_end);
   test::guarded("slot in a rounded edge", test::slot_in_a_rounded_edge);

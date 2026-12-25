@@ -14,8 +14,17 @@
 pub mod geom;
 pub mod machine;
 pub mod ops;
+pub mod pattern;
+#[cfg(test)]
+mod pattern_tests;
 pub mod post;
 pub mod program;
+// Sort by tool (PT3).
+pub mod sort;
+#[cfg(test)]
+mod sort_tests;
+// The machine's table (FX1).
+pub mod table;
 pub mod tool;
 pub mod toolpath;
 // The spindle assembly and its collisions along a program (mitcad#1013,
@@ -24,21 +33,24 @@ pub mod collision;
 pub mod spindle;
 
 pub use geom::{Contour, Region, Vertex};
-pub use machine::{Machine, Placement, ToolChanger, check};
+pub use machine::{FindingKind, Machine, PlacedFinding, Placement, ToolChanger, check};
 pub use post::{PostProcessor, PostSettings, Units, dialect, dialects, post};
 pub use program::{Coolant, Program, ProgramOp, SpindleDirection};
 pub use tool::{Cutting, Tool, ToolLibrary, ToolShape};
 pub use toolpath::{CycleKind, DrillCycle, Move, Toolpath};
 // The spindle assembly and its collisions (mitcad#1013, phase 2).
 pub use collision::{
-    Collision, CollisionOptions, CollisionReport, Obstacle, ObstacleKind, TriMesh, check_collisions,
+    Collision, CollisionOptions, CollisionReport, Obstacle, ObstacleKind, TriMesh,
+    check_collisions, check_collisions_per_operation,
 };
 pub use post::{MoveLines, Posted, post_with_lines};
 pub use spindle::{PartKind, SpindleAssembly, SpindleModel, SpindlePart};
 // The stock as it is cut: a height-map simulation (mitcad#1013, phase 3).
 pub mod stock;
 pub use collision::StockModel;
-pub use stock::{Cutter, Grid, HeightMap, Place, RapidCut, Remaining, remaining, simulate};
+pub use stock::{
+    Cutter, Grid, HeightMap, Place, RapidCut, Remaining, rapid_cuts_alone, remaining, simulate,
+};
 // The G-code reader and the check of the tool changes' moves (mitcad#1013,
 // phase 3).
 pub mod gcode;
@@ -48,19 +60,54 @@ pub use post::ChangeLines;
 // Turning on a 2-axis lathe (mitcad#1869).
 pub mod turning;
 pub use turning::{Lathe, TurnPath, TurningProgram, TurningTool, turning_dialect, turning_post};
+// Cutting a nested cut sheet with a plasma torch on grbl 1.1 (mitcad#2553).
+pub mod sheet_cut;
+// Posts of the user's own and the changed lines of a repeat post
+// (mitcad#2838).
+pub mod my_post;
+pub use my_post::MyPost;
+// The speeds and feeds calculator; a program's timeline for the playback.
+pub mod cutting_data;
+// Tool holders: the holder library's revolved outlines (TL6a).
+pub mod holder;
+pub mod playback;
+pub mod timeline;
+// Router bits: the profiles of the tool library's router bits, which Router
+// Edge cuts in the model (mitcad#2604).
+pub mod router;
+pub use router::{BitSegment, RouterBit, RouterProfile};
+// The area faces cover seen down the tool axis: a 3-axis operation's
+// Boundary of curved or sloped faces (mitcad#5415).
+pub mod covered;
+#[cfg(test)]
+mod covered_tests;
 
 /// Why an operation or a post run could not be made: `message` says it
-/// in words for the person using the app.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// in words for the person using the app; `at`, when the refusal is about
+/// a place (a lead or an extension that runs into the part, mitcad#3079),
+/// that place in work coordinates, for the caller to show (the message
+/// never gives coordinates).
+#[derive(Clone, Debug, PartialEq)]
 pub struct CamError {
     pub message: String,
+    pub at: Option<[f64; 3]>,
 }
+
+// (A place's coordinates are finite numbers: an error equals itself.)
+impl Eq for CamError {}
 
 impl CamError {
     pub fn new(message: impl Into<String>) -> Self {
         CamError {
             message: message.into(),
+            at: None,
         }
+    }
+
+    /// The refusal about the place `at` (work coordinates).
+    pub fn placed_at(mut self, at: [f64; 3]) -> Self {
+        self.at = Some(at);
+        self
     }
 }
 
@@ -91,6 +138,7 @@ mod tests {
         let heights = Heights {
             clearance: 10.0,
             retract: 2.0,
+            feed: None,
         };
         let pocket = PocketOp {
             region: Region::new(
@@ -109,6 +157,7 @@ mod tests {
             cutting,
             entry: ops::Entry::Plunge,
             adaptive: None,
+            finish: Default::default(),
         };
         let outline = ContourOp {
             contours: vec![Contour::rectangle([0.0, 0.0], [80.0, 50.0])],
@@ -124,7 +173,19 @@ mod tests {
             cutting,
             entry: ops::Entry::Plunge,
             tabs: None,
+            ramp: None,
             lead: None,
+            extension: 0.0,
+            finishing: None,
+            finish_feed: None,
+            repeat_finishing: false,
+            finishing_overlap: 0.0,
+            sides: Vec::new(),
+            finishing_stepdowns: None,
+            finish_at_final_depth: false,
+            order_by_depth: false,
+            lead_out: None,
+            entry_points: Vec::new(),
         };
         let mut program = Program::new("Plate", 15.0);
         for (name, path) in [
@@ -132,12 +193,14 @@ mod tests {
             ("Contour 1", ops::contour(&outline, &tool).unwrap()),
         ] {
             program.operations.push(ProgramOp {
+                copy: None,
                 name: name.into(),
                 tool: tool.clone(),
                 spindle_rpm: 18000.0,
                 spindle: SpindleDirection::Cw,
                 coolant: Coolant::Off,
                 toolpath: path,
+                notes: String::new(),
             });
         }
         let machine = Machine {
@@ -153,9 +216,11 @@ mod tests {
                 spin_up_seconds: 3.0,
                 nose_diameter: 50.0,
                 nose_length: 80.0,
+                power_kw: None,
             },
             max_feed: 5000.0,
             rapid_feed: 8000.0,
+            rigidity: None,
             zones: vec![Zone {
                 name: "the left clamp".into(),
                 bounds: Bounds {
@@ -165,7 +230,9 @@ mod tests {
             }],
             tool_changer: ToolChanger::Manual,
             park: None,
+            table: None,
             lathe: None,
+            tool_change_z: None,
         };
         // The stock's corner at (100, 100), its top 100 mm down: the clamp
         // is 20 mm off the stock's left side and 20 mm above its top,

@@ -47,6 +47,8 @@ pub mod document {
     };
     // Remarks (mitcad#1914).
     pub use crate::document::remark_notices;
+    // Minimum Radius (mitcad#2518).
+    pub use crate::document::check_min_radius_limit;
 }
 
 /// The drawing definitions' sizes and checks, and a date from days.
@@ -93,6 +95,10 @@ pub mod joints {
     pub use crate::joints::face_edge_axis;
     // Overrides relative to the plane or face (mitcad#2286).
     pub use crate::joints::{absolute_override, relative_form, relative_override};
+    // Directions of origins on points (mitcad#3185).
+    pub use crate::joints::{aimed, direction_frame, joint_origin_frame};
+    // Offsets along all three axes (mitcad#4298).
+    pub use crate::joints::shifted_alignment;
 }
 
 /// Links to other components' geometry.

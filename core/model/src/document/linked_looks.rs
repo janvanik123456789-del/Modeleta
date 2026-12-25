@@ -28,6 +28,14 @@
 //! material where the design names one (`MaterialSource::Component`), and
 //! of no material otherwise (mitcad#1817: never a silent steel).
 //!
+//! A body the source design made from another one (mitcad#3103: a
+//! pattern's or a mirror's copy, a copy of Move/Copy, a piece of a split)
+//! and that has no material or appearance of its own shows the one of the
+//! body it was made from there; linked, it is given that one too
+//! (mitcad#3623), read from the evaluated source as the frozen base
+//! feature no longer knows where its body came from. Its own, where it
+//! has one, comes first, as in the source.
+//!
 //! A copy of a design (`"link": false`) brings the materials with its
 //! bodies and components as every copy does (`copy.rs`).
 //!
@@ -59,6 +67,27 @@
 //! their materials (`ExternalLink::looks` false): its next `update_links`
 //! gives them once, from the file read again or the source the design
 //! keeps, even when nothing changed.
+//!
+//! Faces painted in the source design (mitcad#2926: an appearance of
+//! their own, `set_face_appearance`) show it in the linked base feature
+//! too. The source's face names are found on the body's shape there, and
+//! each face found takes the appearance by its place among the body's
+//! faces: in the base feature it is the face `<feature>:import(<n>)`, `n`
+//! the body's first face plus that place. The appearance is brought in as
+//! a body's is, and the base body records it (`BaseBody::face_appearances`,
+//! by `n`). When the link is read again, a face whose appearance is still
+//! the one its source gave (or that has none, where the source gave none)
+//! takes the source's new one, or loses it when the source's face shows
+//! the body's look again; a face painted in the assembly by hand, or bound
+//! to an expression, keeps its own.
+//!
+//! A linked design with options (a derived part) brings them by name
+//! instead (mitcad#2940): the part renames each face of its source's
+//! bodies `<part>:part(<name there>)`, so the name each painted face is
+//! found by on the source's body becomes the part's face name, which
+//! follows the face through the part's end cuts and joinery as every face
+//! name does. The link records what was given (`LinkLook::faces`, by that
+//! name), and the faces follow the source by the same rules.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -66,9 +95,10 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use super::copy::CopySource;
-use super::{DocState, Document, ModelError};
+use super::{BodyAttributes, DocState, Document, ModelError, PrintDown};
 use crate::appearance::{self, Appearance, library_appearance};
 use crate::assembly::{Instance, LinkLook};
+use crate::build::LibrarySourceDef;
 use crate::features::renamed::faces_found;
 use crate::features::{BaseBody, FeatureDef};
 use crate::ids::{BodyUid, ComponentUid, FeatureUid};
@@ -92,12 +122,31 @@ pub(crate) struct SourceLook {
     /// The body's own appearance, or that of the component whose default
     /// material it takes.
     pub appearance: Option<Appearance>,
+    /// How the body lies on the print bed there (mitcad#2910): its print
+    /// orientation as a direction in the linked body's coordinates (a
+    /// print bed face by its outward normal), [`source_print_down`].
+    pub print_down: Option<PrintDown>,
     /// How many faces the body has; counted only when the source design
     /// gives a face an appearance of its own (mitcad#2926), else 0.
     pub faces: u32,
     /// The appearances of the body's faces painted in the source design,
     /// by the face's place among the body's faces (mitcad#2926).
     pub face_looks: BTreeMap<u32, Appearance>,
+    /// The same faces as a derived part made from the source names them
+    /// (mitcad#2940).
+    pub named_looks: Vec<(PartFace, Appearance)>,
+}
+
+/// A face of a derived part's body made from a face of its source
+/// (mitcad#2940).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum PartFace {
+    /// Named after the source's face `<part>:part(<name>)`: the name the
+    /// face is found by on the body's shape in the source.
+    Named(FaceName),
+    /// A square end's face of a part cut to length, `<part>:end_b` (true)
+    /// or `<part>:end_a`.
+    End(bool),
 }
 
 /// Whether `source` gives any face an appearance of its own (mitcad#2926).
@@ -157,9 +206,13 @@ pub(super) fn add_face_looks<K: Kernel>(
         let Some(appearance) = design_look(source, id, origin) else {
             continue;
         };
-        for (i, _) in found {
+        for (i, name) in found {
             if let Ok(i) = u32::try_from(i) {
                 look.face_looks.insert(i, appearance.clone());
+            }
+            let face = PartFace::Named(name.clone());
+            if !look.named_looks.iter().any(|(f, _)| *f == face) {
+                look.named_looks.push((face, appearance.clone()));
             }
         }
     }
@@ -167,8 +220,33 @@ pub(super) fn add_face_looks<K: Kernel>(
 
 /// The face of a linked base feature `feature` whose number is `face`
 /// (`<feature>:import(<face>)`), as body attributes name it.
-fn linked_face(feature: FeatureUid, face: u32) -> String {
+pub(super) fn linked_face(feature: FeatureUid, face: u32) -> String {
     FaceName::new(feature, "import", Some(RoleKey::Index(face))).to_string()
+}
+
+/// The face `face` of the derived part `part` (`<part>:part(<source's
+/// name>)`, `<part>:end_a`, as the part names its faces), as body
+/// attributes name it (mitcad#2940).
+fn part_face(part: FeatureUid, face: &PartFace) -> String {
+    match face {
+        PartFace::Named(source) => {
+            FaceName::new(part, "part", Some(RoleKey::Face(Box::new(source.clone()))))
+        }
+        PartFace::End(b) => FaceName::new(part, if *b { "end_b" } else { "end_a" }, None),
+    }
+    .to_string()
+}
+
+/// A face name recorded for a derived part, as the face of the part
+/// `part` (its own feature id replaced; a text that is no face name stays).
+fn of_part(part: FeatureUid, face: &str) -> String {
+    match FaceName::from_str(face) {
+        Ok(mut name) => {
+            name.feature = part;
+            name.to_string()
+        }
+        Err(_) => face.to_owned(),
+    }
 }
 
 /// A body's attributes follow what its source gives its faces now (`now`,
@@ -207,17 +285,64 @@ fn linked_faces(feature: FeatureUid, looks: &BTreeMap<u32, String>) -> BTreeMap<
         .collect()
 }
 
+/// The print orientation the source design gives the body `instance`
+/// places (mitcad#2910), as a direction down onto the bed in the linked
+/// body's coordinates (the source body moved by its placement there): its
+/// direction, or its print bed face's outward normal on `shape` (the body
+/// as the source made it). A direction is what the linked body keeps, as
+/// its faces are named anew. None without one, or when the face is not
+/// found as a plane.
+pub(super) fn source_print_down<K: Kernel>(
+    kernel: &K,
+    source: &DocState,
+    instance: &Instance,
+    shape: &K::Shape,
+) -> Option<PrintDown> {
+    let attributes = source.body_attributes.get(&instance.body)?;
+    let down = match super::PrintOrientation::of(attributes)? {
+        super::PrintOrientation::Down(down) => down,
+        super::PrintOrientation::Face(face) => {
+            let name = face.parse::<FaceName>().ok()?;
+            kernel.face_plane(shape, &name).ok()?.normal
+        }
+    };
+    PrintDown::of(instance.transform.apply_vector(down))
+}
+
+/// A linked body takes the print orientation its source gives it
+/// (mitcad#2910) when it has none of its own: one set on it in this design
+/// stays.
+fn take_print_down(attributes: &mut BodyAttributes, given: Option<PrintDown>) {
+    if attributes.print_bed_face.is_none() && attributes.print_down.is_none() {
+        attributes.print_down = given;
+    }
+}
+
 /// What `source` gives the body `instance` places (see the module).
 /// `origin` reads the images of the source design's own appearances.
+/// `made`: the body each new body of the evaluated source was made from
+/// ([`super::made_from::made_from_map`]): a copy without a material or an
+/// appearance of its own takes the one of the body it was made from, as
+/// it does in the source (mitcad#3103, mitcad#3623).
 pub(super) fn source_look(
     source: &DocState,
+    made: &BTreeMap<BodyUid, BodyUid>,
     instance: &Instance,
     origin: &CopySource<'_>,
 ) -> SourceLook {
-    let own = source.body_attributes.get(&instance.body);
-    let own_material = own
-        .and_then(|a| a.material.as_deref())
-        .and_then(|id| source.material(id));
+    let chain = super::made_from::made_chain_in(made, instance.body);
+    let attributes = |b: &BodyUid| source.body_attributes.get(b);
+    // Its own, else that of the nearest body it was made from that names
+    // one (`Document::material_holder`).
+    let own_material = chain.iter().find_map(|b| {
+        attributes(b)
+            .and_then(|a| a.material.as_deref())
+            .and_then(|id| source.material(id))
+    });
+    // Likewise its appearance (`Document::body_appearance`).
+    let own_look = chain
+        .iter()
+        .find_map(|b| attributes(b).and_then(|a| a.appearance.as_deref()));
     // The nearest component's default up the body's path, then the root's.
     let inherited = || {
         instance
@@ -241,7 +366,7 @@ pub(super) fn source_look(
             None => (None, None),
         },
     };
-    let look = own.and_then(|a| a.appearance.as_deref()).or_else(|| {
+    let look = own_look.or_else(|| {
         from.and_then(|c| source.component_appearances.get(&c))
             .map(String::as_str)
     });
@@ -251,9 +376,11 @@ pub(super) fn source_look(
             .and_then(|m| m.appearance.as_deref())
             .and_then(|id| design_look(source, id, origin)),
         appearance: look.and_then(|id| design_look(source, id, origin)),
-        // Filled where the body's shape is known (`add_face_looks`).
         faces: 0,
         face_looks: BTreeMap::new(),
+        named_looks: Vec::new(),
+        // Filled where the body's shape is known (`source_print_down`).
+        print_down: None,
     }
 }
 
@@ -290,7 +417,7 @@ impl DocState {
     /// library's as it is, else one of the design's equal to it but for
     /// its id and a numbered name (brought before), else a copy with a
     /// free id and name.
-    fn take_look(&mut self, look: &Appearance) -> String {
+    pub(super) fn take_look(&mut self, look: &Appearance) -> String {
         if library_appearance(&look.id) == Some(look) {
             return look.id.clone();
         }
@@ -391,7 +518,10 @@ impl DocState {
 
     /// The ids of this design's material and appearance for what a linked
     /// design gives a body, brought in as they are needed.
-    fn take_source_look(&mut self, given: &SourceLook) -> (Option<String>, Option<String>) {
+    pub(super) fn take_source_look(
+        &mut self,
+        given: &SourceLook,
+    ) -> (Option<String>, Option<String>) {
         let material = given.material.as_ref().map(|m| {
             let look = given.material_look.as_ref().map(|a| self.take_look(a));
             self.take_material(m, look)
@@ -459,6 +589,7 @@ impl DocState {
                 &linked_faces(feature, &was_faces),
                 &linked_faces(feature, &face_looks),
             );
+            take_print_down(&mut attributes, given.print_down);
             if attributes.is_default() {
                 self.body_attributes.remove(&uid);
             } else {
@@ -512,35 +643,104 @@ pub(super) enum LookOrigin {
 /// material or an appearance, whichever bodies it shows.
 pub(super) type PartLooks = Option<Vec<SourceLook>>;
 
+/// What a linked design's body takes from its source (mitcad#3365): the
+/// linked component whose design owns it and the material that design
+/// gives it, by its id in this design (None: it gives none).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceMaterial {
+    /// The linked component (read from a file, not a library part) whose
+    /// design makes the body: its own component, or the linked component
+    /// whose design that component is part of (mitcad#2209).
+    pub link: ComponentUid,
+    /// What the source gave it when the link was last read.
+    pub given: Option<String>,
+}
+
+impl<K: Kernel> Document<K> {
+    /// The linked component whose source design owns the geometry of
+    /// `component` (mitcad#3365): the component itself when it is linked
+    /// from a file, else the linked component whose design it is part of
+    /// (mitcad#2209); None for a component of this design and a library
+    /// part, which have no source design to edit.
+    pub fn source_link(&self, component: ComponentUid) -> Option<ComponentUid> {
+        let a = &self.state.assembly;
+        let from_file = |uid: ComponentUid| {
+            a.component(uid)
+                .is_some_and(|c| c.link.is_some() && c.library.is_none())
+        };
+        if from_file(component) {
+            return Some(component);
+        }
+        a.linked_in(component).filter(|uid| from_file(*uid))
+    }
+
+    /// What its source design gives the body `uid` of a linked component
+    /// (mitcad#3365, [`SourceMaterial`]): a linked base feature's body
+    /// records it itself, a derived part's body on its component's link
+    /// (mitcad#1923). None for a body of this design or a library part.
+    pub fn source_material(&self, uid: BodyUid) -> Option<SourceMaterial> {
+        let component = self
+            .body_component(uid)
+            .or_else(|| self.state.entry(uid.feature).map(|f| f.component))?;
+        let link = self.source_link(component)?;
+        let given = match self.state.entry(uid.feature).map(|f| &f.def) {
+            Some(FeatureDef::Base(base)) => base
+                .bodies
+                .iter()
+                .zip(0u32..)
+                .find(|(b, i)| b.number.unwrap_or(*i) == uid.index)
+                .and_then(|(b, _)| b.material.clone()),
+            _ => self
+                .state
+                .assembly
+                .component(component)
+                .and_then(|c| c.link.as_ref())
+                .and_then(|l| l.given.get(uid.index as usize))
+                .and_then(|look| look.material.clone()),
+        };
+        Some(SourceMaterial { link, given })
+    }
+}
+
 /// Whether `source` gives none of its bodies a material or an appearance:
-/// no component of it has a default material and no body a material or an
-/// appearance of its own.
+/// no component of it has a default material, no body a material or an
+/// appearance of its own and no face an appearance (mitcad#2940). A copy
+/// takes its look from a body that has one of its own (mitcad#3623), so a
+/// source whose copies show one is never taken for one that gives nothing.
 fn gives_nothing(source: &DocState) -> bool {
-    source
-        .component_materials
-        .values()
-        .all(|id| source.material(id).is_none())
+    !paints_faces(source)
+        && source
+            .component_materials
+            .values()
+            .all(|id| source.material(id).is_none())
         && source.body_attributes.values().all(|a| {
             a.material
                 .as_deref()
                 .and_then(|id| source.material(id))
                 .is_none()
                 && a.appearance.is_none()
+                // Nor a print orientation (mitcad#2910).
+                && a.print_bed_face.is_none()
+                && a.print_down.is_none()
         })
 }
 
 impl<K: Kernel> Document<K> {
-    /// What the source design `configured` (a derived part's source in the
-    /// part's row and values, `label` naming it) gives each body of the
-    /// part (mitcad#1923), the images of its own appearances read from
-    /// `origin`. The design is evaluated to know which bodies it shows,
-    /// unless it gives no body anything.
+    /// What the source design `configured` (the design of the derived
+    /// part's source `source` in the part's row and values) gives each body
+    /// of the part (mitcad#1923), the images of its own appearances read
+    /// from `origin`. The design is evaluated to know which bodies it
+    /// shows, unless it gives no body anything. `only`: the part's bodies
+    /// by name when it is one part of a library design of several parts
+    /// (mitcad#2909, the derived part's `bodies`), else empty.
     pub(super) fn part_looks(
         &self,
         configured: &DocState,
-        label: &str,
+        source: &LibrarySourceDef,
         origin: &LookOrigin,
+        only: &[String],
     ) -> Result<PartLooks, ModelError> {
+        let label = source.label();
         if gives_nothing(configured) {
             return Ok(None);
         }
@@ -556,9 +756,54 @@ impl<K: Kernel> Document<K> {
             (LookOrigin::Library(_), None) => CopySource::Document(None),
             (LookOrigin::Folder(folder), _) => CopySource::Document(folder.as_deref()),
         };
-        let (_, looks) = self.design_shapes_looked(configured, label, Some(&from))?;
-        Ok(Some(looks))
+        let ((bodies, _), mut looks) =
+            self.design_shapes_looked(configured, &label, Some(&from))?;
+        // A part cut to length names its square ends' faces after its ends
+        // (`DerivedPartDef`'s evaluation): so do their painted faces.
+        if let Some(length) = part_length(configured, source) {
+            for (body, look) in bodies.iter().zip(&mut looks) {
+                if look.named_looks.is_empty() {
+                    continue;
+                }
+                for end in [false, true] {
+                    let z = if end { length } else { 0.0 };
+                    let faces =
+                        crate::features::derived_part::end_faces(&self.kernel, &body.shape, z, end);
+                    for (face, _) in &mut look.named_looks {
+                        if matches!(face, PartFace::Named(name) if faces.contains(name)) {
+                            *face = PartFace::End(end);
+                        }
+                    }
+                }
+            }
+        }
+        if only.is_empty() {
+            return Ok(Some(looks));
+        }
+        // As the derived part keeps them: the bodies of those names.
+        Ok(Some(
+            bodies
+                .iter()
+                .zip(looks)
+                .filter(|(body, _)| body.name.as_ref().is_some_and(|n| only.contains(n)))
+                .map(|(_, look)| look)
+                .collect(),
+        ))
     }
+}
+
+/// The length a derived part of `source` made from its design
+/// `configured` is cut to, when its source is a part cut to length (its
+/// `build` block names the length's parameter), as the part's evaluation
+/// takes it.
+fn part_length(configured: &DocState, source: &LibrarySourceDef) -> Option<f64> {
+    let meta = crate::build::BuildMeta::read(source.build.as_ref()?).ok()?;
+    let name = meta.length?.parameter;
+    if name.is_empty() {
+        return None;
+    }
+    let id = configured.parameters.find(&name)?;
+    configured.parameters.value(id).filter(|v| v.is_finite())
 }
 
 impl DocState {
@@ -567,7 +812,9 @@ impl DocState {
     /// (`looks`, mitcad#1923): each body whose material is still the one
     /// the source gave it before (none for a link made before mitcad#1921)
     /// takes the new one, a material set on it by hand or by a binding
-    /// stays; appearances alike. The link records what was given.
+    /// stays; appearances alike, those of the faces painted in the source
+    /// face by face (mitcad#2940: the part's face named after the source's,
+    /// `<part>:part(<name>)`). The link records what was given.
     pub(super) fn give_part_looks(
         &mut self,
         component: ComponentUid,
@@ -581,11 +828,19 @@ impl DocState {
             .map(|l| l.given.clone())
             .unwrap_or_default();
         let mut given = Vec::new();
+        // The print orientations given (mitcad#2910), one per body.
+        let downs: Vec<Option<PrintDown>> = looks.iter().flatten().map(|l| l.print_down).collect();
         for look in looks.iter().flatten() {
             let (material, appearance) = self.take_source_look(look);
+            let faces = look
+                .named_looks
+                .iter()
+                .map(|(face, face_look)| (part_face(part, face), self.take_look(face_look)))
+                .collect();
             given.push(LinkLook {
                 material,
                 appearance,
+                faces,
             });
         }
         let count = before.len().max(given.len());
@@ -600,6 +855,15 @@ impl DocState {
             if attributes.appearance_expr.is_none() && attributes.appearance == was.appearance {
                 attributes.appearance = now.appearance;
             }
+            // Recorded under the part's uid of the time (a copy of the
+            // component gives its part another one).
+            let was_faces: BTreeMap<String, String> = was
+                .faces
+                .iter()
+                .map(|(face, id)| (of_part(part, face), id.clone()))
+                .collect();
+            follow_face_looks(&mut attributes, &was_faces, &now.faces);
+            take_print_down(&mut attributes, downs.get(i).copied().flatten());
             if attributes.is_default() {
                 self.body_attributes.remove(&uid);
             } else {

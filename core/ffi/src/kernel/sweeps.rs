@@ -70,6 +70,12 @@ pub mod ffi {
         profile_body: usize,
         profile_face: String,
         profile_key: String,
+        /// Points as profiles (mitcad#4115): a tip at the path's start
+        /// when `has_start_tip`, at its end when `has_end_tip`.
+        has_start_tip: bool,
+        start_tip: [f64; 3],
+        has_end_tip: bool,
+        end_tip: [f64; 3],
     }
 
     /// A loft section: `kind` 0 a region (`index` into the frames and
@@ -124,6 +130,12 @@ pub mod ffi {
         end_has_face: bool,
         end_face_body: usize,
         end_face: String,
+        /// Direction ends by quarters round a whole circle (mitcad#2794).
+        start_quarters: bool,
+        end_quarters: bool,
+        /// Reverse Edge Pairing of open chains (mitcad#4438); the faces
+        /// above are a Tangent end's at a chain too.
+        reverse_pairing: bool,
     }
 
     /// `section` 0 circular, 1 square, 2 triangular; `thickness` 0 for a
@@ -150,6 +162,9 @@ pub mod ffi {
         section: u8,
         position: u8,
         size: f64,
+        /// The start's flat and transition, the end's transition and flat
+        /// (radians; mitcad#3361).
+        ends: [f64; 4],
     }
 
     /// `geometry::HelixSweepSpec` without the profiles (FreeCAD's
@@ -163,6 +178,8 @@ pub mod ffi {
         growth: f64,
         flip: bool,
         freecad: bool,
+        /// With `freecad`, FreeCAD 0.21's construction (mitcad#2818).
+        freecad_0_21: bool,
         /// The start's flat and transition, the end's transition and flat
         /// (radians; mitcad#235).
         ends: [f64; 4],
@@ -449,6 +466,11 @@ fn sweep_with(
             Some(PathFrame::ConstantBinormal(b)) => b,
             _ => [0.0, 0.0, 1.0],
         },
+        // Points as profiles (mitcad#4115).
+        has_start_tip: spec.tips[0].is_some(),
+        start_tip: spec.tips[0].unwrap_or_default(),
+        has_end_tip: spec.tips[1].is_some(),
+        end_tip: spec.tips[1].unwrap_or_default(),
     };
     // OCCT's pipe shell does not look at its progress range: a call that
     // does not return is given up (mitcad#1922).
@@ -572,6 +594,9 @@ pub fn loft(spec: &LoftSpec<'_, SharedPtr<Shape>>) -> Result<SharedPtr<Shape>, K
         end_has_face,
         end_face_body,
         end_face,
+        start_quarters: spec.start.quarters,
+        end_quarters: spec.end.quarters,
+        reverse_pairing: spec.reverse_pairing,
     };
     // OCCT's lofts (through sections, the pipe shell along a centerline) do
     // not look at their progress range (mitcad#1922).
@@ -624,6 +649,7 @@ pub fn coil(spec: &CoilSpec) -> Result<SharedPtr<Shape>, KernelError> {
             CoilPosition::Outside => 2,
         },
         size: spec.size,
+        ends: spec.ends,
     };
     // A coil's helical sweep has no progress range either (mitcad#1922).
     let feature = spec.feature.to_string();
@@ -651,6 +677,7 @@ pub fn helix(
         growth: spec.growth,
         flip: spec.flip,
         freecad: spec.freecad,
+        freecad_0_21: spec.freecad_0_21,
         ends: spec.ends,
         piece_shift: spec.piece_shift,
     };

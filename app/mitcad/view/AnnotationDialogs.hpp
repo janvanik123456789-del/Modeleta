@@ -12,6 +12,9 @@
 // Each logs, for UI tests, "<title> dialog opened: <what it starts with>"
 // and, on OK, "<title> dialog: <the change as JSON>".
 
+#include <QColor>
+#include <QIcon>
+#include <functional>
 #include <functional>
 #include <optional>
 #include <utility>
@@ -24,6 +27,8 @@
 #include <QStringList>
 
 class QWidget;
+
+class QMenu;
 
 namespace mitcad {
 
@@ -82,6 +87,11 @@ struct FormattedText {
   static FormattedText of(const QString& text, const QJsonObject& format, double height, const QJsonArray& rich = {},
                           double width = 0.0);
 };
+// The Text editor's parts that the table's window shows too: the picture of
+// an alignment (0 left, 1 centre, 2 right) and the menu of the signs.
+QIcon textAlignIcon(int kind, const QColor& color);
+void fillSignMenu(QMenu* menu, QObject* owner, const std::function<void(const QString&)>& insert);
+
 // The editor of a drawing's text, like a word processor's: a ribbon (family,
 // letters' height in mm, bold, italic, underline, strike, colour, alignment,
 // the signs drawings use) over the text, each part of it in its own

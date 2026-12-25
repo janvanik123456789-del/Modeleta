@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Bound length (mitcad#375, `commands.md`, "BUILD: profile assemblies"):
+//! Bound length (mitcad#375, `reference/build.md`, "BUILD: profile assemblies"):
 //! a length measured along a ray, set into the feature's own reference
 //! parameter, which a derived part after it takes as its length. The ray
 //! starts at `from`'s frame (geometry of an occurrence, as a joint's
@@ -211,11 +211,13 @@ impl BoundLengthDef {
             JointOrigin {
                 occurrence: self.from.occurrence.clone(),
                 geometry: self.from.geometry.clone(),
+                direction: None,
                 frame_override: None,
             },
             JointOrigin {
                 occurrence: self.to.occurrence.clone(),
                 geometry: self.to.geometry.clone(),
+                direction: None,
                 frame_override: None,
             },
         ]

@@ -2,7 +2,7 @@
 //! Gears (mitcad#472): the `gear_values` query (the derived values a Gear
 //! panel shows: diameters, pitch, the mesh's centre distance) and the
 //! `link_gears` command (the motion link between two meshed gears'
-//! joints). See `commands.md`, "Gears".
+//! joints). See `reference/holes-machine-elements.md`, "Gears".
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -129,9 +129,21 @@ impl<K: Kernel> GearsOps<K> for Document<K> {
             let mate = self.gear_values_of(mesh.gear)?;
             match gear::mesh_values(&values, &mate) {
                 Ok((distance, ra, rb)) => {
-                    result["centre_distance"] = json!(distance);
+                    // A crown gear's axis crosses its pinion's (mitcad#2607):
+                    // the pinion's axis lies that far from its pitch plane.
+                    if values.kind == GearKind::Crown || mate.kind == GearKind::Crown {
+                        result["pitch_plane_distance"] = json!(distance);
+                    } else {
+                        result["centre_distance"] = json!(distance);
+                    }
                     result["mate"] = json!(mesh.gear);
-                    if values.kind != GearKind::Rack && mate.kind != GearKind::Rack {
+                    // A hypocycloid disc and its pin ring (mitcad#2607): the
+                    // drive's reduction, the disc's lobes.
+                    if values.kind == GearKind::HypocycloidDisc {
+                        result["ratio"] = json!(values.teeth.round());
+                    } else if mate.kind == GearKind::HypocycloidDisc {
+                        result["ratio"] = json!(mate.teeth.round());
+                    } else if values.kind != GearKind::Rack && mate.kind != GearKind::Rack {
                         result["ratio"] = json!(mate.teeth / values.teeth);
                     }
                     result["pitch_radii"] = json!([ra, rb]);
@@ -164,6 +176,14 @@ impl<K: Kernel> GearsOps<K> for Document<K> {
         let mate_uid = mesh.gear;
         let mate = self.gear_values_of(mate_uid)?;
         gear::mesh_values(&values, &mate).map_err(ApiError)?;
+        // A hypocycloid disc (mitcad#2607): its centre circles its pin
+        // ring's axis, which no joint's turn follows.
+        if values.kind == GearKind::HypocycloidDisc || mate.kind == GearKind::HypocycloidDisc {
+            return Err(ApiError(
+                "a hypocycloid disc is not linked to its pin ring: its centre circles the ring's axis as it turns, which a joint's turn about a fixed axis cannot follow"
+                    .to_owned(),
+            ));
+        }
         let (a, b) = (
             self.gear_joint(mate_uid, mate.kind)?,
             self.gear_joint(gear, values.kind)?,
@@ -183,7 +203,16 @@ impl<K: Kernel> GearsOps<K> for Document<K> {
                 }
             }
         }
-        let (ra, rb) = (mate.tooth().pitch_radius(), values.tooth().pitch_radius());
+        // A worm and its wheel (mitcad#2607) turn at the ratio of their
+        // teeth (the worm's starts), not of their pitch radii.
+        let (ra, rb) = if values.kind.worm_pair() {
+            (
+                mate.teeth * mate.module / 2.0,
+                values.teeth * values.module / 2.0,
+            )
+        } else {
+            (mate.tooth().pitch_radius(), values.tooth().pitch_radius())
+        };
         let coupling = match (mate.kind, values.kind) {
             (GearKind::Rack, _) => json!({"type": "rack_pinion", "radius": rb}),
             (_, GearKind::Rack) => json!({"type": "rack_pinion", "radius": ra}),

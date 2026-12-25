@@ -20,7 +20,7 @@ use super::{
 use crate::kernel::Kernel;
 use crate::parameters::ParamId;
 
-/// What a row holds (commands.md, "Assembly constraints").
+/// What a row holds (reference/assemblies.md, "Assembly constraints").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConstraintType {
@@ -102,6 +102,10 @@ pub struct ConstraintRow<P = ParamId> {
     /// An insert holds its turn about the axis (`angle`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub lock_rotation: bool,
+    /// A center also holds a parallel to b (mitcad#3495): planar faces'
+    /// normals along each other, an axis along the planes or b's axis.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub parallel: bool,
 }
 
 impl<P> ConstraintRow<P> {
@@ -128,6 +132,7 @@ impl<P> ConstraintRow<P> {
                 min: slot(&format!("limits.min{suffix}"), &l.min)?,
                 max: slot(&format!("limits.max{suffix}"), &l.max)?,
                 rest: slot(&format!("limits.rest{suffix}"), &l.rest)?,
+                return_on_release: l.return_on_release,
             }),
             None => None,
         };
@@ -142,6 +147,7 @@ impl<P> ConstraintRow<P> {
             flip: self.flip,
             limits,
             lock_rotation: self.lock_rotation,
+            parallel: self.parallel,
         })
     }
 
@@ -174,8 +180,15 @@ impl<P> ConstraintRow<P> {
         if self.lock_rotation && !kind.is_insert() {
             return Err("lock_rotation is for insert rows".to_owned());
         }
+        if self.parallel && kind != T::Center {
+            return Err("parallel is for center rows".to_owned());
+        }
         if self.limits.is_some() && !matches!(kind, T::Align | T::Angle) {
             return Err("limits are for align and angle rows".to_owned());
+        }
+        // Return on release is a joint's (mitcad#2812).
+        if self.limits.as_ref().is_some_and(|l| l.return_on_release) {
+            return Err("return_on_release is for the limits of joints".to_owned());
         }
         if self.offset.is_some() && !matches!(kind, T::Align | T::Insert) {
             return Err("offset is for align and insert rows".to_owned());
@@ -279,7 +292,8 @@ impl FeatureInfo for ConstraintSetDef {
             row.check_fields().map_err(|e| format!("{label}: {e}"))?;
             for (key, origin) in row.origins() {
                 origin
-                    .check(ctx)
+                    .check_undirected()
+                    .and_then(|()| origin.check(ctx))
                     .map_err(|e| format!("{label}: {key}: {e}"))?;
             }
             if row.a.occurrence.is_empty() && row.b.occurrence.is_empty() {

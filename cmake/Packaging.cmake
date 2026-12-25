@@ -119,6 +119,8 @@ install(FILES "${PROJECT_SOURCE_DIR}/third_party/material-properties/LICENSE"
   DESTINATION licenses/material-properties)
 # SolidCraft's format upgrade steps, adapted for the .solidcraft import (third_party/solidcraft).
 install(FILES "${PROJECT_SOURCE_DIR}/third_party/solidcraft/LICENSE-MIT" DESTINATION licenses/solidcraft)
+# CADCraft's drafting store, adapted for the drawings' 2D drafting (third_party/cadcraft, mitcad#4734).
+install(FILES "${PROJECT_SOURCE_DIR}/third_party/cadcraft/LICENSE-MIT" DESTINATION licenses/cadcraft)
 # QtKeychain, linked statically (cmake/Keychain.cmake).
 install(FILES "${MITCAD_QTKEYCHAIN_LICENSE}" DESTINATION licenses/qtkeychain)
 install(DIRECTORY "${mitcad_vcpkg_prefix}/share/"
@@ -146,7 +148,7 @@ set(CPACK_PACKAGE_VENDOR "MitCad developers")
 set(CPACK_PACKAGE_CONTACT "MitCad developers <devs@mitcad.org>")
 set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "${PROJECT_DESCRIPTION}")
 set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
-set(mitcad_package_name "mitcad-${PROJECT_VERSION}-windows-x64")
+set(mitcad_package_name "mitcad-${MITCAD_VERSION_TEXT}-windows-x64")
 set(CPACK_PACKAGE_FILE_NAME "${mitcad_package_name}")
 set(CPACK_PACKAGE_INSTALL_DIRECTORY "Mitcad")
 set(CPACK_RESOURCE_FILE_LICENSE "${PROJECT_SOURCE_DIR}/LICENSE")
@@ -162,7 +164,7 @@ set(CPACK_STRIP_FILES OFF)
 # the .mitcad file type and an uninstall of an earlier version in the same
 # scope before the new one is put in.
 set(CPACK_MODULE_PATH "${PROJECT_SOURCE_DIR}/packaging/windows" ${CMAKE_MODULE_PATH})
-set(CPACK_NSIS_DISPLAY_NAME "MitCad ${PROJECT_VERSION}")
+set(CPACK_NSIS_DISPLAY_NAME "MitCad ${MITCAD_VERSION_TEXT}")
 set(CPACK_NSIS_PACKAGE_NAME "MitCad")
 set(CPACK_NSIS_INSTALLED_ICON_NAME "bin\\\\mitcad.exe")
 set(CPACK_PACKAGE_EXECUTABLES "mitcad" "MitCad")

@@ -5,19 +5,24 @@
 use serde::Deserialize;
 
 use super::{
-    DocState, Document, ModelError, MovePlan, PlannedGroup, follow_cut_scopes, has_origins,
+    DocState, Document, Follow, ModelError, MovePlan, PlannedGroup, follow_cut_scopes, has_origins,
     invalid, plane_features, set_component,
 };
 use crate::assembly::inverse;
+use crate::datum::Datum;
 use crate::document::same_placement;
+use crate::features::construction::plane::PlaneRebase;
+use crate::features::construction::{ConstructionPlaneDef, GeomRef, Want};
 use crate::features::extrude::{Extent, Side, Start};
 use crate::features::extrude_scope::ComponentMove;
-use crate::features::{FeatureDef, FrameDef, OccurrencePath};
+use crate::features::{FeatureDef, FeatureInfo, FrameDef, OccurrencePath, SketchPlane};
 use crate::ids::{BodyUid, ComponentUid, FeatureUid, OccurrenceUid};
 use crate::kernel::Kernel;
 use crate::links::OccurrenceLink;
-use crate::recompute::Read;
+use crate::profile::SketchFrame;
+use crate::recompute::{Read, Recomputed};
 use crate::transform::Transform;
+use mitcad_vec3::{cross, dot, norm, sub};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -194,7 +199,7 @@ impl<K: Kernel> Document<K> {
             ));
         }
         if matches!(destination, MoveDestination::Existing { .. }) {
-            self.check_destination_features(&groups[0], component, &transform)?;
+            self.check_destination_features(&groups[0], plan.source, component, &transform)?;
         }
         Ok(DestinationContext {
             source,
@@ -209,6 +214,7 @@ impl<K: Kernel> Document<K> {
     fn check_destination_features(
         &self,
         group: &PlannedGroup,
+        source: ComponentUid,
         target: ComponentUid,
         transform: &Transform,
     ) -> Result<(), ModelError> {
@@ -240,11 +246,23 @@ impl<K: Kernel> Document<K> {
         if transform.is_identity() {
             return Ok(());
         }
+        let moved: BTreeSet<FeatureUid> = group.features.iter().copied().collect();
         for uid in &group.features {
             let entry = self.state.entry(*uid).expect("planned feature");
             let supported = match &entry.def {
                 FeatureDef::Sketch(sketch) => {
-                    sketch.plane_link.is_none() && sketch.plane.origin_frame().is_some()
+                    sketch.plane_link.is_none()
+                        && (sketch.plane.origin_frame().is_some()
+                            // On a construction plane that moves with it
+                            // and keeps its axes (mitcad#3413): its frame
+                            // on the plane stays.
+                            || matches!(sketch.plane,
+                                SketchPlane::Construction(plane) if moved.contains(&plane)))
+                }
+                // Made again in the destination's coordinates (mitcad#3413).
+                FeatureDef::ConstructionPlane(plane) => {
+                    self.check_plane_rebase(&entry.name, *uid, plane, source, &moved)?;
+                    true
                 }
                 FeatureDef::Extrude(extrude) => {
                     matches!(extrude.start, Start::ProfilePlane | Start::Offset { .. })
@@ -270,6 +288,101 @@ impl<K: Kernel> Document<K> {
             }
         }
         Ok(())
+    }
+
+    /// Whether a construction plane moving with `moved` keeps its place
+    /// and orientation in a component placed differently (mitcad#3413):
+    /// its definition is made again there from inputs that move with it,
+    /// that other components hold (read through its links), or that become
+    /// fixed where they were (origin datums, fixed geometry). Refused,
+    /// saying why, when its definition or an input depends on the
+    /// component's axes.
+    fn check_plane_rebase(
+        &self,
+        name: &str,
+        uid: FeatureUid,
+        plane: &ConstructionPlaneDef,
+        source: ComponentUid,
+        moved: &BTreeSet<FeatureUid>,
+    ) -> Result<(), ModelError> {
+        let refuse = |why: &str| {
+            invalid(format!(
+                "{name} cannot keep its place in a destination placed differently: {why}; \
+                 choose Create New or a destination with the same placement"
+            ))
+        };
+        let mut kind = plane.rebase_kind().map_err(refuse)?;
+        for feature in plane.references().features {
+            if moved.contains(&feature) {
+                continue;
+            }
+            match self.state.entry(feature) {
+                Some(other) if other.component != source => {}
+                Some(other) => {
+                    return Err(refuse(&format!("it uses {}, which stays", other.name)));
+                }
+                None => return Err(refuse("it uses geometry that is missing")),
+            }
+        }
+        for (reference, want) in plane.rebase_inputs() {
+            match (reference, want) {
+                (GeomRef::Face { .. }, Want::Plane) => kind = PlaneRebase::Placement,
+                (GeomRef::Face { .. }, Want::Line | Want::Axis) => {
+                    return Err(refuse(
+                        "it takes a line from the axis of a face, whose sense the component's axes set",
+                    ));
+                }
+                (GeomRef::Mount { .. }, _) => {
+                    return Err(refuse("it is made on a mount frame"));
+                }
+                _ => {}
+            }
+        }
+        // Its axes in the plane follow the component's: nothing may be made
+        // on them.
+        if kind == PlaneRebase::Placement
+            && let Some(user) = self
+                .features()
+                .find(|f| f.uid != uid && f.def.references().features.contains(&uid))
+        {
+            return Err(refuse(&format!(
+                "its axes in the plane follow the component's, and {} is made on them",
+                user.name
+            )));
+        }
+        Ok(())
+    }
+
+    /// The moved construction planes as the design places them now, each
+    /// with whether something is made on its axes (mitcad#3413): what
+    /// [`same_plane`] compares the result of the move with.
+    fn placed_planes(
+        &self,
+        moved: &[FeatureUid],
+        source: &[OccurrenceUid],
+    ) -> Vec<(FeatureUid, String, SketchFrame, bool)> {
+        let world = self.path_transform(source);
+        moved
+            .iter()
+            .filter_map(|uid| {
+                let entry = self.state.entry(*uid)?;
+                if !matches!(entry.def, FeatureDef::ConstructionPlane(_)) {
+                    return None;
+                }
+                let Some(Datum::Plane(plane)) = self.datum(*uid) else {
+                    return None;
+                };
+                let used = self
+                    .features()
+                    .any(|f| f.uid != *uid && f.def.references().features.contains(uid));
+                Some((
+                    *uid,
+                    entry.name.clone(),
+                    world.apply_frame(&plane.frame()),
+                    used,
+                ))
+            })
+            .collect()
     }
 
     /// A read-only check used by the destination picker and by the command.
@@ -351,7 +464,44 @@ impl<K: Kernel> Document<K> {
             .owners
             .iter()
             .any(|(b, c)| *c == source && !group.bodies.contains(b));
-        self.apply_move(|state| {
+        // Decals on faces of the moved bodies keep where they lie
+        // (mitcad#2555): an existing destination placed differently rebuilds
+        // the bodies in its coordinates (`rebase_sketches`), and a face's
+        // coordinates start from its component's origin and axes. A new
+        // destination is placed so that its coordinates are the source's.
+        let decals = if matches!(destination, MoveDestination::Existing { .. })
+            && !context.transform.is_identity()
+        {
+            self.decals_rebased(&group.bodies, &context.source, &context.transform)
+        } else {
+            Vec::new()
+        };
+        // The moved construction planes keep their place and orientation in
+        // the design (mitcad#3413): checked on the result before the move
+        // is kept, so a definition that would turn is refused.
+        let planes = if matches!(destination, MoveDestination::Existing { .. })
+            && !context.transform.is_identity()
+        {
+            self.placed_planes(&group.features, &context.source)
+        } else {
+            Vec::new()
+        };
+        let target_world = self.path_transform(&context.target);
+        let verify = |result: &Recomputed<K::Shape>| {
+            for (uid, name, before, used) in &planes {
+                let Some(Datum::Plane(after)) = result.datums.get(uid).map(|d| d.value) else {
+                    continue;
+                };
+                if !same_plane(before, &target_world.apply_frame(&after.frame()), *used) {
+                    return Err(invalid(format!(
+                        "{name} would not keep its place and orientation in the destination; \
+                         choose Create New or a destination with the same placement"
+                    )));
+                }
+            }
+            Ok(())
+        };
+        self.apply_move_checked(verify, |state| {
             let created = matches!(destination, MoveDestination::New { .. });
             let (component, target) = if let MoveDestination::New { name, .. } = destination {
                 let name = name.as_ref().unwrap_or(&default_name);
@@ -374,6 +524,7 @@ impl<K: Kernel> Document<K> {
                 (component, target)
             } else {
                 rebase_sketches(state, &group.features, &context.transform);
+                rebase_planes(state, &group.features, &context.transform);
                 (context.component, context.target.clone())
             };
             set_component(state, &group.features, component);
@@ -403,6 +554,22 @@ impl<K: Kernel> Document<K> {
             state.follow_set_members(&moved, &group.bodies, &|p: &OccurrencePath| {
                 (p.0 == context.source).then(|| path.clone())
             });
+            // Comments, decals and drawings' recorded bodies and picks of
+            // the moved bodies (mitcad#2555), as Move into Component's.
+            state.follow(&Follow::Destination {
+                bodies: &group.bodies,
+                from: &context.source,
+                to: &target,
+            });
+            for (name, center, angle) in &decals {
+                if let Some(decal) = state.decals.iter_mut().find(|d| d.name == *name) {
+                    decal.center = *center;
+                    decal.angle = *angle;
+                }
+            }
+            // Explode views' steps of the moved bodies and their
+            // directions' geometry (mitcad#2572), as Move into Component's.
+            state.follow_explode_destination(&moved, &group.bodies, &context.source, &target);
             let label = format!(
                 "Move Features of {label_source} into {}",
                 state.assembly.name(component)
@@ -429,8 +596,16 @@ fn rebase_sketches(state: &mut DocState, moved: &[FeatureUid], transform: &Trans
         if !moved.contains(&entry.uid) {
             continue;
         }
+        // A sketch on a construction plane that moves with it keeps its
+        // frame on the plane (mitcad#3413); one on an origin plane takes a
+        // frame that puts it where it was.
+        let FeatureDef::Sketch(sketch) = &entry.def else {
+            continue;
+        };
+        let Some(plane) = sketch.plane.origin_frame() else {
+            continue;
+        };
         if let FeatureDef::Sketch(sketch) = &mut Arc::make_mut(entry).def {
-            let plane = sketch.plane.origin_frame().expect("validated origin plane");
             let desired = transform.apply_frame(&sketch.place(&plane));
             let to_plane = inverse(&Transform::between_frames(
                 &crate::profile::SketchFrame::XY,
@@ -444,6 +619,39 @@ fn rebase_sketches(state: &mut DocState, moved: &[FeatureUid], transform: &Trans
             }));
         }
     }
+}
+
+/// Construction planes in the destination's coordinates (mitcad#3413):
+/// their origin datums and fixed geometry become fixed geometry where it
+/// was ([`ConstructionPlaneDef::rebase`]).
+fn rebase_planes(state: &mut DocState, moved: &[FeatureUid], transform: &Transform) {
+    if transform.is_identity() {
+        return;
+    }
+    for entry in &mut state.features {
+        if !moved.contains(&entry.uid) || !matches!(entry.def, FeatureDef::ConstructionPlane(_)) {
+            continue;
+        }
+        if let FeatureDef::ConstructionPlane(plane) = &mut Arc::make_mut(entry).def {
+            plane.rebase(transform);
+        }
+    }
+}
+
+/// Whether two planes in the design are the same: the same normal and
+/// place, and with `axes` the same origin and in-plane axes too.
+fn same_plane(before: &SketchFrame, after: &SketchFrame, axes: bool) -> bool {
+    let (n0, n1) = (
+        cross(before.x_axis, before.y_axis),
+        cross(after.x_axis, after.y_axis),
+    );
+    let place = 1e-6 * norm(before.origin).max(norm(after.origin)).max(1.0);
+    let close = |a: [f64; 3], b: [f64; 3], tolerance: f64| norm(sub(a, b)) <= tolerance;
+    close(n0, n1, 1e-7)
+        && dot(n0, sub(after.origin, before.origin)).abs() <= place
+        && (!axes
+            || close(before.origin, after.origin, place)
+                && close(before.x_axis, after.x_axis, 1e-7))
 }
 
 /// Links are rooted at the design, so a sibling/ancestor destination
@@ -489,6 +697,29 @@ fn relocate_links(
             FeatureDef::Sweep(sweep) => {
                 for (body, link) in &mut sweep.body_links {
                     follow(link, &BTreeSet::from([body.feature]), own);
+                }
+            }
+            // An Isoparametric Curve on another component's face
+            // (mitcad#2554), as a sweep's.
+            FeatureDef::IsoparametricCurve(iso) => {
+                for (body, link) in &mut iso.links {
+                    follow(link, &BTreeSet::from([body.feature]), own);
+                }
+            }
+            // A Blend Curve from another component's edge (mitcad#3118).
+            FeatureDef::BlendCurve(blend) => {
+                for (body, link) in &mut blend.links {
+                    follow(link, &BTreeSet::from([body.feature]), own);
+                }
+            }
+            // A Curve on Face on another component's face (mitcad#3532).
+            FeatureDef::CurveOnFace(curve) => {
+                for (body, link) in &mut curve.links {
+                    follow(link, &BTreeSet::from([body.feature]), own);
+                }
+                // Its ends at what other components hold (mitcad#4183).
+                for (datum, link) in &mut curve.datum_links {
+                    follow(link, &BTreeSet::from([*datum]), own);
                 }
             }
             FeatureDef::SplitBody(split) => {
@@ -558,7 +789,28 @@ fn relocate_links(
                     follow(link, &BTreeSet::from([*datum]), own);
                 }
             }
-            _ => {}
+            // A primitive on another component's face (mitcad#4306).
+            def => {
+                if let Some(links) = def.primitive_links_mut() {
+                    for (body, link) in links {
+                        follow(link, &BTreeSet::from([body.feature]), own);
+                    }
+                }
+            }
+        }
+        // Sketch profiles of other components (mitcad#3553, mitcad#3585):
+        // a moved sketch is seen at the destination, and a moved feature
+        // sees them from it, as a construction plane's datums.
+        for slot in def.profile_slots_mut() {
+            if let Some(link) = slot.link {
+                follow(link, &BTreeSet::from([*slot.sketch]), own);
+            }
+        }
+        // The curves of other components a path runs along (mitcad#5438).
+        if let Some(links) = def.path_links_mut() {
+            for (feature, link) in links {
+                follow(link, &BTreeSet::from([*feature]), own);
+            }
         }
         if def != entry.def {
             Arc::make_mut(entry).def = def;

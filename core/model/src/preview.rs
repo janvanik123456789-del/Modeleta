@@ -13,7 +13,8 @@
 //!   (`O1/O4`, or by names `Arm:1/Pin:2`: what it places), or a body's name.
 //! - Each body is meshed once per picture, within a thousandth of its
 //!   box's diagonal (0.01 to 0.5 mm) and 12 degrees, as the 3D view meshes
-//!   it, on a copy of its shape.
+//!   it, on a copy of its shape. A mesh body is shaded with its sharp
+//!   edges kept, as the 3D view draws it (mitcad#2852, `crease_shaded`).
 //! - `colors`, `highlight`, `section` and `explode` (mitcad#1487):
 //!   [`inspect`].
 //! - `overlay` (mitcad#1488, `preview/overlay.rs`): what Print Analysis'
@@ -48,6 +49,10 @@ mod overlay;
 
 // Line art as SVG (mitcad#1736): the edges seen, hidden lines removed.
 mod lines;
+
+// Mesh bodies shaded with their sharp edges kept (mitcad#2852).
+#[cfg(test)]
+mod shading_tests;
 pub use lines::LineArt;
 pub use mitcad_preview::Format;
 
@@ -315,14 +320,39 @@ impl<K: Kernel> Document<K> {
         })
     }
 
-    /// The scene of the placements: each body meshed once.
+    /// A picture begins in a model job (the live server's `model_render`,
+    /// mitcad#5519): for tests the job's delay
+    /// ([`crate::RecomputeMonitor::set_test_delay`]) makes it that much
+    /// longer, ending early on a cancel; a cancelled job stops. Without a
+    /// job (the headless server) nothing.
+    fn picture_begins(&self) -> Result<(), ModelError> {
+        if let Some(monitor) = self.monitor() {
+            monitor.test_pause();
+        }
+        self.export_stopped()
+    }
+
+    /// The placement `position` of `total` of a picture in a model job
+    /// (mitcad#5519): the job's progress shows the body it draws and how
+    /// far the picture is; a cancelled job stops before the body.
+    fn picture_step(&self, position: usize, total: usize, body: BodyUid) -> Result<(), ModelError> {
+        if let Some(monitor) = self.monitor() {
+            monitor.evaluating(&self.body_name(body));
+            // The cancel is the check below, with the memory guard's reason.
+            let _ = monitor.enter(position, total);
+        }
+        self.export_stopped()
+    }
+
+    /// The scene of the placements: each body meshed once. A cancelled
+    /// model job stops between the bodies (mitcad#5519).
     fn preview_scene(
         &self,
         instances: &[InstanceView],
         looks: &inspect::Looks,
         print_colors: bool,
         warnings: &mut Vec<String>,
-    ) -> (Scene, Vec<BodyUid>) {
+    ) -> Result<(Scene, Vec<BodyUid>), ModelError> {
         struct Meshed {
             faces: FaceMeshes,
             kind: BodyKind,
@@ -334,6 +364,7 @@ impl<K: Kernel> Document<K> {
         let mut scene = Scene::default();
         let mut bodies = Vec::new();
         for (index, instance) in instances.iter().enumerate() {
+            self.picture_step(index, instances.len(), instance.body)?;
             let entry = meshed.entry(instance.body).or_insert_with(|| {
                 self.mesh_body(instance.body, warnings)
                     .map(|(faces, kind, colors, see_through)| Meshed {
@@ -379,7 +410,7 @@ impl<K: Kernel> Document<K> {
             }
             scene.meshes.push(mesh);
         }
-        (scene, bodies)
+        Ok((scene, bodies))
     }
 
     /// A placed mesh in the colours of the filaments its placement prints
@@ -512,34 +543,49 @@ impl<K: Kernel> Document<K> {
             max_edge: 0.0,
         };
         let faces = match self.kernel().face_meshes(shape, &tolerance) {
+            // A mesh body shaded with its sharp edges kept, as the 3D view
+            // draws it (mitcad#2852).
+            Ok(faces) if kind == BodyKind::Mesh => crease_shaded(faces),
             Ok(faces) => faces,
             Err(e) => {
                 warnings.push(format!("{name} ({uid}) is not drawn: {e}"));
                 return None;
             }
         };
-        let attributes = self.body_attributes(uid);
-        let look = attributes
-            .appearance
-            .as_deref()
-            .and_then(|id| self.appearance(id));
-        let base = match look {
-            Some(appearance) => appearance.display_color(),
-            None => self.imported_color(uid).unwrap_or(raster::BODY_COLOR),
-        };
+        // A copy's appearance is its source's too (mitcad#3103).
+        let look = self.body_appearance(uid).and_then(|id| self.appearance(id));
         let see_through = look.is_some_and(|a| a.opacity < 1.0 || a.transmission > 0.5);
+        let (base, own) = self.body_display_colors(uid);
         let count = faces.face_triangles.len().max(1);
         let mut colors = vec![base; count];
-        for (id, indices) in self.face_appearance_indices(uid) {
-            if let Some(appearance) = self.appearance(&id) {
-                for f in indices {
-                    if let Some(color) = colors.get_mut(f) {
-                        *color = appearance.display_color();
-                    }
-                }
+        for (f, own) in own {
+            if let Some(color) = colors.get_mut(f) {
+                *color = own;
             }
         }
         Some((faces, kind, colors, see_through))
+    }
+
+    /// A body's display colours, as the picture and the shaded drawing
+    /// views paint it (mitcad#2660): its appearance's display colour, else
+    /// the colour its import gave it, else the neutral body colour; and the
+    /// faces with appearances of their own, by their index in
+    /// [`Kernel::faces`]' order, in theirs.
+    pub fn body_display_colors(&self, uid: BodyUid) -> ([f64; 3], BTreeMap<usize, [f64; 3]>) {
+        let look = self
+            .body_appearance(uid)
+            .and_then(|id| self.appearance(id))
+            .map(|a| a.display_color());
+        let base = look.unwrap_or_else(|| self.imported_color(uid).unwrap_or(raster::BODY_COLOR));
+        let mut faces = BTreeMap::new();
+        for (id, indices) in self.face_appearance_indices(uid) {
+            if let Some(appearance) = self.appearance(&id) {
+                for f in indices {
+                    faces.insert(f, appearance.display_color());
+                }
+            }
+        }
+        (base, faces)
     }
 
     /// `model_render`'s picture at `args.size`, and within `max_bytes`
@@ -552,6 +598,9 @@ impl<K: Kernel> Document<K> {
         max_bytes: Option<u64>,
     ) -> Result<Preview, ModelError> {
         let started = Instant::now();
+        // In a model job (mitcad#5519) a cancel stops the picture before
+        // each body and each drawing.
+        self.picture_begins()?;
         let plan = self.preview_camera(args)?;
         let mut warnings = plan.warnings;
         let looks = self.preview_looks(&plan.instances, &args.inspect, &mut warnings);
@@ -560,7 +609,7 @@ impl<K: Kernel> Document<K> {
             &looks,
             args.inspect.print_colors,
             &mut warnings,
-        );
+        )?;
         // What an analysis finds, over the bodies drawn (mitcad#1488).
         let overlay_started = Instant::now();
         let overlay = match &args.overlay {
@@ -609,6 +658,7 @@ impl<K: Kernel> Document<K> {
                 edges: picture.edges,
             }
         };
+        self.export_stopped()?;
         let full = draw(args.size);
         let inline = match max_bytes {
             Some(budget) if full.png.len() as u64 > budget => {
@@ -628,6 +678,7 @@ impl<K: Kernel> Document<K> {
                         factor = f64::from(BUDGET_MIN_SIDE) / f64::from(longest);
                     }
                     let side = |s: u32| ((f64::from(s) * factor).round() as u32).max(1);
+                    self.export_stopped()?;
                     let encoded = draw([side(width), side(height)]);
                     last = (encoded.png.len(), encoded.width, encoded.height);
                     if encoded.png.len() as u64 <= budget {
@@ -669,6 +720,43 @@ fn display_deviation(diagonal: f64) -> f64 {
 
 fn elapsed(start: Instant) -> f64 {
     (start.elapsed().as_secs_f64() * 1e6).round() / 1e3
+}
+
+/// A mesh body's display mesh with its sharp edges kept (mitcad#2852), as
+/// the 3D view shades mesh bodies (mitcad#2795): each face's nodes copied
+/// once per smooth group of its triangles (neighbors parting by less than
+/// [`mitcad_preview::CREASE_DEGREES`]) with a normal each, the triangles
+/// without area left out. The kernel's normals of a face without a surface
+/// are the averages of the triangles around each shared node, which round
+/// off every hard edge and streak flat faces. Texture coordinates go with
+/// the nodes they are copies of.
+fn crease_shaded(faces: FaceMeshes) -> FaceMeshes {
+    let shading = mitcad_preview::crease_shading_by_face(
+        &faces.vertices,
+        &faces.triangles,
+        &faces.face_triangles,
+        mitcad_preview::CREASE_DEGREES,
+    );
+    let uvs = if faces.uvs.is_empty() {
+        Vec::new()
+    } else {
+        shading
+            .sources
+            .iter()
+            .map(|&s| faces.uvs.get(s as usize).copied().unwrap_or_default())
+            .collect()
+    };
+    FaceMeshes {
+        vertices: shading
+            .sources
+            .iter()
+            .map(|&s| faces.vertices[s as usize])
+            .collect(),
+        normals: shading.normals,
+        triangles: shading.triangles,
+        face_triangles: shading.face_triangles,
+        uvs,
+    }
 }
 
 /// A body's faces placed by `transform`, into `mesh` (its colours and

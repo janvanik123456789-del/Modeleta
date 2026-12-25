@@ -660,6 +660,7 @@ fn remove(edit: &mut mitcad_model::sketch::edit::SketchEdit, item: &str) -> Resu
             }
             gone
         }
+        Ref::Mid(_) => return Err(format!("{item} is the middle of a curve: delete the curve")),
         Ref::Point(_) => {
             let mut gone = vec![uid];
             gone.extend(

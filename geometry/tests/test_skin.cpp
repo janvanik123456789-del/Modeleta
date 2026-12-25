@@ -5,10 +5,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <exception>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <BRepAdaptor_Surface.hxx>
@@ -38,6 +40,7 @@
 
 #include "../src/skin.hpp"
 #include "check.hpp"
+#include "loft_outermost.hpp"
 #include "mitcad/geometry/user_error.hpp"
 
 namespace test {
@@ -218,6 +221,89 @@ void test_hermite() {
   const occ::handle<Geom_BSplineCurve> uneven = hermite_curve(three, {0, 1, 3}, false);
   CHECK(uneven->Degree() == 2 && uneven->NbPoles() == 3);
   CHECK(near_point(uneven->Value(2.0), gp_Pnt(7.0 / 3.0, 7.0 / 3.0, 0)));
+}
+
+// The curve of the blend between neighbouring points (mitcad#2533) with
+// the end derivatives.
+occ::handle<Geom_BSplineCurve> blend_curve(const std::vector<gp_Pnt>& points, const std::vector<double>& parameters,
+                                           const EndDerivatives& start, const EndDerivatives& end) {
+  const detail::BlendInterpolation basis(parameters, start.count(), end.count());
+  const auto derivatives = [](const EndDerivatives& at, int c) {
+    std::vector<double> d;
+    if (at.first) {
+      d.push_back(at.first->Coord(c));
+    }
+    if (at.second) {
+      d.push_back(at.second->Coord(c));
+    }
+    return d;
+  };
+  std::array<std::vector<double>, 3> coordinates;
+  for (int c = 1; c <= 3; ++c) {
+    std::vector<double> values;
+    for (const gp_Pnt& point : points) {
+      values.push_back(point.Coord(c));
+    }
+    coordinates[static_cast<std::size_t>(c) - 1] = basis.solve(values, derivatives(start, c), derivatives(end, c));
+  }
+  NCollection_Array1<gp_Pnt> poles(1, basis.pole_count());
+  for (int i = 1; i <= basis.pole_count(); ++i) {
+    const std::size_t k = static_cast<std::size_t>(i) - 1;
+    poles(i) = gp_Pnt(coordinates[0][k], coordinates[1][k], coordinates[2][k]);
+  }
+  return new Geom_BSplineCurve(poles, basis.knots(), basis.multiplicities(), basis.degree());
+}
+
+void test_blend() {
+  // Three points whose x is 1, 1 and 0.2 (a rail's side of two rectangles
+  // and a circle that curves in, GitHub #607's case in one coordinate).
+  // One interpolation through all three (a quadratic) gives the third a
+  // weight of -0.125 halfway between the first two and carries x to 1.1
+  // there; the blend keeps every x between its neighbours' values.
+  const std::vector<gp_Pnt> points{gp_Pnt(1, 0, 0), gp_Pnt(1, 0, 100), gp_Pnt(0.2, 0, 200)};
+  const std::vector<double> params{0.0, 1.0, 2.0};
+  const occ::handle<Geom_BSplineCurve> once = detail::interpolate_with_ends(points, params, {}, {});
+  CHECK(near(once->Value(0.5).X(), 1.1, 1e-12));
+  const occ::handle<Geom_BSplineCurve> blend = blend_curve(points, params, {}, {});
+  CHECK(blend->Degree() == 3 && blend->NbPoles() == 7);
+  for (std::size_t i = 0; i < points.size(); ++i) {
+    CHECK(near_point(blend->Value(params[i]), points[i]));
+  }
+  double most = 0.0;
+  double least = 1.0;
+  for (int k = 0; k <= 200; ++k) {
+    const double x = blend->Value(0.01 * k).X();
+    if (k <= 100) {
+      most = std::max(most, x);
+    } else {
+      least = std::min(least, x);
+    }
+  }
+  CHECK(most <= 1.0 + 1e-12 && least >= 0.2 - 1e-12);
+  // Halfway along each span the two neighbours' mean (the smooth step
+  // 3t^2 - 2t^3 at a half); still at the inner point and the free ends.
+  CHECK(near_point(blend->Value(1.5), gp_Pnt(0.6, 0, 150)));
+  CHECK(near_vec(blend->DN(1.0, 1), gp_Vec(0, 0, 0)) && near_vec(blend->DN(1.0 - 1e-9, 1), gp_Vec(0, 0, 0), 1e-6));
+  CHECK(near_vec(blend->DN(0.0, 1), gp_Vec(0, 0, 0)) && near_vec(blend->DN(2.0, 1), gp_Vec(0, 0, 0)));
+
+  // End derivatives at the ends (an end condition's takeoff), cubic with
+  // first ones, quintic with a second one, still at the inner points.
+  EndDerivatives up;
+  up.first = gp_Vec(0, 0, 150);
+  EndDerivatives in;
+  in.first = gp_Vec(-1, 0, 80);
+  const occ::handle<Geom_BSplineCurve> taken = blend_curve(points, params, up, in);
+  CHECK(taken->Degree() == 3);
+  CHECK(near_vec(taken->DN(0.0, 1), *up.first) && near_vec(taken->DN(2.0, 1), *in.first));
+  CHECK(near_vec(taken->DN(1.0, 1), gp_Vec(0, 0, 0)));
+  EndDerivatives curving = up;
+  curving.second = gp_Vec(2, 0, -40);
+  const occ::handle<Geom_BSplineCurve> fifth = blend_curve(points, params, curving, {});
+  CHECK(fifth->Degree() == 5 && fifth->NbPoles() == 11);
+  CHECK(near_vec(fifth->DN(0.0, 1), *curving.first) && near_vec(fifth->DN(0.0, 2), *curving.second, 1e-8));
+  CHECK(near_vec(fifth->DN(1.0, 1), gp_Vec(0, 0, 0)) && near_vec(fifth->DN(1.0, 2), gp_Vec(0, 0, 0), 1e-8));
+  CHECK(near_point(fifth->Value(1.0), points[1]) && near_point(fifth->Value(2.0), points[2]));
+  CHECK(throws_with([] { detail::BlendInterpolation({0.0, 0.0}, 0, 0); }, "must increase"));
 }
 
 void test_fields() {
@@ -560,6 +646,90 @@ void test_loft_conditions() {
   wrong.centerline.front().curve.kind = ModelCurveKind::Line;
   wrong.centerline.front().curve.end = gp_Pnt(0, 0, 30);
   CHECK(throws_with([&] { loft(wrong); }, "unsupported: end conditions of a loft along a centre line"));
+}
+
+// The least and the largest distance from the Z axis of the side face's
+// points halfway along the loft (sampled finely round it).
+std::pair<double, double> radii_halfway(const Shape& shape, const std::string& name) {
+  const FaceSurface f = face_surface(shape, name);
+  const double v = (f.v0 + f.v1) / 2;
+  double least = 1.0e300;
+  double most = 0.0;
+  for (int i = 0; i < 4096; ++i) {
+    const gp_Pnt p = f.surface->Value(f.u0 + (f.u1 - f.u0) * i / 4096, v);
+    const double r = std::hypot(p.X(), p.Y());
+    least = std::min(least, r);
+    most = std::max(most, r);
+  }
+  return {least, most};
+}
+
+// (mitcad#2794) Direction ends by quarters round whole circles, as the
+// `.f3d` files' lofts store them: the takeoff and the free far end's
+// derivative cubic in the angle between the circles' quarter points, the
+// chord's part of the far end's derivative with its own derivative there,
+// the rest with its derivative by the angle as over the quarter. The stored
+// bodies of the reference models have these volumes (to 1e-8): a 20 mm
+// circle on XY up to a 10 mm one 30 mm above, the condition at the large
+// one (loft_direction_0, _20, _w05, _w15) or at the small one
+// (diff_loft_condition_end).
+void test_loft_conditions_by_quarters() {
+  LoftSpec cone;
+  cone.feature = "F5";
+  cone.sections = {region_at(0, circle(1, 0, 0, 20)), region_at(30, circle(2, 0, 0, 10))};
+  cone.start = condition(LoftEnd::Kind::Direction);
+  cone.start.quarters = true;
+  const ShapePtr bulged = loft(cone);
+  CHECK_NEAR_TOL(volume(*bulged), 26843.821903, 1e-6);
+  CHECK(faces_named(*bulged, "F5:side(c1)") == 1 && edge_names_unique(*bulged));
+  // Not round between the sections: halfway up 20 - 10 / 4 at the quarter
+  // points, pulled in between them; the far end's derivative there 20 (1 +
+  // pi / 2) / 2 per quarter by the angle instead of 20 pi / 2, so its middle
+  // row is (4 + 3 k) / 8 sqrt(2) of the way out at 45 degrees, k = (1 + pi /
+  // 2) / 6.
+  const double k = (1 + kPi / 2) / 6;
+  const double middle_row = 10 + 20 * (4 + 3 * k) / 8 * std::sqrt(2.0) / 3;
+  const auto [least, most] = radii_halfway(*bulged, "F5:side(c1)");
+  CHECK_NEAR_TOL(most, 17.5, 1e-6);
+  CHECK_NEAR_TOL(least, (20 + 3 * 20 + 3 * middle_row + 10) / 8.0, 1e-6);
+  // Tilted 20 degrees out of the large circle; weights 0.5 and 1.5.
+  cone.start.angle = 20 * kPi / 180;
+  CHECK_NEAR_TOL(volume(*loft(cone)), 31037.250363, 1e-6);
+  // With Tangent Edges: Merge, as the `.f3d` dumps ask for: each circle one
+  // B-spline edge by arc length, measured as a circle all the same.
+  cone.merge_tangent = true;
+  CHECK_NEAR_TOL(volume(*loft(cone)), 31037.250363, 1e-6);
+  cone.start.angle = 0;
+  CHECK_NEAR_TOL(volume(*loft(cone)), 26843.821903, 1e-6);
+  cone.merge_tangent = false;
+  cone.start.angle = 0;
+  cone.start.weight = 0.5;
+  CHECK_NEAR_TOL(volume(*loft(cone)), 25750.378314, 1e-6);
+  cone.start.weight = 1.5;
+  CHECK_NEAR_TOL(volume(*loft(cone)), 28363.045748, 1e-6);
+  // At the small circle, 20 degrees: arriving there moving outward.
+  cone.start = condition(LoftEnd::Kind::Free);
+  cone.end = condition(LoftEnd::Kind::Direction, 1.0, 20 * kPi / 180);
+  cone.end.quarters = true;
+  CHECK_NEAR_TOL(volume(*loft(cone)), 15059.345200, 1e-6);
+  // Without quarters the fields themselves: a round loft (V = 8600 pi at
+  // weight 1 from the large circle).
+  cone.end = condition(LoftEnd::Kind::Free);
+  cone.start = condition(LoftEnd::Kind::Direction);
+  const ShapePtr even = loft(cone);
+  CHECK_NEAR_TOL(volume(*even), 8600 * kPi, 1e-6);
+  const auto [even_least, even_most] = radii_halfway(*even, "F5:side(c1)");
+  CHECK_NEAR_TOL(even_least, 17.5, 1e-6);
+  CHECK_NEAR_TOL(even_most, 17.5, 1e-6);
+  // Sections that are not whole circles take the fields themselves: a
+  // square to a square by quarters is the square loft without them.
+  LoftSpec squares;
+  squares.feature = "F5";
+  squares.sections = {region_at(0, rectangle(1, -20, -20, 40, 40)), region_at(30, rectangle(5, -10, -10, 20, 20))};
+  squares.start = condition(LoftEnd::Kind::Direction, 1.0, 10 * kPi / 180);
+  const double plain = volume(*loft(squares));
+  squares.start.quarters = true;
+  CHECK_NEAR_TOL(volume(*loft(squares)), plain, 1e-9);
 }
 
 Path line_rail(const gp_Pnt& a, const gp_Pnt& b) {
@@ -910,13 +1080,37 @@ double off_mirror(const Shape& body) {
   return worst;
 }
 
+// How far the body's side stands out beyond either of its two mirrored
+// rails in the plane y = 0 (mitcad#2374), at the levels from z0 to z1 in
+// `steps` steps (the sections' heights among them), printed: the largest
+// amount on either side, or 1e9 where a level could not be cut.
+double beyond_rails(const Shape& body, double z0, double z1, int steps) {
+  const std::vector<loft_outermost::Level> levels = loft_outermost::levels(body.occt(), z0, z1, steps);
+  double worst = 0.0;
+  double at = z0;
+  for (const loft_outermost::Level& level : levels) {
+    const double beyond = std::max(level.right_beyond, level.left_beyond);
+    if (beyond > worst) {
+      worst = beyond;
+      at = level.z;
+    }
+  }
+  std::fprintf(stderr, "  the side beyond its rails: %.3g mm at most (z = %.4g, %zu of %d levels)\n", worst, at,
+               levels.size(), steps - 1);
+  return levels.size() + 1 == static_cast<std::size_t>(steps) ? worst : 1.0e9;
+}
+
 // Two mirrored rails, bent, through rounded rectangles to a circle
 // (mitcad#2320, GitHub #607): 100 x 50 at z = 0 and 150 x 75 at z = 100,
 // rounded by 10, to a circle of radius 15 at z = 200, the rails through
 // the middles of the short sides and opposite points of the circle. The
 // body is its own mirror image in x and passes through both rails, with
 // Tangent Edges Merge (each section one closed edge, its seam off the
-// rails) and Keep (the circle starting off the rails too).
+// rails) and Keep (the circle starting off the rails too). The section is
+// stretched between the rails (mitcad#2374), the short sides' straight runs
+// moving with their rails, and the loft without the bend blends
+// neighbouring sections (mitcad#2533): each rail is the side's outermost
+// line at and between all sections (below).
 void test_loft_rails_rounded() {
   const std::array<gp_Pnt, 4> right{gp_Pnt(50, 0, 0), gp_Pnt(100, 0, 50), gp_Pnt(235.0 / 3, 0, 150),
                                     gp_Pnt(15, 0, 200)};
@@ -948,6 +1142,20 @@ void test_loft_rails_rounded() {
     const BoundingBox box = bounding_box(*body);
     CHECK(near(box.max.X(), -box.min.X(), 1e-6));
     CHECK(volume(*body) > 0);
+    // Each rail the side's outermost line at and between the sections
+    // (mitcad#2374, mitcad#2533), every 10 mm, within the rail tolerance.
+    // The stretch moves a straight run through a rail as the rail
+    // (mitcad#2374), and the loft without the bend blends the two sections
+    // on either side of each place with weights that are never negative
+    // (mitcad#2533), so its rails' vertex lines stay outermost between the
+    // sections. Before mitcad#2533 the three sections were interpolated
+    // along the loft by one quadratic, whose weight of the circle is -0.125
+    // halfway between the rectangles; next to the rail the circle curves
+    // in where the rectangles' short sides run straight, and the side
+    // stood out by 0.107 mm merged and 0.0818 kept at z = 50 (GitHub #607's
+    // design 0.108 mm; 2.69 mm before mitcad#2374).
+    CHECK(beyond_rails(*body, 100, 200, 10) < 1e-4);
+    CHECK(beyond_rails(*body, 0, 100, 10) < 1e-4);
   }
 }
 
@@ -1037,7 +1245,8 @@ double off_points(const Shape& body, const std::vector<gp_Pnt>& points) {
 // towards a rail missed it near the middle sections, where the arc length
 // along the rail (a cubic per span) changes its second derivative. Built
 // with Tangent Edges Merge and Keep, it is its own mirror image in x and
-// passes through both rails.
+// passes through both rails, each the side's outermost line at and between
+// all sections (mitcad#2374, mitcad#2533).
 void test_loft_rails_four_sections() {
   const Spline right = spline_through({gp_Pnt(50, 0, 0), gp_Pnt(75, 0, 100), gp_Pnt(30, 0, 130),
                                        gp_Pnt(15, 0, 170), gp_Pnt(15, 0, 200), gp_Pnt(15, 0, 230)},
@@ -1067,6 +1276,13 @@ void test_loft_rails_four_sections() {
     const BoundingBox box = bounding_box(*body);
     CHECK(near(box.max.X(), -box.min.X(), 1e-6));
     CHECK(volume(*body) > 0);
+    // How far the side stands out beyond the rails (mitcad#2374), every
+    // 10 mm: nowhere, within the rail tolerance, the loft without the bend
+    // blending neighbouring sections (mitcad#2533; as in
+    // test_loft_rails_rounded). The cubic interpolation of the four
+    // sections along the loft before put the side 0.315 mm merged and
+    // 0.235 kept beyond the rails between the rectangles, at z = 50.
+    CHECK(beyond_rails(*body, 0, 230, 23) < 1e-4);
   }
 }
 
@@ -1259,17 +1475,25 @@ void test_loft_face_holes() {
 
 } // namespace
 
-void skin_tests() {
+// In two parts that run beside each other (mitcad#4858: the whole took
+// over five minutes, the lofts with rails of a spline and a line over three
+// of them).
+void skin_tests_1() {
   guarded("interpolation with end derivatives", test_interpolation);
   guarded("piecewise cubic Hermite interpolation", test_hermite);
+  guarded("blends between neighbouring values", test_blend);
   guarded("fields along curves", test_fields);
   guarded("gordon surfaces", test_gordon);
   guarded("lofts with end conditions", test_loft_conditions);
+  guarded("lofts with direction ends by quarters round circles", test_loft_conditions_by_quarters);
   guarded("lofts with rails", test_loft_rails);
   guarded("lofts with rails on unmatched sections", test_loft_rails_unmatched);
   guarded("lofts from faces with holes", test_loft_face_holes);
   guarded("lofts with mirrored rails on rounded sections", test_loft_rails_rounded);
   guarded("lofts with mirrored spline rails through four sections", test_loft_rails_four_sections);
+}
+
+void skin_tests_2() {
   guarded("lofts with rails of a spline and a line", test_loft_rails_chained);
   guarded("lofts with a rail they cannot follow", test_loft_rail_not_followed);
 }

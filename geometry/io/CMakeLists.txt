@@ -46,10 +46,32 @@ target_link_libraries(mitcad_geometry_io PRIVATE mitcad_geometry_analysis)
 target_link_libraries(mitcad_geometry_io PRIVATE mitcad_geometry)
 
 if(BUILD_TESTING)
-  add_executable(test_geometry_io tests/test_io.cpp)
-  target_link_libraries(test_geometry_io PRIVATE mitcad_geometry_io TKTopAlgo TKPrim TKBO TKFillet
-                                                 mitcad_warnings)
+  # A test of the geometry's base bundle (geometry/CMakeLists.txt, mitcad#2497).
+  target_sources(test_geometry_base PRIVATE tests/test_io.cpp)
+  target_link_libraries(test_geometry_base PRIVATE mitcad_geometry_io TKTopAlgo TKPrim TKBO TKFillet)
   # The test writes STEP assemblies through OCCT's documents (mitcad#1274).
-  target_link_libraries(test_geometry_io PRIVATE TKXSBase TKDE TKDESTEP TKLCAF TKCAF TKXCAF)
-  add_test(NAME geometry.io COMMAND test_geometry_io "${CMAKE_CURRENT_BINARY_DIR}/test-files")
+  target_link_libraries(test_geometry_base PRIVATE TKXSBase TKDE TKDESTEP TKLCAF TKCAF TKXCAF)
+  # One ctest per group of the test's cases (mitcad#2845: the whole test
+  # needed about 4 GB at its peak; kIoCases in tests/test_io.cpp names the
+  # groups), each writing its files into a folder of its own; the
+  # building-scale round faces are four (mitcad#2892: 3.7 GB as one;
+  # mitcad#2920: the cone's counts apart from the floors and the tank's).
+  foreach(group step iges read_stopped stl obj placements face_colors mesh mesh_reuse mesh_compare mesh_stopped
+                building_scale_sphere building_scale_round_faces building_scale_small_faces
+                building_scale_meshed_in_place building_scale_cone_faces)
+    add_test(NAME geometry.io.${group}
+      COMMAND test_geometry_base geometry_io "${CMAKE_CURRENT_BINARY_DIR}/test-files/${group}" ${group})
+  endforeach()
+  # The view's meshing of an exported body face by face (mitcad#3031), and
+  # the exports' meshing at a preset with the faces it leaves without
+  # triangles (mitcad#2954, --export): a probe, no test of its own.
+  add_executable(test_probe_face_meshing tests/probe_face_meshing.cpp)
+  target_link_libraries(test_probe_face_meshing
+    PRIVATE mitcad_geometry_io TKTopAlgo TKBRep TKGeomBase TKShHealing mitcad_warnings)
 endif()
+
+# The view's meshes at an apex of a surface: a node for each triangle there
+# and the surface's normal beside it (mitcad#5624).
+target_sources(mitcad_geometry_io PRIVATE
+  src/apex_mesh.cpp
+  include/mitcad/io/apex_mesh.hpp)

@@ -380,9 +380,11 @@ impl<K: Kernel> Document<K> {
                 }
             }
         }
-        // The first plate: what no plate names, each placement a piece.
+        // The first plate: what no plate names, each placement a piece;
+        // the alike pieces of a Split for the print bed as further copies
+        // of the first of them (mitcad#2691).
         if index == 0 {
-            for (uid, path) in self.unplaced() {
+            for (uid, path, copies) in self.unplaced_counted() {
                 let transform = path
                     .as_ref()
                     .and_then(|p| instances.iter().find(|i| i.body == uid && i.path == *p))
@@ -392,8 +394,14 @@ impl<K: Kernel> Document<K> {
                     Some(at) if !at.is_empty() => format!("{body} ({at})"),
                     _ => body,
                 };
-                let member = content.place(uid, (transform, path));
-                content.pieces.push((name, vec![member], false));
+                let member = content.place(uid, (transform, path.clone()));
+                content.pieces.push((name.clone(), vec![member], false));
+                for n in 0..copies.len() {
+                    let member = content.place(uid, (transform, path.clone()));
+                    content
+                        .pieces
+                        .push((format!("{name} ({})", n + 2), vec![member], true));
+                }
             }
         }
         content
@@ -900,7 +908,9 @@ fn merge(into: &mut Exported, from: Exported) {
     into.skipped.extend(from.skipped);
     into.meshes.extend(from.meshes);
     into.warnings.extend(from.warnings);
+    into.keyed_warnings.extend(from.keyed_warnings);
     into.slots.extend(from.slots);
+    into.paint_slots.extend(from.paint_slots);
     into.printed.extend(from.printed);
     into.parts.extend(from.parts);
     into.layer_events.extend(from.layer_events);

@@ -31,6 +31,8 @@
 #include <string>
 #include <vector>
 
+#include "bundled_test.hpp"
+
 namespace {
 
 struct Statement {
@@ -217,6 +219,39 @@ const Allowed kAllowed[] = {
     {"surface_fills.cpp", "\" do not meet: %s apart at their nearest, (%g, %g, %g)",
      "miss_text(): the gap and nearest points of a network's pair that does not meet, for the detail of "
      "placed_error() in network_surface() (mitcad#2333)"},
+    {"faceops.cpp", "\", through removed face \"",
+     "own_thickness_shell(): the faces, depth and point of a wall reaching through an opening, for the detail of "
+     "placed_error() below (mitcad#2914)"},
+    {"faceops.cpp", "offset_trace(\"face \" + std::to_string(f)",
+     "trace_offset(): the offset of faces' developer trace on stderr with MITCAD_IMPORT_TRACE (mitcad#4443), not a "
+     "user text"},
+    {"faceops.cpp", "beyond = \"face \" + std::to_string(g)",
+     "trace_offset(): the face beyond an edge in the offset's developer trace (mitcad#4443), not a user text"},
+    {"faceops.cpp", "offset_trace(\"  edge \"",
+     "trace_offset(): an edge of a moved face in the offset's developer trace (mitcad#4443), not a user text"},
+    {"moved_seams.cpp", "about = \"face \" + std::to_string(f)",
+     "edges_near_seam(): a face looked at in the seam move's developer trace, printed by the Shell with "
+     "MITCAD_SHELL_TRACE (mitcad#4662), not a user text"},
+    {"node_dressup.cpp", "\"%s%.4g mm3 in %.4g x %.4g x %.4g mm\"",
+     "solids_traced(): a solid's volume and box size in the tube nodes' developer trace on stderr with "
+     "MITCAD_DRESSUP_TRACE (mitcad#5074), not a point and not a user text"},
+    {"blend.cpp", "trace_line(\"conic re-cut: edge \"",
+     "trace_invalid_recut(): an edge of a re-cut that did not check valid in the dressups' developer trace "
+     "(MITCAD_DRESSUP_TRACE, mitcad#5074, collected for tests mitcad#5148), not a user text"},
+    {"cutouts.cpp", "\" (near point (%.4g, %.4g, %.4g) of its edge)\"",
+     "overflow_failure(): the place of the edge where the rounding reaches past the far edge, for the "
+     "detail of the narrow face's words, placed_error() below (mitcad#5447)"},
+    {"dressup.cpp", "sizeof point, \"(%.4g, %.4g, %.4g)\", sharp_point",
+     "kernel_text_worded(): the place where the rounding's faces meet at a sharp angle, for the detail of "
+     "the kernel's failure in words, placed_error() below (mitcad#5447)"},
+    {"dressup.cpp", "chain_jogs_trace(\"the selected edge \"",
+     "over_chain_jogs(): a selected edge not found once on the body without the jogs, in the dressups' developer "
+     "trace (MITCAD_DRESSUP_TRACE, mitcad#5169), not a user text"},
+    {"chain_jogs.cpp", "\"face \" + std::to_string(face)",
+     "face_label(): a face in the jogs' developer trace (MITCAD_DRESSUP_TRACE, mitcad#5169), not a user text"},
+    {"chain_jogs.cpp", "trace_line(\"chain jogs: the short edge \"",
+     "trace_jog(): a short edge and its point in the jogs' developer trace (MITCAD_DRESSUP_TRACE, mitcad#5169), "
+     "not a user text"},
 };
 
 bool allowed(const std::string& file, const std::string& text) {
@@ -280,7 +315,7 @@ int self_test() {
 
 } // namespace
 
-int main(int argc, char** argv) {
+MITCAD_BUNDLED_TEST_ARGS(user_text_scan) {
   if (argc != 2) {
     std::cerr << "usage: test_user_text_scan DIR | --self-test\n";
     return 2;

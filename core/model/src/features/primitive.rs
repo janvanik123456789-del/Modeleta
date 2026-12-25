@@ -14,7 +14,11 @@
 //! (`top_radius`, `top`; 0: an apex) at the height, against the normal
 //! when the height is negative. `at` places a primitive by
 //! picked geometry instead (mitcad#656, `place_at.rs`): its frame is the
-//! plane, its origin the position (a box's corner).
+//! plane, its origin the position (a box's corner). A tube (mitcad#5761)
+//! is a cylinder less a coaxial cylinder of its inner diameter, placed and
+//! sized as a cylinder; its outside is `side0`, its bore `side1`.
+
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +34,7 @@ use mitcad_vec3::{add, scale as scaled};
 
 use crate::ids::{BodyUid, FeatureUid};
 use crate::kernel::Kernel;
+use crate::links::OccurrenceLink;
 use crate::parameters::ParamId;
 use crate::transform::{PrimitiveShape, PrimitiveSpec, Transform};
 
@@ -160,6 +165,12 @@ pub struct BoxDef<P = ParamId> {
     /// (mitcad#656, `place_at.rs`).
     #[serde(default = "Default::default", skip_serializing_if = "Option::is_none")]
     pub at: Option<PlaceAt<P>>,
+    /// Bodies of other components that the plane's face is on (as a
+    /// construction plane's `links`): each is read in its component and
+    /// moved into the primitive's coordinates by the placements at its
+    /// point of the timeline.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub links: BTreeMap<BodyUid, OccurrenceLink>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -182,6 +193,12 @@ pub struct CylinderDef<P = ParamId> {
     /// (mitcad#656, `place_at.rs`).
     #[serde(default = "Default::default", skip_serializing_if = "Option::is_none")]
     pub at: Option<PlaceAt<P>>,
+    /// Bodies of other components that the plane's face is on (as a
+    /// construction plane's `links`): each is read in its component and
+    /// moved into the primitive's coordinates by the placements at its
+    /// point of the timeline.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub links: BTreeMap<BodyUid, OccurrenceLink>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -200,6 +217,12 @@ pub struct SphereDef<P = ParamId> {
     /// (mitcad#656, `place_at.rs`).
     #[serde(default = "Default::default", skip_serializing_if = "Option::is_none")]
     pub at: Option<PlaceAt<P>>,
+    /// Bodies of other components that the plane's face is on (as a
+    /// construction plane's `links`): each is read in its component and
+    /// moved into the primitive's coordinates by the placements at its
+    /// point of the timeline.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub links: BTreeMap<BodyUid, OccurrenceLink>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -224,6 +247,12 @@ pub struct TorusDef<P = ParamId> {
     /// (mitcad#656, `place_at.rs`).
     #[serde(default = "Default::default", skip_serializing_if = "Option::is_none")]
     pub at: Option<PlaceAt<P>>,
+    /// Bodies of other components that the plane's face is on (as a
+    /// construction plane's `links`): each is read in its component and
+    /// moved into the primitive's coordinates by the placements at its
+    /// point of the timeline.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub links: BTreeMap<BodyUid, OccurrenceLink>,
 }
 
 /// A cone or a frustum (mitcad#2239), placed as a cylinder.
@@ -255,6 +284,12 @@ pub struct ConeDef<P = ParamId> {
     /// (mitcad#656, `place_at.rs`).
     #[serde(default = "Default::default", skip_serializing_if = "Option::is_none")]
     pub at: Option<PlaceAt<P>>,
+    /// Bodies of other components that the plane's face is on (as a
+    /// construction plane's `links`): each is read in its component and
+    /// moved into the primitive's coordinates by the placements at its
+    /// point of the timeline.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub links: BTreeMap<BodyUid, OccurrenceLink>,
 }
 
 impl<P> ConeDef<P> {
@@ -272,6 +307,62 @@ impl<P> ConeDef<P> {
             operation: copy,
             participants: clone,
             at: with(map_at),
+            links: clone,
+        }
+    }
+}
+
+/// A tube (mitcad#5761): a cylinder less a coaxial cylinder of
+/// `inner_diameter`, placed as a cylinder.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TubeDef<P = ParamId> {
+    /// None with `at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plane: Option<GeomRef>,
+    /// The centre of the base, in plane coordinates.
+    #[serde(default = "origin")]
+    pub center: [Coord<P>; 2],
+    /// The outer diameter.
+    pub diameter: P,
+    /// The bore's diameter: above 0 and below `diameter`.
+    pub inner_diameter: P,
+    /// Along the plane's normal; negative: against it.
+    pub height: P,
+    /// The height both ways from the plane.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub symmetric: bool,
+    pub operation: Operation,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub participants: Vec<BodyUid>,
+    /// Placed by picked geometry instead of `plane` and the position
+    /// (mitcad#656, `place_at.rs`).
+    #[serde(default = "Default::default", skip_serializing_if = "Option::is_none")]
+    pub at: Option<PlaceAt<P>>,
+    /// Bodies of other components that the plane's face is on (as a
+    /// construction plane's `links`): each is read in its component and
+    /// moved into the primitive's coordinates by the placements at its
+    /// point of the timeline.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub links: BTreeMap<BodyUid, OccurrenceLink>,
+}
+
+impl<P> TubeDef<P> {
+    pub const TYPE: &'static str = "tube";
+    pub const BASE_NAME: &'static str = "Tube";
+
+    map_params! {
+        TubeDef {
+            plane: clone,
+            center: with(map_center),
+            diameter: param,
+            inner_diameter: param,
+            height: param,
+            symmetric: copy,
+            operation: copy,
+            participants: clone,
+            at: with(map_at),
+            links: clone,
         }
     }
 }
@@ -291,6 +382,7 @@ impl<P> BoxDef<P> {
             operation: copy,
             participants: clone,
             at: with(map_at),
+            links: clone,
         }
     }
 }
@@ -309,6 +401,7 @@ impl<P> CylinderDef<P> {
             operation: copy,
             participants: clone,
             at: with(map_at),
+            links: clone,
         }
     }
 }
@@ -325,6 +418,7 @@ impl<P> SphereDef<P> {
             operation: copy,
             participants: clone,
             at: with(map_at),
+            links: clone,
         }
     }
 }
@@ -343,6 +437,7 @@ impl<P> TorusDef<P> {
             operation: copy,
             participants: clone,
             at: with(map_at),
+            links: clone,
         }
     }
 }
@@ -356,6 +451,8 @@ struct Common<'a> {
     point: &'a [Coord; 2],
     operation: Operation,
     participants: &'a [BodyUid],
+    /// Bodies of other components the plane's face is on.
+    links: &'a BTreeMap<BodyUid, OccurrenceLink>,
 }
 
 impl Common<'_> {
@@ -553,6 +650,17 @@ fn cone_radii(radius: f64, top_radius: f64) -> Result<(), String> {
     Ok(())
 }
 
+/// A tube's diameters (mitcad#5761): the outer one greater than zero, the
+/// inner one above 0 and below it.
+fn tube_diameters(diameter: f64, inner_diameter: f64) -> Result<(), String> {
+    positive("tube outer diameter", diameter)?;
+    if inner_diameter.is_finite() && inner_diameter > 0.0 && inner_diameter < diameter {
+        Ok(())
+    } else {
+        Err("Inner Diameter must be above 0 and below Outer Diameter.".to_owned())
+    }
+}
+
 /// A cone's height along the normal, the lift of its base and whether its
 /// frame turns over: a negative height goes against the normal with the
 /// base still on the plane; a symmetric one has its base half the height
@@ -597,6 +705,7 @@ impl Primitive for BoxDef {
             point: &self.corner,
             operation: self.operation,
             participants: &self.participants,
+            links: &self.links,
         }
     }
 
@@ -626,6 +735,7 @@ impl Primitive for CylinderDef {
             point: &self.center,
             operation: self.operation,
             participants: &self.participants,
+            links: &self.links,
         }
     }
 
@@ -650,6 +760,7 @@ impl Primitive for SphereDef {
             point: &self.center,
             operation: self.operation,
             participants: &self.participants,
+            links: &self.links,
         }
     }
 
@@ -668,6 +779,7 @@ impl Primitive for TorusDef {
             point: &self.center,
             operation: self.operation,
             participants: &self.participants,
+            links: &self.links,
         }
     }
 
@@ -694,6 +806,7 @@ impl Primitive for ConeDef {
             point: &self.center,
             operation: self.operation,
             participants: &self.participants,
+            links: &self.links,
         }
     }
 
@@ -716,6 +829,37 @@ impl Primitive for ConeDef {
             lift,
             flip,
         })
+    }
+}
+
+impl Primitive for TubeDef {
+    fn common(&self) -> Common<'_> {
+        Common {
+            what: "tube",
+            plane: self.plane.as_ref(),
+            at: self.at.as_ref(),
+            point: &self.center,
+            operation: self.operation,
+            participants: &self.participants,
+            links: &self.links,
+        }
+    }
+
+    fn shape<K: Kernel>(&self, ctx: &mut EvalContext<'_, K>) -> Result<ShapeAt, String> {
+        let diameter = ctx.positive(self.diameter)?;
+        let inner_diameter = ctx.param(self.inner_diameter)?;
+        tube_diameters(diameter, inner_diameter)?;
+        let height = ctx.param(self.height)?;
+        nonzero(&ctx.param_name(self.height), height)?;
+        let (height, lift) = height_and_lift(height, self.symmetric);
+        Ok(ShapeAt::new(
+            PrimitiveShape::Tube {
+                outer_radius: diameter / 2.0,
+                inner_radius: inner_diameter / 2.0,
+                height,
+            },
+            lift,
+        ))
     }
 }
 
@@ -753,6 +897,9 @@ macro_rules! primitive_feature {
                 &self,
                 ctx: &mut EvalContext<'_, K>,
             ) -> Result<FeatureOutput<K::Shape>, String> {
+                // A face of another component's body to stand on, read
+                // where its occurrence places it (mitcad#4306).
+                ctx.geom_links.clone_from(self.common().links);
                 let shape = self.shape(ctx)?;
                 let common = self.common();
                 let uid = ctx.uid;
@@ -818,6 +965,45 @@ primitive_feature!(ConeDef, |self, value| {
     nonzero("cone height", value(self.height)).map(|_| ())
 });
 
+primitive_feature!(TubeDef, |self, value| {
+    check_point("tube", &self.center, value)?;
+    tube_diameters(value(self.diameter), value(self.inner_diameter))?;
+    nonzero("tube height", value(self.height)).map(|_| ())
+});
+
+impl<P> super::FeatureDef<P> {
+    /// A primitive's links to the bodies of other components its plane's
+    /// face is on (mitcad#4306); None for other features. Copies, moves,
+    /// reparents and saves as a component carry them as the other
+    /// features' links.
+    pub(crate) fn primitive_links(&self) -> Option<&BTreeMap<BodyUid, OccurrenceLink>> {
+        use super::FeatureDef as D;
+        Some(match self {
+            D::Box(p) => &p.links,
+            D::Cylinder(p) => &p.links,
+            D::Sphere(p) => &p.links,
+            D::Torus(p) => &p.links,
+            D::Cone(p) => &p.links,
+            D::Tube(p) => &p.links,
+            _ => return None,
+        })
+    }
+
+    /// The same, to change.
+    pub(crate) fn primitive_links_mut(&mut self) -> Option<&mut BTreeMap<BodyUid, OccurrenceLink>> {
+        use super::FeatureDef as D;
+        Some(match self {
+            D::Box(p) => &mut p.links,
+            D::Cylinder(p) => &mut p.links,
+            D::Sphere(p) => &mut p.links,
+            D::Torus(p) => &mut p.links,
+            D::Cone(p) => &mut p.links,
+            D::Tube(p) => &mut p.links,
+            _ => return None,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -870,6 +1056,24 @@ mod tests {
         assert!(
             equal.contains("that is a cylinder, use Cylinder"),
             "{equal}"
+        );
+    }
+
+    #[test]
+    fn tube_diameters_are_refused_in_words() {
+        assert_eq!(tube_diameters(20.0, 16.0), Ok(()));
+        let words = "Inner Diameter must be above 0 and below Outer Diameter.";
+        for inner in [0.0, -1.0, 20.0, 25.0, f64::NAN] {
+            assert_eq!(
+                tube_diameters(20.0, inner),
+                Err(words.to_owned()),
+                "{inner}"
+            );
+        }
+        let outer = tube_diameters(0.0, 16.0).unwrap_err();
+        assert!(
+            outer.contains("tube outer diameter must be greater than zero"),
+            "{outer}"
         );
     }
 }

@@ -353,6 +353,26 @@ int main() {
         check(top_two && close(top_two->value("x_axis"), 1, 0, 0) && close(top_two->value("toward_eye"), 0, 1, 0), "two edges: the part lies above the first, seen from the back");
         auto low_two = cadcat::direction_from_picks({edge({0, 0, 0}, {40, 0, 0}), edge({0, 0, 0}, {0, 0, 10})}, nullptr, &middle);
         check(low_two && close(low_two->value("toward_eye"), 0, -1, 0), "two edges, the first below the part: the front");
+        // With the eye of the 3D window: seen from above whichever end of the first edge came first, and still upright.
+        const std::array<double, 3> above{0.5, -0.5, 0.7}, plate{20, 10, -5};
+        for (const bool reversed : {false, true}) {
+            const Pick first = reversed ? edge({40, 0, 0}, {0, 0, 0}) : edge({0, 0, 0}, {40, 0, 0});
+            auto seen = cadcat::direction_from_picks({first, edge({0, 0, 0}, {0, 20, 0})}, nullptr, &plate, &above);
+            check(seen && close(seen->value("toward_eye"), 0, 0, 1) && close(seen->value("x_axis"), 1, 0, 0), "two edges seen from the side looked at");
+        }
+        // As the 3D window shows it, turned by hand a little askew: square to the face, the picked edge upright or level.
+        const std::array<double, 3> askew{0.05, -0.08, 1}, screen{0.1, 1, 0}, flat{0, 0, 1};
+        const std::array<double, 3> side{0, -20, 0};
+        auto upright = cadcat::direction_from_view(askew, screen, &side, true, &flat);
+        check(upright && close(upright->value("toward_eye"), 0, 0, 1) && close(upright->value("up"), 0, 1, 0), "a picked edge upright, seen square");
+        auto level = cadcat::direction_from_view(askew, screen, &side, false, &flat);
+        check(level && close(level->value("toward_eye"), 0, 0, 1) && close(level->value("up"), 1, 0, 0),
+              "a picked edge level: the sense nearer the screen's right, its up square to it");
+        auto as_turned = cadcat::direction_from_view(flat, screen, nullptr, false);
+        check(as_turned && close(as_turned->value("toward_eye"), 0, 0, 1), "the view as turned");
+        QString why;
+        const std::array<double, 3> at_me{0, 0, 3};
+        check(!cadcat::direction_from_view(flat, screen, &at_me, true, nullptr, &why) && !why.isEmpty(), "an edge pointing at the viewer");
         // The kernel takes the direction and shows the same view as the named one.
         auto doc = cadcat::NgDocument::new_part();
         block(*doc, 40, 20, 10);

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! The libraries' JSON commands (`core/model-api/src/commands.md`,
+//! The libraries' JSON commands (`core/model-api/src/reference/linked-designs.md`,
 //! "Component libraries"). They need no project: the application and
 //! `mitcad-cli` run them with the cache of fetched libraries. A fetch's
 //! failure (the network, signing in, a URL that is no library) is an
@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use super::build::{self, Fit, Picker, System};
 use super::manifest::{
-    ACCEPTED_LICENSES, IndexEntry, Manifest, ManifestComponent, license_note, matches, search_words,
+    ACCEPTED_LICENSES, Manifest, ManifestComponent, license_note, matches, search_words,
 };
 use super::{
     ClonesRead, FetchOptions, LibraryCache, LibraryRepo, LibraryVersion, RepoKind, publish,
@@ -24,7 +24,7 @@ use crate::api::{optional, text};
 use crate::remote::commands::answer;
 use crate::remote::{Control, GitCli};
 use mitcad_model::Configurations;
-use mitcad_model::part_options::{self, Naming};
+use mitcad_model::part_options::{self, CutLength, Naming};
 
 fn invalid(message: impl Into<String>) -> VcsError {
     VcsError::Command(message.into())
@@ -77,7 +77,6 @@ pub fn command(
         "library_check" => publish::check_command(&command, Some(cache))?,
         "library_init" => publish::init_command(&command)?,
         "library_add" => publish::add_command(&command)?,
-        "index_entry" => publish::index_entry_command(&command)?,
         "library_build_candidates" => build_candidates(cache, &command)?,
         "library_configure" => configure(cache, &command)?,
         // Library Sources' Remove and Add (mitcad#1436).
@@ -92,6 +91,12 @@ pub fn command(
         // articles (mitcad#950, `mitcad_model::supplier_shops`).
         "supplier_shops" => supplier_shops(&command),
         "supplier_links" => supplier_links(&command),
+        // The Library Manager (mitcad#2776): a library of one's own read
+        // for people, edited, and the Community tree's curated placement
+        // taken into its manifest.
+        "library_manifest" => super::edit::manifest_command(&command, Some(cache))?,
+        "library_edit" => super::edit::edit_command(&command, Some(cache))?,
+        "library_placement_apply" => super::edit::placement_command(&command, Some(cache))?,
         other => return Err(invalid(format!("unknown library command “{other}”"))),
     };
     Ok(answer.to_string())
@@ -199,7 +204,7 @@ fn versions_json(versions: &[LibraryVersion]) -> Value {
     )
 }
 
-/// `library_list`: every fetched library and index.
+/// `library_list`: every fetched library and tutorials repository.
 fn list(cache: &LibraryCache) -> Value {
     let mut libraries = Vec::new();
     for dir in cache.repos() {
@@ -232,14 +237,6 @@ fn list(cache: &LibraryCache) -> Value {
                     value["authors"] = json!(manifest.authors);
                     value["components"] = json!(manifest.components.len());
                     value["problems"] = json!(manifest.problems());
-                }
-            }
-            RepoKind::Index => {
-                if let Ok((index, entries, problems)) = repo.index(head) {
-                    value["name"] = json!(index.name);
-                    value["description"] = json!(index.description);
-                    value["entries"] = json!(entries.len());
-                    value["problems"] = json!({"errors": [], "warnings": problems});
                 }
             }
             // Tutorials (mitcad#2012): listed apart by tutorial_list.
@@ -355,11 +352,42 @@ fn component_json(
         // Not for print services (mitcad#2214): the component's, else the
         // library's; the pickers' details say so.
         "non_printable": manifest.non_printable_of(component),
+        // Not sectioned in drawings (mitcad#3135): the component's, else
+        // the library's.
+        "not_sectioned": manifest.not_sectioned_of(component),
+        // The parts of a design of several parts (mitcad#2909): Insert
+        // from Library makes a component of each, or of the one chosen.
+        "parts": component.parts,
     });
-    if tables
-        && let Some(design) = component_design(repo, commit, &component.path)
-        && let Some(table) = design_table(&design)
+    let design = if tables {
+        component_design(repo, commit, &component.path)
+    } else {
+        None
+    };
+    // With the design read, each part with its own mount frames
+    // (mitcad#2947): Insert from Library places a part chosen alone by one
+    // of them.
+    if design.is_some() && !component.parts.is_empty() {
+        value["parts"] = super::parts::parts_json(&component.parts, design.as_ref());
+    }
+    // A part cut to length whose design at this version has no length
+    // option (mitcad#4462): its design with the option, so that the table
+    // and the options offer the length as `library_configure` does.
+    let lengthened = if design.is_some() {
+        lengthened_state(repo, commit, component)
+    } else {
+        None
+    };
+    let length = lengthened
+        .as_ref()
+        .and_then(|_| CutLength::of(component.build.as_ref()));
+    if let Some(design) = design
+        && let Some(mut table) =
+            design_table(&design).or_else(|| length.as_ref().map(|_| Configurations::default()))
     {
+        if let Some(length) = &length {
+            length.add_option(&mut table);
+        }
         let own: BTreeMap<String, build::Row> = build::rows(&design)
             .into_iter()
             .map(|row| (row.name.clone(), row))
@@ -404,7 +432,8 @@ fn component_json(
         // Each option with its domain and allowed values in the default
         // row, for a chooser per option (mitcad#801).
         if !table.options.is_empty() {
-            value["options"] = component_state(repo, commit, &component.path)
+            value["options"] = lengthened
+                .or_else(|| component_state(repo, commit, &component.path))
                 .and_then(|state| {
                     part_options::configure_state(
                         &state,
@@ -435,6 +464,116 @@ fn component_state(
     mitcad_model::file::load_state(&text)
         .ok()
         .map(|(state, _)| state)
+}
+
+/// A component cut to length's design with its length an option, when the
+/// design at the commit has none for it (mitcad#4462: a library version
+/// written before its parts cut to length had the option); None for any
+/// other component or design.
+fn lengthened_state(
+    repo: &LibraryRepo,
+    commit: ObjectId,
+    component: &ManifestComponent,
+) -> Option<mitcad_model::DocState> {
+    CutLength::of(component.build.as_ref())?;
+    let state = component_state(repo, commit, &component.path)?;
+    part_options::with_cut_length_option(&state, component.build.as_ref())
+}
+
+/// A component's design at a commit as its options are read: with the
+/// length option of a part cut to length ([`lengthened_state`]), else as
+/// it is.
+fn options_state(
+    repo: &LibraryRepo,
+    commit: ObjectId,
+    component: &ManifestComponent,
+) -> Option<mitcad_model::DocState> {
+    let state = component_state(repo, commit, &component.path)?;
+    Some(part_options::with_cut_length_option(&state, component.build.as_ref()).unwrap_or(state))
+}
+
+/// The component libraries on this computer, each at its newest version,
+/// with their components (mitcad#2691): what the model's resolver lists
+/// (`LinkResolver::installed_libraries`) for the `installed_libraries`
+/// query. Read from the clones the pickers read, never fetched; a clone
+/// that is no library, or whose manifest cannot be read or has errors, is
+/// left out.
+pub(crate) fn installed_libraries(
+    cache: &LibraryCache,
+) -> Vec<mitcad_model::library::InstalledLibrary> {
+    let mut out = Vec::new();
+    for repo in cache.clones_read(&[]).read {
+        let Ok(Some(head)) = repo.head() else {
+            continue;
+        };
+        if repo.kind(head) != RepoKind::Library {
+            continue;
+        }
+        let Ok(Some(version)) = repo.newest() else {
+            continue;
+        };
+        let Ok(commit) = repo.resolve(&version.rev) else {
+            continue;
+        };
+        // A manifest with errors is not read for an insert either.
+        let Ok(manifest) = repo.manifest(commit) else {
+            continue;
+        };
+        if !manifest.problems().is_ok() {
+            continue;
+        }
+        let components = manifest
+            .components
+            .iter()
+            .map(|component| installed_component(&repo, commit, component))
+            .collect();
+        out.push(mitcad_model::library::InstalledLibrary {
+            id: manifest.id.clone(),
+            name: manifest.name.clone(),
+            url: crate::remote::redact(&repo.url().unwrap_or_default()),
+            rev: commit.to_string(),
+            label: version.label.clone(),
+            components,
+        });
+    }
+    out
+}
+
+/// A component of an installed library with its design's options, rows,
+/// default row and published parameters; a design that cannot be read
+/// has none.
+fn installed_component(
+    repo: &LibraryRepo,
+    commit: ObjectId,
+    component: &ManifestComponent,
+) -> mitcad_model::library::InstalledComponent {
+    let mut out = mitcad_model::library::InstalledComponent {
+        id: component.id.clone(),
+        name: component.name.clone(),
+        category: component.home_category().to_owned(),
+        ..Default::default()
+    };
+    if let Some(state) = options_state(repo, commit, component) {
+        let table = &state.configurations;
+        out.options = table.options.clone();
+        out.rows = table.rows.iter().map(|row| row.name.clone()).collect();
+        out.default_row = table.default_row().map(|row| row.name.clone());
+        let form = state.form();
+        published_names(&form.fields, &form.sections, &mut out.published);
+    }
+    out
+}
+
+/// The names of a form's fields, its sections' in order.
+fn published_names(
+    fields: &[mitcad_model::FormField],
+    sections: &[mitcad_model::FormSection],
+    out: &mut Vec<String>,
+) {
+    out.extend(fields.iter().map(|field| field.name.clone()));
+    for section in sections {
+        published_names(&section.fields, &section.sections, out);
+    }
 }
 
 /// The pattern a library component's designation follows, with its rows'
@@ -476,7 +615,7 @@ fn configure(cache: &LibraryCache, command: &Value) -> Result<Value, VcsError> {
     let component = manifest
         .component(id)
         .ok_or_else(|| VcsError::NotFound(format!("{} has no component {id}", manifest.id)))?;
-    let state = component_state(&repo, commit, &component.path)
+    let state = options_state(&repo, commit, component)
         .ok_or_else(|| invalid(format!("the design of {id} cannot be read")))?;
     let mut values = Vec::new();
     if let Some(given) = command.get("values").and_then(Value::as_object) {
@@ -530,7 +669,7 @@ fn configure(cache: &LibraryCache, command: &Value) -> Result<Value, VcsError> {
 }
 
 /// `library_show`: a library at a version (its manifest, components with
-/// their tables, versions), or an index's entries.
+/// their tables, versions), or a tutorials repository's tutorials.
 fn show(cache: &LibraryCache, command: &Value) -> Result<Value, VcsError> {
     let repo = repo_of(cache, command)?;
     let commit = commit_of(&repo, command)?;
@@ -557,14 +696,6 @@ fn show(cache: &LibraryCache, command: &Value) -> Result<Value, VcsError> {
             );
             value["manifest"] = json!(manifest);
         }
-        RepoKind::Index => {
-            let (index, entries, problems) = repo.index(commit)?;
-            value["kind"] = json!("index");
-            value["name"] = json!(index.name);
-            value["description"] = json!(index.description);
-            value["entries"] = json!(entries);
-            value["problems"] = json!({"errors": [], "warnings": problems});
-        }
         RepoKind::Tutorials => {
             let (tutorials, entries, problems) = repo.tutorials(commit)?;
             value["kind"] = json!("tutorials");
@@ -575,7 +706,7 @@ fn show(cache: &LibraryCache, command: &Value) -> Result<Value, VcsError> {
         }
         RepoKind::Unknown => {
             return Err(VcsError::File(
-                "the repository is neither a library nor an index at that version".to_owned(),
+                "the repository is not a MitCad library at that version".to_owned(),
             ));
         }
     }
@@ -744,10 +875,10 @@ struct Fetched {
     manifest: Manifest,
 }
 
-/// Why a library is not listed (mitcad#949): an index's library, or a
-/// clone of one, whose repository an enabled source has (after redirects:
-/// the source's clone has its commits) or whose id a fetched library
-/// replaces. Its line `<id> left out: same repository as <source>`.
+/// Why a library is not listed (mitcad#949): a clone whose repository an
+/// enabled source has (after redirects: the source's clone has its
+/// commits) or whose id a fetched library replaces. Its line `<id> left
+/// out: same repository as <source>`.
 fn left_out_json(id: &str, url: &str, why: &str) -> Value {
     json!({"id": id, "url": url, "reason": why, "text": format!("{id} left out: {why}")})
 }
@@ -787,39 +918,13 @@ fn fetched_left_out(
         .map(|other| format!("same repository as {}", other.url))
 }
 
-/// What leaves an index's entry out (mitcad#949): a fetched library that
-/// replaces its id, or an enabled source of another id with its
-/// repository (the same URL, or a clone that has a version the index
-/// reviewed).
-fn entry_left_out(
-    entry: &IndexEntry,
-    all: &[Fetched],
-    is_source: &dyn Fn(&str) -> bool,
-) -> Option<String> {
-    for f in all {
-        if f.manifest.id != entry.id && f.manifest.replaces.iter().any(|id| id == &entry.id) {
-            return Some(format!("superseded by {} ({})", f.manifest.id, f.url));
-        }
-    }
-    all.iter()
-        .filter(|f| is_source(&f.url) && f.manifest.id != entry.id)
-        .find(|f| {
-            repository_key(&f.url) == repository_key(&entry.url)
-                || entry.reviewed.iter().any(|r| {
-                    ObjectId::from_hex(r.rev.trim().as_bytes()).is_ok_and(|id| f.repo.contains(id))
-                })
-        })
-        .map(|f| format!("same repository as {}", f.url))
-}
-
 /// `library_search`: the components of every fetched library (at its
-/// newest version) and the libraries the fetched indexes list, by words,
-/// licence and category; BUILD parts also by `role`, `system`, `supplier`
-/// and `part_number`. Items without a licence only with `unlicensed`.
-/// With `sources` (the enabled sources' URLs), a library an index offers,
-/// or a clone of one, that is the same repository as a source's under
-/// another id, or whose id a fetched library `replaces`, is left out
-/// (`left_out`, mitcad#949).
+/// newest version), by words, licence and category; BUILD parts also by
+/// `role`, `system`, `supplier` and `part_number`. Items without a licence
+/// only with `unlicensed`. With `sources` (the enabled sources' URLs), a
+/// clone that is the same repository as a source's under another id, or
+/// whose id a fetched library `replaces`, is left out (`left_out`,
+/// mitcad#949).
 fn search(cache: &LibraryCache, command: &Value) -> Result<Value, VcsError> {
     let words = search_words(optional(command, "text").unwrap_or(""));
     let filter = license_filter(command);
@@ -846,7 +951,6 @@ fn search(cache: &LibraryCache, command: &Value) -> Result<Value, VcsError> {
     };
     let build_only = !picker.is_empty();
     let mut fetched: Vec<Fetched> = Vec::new();
-    let mut indexes = Vec::new();
     // One clone per repository, removed sources' left out (mitcad#1436).
     let clones = cache.clones_read(written.as_deref().unwrap_or(&[]));
     let clones_read = clones_json(&clones);
@@ -855,32 +959,27 @@ fn search(cache: &LibraryCache, command: &Value) -> Result<Value, VcsError> {
             continue;
         };
         let url = repo.url().unwrap_or_default();
-        match repo.kind(head) {
-            RepoKind::Library => {
-                let Some(version) = repo.newest()? else {
-                    continue;
-                };
-                let commit = repo.resolve(&version.rev)?;
-                let Ok(manifest) = repo.manifest(commit) else {
-                    continue;
-                };
-                fetched.push(Fetched {
-                    repo,
-                    url,
-                    version,
-                    commit,
-                    manifest,
-                });
-            }
-            RepoKind::Index => indexes.push((repo, head, url)),
-            RepoKind::Tutorials | RepoKind::Unknown => {}
+        if repo.kind(head) != RepoKind::Library {
+            continue;
         }
+        let Some(version) = repo.newest()? else {
+            continue;
+        };
+        let commit = repo.resolve(&version.rev)?;
+        let Ok(manifest) = repo.manifest(commit) else {
+            continue;
+        };
+        fetched.push(Fetched {
+            repo,
+            url,
+            version,
+            commit,
+            manifest,
+        });
     }
     let mut components = Vec::new();
-    let mut libraries = Vec::new();
     let mut left_out = Vec::new();
     let mut hidden = 0;
-    let fetched_ids: BTreeSet<String> = fetched.iter().map(|f| f.manifest.id.clone()).collect();
     for f in &fetched {
         if let Some(why) = fetched_left_out(f, &fetched, &is_source) {
             left_out.push(left_out_json(&f.manifest.id, &f.url, &why));
@@ -919,33 +1018,9 @@ fn search(cache: &LibraryCache, command: &Value) -> Result<Value, VcsError> {
             ));
         }
     }
-    for (repo, head, index_url) in indexes {
-        let Ok((index, entries, _)) = repo.index(head) else {
-            continue;
-        };
-        for entry in entries {
-            if let Some(why) = entry_left_out(&entry, &fetched, &is_source) {
-                left_out.push(left_out_json(&entry.id, &entry.url, &why));
-                continue;
-            }
-            if !entry_matches(&entry, &words) {
-                continue;
-            }
-            if !license_passes(entry.license.as_deref(), &filter, unlicensed) {
-                hidden += 1;
-                continue;
-            }
-            let mut item = json!(entry);
-            item["index"] = json!(index.name);
-            item["index_url"] = json!(index_url);
-            item["fetched"] = json!(fetched_ids.contains(&entry.id));
-            item["license_note"] = json!(entry.license.as_deref().and_then(license_note));
-            libraries.push(item);
-        }
-    }
     Ok(
-        json!({"components": components, "libraries": libraries, "hidden": hidden,
-              "left_out": left_out, "clones": clones_read}),
+        json!({"components": components, "hidden": hidden, "left_out": left_out,
+              "clones": clones_read}),
     )
 }
 
@@ -1035,16 +1110,83 @@ fn build_candidates(cache: &LibraryCache, command: &Value) -> Result<Value, VcsE
     }))
 }
 
-fn entry_matches(entry: &IndexEntry, words: &[String]) -> bool {
-    let mut texts: Vec<&str> = vec![&entry.name, &entry.id, &entry.description];
-    texts.extend(entry.tags.iter().map(String::as_str));
-    for c in &entry.components {
-        texts.push(&c.name);
-        texts.push(&c.id);
-        texts.push(&c.standard);
-        texts.extend(c.tags.iter().map(String::as_str));
+/// The Build parts of `role` made for `system` in the fetched libraries
+/// at their newest versions (`LinkResolver::build_parts`, mitcad#4374:
+/// Mount Component's slot nut), as `library_build_candidates` picks them
+/// for a picker: best first, then by name; each with its design's rows.
+/// Read from the clones the pickers read, never fetched; a part made for
+/// no system is left out when a system is asked for.
+pub(crate) fn build_parts(
+    cache: &LibraryCache,
+    role: &str,
+    system: Option<&mitcad_model::build::System>,
+) -> Result<Vec<mitcad_model::library::LibraryBuildPart>, String> {
+    let wanted = system.map(|s| System {
+        kind: s.kind.trim().to_ascii_uppercase(),
+        slot: s.slot,
+        grid: s.grid,
+    });
+    let picker = Picker {
+        role: Some(role),
+        system: wanted.clone(),
+        kind: None,
+        size: None,
+        mount: None,
+    };
+    let mut fits: Vec<(u32, String, mitcad_model::library::LibraryBuildPart)> = Vec::new();
+    for repo in cache.clones_read(&[]).read {
+        let Ok(Some(head)) = repo.head() else {
+            continue;
+        };
+        if repo.kind(head) != RepoKind::Library {
+            continue;
+        }
+        let Ok(Some(version)) = repo.newest() else {
+            continue;
+        };
+        let Ok(commit) = repo.resolve(&version.rev) else {
+            continue;
+        };
+        let Ok(manifest) = repo.manifest(commit) else {
+            continue;
+        };
+        let url = repo.url().unwrap_or_default();
+        for c in &manifest.components {
+            let Fit::Fits(score) = build::fit_picker(c, &picker) else {
+                continue;
+            };
+            if wanted.is_some()
+                && build::BuildPart::of(c).is_none_or(|part| part.systems().is_empty())
+            {
+                continue;
+            }
+            let rows = component_state(&repo, commit, &c.path)
+                .map(|state| {
+                    state
+                        .configurations
+                        .rows
+                        .iter()
+                        .map(|row| row.name.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            fits.push((
+                score,
+                c.name.to_lowercase(),
+                mitcad_model::library::LibraryBuildPart {
+                    library: manifest.id.clone(),
+                    url: url.clone(),
+                    rev: commit.to_string(),
+                    component: c.id.clone(),
+                    name: c.name.clone(),
+                    build: c.build.clone(),
+                    rows,
+                },
+            ));
+        }
     }
-    matches(words, &texts)
+    fits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(fits.into_iter().map(|(_, _, part)| part).collect())
 }
 
 /// `library_preview`: a component's preview image (PNG, base64), or null;
@@ -1239,9 +1381,7 @@ pub fn describe(command: &str, answer: &str) -> Result<String, VcsError> {
                 }
                 return Err(VcsError::Command(message));
             }
-            let what = if answer["kind"] == "index" {
-                "index"
-            } else if answer["kind"] == "tutorials" {
+            let what = if answer["kind"] == "tutorials" {
                 "tutorials"
             } else {
                 "library"
@@ -1281,84 +1421,55 @@ pub fn describe(command: &str, answer: &str) -> Result<String, VcsError> {
         "library_list" => {
             let _ = writeln!(out, "Libraries in {}:", s(&answer["root"]));
             for l in answer["libraries"].as_array().into_iter().flatten() {
-                if l["kind"] == "index" {
-                    let _ = writeln!(
-                        out,
-                        "  index {}: {} entries, {}",
-                        s(&l["name"]),
-                        l["entries"],
-                        s(&l["url"])
-                    );
-                } else {
-                    let _ = writeln!(
-                        out,
-                        "  {} {}: {} components, {}, {}; versions {}",
-                        s(&l["id"]),
-                        s(&l["name"]),
-                        l["components"],
-                        l["license"].as_str().unwrap_or("no license"),
-                        s(&l["url"]),
-                        versions(&l["versions"])
-                    );
-                }
+                let _ = writeln!(
+                    out,
+                    "  {} {}: {} components, {}, {}; versions {}",
+                    s(&l["id"]),
+                    s(&l["name"]),
+                    l["components"],
+                    l["license"].as_str().unwrap_or("no license"),
+                    s(&l["url"]),
+                    versions(&l["versions"])
+                );
             }
         }
         "library_show" => {
-            if answer["kind"] == "index" {
+            let m = &answer["manifest"];
+            let _ = writeln!(
+                out,
+                "{} ({}) at {} {}, license {}",
+                s(&m["name"]),
+                s(&m["id"]),
+                s(&answer["rev"]).chars().take(7).collect::<String>(),
+                answer["labels"]
+                    .as_array()
+                    .map(|a| a.iter().map(&s).collect::<Vec<_>>().join(", "))
+                    .unwrap_or_default(),
+                m["license"].as_str().unwrap_or("none")
+            );
+            let _ = writeln!(out, "Versions: {}", versions(&answer["versions"]));
+            for c in answer["components"].as_array().into_iter().flatten() {
+                let rows = c["configurations"]["rows"].as_array().map_or(0, Vec::len);
                 let _ = writeln!(
                     out,
-                    "Index {}: {}",
-                    s(&answer["name"]),
-                    s(&answer["description"])
+                    "  {} {}{}: {}{}",
+                    s(&c["id"]),
+                    s(&c["name"]),
+                    if s(&c["standard"]).is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", s(&c["standard"]))
+                    },
+                    s(&c["path"]),
+                    if rows > 0 {
+                        format!(
+                            ", {rows} sizes (default {})",
+                            s(&c["configurations"]["default"])
+                        )
+                    } else {
+                        String::new()
+                    }
                 );
-                for e in answer["entries"].as_array().into_iter().flatten() {
-                    let _ = writeln!(
-                        out,
-                        "  {} {} ({}): {}",
-                        s(&e["id"]),
-                        s(&e["name"]),
-                        e["license"].as_str().unwrap_or("no license"),
-                        s(&e["url"])
-                    );
-                }
-            } else {
-                let m = &answer["manifest"];
-                let _ = writeln!(
-                    out,
-                    "{} ({}) at {} {}, license {}",
-                    s(&m["name"]),
-                    s(&m["id"]),
-                    s(&answer["rev"]).chars().take(7).collect::<String>(),
-                    answer["labels"]
-                        .as_array()
-                        .map(|a| a.iter().map(&s).collect::<Vec<_>>().join(", "))
-                        .unwrap_or_default(),
-                    m["license"].as_str().unwrap_or("none")
-                );
-                let _ = writeln!(out, "Versions: {}", versions(&answer["versions"]));
-                for c in answer["components"].as_array().into_iter().flatten() {
-                    let rows = c["configurations"]["rows"].as_array().map_or(0, Vec::len);
-                    let _ = writeln!(
-                        out,
-                        "  {} {}{}: {}{}",
-                        s(&c["id"]),
-                        s(&c["name"]),
-                        if s(&c["standard"]).is_empty() {
-                            String::new()
-                        } else {
-                            format!(" ({})", s(&c["standard"]))
-                        },
-                        s(&c["path"]),
-                        if rows > 0 {
-                            format!(
-                                ", {rows} sizes (default {})",
-                                s(&c["configurations"]["default"])
-                            )
-                        } else {
-                            String::new()
-                        }
-                    );
-                }
             }
         }
         "library_search" | "library_build_candidates" => {
@@ -1398,22 +1509,7 @@ pub fn describe(command: &str, answer: &str) -> Result<String, VcsError> {
                     s(&c["reason"])
                 );
             }
-            for l in answer["libraries"].as_array().into_iter().flatten() {
-                let _ = writeln!(
-                    out,
-                    "library {}  {}  {}  {}{}",
-                    s(&l["id"]),
-                    s(&l["name"]),
-                    l["license"].as_str().unwrap_or("no license"),
-                    s(&l["url"]),
-                    if l["fetched"] == true {
-                        " (fetched)"
-                    } else {
-                        ""
-                    }
-                );
-            }
-            // Libraries an index offers that a source has (mitcad#949).
+            // Clones of a source's repository under another id (mitcad#949).
             for l in answer["left_out"].as_array().into_iter().flatten() {
                 let _ = writeln!(out, "not listed: {}", s(&l["text"]));
             }
@@ -1464,7 +1560,6 @@ pub fn describe(command: &str, answer: &str) -> Result<String, VcsError> {
                 answer["components"]
             );
         }
-        "index_entry" => out = s(&answer["text"]),
         _ => {
             out = serde_json::to_string_pretty(&answer).expect("JSON");
             out.push('\n');

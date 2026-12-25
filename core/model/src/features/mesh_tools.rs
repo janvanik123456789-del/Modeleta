@@ -4,7 +4,8 @@
 //! leave it as it was, as Convert Mesh's Faceted solid does. Adding one
 //! hides the mesh body in the same undo step (`document/mesh_convert.rs`).
 //!
-//! - `mesh_decimate`: fewer triangles, to a count or within a tolerance,
+//! - `mesh_decimate`: fewer triangles, to a count (or a share of the mesh's
+//!   triangles) or within a tolerance,
 //!   keeping the outline and the sharp edges; a new mesh body.
 //! - `mesh_repair`: welded, made manifold, oriented, holes filled up to a
 //!   size; a new mesh body, and what was fixed said in words.
@@ -41,44 +42,132 @@ use crate::mesh_tools::segment::{RegionKind, segment};
 use crate::mesh_tools::submesh;
 use crate::parameters::ParamId;
 
-/// The mesh body a mesh edit makes its new bodies of, which adding it
-/// hides (`document/mesh_convert.rs`); None for other features.
-pub fn edited_mesh<P>(def: &super::FeatureDef<P>) -> Option<BodyUid> {
+/// The mesh bodies a mesh edit makes its new bodies of, which adding it
+/// hides (`document/mesh_convert.rs`); none for other features.
+pub fn edited_meshes<P>(def: &super::FeatureDef<P>) -> Vec<BodyUid> {
     use super::FeatureDef as F;
     match def {
-        F::MeshDecimate(d) => Some(d.body),
-        F::MeshRepair(d) => Some(d.body),
-        F::MeshRemove(d) => Some(d.body),
-        F::MeshSegment(d) => Some(d.body),
-        F::MeshFitSurface(d) => Some(d.body),
-        _ => None,
+        F::MeshDecimate(d) => vec![d.body],
+        F::MeshRepair(d) => vec![d.body],
+        F::MeshRemove(d) => vec![d.body],
+        F::MeshSegment(d) => vec![d.body],
+        F::MeshFitSurface(d) => vec![d.body],
+        // Print Regions, of a mesh or a solid body (mitcad#3837).
+        F::PrintRegions(d) => vec![d.body],
+        // Smooth, Combine, Offset and Shell, Align, Plane Cut (mitcad#2515).
+        other => super::mesh_shape_tools::edited_meshes(other),
     }
 }
 
 /// A mesh body's triangles as they are stored.
-const AS_STORED: MeshTolerance = MeshTolerance {
+pub(super) const AS_STORED: MeshTolerance = MeshTolerance {
     deviation: 0.01,
     angle: 0.1,
     face_triangles: 0,
     max_edge: 0.0,
 };
 
+/// The mesh edit that asks for a mesh body, for its refusal of a body of
+/// another kind: one whole message per tool, no tool's name put in as a
+/// value (mitcad#3148).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MeshTool {
+    Decimate,
+    Repair,
+    RemoveRegion,
+    Segment,
+    FitSurface,
+    Smooth,
+    Combine,
+    Offset,
+    Shell,
+    Align,
+    PlaneCut,
+}
+
+impl MeshTool {
+    /// The tool's name in the agents' text (English).
+    fn name(self) -> &'static str {
+        match self {
+            Self::Decimate => "Decimate",
+            Self::Repair => "Repair",
+            Self::RemoveRegion => "Remove Region",
+            Self::Segment => "Segment",
+            Self::FitSurface => "Fit Surface",
+            Self::Smooth => "Smooth",
+            Self::Combine => "Combine",
+            Self::Offset => "Offset",
+            Self::Shell => "Shell",
+            Self::Align => "Align",
+            Self::PlaneCut => "Plane Cut",
+        }
+    }
+
+    /// The refusal a person reads for a body that is no mesh body.
+    fn not_a_mesh(self) -> &'static str {
+        match self {
+            Self::Decimate => {
+                "Decimate works on mesh bodies (triangles from an STL, OBJ or 3MF file); the \
+                 body picked is not one"
+            }
+            Self::Repair => {
+                "Repair works on mesh bodies (triangles from an STL, OBJ or 3MF file); the body \
+                 picked is not one"
+            }
+            Self::RemoveRegion => {
+                "Remove Region works on mesh bodies (triangles from an STL, OBJ or 3MF file); the \
+                 body picked is not one"
+            }
+            Self::Segment => {
+                "Segment works on mesh bodies (triangles from an STL, OBJ or 3MF file); the body \
+                 picked is not one"
+            }
+            Self::FitSurface => {
+                "Fit Surface works on mesh bodies (triangles from an STL, OBJ or 3MF file); the \
+                 body picked is not one"
+            }
+            Self::Smooth => {
+                "Smooth works on mesh bodies (triangles from an STL, OBJ or 3MF file); the body \
+                 picked is not one"
+            }
+            Self::Combine => {
+                "Combine works on mesh bodies (triangles from an STL, OBJ or 3MF file); the body \
+                 picked is not one"
+            }
+            Self::Offset => {
+                "Offset works on mesh bodies (triangles from an STL, OBJ or 3MF file); the body \
+                 picked is not one"
+            }
+            Self::Shell => {
+                "Shell works on mesh bodies (triangles from an STL, OBJ or 3MF file); the body \
+                 picked is not one"
+            }
+            Self::Align => {
+                "Align works on mesh bodies (triangles from an STL, OBJ or 3MF file); the body \
+                 picked is not one"
+            }
+            Self::PlaneCut => {
+                "Plane Cut works on mesh bodies (triangles from an STL, OBJ or 3MF file); the \
+                 body picked is not one"
+            }
+        }
+    }
+}
+
 /// The mesh body's triangles as stored; refused, in words, for a body of
 /// another kind.
-fn stored_mesh_of<K: Kernel>(
+pub(super) fn stored_mesh_of<K: Kernel>(
     ctx: &mut EvalContext<'_, K>,
     body: BodyUid,
-    tool: &str,
+    tool: MeshTool,
 ) -> Result<TriangleMesh, String> {
     let shape = ctx.body(body)?;
     if !ctx.is_mesh(&shape) {
         let from = ctx.feature_name(body.feature);
+        let name = tool.name();
         return Err(crate::notice::said(
-            format!(
-                "{tool} works on mesh bodies (triangles from an STL, OBJ or 3MF file); the body \
-                 picked is not one"
-            ),
-            format!("body {body} (from {from}) is not a mesh body; {tool} works on mesh bodies"),
+            tool.not_a_mesh(),
+            format!("body {body} (from {from}) is not a mesh body; {name} works on mesh bodies"),
         ));
     }
     let mesh = ctx
@@ -93,10 +182,10 @@ fn stored_mesh_of<K: Kernel>(
 
 /// The mesh body's triangles with their shared corners joined
 /// ([`crate::mesh_tools::joined`]).
-fn mesh_of<K: Kernel>(
+pub(super) fn mesh_of<K: Kernel>(
     ctx: &mut EvalContext<'_, K>,
     body: BodyUid,
-    tool: &str,
+    tool: MeshTool,
 ) -> Result<TriangleMesh, String> {
     let mesh = crate::mesh_tools::joined(&stored_mesh_of(ctx, body, tool)?);
     if mesh.triangles.is_empty() {
@@ -106,7 +195,7 @@ fn mesh_of<K: Kernel>(
 }
 
 /// A new mesh body of the triangles, its face `<feature>:import(<face>)`.
-fn mesh_body<K: Kernel>(
+pub(super) fn mesh_body<K: Kernel>(
     ctx: &mut EvalContext<'_, K>,
     mesh: &TriangleMesh,
     face: u32,
@@ -123,14 +212,20 @@ fn mesh_body<K: Kernel>(
 }
 
 /// One new body.
-fn one_body<S>(ctx_uid: BodyUid, shape: S) -> FeatureOutput<S> {
+pub(super) fn one_body<S>(ctx_uid: BodyUid, shape: S) -> FeatureOutput<S> {
     FeatureOutput {
         changes: vec![BodyChange::Set(ctx_uid, shape)],
         ..FeatureOutput::default()
     }
 }
 
-fn check_range(what: &str, value: f64, min: f64, max: f64, unit: &str) -> Result<(), String> {
+pub(super) fn check_range(
+    what: &str,
+    value: f64,
+    min: f64,
+    max: f64,
+    unit: &str,
+) -> Result<(), String> {
     if value.is_finite() && value > min && value <= max {
         Ok(())
     } else {
@@ -140,7 +235,7 @@ fn check_range(what: &str, value: f64, min: f64, max: f64, unit: &str) -> Result
     }
 }
 
-fn check_angle(what: &str, value: f64, max_degrees: f64) -> Result<(), String> {
+pub(super) fn check_angle(what: &str, value: f64, max_degrees: f64) -> Result<(), String> {
     if value.is_finite() && value > 0.0 && value <= max_degrees.to_radians() + 1e-12 {
         Ok(())
     } else {
@@ -151,23 +246,16 @@ fn check_angle(what: &str, value: f64, max_degrees: f64) -> Result<(), String> {
     }
 }
 
-fn plural(n: usize, one: &str, many: &str) -> String {
-    if n == 1 {
-        format!("1 {one}")
-    } else {
-        format!("{n} {many}")
-    }
-}
-
 // Decimate.
 
 /// The angle above which Decimate keeps an edge as sharp when the
 /// definition gives none (30 degrees, in radians).
 pub const DEFAULT_SHARP_ANGLE: f64 = std::f64::consts::PI / 6.0;
 
-/// A mesh body decimated to `triangles` or within `tolerance` (mm),
-/// whichever comes first; edges sharper than `sharp_angle` (radians, 30
-/// degrees when left out) and the outline kept.
+/// A mesh body decimated to `triangles`, or to the share `keep` (percent of
+/// the mesh's triangles, mitcad#3528), or within `tolerance` (mm), whichever
+/// comes first; edges sharper than `sharp_angle` (radians, 30 degrees when
+/// left out) and the outline kept.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[serde(bound(deserialize = "P: Deserialize<'de>"))]
@@ -179,6 +267,11 @@ pub struct MeshDecimateDef<P = ParamId> {
     pub tolerance: Option<P>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sharp_angle: Option<P>,
+    /// The share of the triangles to keep, in percent (more than 0, at most
+    /// 100); the count is worked out of the mesh as the feature finds it
+    /// (`keep_target`). Instead of `triangles`, not with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep: Option<P>,
 }
 
 impl<P> MeshDecimateDef<P> {
@@ -191,8 +284,28 @@ impl<P> MeshDecimateDef<P> {
             triangles: option,
             tolerance: option,
             sharp_angle: option,
+            keep: option,
         }
     }
+}
+
+/// The triangle count a share `keep` (percent) of a mesh of `total`
+/// triangles stands for: rounded, at least 4 (Decimate Mesh's Keep (%),
+/// mitcad#3528).
+fn keep_target(total: usize, keep: f64) -> usize {
+    // A share is more than 0 and at most 100 percent: no overflow.
+    let target = (total as f64 * keep / 100.0).round() as usize;
+    target.max(4)
+}
+
+fn check_keep(value: f64) -> Result<(), String> {
+    check_range(
+        "the share of the triangles to keep",
+        value,
+        0.0,
+        100.0,
+        " %",
+    )
 }
 
 fn check_triangles(value: f64) -> Result<(), String> {
@@ -213,8 +326,14 @@ impl FeatureInfo for MeshDecimateDef {
     }
 
     fn check(&self, ctx: &CheckContext<'_>) -> Result<(), String> {
-        if self.triangles.is_none() && self.tolerance.is_none() {
+        if self.triangles.is_none() && self.keep.is_none() && self.tolerance.is_none() {
             return Err("Decimate needs a triangle count, a tolerance or both".to_owned());
+        }
+        if self.triangles.is_some() && self.keep.is_some() {
+            return Err(
+                "Decimate takes a triangle count or a share of the triangles to keep, not both"
+                    .to_owned(),
+            );
         }
         ctx.body(self.body)
     }
@@ -222,6 +341,9 @@ impl FeatureInfo for MeshDecimateDef {
     fn check_values(&self, value: &dyn Fn(ParamId) -> f64) -> Result<(), String> {
         if let Some(id) = self.triangles {
             check_triangles(value(id))?;
+        }
+        if let Some(id) = self.keep {
+            check_keep(value(id))?;
         }
         if let Some(id) = self.tolerance {
             check_range("the tolerance", value(id), 0.0, 100.0, " mm")?;
@@ -241,6 +363,7 @@ impl<K: Kernel> Evaluate<K> for MeshDecimateDef {
     fn evaluate(&self, ctx: &mut EvalContext<'_, K>) -> Result<FeatureOutput<K::Shape>, String> {
         let triangles = self.triangles.map(|id| ctx.param(id)).transpose()?;
         let tolerance = self.tolerance.map(|id| ctx.param(id)).transpose()?;
+        let keep = self.keep.map(|id| ctx.param(id)).transpose()?;
         let sharp_angle = match self.sharp_angle {
             Some(id) => ctx.param(id)?,
             None => DEFAULT_SHARP_ANGLE,
@@ -248,25 +371,42 @@ impl<K: Kernel> Evaluate<K> for MeshDecimateDef {
         if let Some(t) = triangles {
             check_triangles(t)?;
         }
+        if let Some(k) = keep {
+            check_keep(k)?;
+        }
         if let Some(t) = tolerance {
             check_range("the tolerance", t, 0.0, 100.0, " mm")?;
         }
         check_angle("the sharp edge angle", sharp_angle, 180.0)?;
-        let mesh = mesh_of(ctx, self.body, "Decimate")?;
+        let mesh = mesh_of(ctx, self.body, MeshTool::Decimate)?;
+        // A share counts the triangles of the mesh as the feature finds it
+        // (the joined mesh, as the mesh_stats query counts them).
+        let target = match (triangles, keep) {
+            (Some(t), _) => Some(t as usize),
+            (None, Some(k)) => Some(keep_target(mesh.triangles.len(), k)),
+            (None, None) => None,
+        };
         let out = decimate(
             &mesh,
             &DecimateOptions {
-                triangles: triangles.map(|t| t as usize),
+                triangles: target,
                 tolerance,
                 sharp_angle,
             },
         )?;
-        ctx.inform(format!(
-            "Decimated from {} to {}; the surface moved up to {} mm",
-            plural(mesh.triangles.len(), "triangle", "triangles"),
-            plural(out.mesh.triangles.len(), "triangle", "triangles"),
-            (out.error * 1e4).round() / 1e4
-        ));
+        // One whole message for one and for several, the count a plural
+        // template's (mitcad#3077); the count before it in brackets.
+        let before = mesh.triangles.len();
+        let moved = (out.error * 1e4).round() / 1e4;
+        let plural_count = out.mesh.triangles.len();
+        ctx.inform(if plural_count == 1 {
+            format!("Decimated to 1 triangle (from {before}); the surface moved up to {moved} mm")
+        } else {
+            format!(
+                "Decimated to {plural_count} triangles (from {before}); the surface moved up to \
+                 {moved} mm"
+            )
+        });
         let shape = mesh_body(ctx, &out.mesh, 0)?;
         let uid = ctx.new_body();
         Ok(one_body(uid, shape))
@@ -343,7 +483,7 @@ impl<K: Kernel> Evaluate<K> for MeshRepairDef {
         if let Some(h) = max_hole {
             check_range("the largest hole to fill", h, 0.0, 1e6, " mm")?;
         }
-        let mesh = stored_mesh_of(ctx, self.body, "Repair")?;
+        let mesh = stored_mesh_of(ctx, self.body, MeshTool::Repair)?;
         let (fixed, report) = repair(
             &mesh,
             &RepairOptions {
@@ -351,14 +491,21 @@ impl<K: Kernel> Evaluate<K> for MeshRepairDef {
                 max_hole,
             },
         )?;
-        if report.unorientable > 0 {
+        let plural_count = report.unorientable;
+        if plural_count == 1 {
+            ctx.warn(
+                "1 piece of the mesh could not be oriented (a surface with one side only); left \
+                 as it was",
+            );
+        } else if plural_count > 1 {
             ctx.warn(format!(
-                "{} of the mesh could not be oriented (a surface with one side only); left as \
-                 it was",
-                plural(report.unorientable, "piece", "pieces")
+                "{plural_count} pieces of the mesh could not be oriented (a surface with one side \
+                 only); left as they were"
             ));
         }
-        ctx.inform(report.describe());
+        for line in report.describe() {
+            ctx.inform(line);
+        }
         let shape = mesh_body(ctx, &fixed, 0)?;
         let uid = ctx.new_body();
         Ok(one_body(uid, shape))
@@ -459,7 +606,7 @@ impl<K: Kernel> Evaluate<K> for MeshRemoveDef {
         if let Some(r) = radius {
             check_range("the brush radius", r, 0.0, 1e6, " mm")?;
         }
-        let mesh = mesh_of(ctx, self.body, "Remove Region")?;
+        let mesh = mesh_of(ctx, self.body, MeshTool::RemoveRegion)?;
         let pick = Pick {
             lassos: self
                 .lassos
@@ -479,17 +626,22 @@ impl<K: Kernel> Evaluate<K> for MeshRemoveDef {
             through: self.through,
         };
         let (out, removed) = remove(&mesh, &pick, self.fill)?;
-        let mut text = format!(
-            "Removed {}",
-            plural(removed.triangles, "triangle", "triangles")
-        );
+        // A line for each count, each a whole message for one and for
+        // several (mitcad#3077).
+        let plural_count = removed.triangles;
+        ctx.inform(if plural_count == 1 {
+            "Removed 1 triangle from the mesh".to_owned()
+        } else {
+            format!("Removed {plural_count} triangles from the mesh")
+        });
         if self.fill {
-            text.push_str(&format!(
-                "; filled {}",
-                plural(removed.holes_filled, "hole", "holes")
-            ));
+            let plural_count = removed.holes_filled;
+            ctx.inform(if plural_count == 1 {
+                "Filled 1 hole in the mesh".to_owned()
+            } else {
+                format!("Filled {plural_count} holes in the mesh")
+            });
         }
-        ctx.inform(text);
         let shape = mesh_body(ctx, &out, 0)?;
         let uid = ctx.new_body();
         Ok(one_body(uid, shape))
@@ -553,7 +705,7 @@ impl<K: Kernel> Evaluate<K> for MeshSegmentDef {
         let tolerance = ctx.param(self.tolerance)?;
         check_angle("the angle", angle, 90.0)?;
         check_range("the tolerance", tolerance, 0.0, 100.0, " mm")?;
-        let mesh = mesh_of(ctx, self.body, "Segment")?;
+        let mesh = mesh_of(ctx, self.body, MeshTool::Segment)?;
         let regions = segment(&mesh, angle, tolerance)?;
         if regions.len() > MAX_REGIONS {
             return Err(format!(
@@ -563,17 +715,24 @@ impl<K: Kernel> Evaluate<K> for MeshSegmentDef {
             ));
         }
         let count = |kind: RegionKind| regions.iter().filter(|r| r.kind == kind).count();
-        ctx.inform(format!(
-            "Found {}: {}, {} and {}",
-            plural(regions.len(), "region", "regions"),
-            plural(count(RegionKind::Plane), "plane", "planes"),
-            plural(count(RegionKind::Cylinder), "cylinder", "cylinders"),
-            plural(
-                count(RegionKind::FreeForm),
-                "free-form region",
-                "free-form regions"
-            ),
-        ));
+        // The regions counted, the kinds after a colon (mitcad#3077: one
+        // count before its noun, a plural template's).
+        let plural_count = regions.len();
+        let (planes, cylinders, free_form) = (
+            count(RegionKind::Plane),
+            count(RegionKind::Cylinder),
+            count(RegionKind::FreeForm),
+        );
+        ctx.inform(if plural_count == 1 {
+            format!(
+                "Found 1 region of the mesh; planes: {planes}, cylinders: {cylinders}, free-form: {free_form}"
+            )
+        } else {
+            format!(
+                "Found {plural_count} regions of the mesh; planes: {planes}, cylinders: {cylinders}, \
+                 free-form: {free_form}"
+            )
+        });
         let mut output = FeatureOutput::default();
         for (k, region) in regions.iter().enumerate() {
             let mut keep = vec![false; mesh.triangles.len()];
@@ -661,7 +820,7 @@ impl<K: Kernel> Evaluate<K> for MeshFitSurfaceDef {
     fn evaluate(&self, ctx: &mut EvalContext<'_, K>) -> Result<FeatureOutput<K::Shape>, String> {
         let tolerance = ctx.param(self.tolerance)?;
         check_range("the tolerance", tolerance, 0.0, 100.0, " mm")?;
-        let mesh = mesh_of(ctx, self.body, "Fit Surface")?;
+        let mesh = mesh_of(ctx, self.body, MeshTool::FitSurface)?;
         let kind = match self.surface {
             FitKind::Auto => None,
             FitKind::Plane => Some(SurfaceKind::Plane),
@@ -676,11 +835,7 @@ impl<K: Kernel> Evaluate<K> for MeshFitSurfaceDef {
         };
         let deviation = (fitted.deviation * 1e4).round() / 1e4;
         if fitted.deviation > tolerance {
-            ctx.warn(format!(
-                "the fitted {} lies up to {deviation} mm from the mesh, more than the tolerance \
-                 {tolerance} mm",
-                fitted.kind.name()
-            ));
+            ctx.warn(fitted.kind.beyond_tolerance(deviation, tolerance));
         }
         ctx.inform(format!(
             "Fitted {}; the mesh lies within {deviation} mm of it",
@@ -692,14 +847,9 @@ impl<K: Kernel> Evaluate<K> for MeshFitSurfaceDef {
             .boundary_body(&body)
             .map_err(|e| format!("the fitted surface: {e}"))?;
         if report.left_out > 0 {
-            let mut message = format!(
-                "the fitted {}'s face could not be built; no surface was made",
-                fitted.kind.name()
-            );
-            if let Some(first) = report.messages.first() {
-                message.push_str(&format!(": {first}"));
-            }
-            return Err(message);
+            return Err(fitted
+                .kind
+                .face_not_built(report.messages.first().map(String::as_str)));
         }
         let (surface, _) = ctx
             .kernel

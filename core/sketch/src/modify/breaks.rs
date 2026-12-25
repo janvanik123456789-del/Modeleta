@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Break and Split at Point (mitcad#2108): a curve split into pieces that
-//! all stay, at the curves crossing it around a pick (Break, as Trim finds
-//! them) or at one point of it (Split at Point). The pieces share their end
+//! all stay, at the cuts around a pick (Break, as Trim finds them: the
+//! curves crossing it and the sketch points lying on it, mitcad#3681) or at
+//! one point of it (Split at Point). The pieces share their end
 //! points, a line's pieces are held `collinear`, an arc's or an elliptical
 //! arc's stay on one curve by their shared centre and ends, and the
 //! constraints and dimensions of the old curve go to the piece they belong
@@ -17,8 +18,9 @@ use crate::{ConstraintKind, ConstraintUid, DimensionKind, EntityKind, Ref};
 /// Where a curve is split.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BreakMode {
-    /// At the crossings that bound the piece around the pick, on one or
-    /// both sides (Break).
+    /// At the cuts that bound the piece around the pick, on one or both
+    /// sides (Break): crossing curves and sketch points lying on the curve
+    /// (mitcad#3681).
     Crossings,
     /// At the curve point nearest the pick, or at an existing point
     /// (Split at Point).
@@ -31,6 +33,15 @@ pub enum BreakMode {
 pub enum BreakAt {
     At(P2),
     Point(EntityUid),
+}
+
+/// What a break did: the pieces in order along the curve (the curve
+/// first), or, for Split at Point at a joint (mitcad#5551), the joint
+/// separated.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BreakOutcome {
+    Pieces(Vec<EntityUid>),
+    Separated(crate::separate::Separation),
 }
 
 /// One place a curve is split: its parameter on the solved curve, the
@@ -74,6 +85,23 @@ impl SketchEdit<'_> {
         at: BreakAt,
         mode: BreakMode,
     ) -> Result<Vec<EntityUid>, String> {
+        Ok(match self.break_or_separate(id, at, mode)? {
+            BreakOutcome::Pieces(pieces) => pieces,
+            BreakOutcome::Separated(_) => vec![id],
+        })
+    }
+
+    /// [`SketchEdit::break_curve`], where Split at Point at an end of the
+    /// curve that is a joint (mitcad#5551: another curve ends there, or a
+    /// Coincident holds another curve's end there) separates the joint
+    /// ([`SketchEdit::separate_point`]) instead of refusing. At a free end
+    /// it is refused: the curve already ends there and nothing is joined.
+    pub fn break_or_separate(
+        &mut self,
+        id: EntityUid,
+        at: BreakAt,
+        mode: BreakMode,
+    ) -> Result<BreakOutcome, String> {
         self.curve(id)?;
         if self.def.entity(id).is_some_and(|e| e.axis.is_some()) {
             return Err(crate::said(
@@ -85,9 +113,14 @@ impl SketchEdit<'_> {
         // (mitcad#1755), a pattern's from its pattern (mitcad#2007); a
         // projected curve is refused.
         self.free_offsets_of(&[id])?;
+        // A linked Convert to Curve record unlinked (mitcad#4153).
+        self.free_curve_fits_of(&[id], true)?;
         self.free_patterns_of(&[id]);
         self.shape_editable(id)?;
         let solved = self.solved()?;
+        // The solve after the split starts where the sketch is shown, as
+        // Trim's does (mitcad#2788).
+        solved.store(&mut self.def.entities);
         let curve = solved
             .curves
             .get(&id)
@@ -114,17 +147,17 @@ impl SketchEdit<'_> {
                 let chosen: Vec<&Cut> = if closed {
                     if cuts.len() < 2 {
                         return Err(crate::said(
-                            "a closed curve breaks between two curves crossing it, and fewer \
-                             cross this one",
-                            format!("fewer than two curves cross c{}", id.0),
+                            "a closed curve breaks between two places where curves cross it or \
+                             points lie on it, and this one has fewer",
+                            format!("fewer than two curves cross c{} or points lie on it", id.0),
                         ));
                     }
                     let after = cuts.iter().position(|c| c.t > t_at).unwrap_or(0);
                     let before = (after + cuts.len() - 1) % cuts.len();
                     if (cuts[after].t - cuts[before].t).abs() <= 1e-9 * (hi - lo) {
                         return Err(crate::said(
-                            "the curves crossing this closed curve meet it at one place only",
-                            format!("the crossings of c{} are all at one place", id.0),
+                            "the curves and points that cut this closed curve are all at one place",
+                            format!("the cuts of c{} are all at one place", id.0),
                         ));
                     }
                     vec![&cuts[before], &cuts[after]]
@@ -133,8 +166,9 @@ impl SketchEdit<'_> {
                     let above = cuts.iter().find(|c| c.t > t_at);
                     if below.is_none() && above.is_none() {
                         return Err(crate::said(
-                            "no other curve crosses this curve, so there is nowhere to break it",
-                            format!("no curve crosses c{}", id.0),
+                            "no other curve crosses this curve and no point lies on it, so there \
+                             is nowhere to break it",
+                            format!("no curve crosses c{} and no point lies on it", id.0),
                         ));
                     }
                     below.into_iter().chain(above).collect()
@@ -165,9 +199,26 @@ impl SketchEdit<'_> {
                     || matches!(at, BreakAt::Point(q)
                         if kind.ends().is_some_and(|(s, e)| s == q || e == q));
                 if at_end {
+                    // The end picked: the point named, else the end nearer
+                    // the pick. Where curves meet there, they are separated
+                    // (mitcad#5551).
+                    let (s, e) = kind.ends().expect("an open curve");
+                    let end_point = match at {
+                        BreakAt::Point(q) if q == s || q == e => q,
+                        _ if dist(on, start) <= dist(on, end) => s,
+                        _ => e,
+                    };
+                    if self.joined_at(end_point) {
+                        let separated = self.separate_point(end_point, &[])?;
+                        return Ok(BreakOutcome::Separated(separated));
+                    }
                     return Err(crate::said(
-                        "the curve already ends there",
-                        format!("c{} ends at the split point", id.0),
+                        "the curve already ends there and nothing is joined there",
+                        format!(
+                            "c{} ends at the split point p{}, which no other curve's end shares \
+                             or is held at",
+                            id.0, end_point.0
+                        ),
                     ));
                 }
                 let (point, joined) = match at {
@@ -189,7 +240,7 @@ impl SketchEdit<'_> {
                             let p = self.add_point(pick);
                             if self.computing_offset(q).is_none() {
                                 self.add_constraint(ConstraintKind::Coincident {
-                                    point: p,
+                                    point: Ref::Point(p),
                                     entity: Ref::Point(q),
                                 });
                             }
@@ -219,7 +270,7 @@ impl SketchEdit<'_> {
         )?;
         let joined: Vec<EntityUid> = splits.iter().filter_map(|s| s.joined).collect();
         self.drop_idle_after_trim(&joined, &ids);
-        Ok(ids)
+        Ok(BreakOutcome::Pieces(ids))
     }
 
     /// The pieces of an open curve between its splits: `id` keeps the
@@ -453,19 +504,13 @@ impl SketchEdit<'_> {
             }
             match c.kind {
                 ConstraintKind::Coincident {
-                    point,
+                    point: Ref::Point(point),
                     entity: Ref::Curve(_),
                 } => {
                     if let Some(piece) = piece_of_point(point)
                         && piece != id
                     {
-                        retargeted.push((
-                            i,
-                            ConstraintKind::Coincident {
-                                point,
-                                entity: Ref::Curve(piece),
-                            },
-                        ));
+                        retargeted.push((i, ConstraintKind::coincident(point, Ref::Curve(piece))));
                     }
                 }
                 ConstraintKind::Tangent { a, b, at } | ConstraintKind::Smooth { a, b, at } => {
@@ -503,7 +548,8 @@ impl SketchEdit<'_> {
             .def
             .constraints
             .iter()
-            .filter(|c| matches!(c.kind, ConstraintKind::Midpoint { curve: m, .. } if m == id))
+            // And constraints on its midpoint (mitcad#3356).
+            .filter(|c| c.kind.holds_middle_of(id))
             .map(|c| c.id)
             .collect();
         // Dimensions: a line's length becomes the driven distance between
@@ -512,7 +558,9 @@ impl SketchEdit<'_> {
         for d in &self.def.dimensions {
             match d.kind {
                 DimensionKind::Length { line } if line == id => lengths.push(d.id),
-                DimensionKind::ArcLength { arc } if arc == id => whole.push(d.id),
+                DimensionKind::ArcLength { arc } | DimensionKind::ArcAngle { arc } if arc == id => {
+                    whole.push(d.id)
+                }
                 _ => {}
             }
         }
@@ -538,6 +586,36 @@ impl SketchEdit<'_> {
                 ),
             ));
         }
+        // Dimensions from its midpoint (mitcad#4587) go the same way.
+        let midpoint_dimensions: BTreeSet<ConstraintUid> = self
+            .def
+            .dimensions
+            .iter()
+            .filter(|d| d.kind.holds_middle_of(id))
+            .map(|d| d.id)
+            .collect();
+        if !midpoint_dimensions.is_empty() {
+            self.drop_constraints(&midpoint_dimensions);
+            let said = if midpoint_dimensions.len() == 1 {
+                "a dimension from the split curve's midpoint was removed: no piece has the old \
+                 middle"
+                    .to_owned()
+            } else {
+                format!(
+                    "{} dimensions from the split curve's midpoint were removed: no piece has the \
+                     old middle",
+                    midpoint_dimensions.len()
+                )
+            };
+            self.report.notes.push(crate::said(
+                said,
+                format!(
+                    "{} removed: midpoint of c{}, which no piece has",
+                    names(&midpoint_dimensions),
+                    id.0
+                ),
+            ));
+        }
         if !whole.is_empty() {
             let gone: BTreeSet<ConstraintUid> = whole.iter().copied().collect();
             self.drop_constraints(&gone);
@@ -557,7 +635,10 @@ impl SketchEdit<'_> {
         if let (false, Some((start, end))) = (lengths.is_empty(), old_ends) {
             for length in &lengths {
                 if let Some(d) = self.def.dimensions.iter_mut().find(|d| d.id == *length) {
-                    d.kind = DimensionKind::Distance { a: start, b: end };
+                    d.kind = DimensionKind::Distance {
+                        a: Ref::Point(start),
+                        b: Ref::Point(end),
+                    };
                 }
                 self.set_driven(*length, true)?;
             }

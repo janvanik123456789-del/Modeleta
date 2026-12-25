@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Convert to Features (mitcad#1815, `commands.md`, "Convert to
+//! Convert to Features (mitcad#1815, `reference/linked-designs.md`, "Convert to
 //! Features"): a placed library part (`derived_part`) replaced in its
 //! component by its source's own features, evaluated with the part's
 //! configuration row and parameters, in one undo step. The design is left
@@ -21,10 +21,13 @@
 //!   box's bottom, a cut box's other faces that box's, `<F>:mount(<name>)`
 //!   the copied joint origin and `<F>.b<i>` the i-th body. A reference no
 //!   rule maps refuses the command with nothing changed.
-//! - The component no longer follows its library: its BUILD record and
-//!   library record go, and what its lists showed (designation, supplier,
-//!   part number, material, grade, section and length) is stored as its
-//!   properties.
+//! - The component no longer follows its library: its BUILD record,
+//!   library record and link (of a part linked with options, mitcad#2950)
+//!   go, and what its lists showed (designation, supplier, part number,
+//!   material, grade, section and length) is stored as its properties.
+//! - The source's purchased items, as the part's values gave them, stay
+//!   with the component as its rows (mitcad#2950), as those of a design
+//!   copied without options do.
 //!
 //! The converted design is computed before it is taken: a feature that
 //! built and would fail, or an occurrence that would move, refuses it.
@@ -740,6 +743,23 @@ impl<K: Kernel> Document<K> {
             ));
         }
         let src = configured.state;
+        // The source's purchased items as the part's values give them
+        // (mitcad#2950): the component keeps them as rows, as a design
+        // copied without options does (its source has no components).
+        let purchased = src.inserted_purchased_rows(ComponentUid::ROOT);
+        // One part of a library design of several parts (mitcad#2909): its
+        // design's features would make the other parts' bodies too.
+        if !def.bodies.is_empty() {
+            return Err(refusal(
+                "the part is one part of a library design of several parts",
+                Vec::new(),
+                format!(
+                    "{} holds only some of its library design's bodies; converted, it would \
+                     hold the others too",
+                    entry.name
+                ),
+            ));
+        }
         let kernel = &self.kernel;
         let evaluated = crate::features::derived_part::evaluate_source(kernel, &src)
             .map_err(|e| refusal("the part's library design does not build", Vec::new(), e))?;
@@ -912,7 +932,8 @@ impl<K: Kernel> Document<K> {
                     cage: None,
                     material: None,
                     appearance: None,
-                    face_appearances: Default::default(),
+                    face_appearances: BTreeMap::new(),
+                    source: None,
                 });
             }
             let base_def = FeatureDef::Base(BaseDef {
@@ -961,6 +982,9 @@ impl<K: Kernel> Document<K> {
         {
             c.policy = policy;
             c.created_by = created_by.filter(|f| *f != part);
+        }
+        if let Some(c) = next.assembly.component_mut(component) {
+            c.purchased = purchased;
         }
 
         // Mitred ends and joinery: cut features after the copies.
@@ -1257,11 +1281,17 @@ impl<K: Kernel> Document<K> {
                 if flat.stationary.feature == part {
                     flat.stationary.feature = new.feature;
                 }
+                for bend in &mut flat.bend_order {
+                    if bend.feature == part {
+                        bend.feature = new.feature;
+                    }
+                }
                 next.flat_patterns.insert(*new, flat);
             }
         }
         next.feature_visibility.remove(&part);
         next.datum_display_sizes.remove(&part);
+        next.datum_screen_sizes.remove(&part);
         next.import_notes.remove(&part);
         if let Some(condition) = next.bindings.suppressed_when.remove(&part) {
             next.bindings.suppressed_when.insert(itself, condition);
@@ -1280,6 +1310,13 @@ impl<K: Kernel> Document<K> {
         if let Some(c) = next.assembly.component_mut(component) {
             c.build = None;
             c.library = None;
+            // A part linked with options (a library part, a design file)
+            // is linked by the derived part, which is gone: the link goes
+            // with it, else the design would name the part in its file and
+            // not open again (mitcad#2950).
+            if c.link.as_ref().is_some_and(|l| l.feature == part) {
+                c.link = None;
+            }
         }
         let features = made
             .iter()

@@ -41,6 +41,15 @@ pub(super) const COMMANDS: &[&str] = &[
     "set_decal_visible",
     "rename_decal",
     "delete_decal",
+    // The point cloud tools (mitcad#2516, `point_clouds.rs`).
+    "align_point_cloud",
+    "filter_point_cloud",
+    "reconstruct_point_cloud",
+    // Trace Image (mitcad#2674, `image_references.rs`).
+    "trace_image_reference",
+    // Extract Contours of a point cloud's ground (mitcad#3363,
+    // `point_clouds.rs`).
+    "extract_contours",
 ];
 
 /// An annotation's kinds (`MeasureKind`): the dimensions, then the leader
@@ -160,7 +169,10 @@ fn format(edit: bool) -> Value {
             "prefix": {"type": ["string", "null"], "description": "In place of the kind's (Ø, R); \"\" for none"},
             "before": text("Own text before the value (4 x)"),
             "after": text("Own text after the value (THRU)"),
-            "replace": {"type": ["string", "null"], "description": "A text in place of the value and its tolerance"}
+            "replace": {"type": ["string", "null"], "description": "A text in place of the value and its tolerance"},
+            "length_display": {"type": ["string", "null"], "enum": ["decimal", "fractional_inches", "feet_inches", "mm", "cm", "m", "in", "ft", null], "description": "Its own Length Display over its sheet's: decimals of the sheet's unit, fractional inches (122 1/2\"), feet and fractional inches (10' 2 1/2\") or decimals of a unit; null: the sheet's (a drawing's Length Display on an inch or foot sheet)"},
+            "fraction_precision": {"type": ["integer", "null"], "enum": [2, 4, 8, 16, 32, 64, null], "description": "The denominator its fractions are rounded to (1/2 to 1/64 inch); null: the drawing's"},
+            "alternate_units": {"type": ["string", "null"], "enum": ["fractional_inches", "feet_inches", "mm", "cm", "m", "in", "ft", null], "description": "Display alternate units: the length again after its own, 12 mm / .47 in or 12 mm / 1/2\"; null: none"}
         },
         "additionalProperties": false
     })
@@ -375,9 +387,51 @@ fn image_reference(command: &str) -> Option<Value> {
             "required": ["name"],
             "examples": [{"cmd": "delete_image_reference", "name": "Image1"}]
         }),
+        "trace_image_reference" => trace_image(),
         _ => return None,
     };
     Some(spec)
+}
+
+/// A place in the sketch's coordinates, mm.
+fn sketch_point(description: &str) -> Value {
+    json!({"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number"}, "description": description})
+}
+
+fn sketch_points(least: usize, description: &str) -> Value {
+    json!({"type": "array", "minItems": least, "items": sketch_point("A point, mm"), "description": description})
+}
+
+/// Trace Image's schema (mitcad#2674).
+fn trace_image() -> Value {
+    json!({
+        "description": "Trace Image: an image reference that lies on the sketch's plane (or a plane parallel to it) traced into the sketch's own lines, arcs, circles and splines, one undo step; the image is not changed. mode whole: every outline of the image; region: only inside box, polygon or painted strokes (brush_width); magnetic: the path along the strongest edges through points (each moved to the strongest edge near it), back to the first when closed; corridor: the one edge, or the middle of one thin stroke, that runs inside the corridor brushed along the polyline, brush_width wide. detect (whole and region): outline (the ink's outlines, closed loops), centerline (the middle lines of thin strokes), edges (a photo's edges), auto (middle lines for a line drawing, else outlines). Every place is in the sketch's coordinates (mm). Refused in words when the image lies on another plane or nothing is found. Result: curves (c<n>), lines, arcs, circles, splines, loops (closed outlines: profiles), relations, deviation and tolerance (mm), detected, level, left_out (smaller than least_size), and the sketch edit's fields. The image_reference_trace query takes the same fields and changes nothing.",
+        "properties": {
+            "name": image(),
+            "sketch": {"type": "string", "pattern": "^F(0|[1-9][0-9]*)$", "description": "The sketch the curves go into (F<n>)"},
+            "mode": choice(&["whole", "region", "magnetic", "corridor"], "What is traced (default whole)"),
+            "box": {"type": "array", "minItems": 2, "maxItems": 2, "items": sketch_point("A corner, mm"), "description": "region: two opposite corners of a box along the sketch's axes"},
+            "polygon": sketch_points(3, "region: a polygon's corners"),
+            "strokes": {"type": "array", "items": sketch_points(1, "A stroke"), "description": "region: painted strokes, brush_width wide"},
+            "points": sketch_points(2, "magnetic: the points the path runs through, in order"),
+            "closed": flag(false, "magnetic: back to the first point"),
+            "corridor": sketch_points(2, "corridor: the brushed polyline"),
+            "brush_width": {"type": "number", "exclusiveMinimum": 0, "description": "The brush's width, mm (painted strokes and the corridor)"},
+            "detect": choice(&["auto", "outline", "centerline", "edges"], "whole and region: what the image is traced into (default auto)"),
+            "level": {"type": "number", "minimum": 0, "maximum": 1, "description": "The ink's brightness level, 0 black to 1 white; automatic (Otsu) when left out"},
+            "sensitivity": {"type": "number", "minimum": 0, "maximum": 1, "description": "Edge sensitivity: 0 only strong contrast is an edge, 1 faint contrast too (default 0.5)"},
+            "tolerance": {"type": "number", "exclusiveMinimum": 0, "description": "Straightness: the largest distance of the curves from the traced path, mm (at least half a pixel; default one and a half pixels)"},
+            "corner_angle": {"type": "number", "minimum": 1, "maximum": 179, "description": "Sharper turns than this are kept as corners, degrees (default 30)"},
+            "curves": choice(&["lines_arcs", "splines"], "lines_arcs: lines, arcs and circles only (default); splines: freeform stretches as splines"),
+            "least_size": {"type": "number", "minimum": 0, "description": "Outlines and lines smaller than this are left out, mm (default ten pixels)"},
+            "constraints": flag(true, "Horizontal, vertical and tangent relations where they are evident")
+        },
+        "required": ["name", "sketch"],
+        "examples": [
+            {"cmd": "trace_image_reference", "name": "Image1", "sketch": "F2"},
+            {"cmd": "trace_image_reference", "name": "Image1", "sketch": "F2", "mode": "magnetic", "points": [[0, 0], [40, 0], [40, 25]], "closed": true, "tolerance": 0.2}
+        ]
+    })
 }
 
 fn cloud() -> Value {
@@ -437,6 +491,141 @@ fn point_cloud(command: &str) -> Option<Value> {
             "properties": {"name": cloud()},
             "required": ["name"],
             "examples": [{"cmd": "delete_point_cloud", "name": "PointCloud1"}]
+        }),
+        _ => return point_cloud_tool(command),
+    };
+    Some(spec)
+}
+
+/// A box in the design's coordinates (a region or a crop).
+fn cloud_box(description: &str) -> Value {
+    json!({
+        "type": "object",
+        "description": description,
+        "properties": {
+            "min": vec3("The lowest corner, mm"),
+            "max": vec3("The highest corner, mm"),
+            "inside": flag(true, "Keeps the points inside (false: those outside)")
+        },
+        "required": ["min", "max"],
+        "additionalProperties": false
+    })
+}
+
+/// The point cloud tools' schemas (mitcad#2516; fields without `cmd`).
+fn point_cloud_tool(command: &str) -> Option<Value> {
+    let spec = match command {
+        "align_point_cloud" => json!({
+            "description": "Moves a point cloud onto a body (its faces, or some of them), a mesh body or another cloud: from where it is, from picked point pairs or from its shape, refined by the best fit (iterative closest points); answers the motion and the remaining deviation. The point_cloud_alignment query takes the same fields and moves nothing.",
+            "properties": {
+                "name": cloud(),
+                "body": text("The target body's uid (bodies query); or give target_cloud"),
+                "faces": ids("Only these faces of the body are matched; all when left out"),
+                "target_cloud": text("Another point cloud as the target, by its name"),
+                "start": choice(&["placed", "shape", "pairs"], "Where the best fit starts: where the cloud is (default), its middle and main axes matched to the target's, or the pairs"),
+                "pairs": {
+                    "type": "array",
+                    "description": "Picked point pairs, at least three: a point on the cloud and its place on the target, in the design's coordinates",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "cloud": vec3("The point on the cloud, mm"),
+                            "target": vec3("Its place on the target, mm")
+                        },
+                        "required": ["cloud", "target"],
+                        "additionalProperties": false
+                    }
+                },
+                "best_fit": flag(true, "Refines the start by the best fit"),
+                "region": cloud_box("Only the cloud's points in this box take part (inside is not read)"),
+                "max_distance": number("Points farther than this from the target (mm) are left out; the mean distance and three standard deviations when left out"),
+                "max_iterations": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 200, "description": "The best fit's rounds at most"},
+                "max_samples": {"type": "integer", "minimum": 3, "maximum": 1000000, "default": 20000, "description": "The cloud's points matched at most (every n-th of a larger cloud)"}
+            },
+            "required": ["name"],
+            "examples": [{"cmd": "align_point_cloud", "name": "PointCloud1", "body": "F1.b0", "start": "shape"}]
+        }),
+        "filter_point_cloud" => json!({
+            "description": "Makes a new point cloud of a cloud's points without its outliers and noise and cropped by a box or a lasso; the cloud it came from is kept, hidden.",
+            "properties": {
+                "name": cloud(),
+                "new_name": text("The new cloud's name; '<name> Filtered' when left out"),
+                "keep_shown": flag(false, "The cloud it came from stays shown"),
+                "statistical": {
+                    "type": "object",
+                    "description": "Statistical outliers: points whose neighbors are farther than the cloud's mean by more than ratio standard deviations",
+                    "properties": {
+                        "neighbors": {"type": "integer", "minimum": 1, "maximum": 200, "default": 16},
+                        "ratio": {"type": "number", "default": 2.0}
+                    },
+                    "additionalProperties": false
+                },
+                "radius": {
+                    "type": "object",
+                    "description": "Outliers by radius: points with fewer than neighbors others within radius mm",
+                    "properties": {
+                        "radius": number("mm"),
+                        "neighbors": {"type": "integer", "minimum": 1, "maximum": 200, "default": 4}
+                    },
+                    "required": ["radius"],
+                    "additionalProperties": false
+                },
+                "smooth": {
+                    "type": "object",
+                    "description": "Noise: each point moved onto the plane of its nearest points",
+                    "properties": {
+                        "neighbors": {"type": "integer", "minimum": 3, "maximum": 200, "default": 16},
+                        "passes": {"type": "integer", "minimum": 1, "maximum": 20, "default": 1}
+                    },
+                    "additionalProperties": false
+                },
+                "crop_box": cloud_box("A crop by a box in the design's coordinates"),
+                "lasso": {
+                    "type": "object",
+                    "description": "A crop by a lasso: a polygon on a plane facing the viewer, the points seen inside it along normal",
+                    "properties": {
+                        "normal": vec3("Toward the viewer"),
+                        "points": {"type": "array", "minItems": 3, "items": vec3("A corner, mm")},
+                        "inside": flag(true, "Keeps the points inside (false: those outside)")
+                    },
+                    "required": ["normal", "points"],
+                    "additionalProperties": false
+                }
+            },
+            "required": ["name"],
+            "examples": [{"cmd": "filter_point_cloud", "name": "PointCloud1", "statistical": {"neighbors": 16, "ratio": 2.0}}]
+        }),
+        "reconstruct_point_cloud" => json!({
+            "description": "Builds a closed mesh of a point cloud (normals estimated, a signed distance from their tangent planes meshed) as a new mesh body in the cloud's component.",
+            "properties": {
+                "name": cloud(),
+                "detail": {"type": "integer", "minimum": 8, "maximum": 256, "default": 64, "description": "Cubes of the grid along the cloud's longest side"},
+                "neighbors": {"type": "integer", "minimum": 3, "maximum": 100, "default": 12, "description": "The nearest points a normal is estimated of"}
+            },
+            "required": ["name"],
+            "examples": [{"cmd": "reconstruct_point_cloud", "name": "PointCloud1", "detail": 64}]
+        }),
+        "extract_contours" => json!({
+            "description": "Makes the contour lines of a point cloud's ground (design Z up) as sketches, one on a horizontal plane at each elevation of the interval between the ground's lowest and highest heights, from every point the cloud keeps collected into a height grid of the given cell.",
+            "properties": {
+                "name": cloud(),
+                "interval": {"type": "number", "exclusiveMinimum": 0, "description": "Between neighbouring elevations, mm"},
+                "cell": {"type": "number", "exclusiveMinimum": 0, "description": "The height grid's cell, mm: the analysis' resolution"},
+                "base": number("An elevation the contours pass through, mm; 0 when left out"),
+                "tolerance": {"type": "number", "minimum": 0, "description": "How far a thinned line may stray from the contour, mm; a quarter of the cell when left out"},
+                "boundary": {
+                    "type": "array",
+                    "description": "A polygon of the design's XY plane, mm, inside which the ground is taken; the whole cloud when left out",
+                    "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}
+                },
+                "profiles": {
+                    "type": "array",
+                    "description": "Closed sketch profiles seen from above as the boundary instead of a polygon (a profile's holes are outside it), each {\"sketch\": \"F<n>\", \"region\": \"r{...}\"} as the profiles query gives them",
+                    "items": {"type": "object", "properties": {"sketch": {"type": "string"}, "region": {"type": "string"}}, "required": ["sketch", "region"], "additionalProperties": false}
+                }
+            },
+            "required": ["name", "interval", "cell"],
+            "examples": [{"cmd": "extract_contours", "name": "PointCloud1", "interval": 500, "cell": 250}]
         }),
         _ => return None,
     };

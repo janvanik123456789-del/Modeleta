@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 //! Help for publishing designs and components in a library of one's own
 //! (mitcad#63): a library folder made (its manifest, a licence note and a
-//! git repository), designs added to it with a preview image, the folder
-//! checked, and the entry a community index takes for it. Recording the
-//! files as a version and pushing them are the version history's and the
-//! remote's commands (the folder is a Mitcad project).
+//! git repository), designs added to it with a preview image, and the
+//! folder checked. Recording the files as a version and pushing them are
+//! the version history's and the remote's commands (the folder is a Mitcad
+//! project).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,11 +13,12 @@ use serde_json::{Value, json};
 
 use super::build::{self, Resolved};
 use super::manifest::{
-    ENTRY_FORMAT, IndexComponent, IndexEntry, LIBRARY_FORMAT, LIBRARY_MANIFEST, MAX_COMPONENT,
-    MAX_PREVIEW, Manifest, ManifestComponent, Problems, read_json, valid_id, valid_path,
+    LIBRARY_FORMAT, LIBRARY_MANIFEST, MAX_COMPONENT, MAX_PREVIEW, Manifest, ManifestComponent,
+    Problems, read_json, valid_id, valid_path,
 };
 use super::mounts;
-use super::{LibraryCache, LibraryRepo, read_file};
+use super::parts;
+use super::{LibraryCache, read_file};
 use crate::api::{optional, text};
 use crate::transaction::FileTransaction;
 use crate::{ProjectRepo, VcsError};
@@ -124,6 +125,9 @@ pub fn check_folder(dir: &Path, manifest: &Manifest, cache: Option<&LibraryCache
                             if c.build.is_none() || c.mounts.is_some() {
                                 mounts::check_design(c, &c.id, &design, &mut out);
                             }
+                            // The parts of a design of several parts
+                            // (mitcad#2909).
+                            parts::check_design(c, &c.id, &design, &mut out);
                         }
                         if has_links(&text) {
                             out.errors.push(format!(
@@ -359,9 +363,15 @@ pub(super) fn add_command(command: &Value) -> Result<Value, VcsError> {
              (insert them as copies)",
         ));
     }
+    // A place in the tree of groups (mitcad#2776, the group picker): a path
+    // of names, the category that has it, else a new one made for it.
+    let placed = optional(command, "place")
+        .filter(|place| !place.trim().is_empty())
+        .and_then(|place| super::edit::place_category(&mut manifest, place));
     // One category or a list of them (mitcad#527), the first its home.
-    let mut category_ids: Vec<String> = match optional(command, "category") {
-        Some(one) if !one.trim().is_empty() => vec![one.trim().to_owned()],
+    let mut category_ids: Vec<String> = match (placed, optional(command, "category")) {
+        (Some(id), _) => vec![id],
+        (None, Some(one)) if !one.trim().is_empty() => vec![one.trim().to_owned()],
         _ => strings(command, "category"),
     };
     for more in strings(command, "categories") {
@@ -443,6 +453,12 @@ pub(super) fn add_command(command: &Value) -> Result<Value, VcsError> {
         }
         None => None,
     };
+    // The parts of a design of several parts (mitcad#2909): the command's,
+    // else those of the component it replaces (`library check` names a
+    // body the new design lacks).
+    let design_parts = parts::command_parts(command)
+        .map_err(invalid)?
+        .unwrap_or(old.parts);
     let component = ManifestComponent {
         id: id.clone(),
         path,
@@ -468,6 +484,9 @@ pub(super) fn add_command(command: &Value) -> Result<Value, VcsError> {
         // Not for print services (mitcad#2214): set by hand in the
         // manifest only, kept when the component's design is replaced.
         non_printable: old.non_printable,
+        // Not sectioned in drawings (mitcad#3135): kept the same way.
+        not_sectioned: old.not_sectioned,
+        parts: design_parts,
     };
     match manifest.components.iter_mut().find(|c| c.id == id) {
         Some(old) => *old = component.clone(),
@@ -503,59 +522,5 @@ pub(super) fn add_command(command: &Value) -> Result<Value, VcsError> {
         "written": written,
         "errors": problems.errors,
         "warnings": problems.warnings,
-    }))
-}
-
-/// `index_entry`: the entry a community index takes for the library in
-/// `dir` (`libraries/<id>.json`), from its recorded version `rev` (default
-/// the latest), to be proposed to the index's maintainers.
-pub(super) fn index_entry_command(command: &Value) -> Result<Value, VcsError> {
-    let dir = folder(command)?;
-    let url = text(command, "url")?;
-    crate::remote::check_url(url)?;
-    let repo = LibraryRepo::open(&dir)?;
-    let commit = repo.resolve(optional(command, "rev").unwrap_or("HEAD"))?;
-    let manifest = repo.manifest(commit)?;
-    let entry = IndexEntry {
-        format: ENTRY_FORMAT.to_owned(),
-        version: 1,
-        id: manifest.id.clone(),
-        name: manifest.name.clone(),
-        description: manifest.description.clone(),
-        url: crate::remote::redact(url),
-        homepage: manifest.homepage.clone(),
-        license: manifest.license.clone(),
-        maintainers: manifest.authors.clone(),
-        tags: manifest
-            .categories
-            .iter()
-            .map(|c| {
-                if c.name.is_empty() {
-                    c.id.clone()
-                } else {
-                    c.name.clone()
-                }
-            })
-            .collect(),
-        components: manifest
-            .components
-            .iter()
-            .map(|c| IndexComponent {
-                id: c.id.clone(),
-                name: c.name.clone(),
-                standard: c.standard.clone(),
-                tags: c.keywords.clone(),
-            })
-            .collect(),
-        reviewed: Vec::new(),
-    };
-    let mut text = serde_json::to_string_pretty(&entry).expect("an entry serializes");
-    text.push('\n');
-    Ok(json!({
-        "path": format!("{}/{}.json", super::manifest::INDEX_ENTRIES, entry.id),
-        "rev": commit.to_string(),
-        "labels": repo.labels(commit)?,
-        "entry": entry,
-        "text": text,
     }))
 }

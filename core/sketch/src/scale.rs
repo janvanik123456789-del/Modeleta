@@ -32,8 +32,18 @@
 //!   and is removed otherwise, counted in the edit's notes; nothing outside
 //!   the selection moves. With Create Copy the copies are scaled and the
 //!   selection stays.
+//! - An Angle (mitcad#2811, [`ScaleMap`]) turns the selection about the
+//!   same point in the same edit, after the scale: the directional
+//!   constraints and dimensions among it turn by Move/Copy's rules
+//!   (`SketchEdit::turn_directions`: a quarter turn swaps horizontal and
+//!   vertical, another angle holds the lines parallel or perpendicular to
+//!   the first one and deactivates the rest, each said in the notes), the
+//!   free texts and the rectangular patterns taken whole turn with it, and
+//!   a turned copy leaves out its horizontal and vertical constraints, as
+//!   Move/Copy's copy does. An angle of 0 is the scale alone.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::f64::consts::{PI, TAU};
 
 use serde::{Deserialize, Serialize};
 
@@ -67,6 +77,51 @@ pub enum ScaleDimensions {
     Scale,
     /// Kept; the scaled geometry is solved with them.
     Keep,
+}
+
+/// How Sketch Scale maps the selection (mitcad#2109, mitcad#2811): by
+/// `factor` about `center`, turned by `angle` (radians, counter-clockwise)
+/// about the same `center`. An angle of 0 is the scale alone.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScaleMap {
+    pub factor: f64,
+    pub center: P2,
+    pub angle: f64,
+}
+
+impl ScaleMap {
+    /// Where the map takes a place: `center + factor · turn(p − center)`.
+    fn apply(&self, p: P2) -> P2 {
+        let (s, c) = if self.angle == 0.0 {
+            (0.0, 1.0)
+        } else {
+            self.angle.sin_cos()
+        };
+        let d = [p[0] - self.center[0], p[1] - self.center[1]];
+        [
+            self.center[0] + self.factor * (c * d[0] - s * d[1]),
+            self.center[1] + self.factor * (s * d[0] + c * d[1]),
+        ]
+    }
+
+    /// The map as a [`Map2`], for copies: [`Map2::scaling`] without a turn.
+    fn map2(&self) -> Map2 {
+        if self.angle == 0.0 {
+            return Map2::scaling(self.center, self.factor);
+        }
+        let (s, c) = self.angle.sin_cos();
+        let m = [
+            [self.factor * c, -self.factor * s],
+            [self.factor * s, self.factor * c],
+        ];
+        Map2 {
+            m,
+            t: [
+                self.center[0] - (m[0][0] * self.center[0] + m[0][1] * self.center[1]),
+                self.center[1] - (m[1][0] * self.center[0] + m[1][1] * self.center[1]),
+            ],
+        }
+    }
 }
 
 /// A refused factor or center.
@@ -112,7 +167,8 @@ impl Scaled {
     fn inside(&self, r: &Ref) -> bool {
         match r {
             Ref::Point(p) => self.points.contains(p),
-            Ref::Curve(c) => self.curves.contains(c),
+            // A midpoint with its curve (mitcad#3356).
+            Ref::Curve(c) | Ref::Mid(c) => self.curves.contains(c),
         }
     }
 
@@ -120,7 +176,7 @@ impl Scaled {
     fn touches(&self, r: &Ref) -> bool {
         match r {
             Ref::Point(p) => self.points.contains(p),
-            Ref::Curve(c) => self.touched.contains(c),
+            Ref::Curve(c) | Ref::Mid(c) => self.touched.contains(c),
         }
     }
 }
@@ -151,7 +207,7 @@ impl SketchEdit<'_> {
     /// `kind` on the geometry as it is now, when the rule applies to it
     /// (see the module documentation); None when it does not.
     pub fn first_dimension_measure(&self, kind: &DimensionKind) -> Option<f64> {
-        if matches!(kind, DimensionKind::Angle { .. })
+        if kind.is_angular()
             || !self.def.dimensions.is_empty()
             || !self.def.offsets.is_empty()
             || self
@@ -219,7 +275,7 @@ impl SketchEdit<'_> {
     fn length_values(&self) -> Result<BTreeSet<ParamId>, String> {
         let mut values: Vec<(String, ParamId)> = Vec::new();
         for d in &self.def.dimensions {
-            if let (Some(p), false) = (d.value, matches!(d.kind, DimensionKind::Angle { .. })) {
+            if let (Some(p), false) = (d.value, d.kind.is_angular()) {
                 values.push((format!("dimension {}", d.id), p));
             }
         }
@@ -227,8 +283,20 @@ impl SketchEdit<'_> {
             values.push((format!("offset {}", o.id), o.distance));
         }
         for p in &self.def.patterns {
-            if let PatternKind::Rectangular { spacing, .. } = &p.kind {
-                for s in spacing {
+            if let PatternKind::Rectangular {
+                spacing,
+                size_increment,
+                gap,
+                ..
+            } = &p.kind
+            {
+                // A size increment's step is a length too (mitcad#3525).
+                // And the Minimum Gaps (mitcad#3957).
+                for s in spacing
+                    .iter()
+                    .chain(size_increment.iter().map(|s| &s.step))
+                    .chain(gap.iter().flatten())
+                {
                     values.push((format!("pattern {}", p.id), *s));
                 }
             }
@@ -286,6 +354,7 @@ impl SketchEdit<'_> {
             t.at = map(t.at);
             t.height *= factor;
             t.line_spacing *= factor;
+            t.frame_margin *= factor;
         }
         for d in &mut self.def.dimensions {
             if let Some(at) = d.text {
@@ -297,8 +366,9 @@ impl SketchEdit<'_> {
 
 // Sketch Scale of a selection (mitcad#2109).
 impl SketchEdit<'_> {
-    /// Scales `entities` (points and curves) and `texts` by `factor` about
-    /// `center` (see the module documentation): `dimensions` says what the
+    /// Scales `entities` (points and curves) and `texts` as `by` says: by
+    /// its factor about its center, turned by its angle about the same
+    /// center (see the module documentation). `dimensions` says what the
     /// driving lengths among them do; with `copy`, their copies are scaled
     /// and they stay. Returns the copies made (`made`): of each of
     /// `entities` that has one, then of each text.
@@ -306,18 +376,33 @@ impl SketchEdit<'_> {
         &mut self,
         entities: &[Ref],
         texts: &[EntityUid],
-        factor: f64,
-        center: P2,
+        by: ScaleMap,
         dimensions: ScaleDimensions,
         copy: bool,
     ) -> Result<Vec<String>, String> {
+        let ScaleMap {
+            factor,
+            center,
+            angle,
+        } = by;
         check_scale(factor, center)?;
+        if !angle.is_finite() {
+            return Err("the angle must be a number".to_owned());
+        }
         let (objects, texts) = self.scale_objects(entities, texts)?;
         if copy {
-            return self.copy_scaled(entities, &objects, &texts, factor, center);
+            return self.copy_scaled(entities, &objects, &texts, &by);
         }
         let scaled = self.scaled_set(&objects);
         let (offsets, patterns) = self.whole_parts(&scaled, center)?;
+        // A turn first turns what holds the selection to the sketch's axes,
+        // by Move/Copy's rules (mitcad#2811): a quarter turn swaps
+        // horizontal and vertical, another angle holds the lines parallel or
+        // perpendicular to the first one and deactivates the other
+        // directional constraints, each said in the notes.
+        if angle != 0.0 {
+            self.turn_directions(&scaled.points, angle)?;
+        }
 
         // The dimensions inside the selection, the values that scale, and
         // the constraints and dimensions that tie the selection to the rest.
@@ -340,7 +425,7 @@ impl SketchEdit<'_> {
             }
             if refs.iter().all(|r| scaled.inside(r)) {
                 inside_dimensions.insert(d.id);
-                if let (Some(p), false) = (d.value, matches!(d.kind, DimensionKind::Angle { .. })) {
+                if let (Some(p), false) = (d.value, d.kind.is_angular()) {
                     values.push((d.id, p));
                 }
             } else if d.active && d.value.is_some() && refs.iter().any(|r| scaled.touches(r)) {
@@ -365,8 +450,18 @@ impl SketchEdit<'_> {
             .iter()
             .filter(|p| patterns.contains(&p.id))
         {
-            if let PatternKind::Rectangular { spacing, .. } = &p.kind {
+            if let PatternKind::Rectangular {
+                spacing,
+                size_increment,
+                gap,
+                ..
+            } = &p.kind
+            {
                 values.extend(spacing.iter().map(|s| (p.id, *s)));
+                // A size increment's step (mitcad#3525).
+                values.extend(size_increment.iter().map(|s| (p.id, s.step)));
+                // The Minimum Gaps (mitcad#3957).
+                values.extend(gap.iter().flatten().map(|g| (p.id, *g)));
             }
         }
         if dimensions == ScaleDimensions::Scale {
@@ -380,7 +475,8 @@ impl SketchEdit<'_> {
             .filter_map(|p| Some((*p, self.at(*p).ok()?)))
             .collect();
         let radii = self.radii_of(&scaled.sized);
-        self.scale_parts(&scaled, &texts, &inside_dimensions, factor, center);
+        self.scale_parts(&scaled, &texts, &inside_dimensions, &by);
+        self.turn_patterns(&patterns, angle);
         if dimensions == ScaleDimensions::Scale {
             let params: BTreeSet<ParamId> = values.iter().map(|v| v.1).collect();
             for id in params {
@@ -431,7 +527,7 @@ impl SketchEdit<'_> {
                 .entity(r.uid())
                 .ok_or_else(|| format!("{r} does not exist"))?;
             if e.is_point() != r.is_point() {
-                return Err(format!("{r} is a {}", e.kind.type_name()));
+                return Err(r.wrong_kind());
             }
             if e.axis.is_some() || Some(e.id) == origin {
                 continue;
@@ -688,26 +784,21 @@ impl SketchEdit<'_> {
             .collect()
     }
 
-    /// Moves and sizes what `scaled` names, the texts and the value places
-    /// of `dimensions` by `factor` about `center`.
+    /// Moves, turns and sizes what `scaled` names, the texts and the value
+    /// places of `dimensions` as `by` says.
     fn scale_parts(
         &mut self,
         scaled: &Scaled,
         texts: &[EntityUid],
         dimensions: &BTreeSet<ConstraintUid>,
-        factor: f64,
-        center: P2,
+        by: &ScaleMap,
     ) {
-        let map = |p: P2| -> P2 {
-            [
-                center[0] + factor * (p[0] - center[0]),
-                center[1] + factor * (p[1] - center[1]),
-            ]
-        };
+        let factor = by.factor;
+        let turned = by.angle != 0.0;
         for e in &mut self.def.entities {
             if scaled.points.contains(&e.id) {
                 if let EntityKind::Point { at } = &mut e.kind {
-                    *at = map(*at);
+                    *at = by.apply(*at);
                 }
             } else if scaled.sized.contains(&e.id) {
                 match &mut e.kind {
@@ -717,15 +808,31 @@ impl SketchEdit<'_> {
                     _ => {}
                 }
             }
+            // The own tangents of a fit point spline that turns whole turn
+            // with it (mitcad#2811, as Move/Copy's Rotate, mitcad#2627).
+            let whole = turned
+                && matches!(
+                    &e.kind,
+                    EntityKind::FittedSpline { points: fit, tangents, .. }
+                        if !tangents.is_empty() && fit.iter().all(|p| scaled.points.contains(p))
+                );
+            if whole {
+                crate::spline_tangents::map_tangents(&mut e.kind, by.map2().m);
+            }
         }
-        // A text in a frame takes its frame's corner when the edit
-        // finishes; one on a path runs along its curve.
+        // A text in a frame takes its frame's corner and direction when the
+        // edit finishes; one on a path runs along its curve; another one
+        // turns with the turn.
         for t in self.def.texts.iter_mut().filter(|t| texts.contains(&t.id)) {
             if t.path.is_none() {
-                t.at = map(t.at);
+                t.at = by.apply(t.at);
+                if turned && t.frame.is_empty() {
+                    t.angle = (t.angle + by.angle + PI).rem_euclid(TAU) - PI;
+                }
             }
             t.height *= factor;
             t.line_spacing *= factor;
+            t.frame_margin *= factor;
         }
         for d in self
             .def
@@ -734,7 +841,36 @@ impl SketchEdit<'_> {
             .filter(|d| dimensions.contains(&d.id))
         {
             if let Some(at) = d.text {
-                d.text = Some(map(at));
+                d.text = Some(by.apply(at));
+            }
+        }
+    }
+
+    /// Turns the directions of the rectangular patterns a turning scale
+    /// takes whole (mitcad#2811): their rows and columns turn with their
+    /// originals and copies.
+    fn turn_patterns(&mut self, patterns: &BTreeSet<ConstraintUid>, angle: f64) {
+        if angle == 0.0 {
+            return;
+        }
+        let (s, c) = angle.sin_cos();
+        let turn = |d: [f64; 2]| [c * d[0] - s * d[1], s * d[0] + c * d[1]];
+        for p in self
+            .def
+            .patterns
+            .iter_mut()
+            .filter(|p| patterns.contains(&p.id))
+        {
+            if let PatternKind::Rectangular {
+                direction,
+                direction2,
+                ..
+            } = &mut p.kind
+            {
+                *direction = turn(*direction);
+                if let Some(d2) = direction2 {
+                    *d2 = turn(*d2);
+                }
             }
         }
     }
@@ -858,9 +994,11 @@ impl SketchEdit<'_> {
                 crate::said(
                     "the dimensions kept at their values can't hold on the scaled geometry: \
                      scale them with the geometry instead",
+                    // The solve's own words for agents (its message a
+                    // person's whole one, mitcad#3159).
                     format!(
                         "the kept values can't hold on the scaled geometry: {}",
-                        e.message
+                        mitcad_model_base::notice::FeatureError::from_text(&e.message).agent_text()
                     ),
                 ),
                 conflict::trailer(kept)
@@ -910,17 +1048,18 @@ impl SketchEdit<'_> {
     }
 
     /// Sketch Scale's Create Copy: copies of `objects` and `texts` scaled
-    /// by `factor` about `center`, with the constraints among them; the
+    /// and turned as `by` says, with the constraints among them (a turned
+    /// copy without its horizontal and vertical ones, as Move/Copy's); the
     /// originals stay. Returns the copies of `entities`, then of the texts.
     fn copy_scaled(
         &mut self,
         entities: &[Ref],
         objects: &[Ref],
         texts: &[EntityUid],
-        factor: f64,
-        center: P2,
+        by: &ScaleMap,
     ) -> Result<Vec<String>, String> {
-        let map = Map2::scaling(center, factor);
+        let factor = by.factor;
+        let map = by.map2();
         let copies = if objects.is_empty() {
             BTreeMap::new()
         } else {
@@ -930,19 +1069,14 @@ impl SketchEdit<'_> {
             .iter()
             .filter_map(|r| {
                 let c = *copies.get(&r.uid())?;
-                Some(
-                    match r {
-                        Ref::Point(_) => Ref::Point(c),
-                        Ref::Curve(_) => Ref::Curve(c),
-                    }
-                    .to_string(),
-                )
+                Some(r.with_uid(c).to_string())
             })
             .collect();
         for t in self.copy_texts(texts, &map, &copies)? {
             if let Some(text) = self.def.texts.iter_mut().find(|x| x.id == t) {
                 text.height *= factor;
                 text.line_spacing *= factor;
+                text.frame_margin *= factor;
                 // A text on a path runs along its curve's copy.
                 if let Some(path) = &mut text.path
                     && let Some(c) = copies.get(&path.curve)

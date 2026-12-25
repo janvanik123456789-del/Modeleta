@@ -363,13 +363,57 @@ impl Builder<'_> {
         Some(n as usize)
     }
 
-    /// A hole's points (its key point inputs, component space, cm).
+    /// A hole's points (its key point inputs, component space, cm). A
+    /// board's hole (mitcad#2493) leaves out the key point of its own part
+    /// ([`board_hole_far_point`]). A point the inputs give twice is one
+    /// hole (mitcad#4300: a hole on another component's face, whose input
+    /// list names its point twice; two holes at one place made two
+    /// coincident tools, and the cut of both gave a face whose outlines
+    /// cross).
     pub(super) fn hole_points(&self, it: &TimelineEntry) -> Vec<Vec3> {
-        self.item_inputs(it)
-            .into_iter()
-            .filter_map(|i| key_point(self.seg, i).map(|(p, _)| p))
-            .collect()
+        let far = board_hole_far_point(self.seg, it);
+        distinct_points(
+            self.item_inputs(it)
+                .into_iter()
+                .filter(|&i| Some(i) != far)
+                .filter_map(|i| key_point(self.seg, i).map(|(p, _)| p)),
+        )
     }
+}
+
+/// How close two of a hole's points (cm) are to be the same point: well
+/// below the import's geometric tolerance (0.01 mm), above the rounding of
+/// the stored coordinates.
+const SAME_POINT: f64 = 1e-7;
+
+/// `points` in their order, each once: a point within [`SAME_POINT`] of an
+/// earlier one is left out (mitcad#4300).
+pub(super) fn distinct_points(points: impl IntoIterator<Item = Vec3>) -> Vec<Vec3> {
+    let mut out: Vec<Vec3> = Vec::new();
+    for p in points {
+        let same = |q: &Vec3| (0..3).all(|k| (p[k] - q[k]).abs() <= SAME_POINT);
+        if !out.iter().any(same) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// The key point of a board hole's own part (mitcad#2493,
+/// [`PCB_HOLE`]): the first reference after its object header, a key point
+/// on the board's other face (the far end of the hole, the hole's own
+/// point on the face it starts from being among the hole record's inputs),
+/// which the item's input list repeats at its end. `None` for other items.
+pub(super) fn board_hole_far_point(seg: &Segment, it: &TimelineEntry) -> Option<u64> {
+    if it.class != PCB_HOLE {
+        return None;
+    }
+    let d = seg.data_of(it.id);
+    let (_, first) = seg
+        .refs_in(d, super::super::stream::header_end(d)?, d.len())
+        .into_iter()
+        .next()?;
+    (seg.guid_of(first.id) == Some(KEY_POINT)).then_some(first.id)
 }
 
 /// Fills a mirror's detail map with its objects and plane.
@@ -383,4 +427,21 @@ pub(super) fn mirror_map(b: &Builder, it: &TimelineEntry) -> Map<String, Value> 
         map.insert("patternEntityType".into(), json!(kind));
     }
     map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::distinct_points;
+
+    #[test]
+    fn a_hole_point_given_twice_is_one_hole() {
+        // A hole on another component's face names its point twice
+        // (mitcad#4300): one hole there; points apart stay, in their order.
+        let a = [0.4, 0.4, -1.0];
+        let b = [0.4 + 4e-8, 0.4, -1.0];
+        let c = [1.5, 0.4, -1.0];
+        assert_eq!(distinct_points([a, b, c, a]), vec![a, c]);
+        let d = [0.4 + 1e-5, 0.4, -1.0];
+        assert_eq!(distinct_points([a, d]), vec![a, d]);
+    }
 }

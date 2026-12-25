@@ -51,6 +51,10 @@ const COMMANDS: &[(&str, ApiClass)] = &[
     ("export_flat_pattern_dxf", FileIo),
     ("export_bend_table", FileIo),
     ("mark_saved", FileIo),
+    // The release of the version history the saved state is (mitcad#3548).
+    ("set_version_release", FileIo),
+    // An installed library's component is the model's own
+    // (`command_class_with`, mitcad#2691).
     ("insert_component", FileIo),
     ("update_links", FileIo),
     ("sketch.import_dxf", FileIo),
@@ -88,6 +92,7 @@ const COMMANDS: &[(&str, ApiClass)] = &[
     ("clear_face_appearances", Model),
     ("set_feature_visible", Model),
     ("set_datum_display_size", Model),
+    ("set_datum_screen_size", Model),
     ("acknowledge_warnings", Model),
     ("add_named_view", Model),
     ("delete_named_view", Model),
@@ -162,6 +167,7 @@ const COMMANDS: &[(&str, ApiClass)] = &[
     ("sketch.set_dimension", Model),
     ("sketch.set_driven", Model),
     ("sketch.set_signed", Model),
+    ("sketch.set_diameter", Model),
     ("sketch.remove", Model),
     ("sketch.set_construction", Model),
     ("sketch.set_centerline", Model),
@@ -506,6 +512,8 @@ const COMMANDS: &[(&str, ApiClass)] = &[
     ("form.crease", Model),
     ("form.symmetry", Model),
     ("form.set_cage", Model),
+    // Edit Form's Transform: a turn and a move as one edit (mitcad#5529).
+    ("form.transform", Model),
     // An occurrence whose component's joints move in its parent
     // (mitcad#1793).
     ("set_occurrence_flexible", Model),
@@ -597,6 +605,382 @@ const COMMANDS: &[(&str, ApiClass)] = &[
     // The drawing book's drawings, title and cover page (mitcad#2448): it
     // names linked designs' files, it reads none.
     ("set_drawing_book", Model),
+    // Construction sets (mitcad#2514).
+    ("add_construction_set", Model),
+    ("activate_construction_set", Model),
+    ("deactivate_construction_set", Model),
+    ("set_construction_set_members", Model),
+    ("rename_construction_set", Model),
+    ("delete_construction_set", Model),
+    // Point cloud tools: align, filter, reconstruct (mitcad#2516).
+    ("align_point_cloud", Model),
+    ("filter_point_cloud", Model),
+    ("reconstruct_point_cloud", Model),
+    // A cut sheet's plasma program written to a file (mitcad#2553).
+    ("post_cut_sheet", FileIo),
+    // Profile Boundary: curves of a sketch's automatic face outline that
+    // bound profiles (mitcad#2551).
+    ("sketch.set_profile_boundary", Model),
+    // What recovered work's file has that this build does not read, kept
+    // with the document (mitcad#2587): it reads that file.
+    ("keep_fields_not_read", FileIo),
+    // Gear Drive: placed drives of gears (mitcad#2608).
+    ("add_gear_drive", Model),
+    ("edit_gear_drive", Model),
+    // Replace Component (mitcad#2640): reads the design file or library
+    // part that replaces; another component of the design reads nothing
+    // (`command_class_with`).
+    ("replace_component", FileIo),
+    // The form properties of parameter groups (mitcad#2691).
+    ("set_parameter_group_properties", Model),
+    ("order_parameter_group", Model),
+    // Values an occurrence of an inserted component keeps of its own
+    // (mitcad#2691).
+    ("set_occurrence_parameters", Model),
+    // A fit point spline's tangent handle (mitcad#2627).
+    ("sketch.set_spline_tangent", Model),
+    // Circuit boards linked from their .kicad_pcb files (mitcad#2648): both
+    // read the board file and its 3D models.
+    ("insert_board", FileIo),
+    ("set_board_options", FileIo),
+    // Posts of the user's own kept with the design and the program last
+    // posted (mitcad#2838); the library's post files are read and written
+    // by path.
+    ("cam_my_post_put", Model),
+    ("cam_my_post_delete", Model),
+    ("cam_post_record", Model),
+    ("cam_my_post_from_library", FileIo),
+    ("cam_my_post_to_library", FileIo),
+    ("cam_holder_save", FileIo),
+    // The user's fixture library (FX2): design files of its folder.
+    ("cam_fixture_save", FileIo),
+    ("cam_fixture_insert", FileIo),
+    // Trace Image: an image reference traced into a sketch's curves
+    // (mitcad#2674).
+    ("trace_image_reference", Model),
+    // Machines and Tools…' libraries edited in place, by their folders'
+    // files; several machines of the design in one step (mitcad#2839).
+    ("cam_library_put", FileIo),
+    ("cam_library_delete", FileIo),
+    ("cam_library_tool_put", FileIo),
+    ("cam_library_tool_delete", FileIo),
+    ("cam_machines_put", Model),
+    // Standard tool libraries and tool cribs, by their folders' files; the
+    // design's tools updated from their cribs.
+    ("cam_tool_library_put", FileIo),
+    ("cam_cutting_data_put", FileIo),
+    ("cam_tool_library_delete", FileIo),
+    ("cam_tool_library_tool_put", FileIo),
+    ("cam_tool_library_tool_delete", FileIo),
+    ("cam_crib_add", FileIo),
+    ("cam_crib_update", FileIo),
+    ("cam_crib_back_to_library", FileIo),
+    ("cam_tool_library_from_cribs", FileIo),
+    ("cam_design_tool_update", FileIo),
+    // Panel joints: BUILD panels cut and grown (mitcad#2604).
+    ("build_panel_joint", Model),
+    // A planar sketch pasted as a sketch of its own (mitcad#2904).
+    ("paste_sketch", Model),
+    // Purchased items of a design (mitcad#2913).
+    ("add_purchased_item", Model),
+    ("edit_purchased_item", Model),
+    ("remove_purchased_item", Model),
+    // A body's print orientation: a face or a direction (mitcad#2910).
+    ("set_print_orientation", Model),
+    // Casework: a cabinet, a box or a drawer of panels (mitcad#2604).
+    ("add_casework", Model),
+    // A copy of a CAM operation right after it (mitcad#3019).
+    ("cam_operation_duplicate", Model),
+    // A mill setup's operations sorted by tool (PT3).
+    ("cam_setup_sort_by_tool", Model),
+    // A component's chosen color (`components.rs`, mitcad#3134).
+    ("set_component_color", Model),
+    // Section hatching per body on a drawing sheet (mitcad#3135,
+    // `drawing_hatches.rs`).
+    ("edit_drawing_hatch", Model),
+    // The order a sheet's bends are made in (mitcad#3124).
+    ("set_bend_order", Model),
+    // A drawing sheet moved to another place, its tab dragged (mitcad#3187).
+    ("move_drawing_sheet", Model),
+    // The design's decimals of masses, areas and volumes (mitcad#3189).
+    ("set_physical_decimals", Model),
+    // A Reference Faces' or Reference Edges' link to its sources
+    // (mitcad#3200, `reference_links.rs`).
+    ("detach_reference", Model),
+    ("link_reference", Model),
+    // A body's or a sketch's row's Selectable (mitcad#3244): display state.
+    ("set_selectable", Model),
+    // Extract Contours of a point cloud's ground into sketches
+    // (mitcad#3363).
+    ("extract_contours", Model),
+    // Property forms (mitcad#3247, `property_forms.rs`).
+    ("save_property_form", Model),
+    ("remove_property_form", Model),
+    ("apply_property_form", Model),
+    ("import_property_forms", Model),
+    // How the design shows lengths (mitcad#3252).
+    ("set_length_display", Model),
+    // Assembly projections (mitcad#3496): Freeze Projection, and the update
+    // with the curves the assembly's document gave (the application reads
+    // the assembly's file).
+    ("sketch.freeze_projection", Model),
+    ("update_assembly_projections", Model),
+    // Save as Single Body writes a design file (mitcad#3421).
+    ("save_as_single_body", FileIo),
+    // An assembly's datums and patterns of components (mitcad#3657).
+    ("release_pattern_copy", Model),
+    ("freeze_datum", Model),
+    // Default drawing sheet names numbered in the sheets' order (mitcad#3650).
+    ("renumber_drawing_sheets", Model),
+    // A drawing sheet duplicated, and sheet items pasted (mitcad#3651).
+    ("duplicate_drawing_sheet", Model),
+    ("paste_drawing_items", Model),
+    // A view of a linked design's drawing placed on a sheet (mitcad#3661):
+    // reads the linked design's file.
+    ("add_linked_drawing_view", FileIo),
+    // Assembly Pose (mitcad#3494, `assembly_poses.rs`): session state.
+    ("set_assembly_pose", Model),
+    ("pose_occurrence", Model),
+    ("reset_assembly_pose", Model),
+    ("pose_by_move", Model),
+    // Convert to Curve: a sketch path as one smooth spline (mitcad#3633).
+    ("sketch.convert_to_curve", Model),
+    // Re-attach's Use Proposed on a feature (mitcad#3643).
+    ("reattach_feature", Model),
+    // Parts nested on stock sheets, a setup per sheet and the job's PDF
+    // (mitcad#3362, `cut_sheets/nest.rs`).
+    ("nest_parts", Model),
+    ("delete_nest", Model),
+    ("export_nest_pdf", FileIo),
+    // Positions of an assembly (mitcad#3395, `assembly_positions.rs`).
+    ("capture_assembly_position", Model),
+    ("recapture_assembly_position", Model),
+    ("rename_assembly_position", Model),
+    ("delete_assembly_position", Model),
+    ("show_assembly_position", Model),
+    ("set_projection_position", Model),
+    // Shop drawings of the wooden parts: a sheet per part (mitcad#2604,
+    // `casework/shop.rs`).
+    ("add_shop_drawings", Model),
+    // Discard History (mitcad#3720).
+    ("discard_history", Model),
+    // Printable Circle of a sketch (mitcad#3791).
+    ("sketch.printable_circle", Model),
+    // Projection Link of projected geometry turned off and on (mitcad#3836).
+    ("sketch.set_projection_link", Model),
+    // A drawing template read from a file and saved to a library
+    // (mitcad#3855).
+    ("import_drawing_template", FileIo),
+    // Clone Body (mitcad#3834).
+    ("clone_body", Model),
+    // A texture set fetched for a library appearance, embedded in the
+    // design (mitcad#4092): its images come as data, no file is read.
+    ("embed_library_texture", Model),
+    // Copied bodies pasted (mitcad#4094).
+    ("paste_bodies", Model),
+    // Mount Component (mitcad#4345): the mount and its edit read the
+    // screws' library.
+    ("build_mount_setup", Model),
+    ("build_mount", Remote),
+    ("build_mount_edit", Remote),
+    ("build_mount_refresh", Model),
+    // A body's own grain direction (mitcad#4366).
+    ("set_body_grain", Model),
+    // The eye of a joint's row (mitcad#4351): display state.
+    ("set_joint_shown", Model),
+    // A mount dissolved into separate features (mitcad#4578).
+    ("build_mount_dissolve", Model),
+    // A mount removed, its component kept (mitcad#4578).
+    ("build_mount_remove", Model),
+    // Thread libraries of one's own (mitcad#4520): their list files read
+    // and written.
+    ("thread_library.new_list", FileIo),
+    ("thread_library.rename_list", FileIo),
+    ("thread_library.delete_list", FileIo),
+    ("thread_library.new_size", FileIo),
+    ("thread_library.edit_size", FileIo),
+    ("thread_library.delete_size", FileIo),
+    ("thread_library.duplicate_size", FileIo),
+    ("thread_library.copy_size", FileIo),
+    ("thread_library.save_size", FileIo),
+    ("thread_library.import_list", FileIo),
+    ("thread_library.export_list", FileIo),
+    ("thread_library.update", FileIo),
+    ("thread_library.keep", FileIo),
+    // Where a sketch of a component placed several times was made
+    // (mitcad#4478): display state.
+    ("set_sketch_place", Model),
+    // Project Sketch Again: a whole sketch's projection brought up to date
+    // (mitcad#4678).
+    ("sketch.project_sketch_again", Model),
+    // A shaft mounted into a hole (mitcad#4605).
+    ("build_mount_shaft", Model),
+    // Move to User Parameters of any model parameter (mitcad#4788).
+    ("move_to_user_parameters", Model),
+    // 2D drafting in a drawing's spaces (mitcad#4734).
+    ("drafting_add", Model),
+    ("drafting_modify", Model),
+    ("drafting_erase", Model),
+    // A drawing's drafting unit and formats (mitcad#4900).
+    ("drafting_units", Model),
+    // The drafting command line on a drawing's spaces (mitcad#4735).
+    ("drafting_command_line", Model),
+    ("drafting_aliases", Model),
+    // The user's hatch pattern file (mitcad#4746).
+    ("drafting_hatch_patterns", Model),
+    // A DXF file's 2D content as a drawing: the file read by its path
+    // (mitcad#4736).
+    ("drafting_import_dxf", FileIo),
+    // A drawing's snaps and tracking (mitcad#4738).
+    ("drafting_snap_settings", Model),
+    // Layers, line types, line weights, colors and the Properties palette
+    // of 2D drafting (mitcad#4743).
+    ("drafting_add_layer", Model),
+    ("drafting_edit_layer", Model),
+    ("drafting_current_layer", Model),
+    ("drafting_isolate_layers", Model),
+    ("drafting_unisolate_layers", Model),
+    ("drafting_layer_previous", Model),
+    ("drafting_match_layer", Model),
+    ("drafting_load_linetype", Model),
+    ("drafting_line_display", Model),
+    ("drafting_viewport_layers", Model),
+    ("drafting_set_properties", Model),
+    ("drafting_match_properties", Model),
+    // Selection in a drawing's spaces (mitcad#4739).
+    ("drafting_select", Model),
+    // Text styles of 2D drafting (mitcad#4744).
+    ("drafting_add_text_style", Model),
+    ("drafting_edit_text_style", Model),
+    // Blocks of 2D drafting (mitcad#4747).
+    ("drafting_define_block", Model),
+    ("drafting_insert_block", Model),
+    ("drafting_set_attributes", Model),
+    ("drafting_explode", Model),
+    ("drafting_edit_block", Model),
+    ("drafting_close_block", Model),
+    // The drafting clipboard (mitcad#4750).
+    ("drafting_paste", Model),
+    // Annotation scaling of 2D drafting (mitcad#4901).
+    ("drafting_annotation_scale", Model),
+    ("drafting_scale_list", Model),
+    ("drafting_object_scales", Model),
+    // The font folders and font map of 2D drafting's shape fonts
+    // (mitcad#4903): the folders are read.
+    ("drafting_font_setup", FileIo),
+    // A drawing, or one of its blocks, written as a DXF file (mitcad#4748).
+    ("drafting_export_dxf", FileIo),
+    // Plotting of 2D drafting (mitcad#4749): a sheet's plot settings, and
+    // a plot style table file read into a drawing.
+    ("drafting_page_setup", Model),
+    ("drafting_plot_style_table", FileIo),
+    // A dimension style's own variables in 2D drafting (mitcad#5031).
+    ("drafting_edit_dim_style", Model),
+    // Optional constraints of 2D drafting (mitcad#4753).
+    ("drafting_add_constraint", Model),
+    ("drafting_edit_constraint", Model),
+    ("drafting_delete_constraints", Model),
+    ("drafting_convert_dimensions", Model),
+    // A `.dwg` file's 2D content read as a drawing (mitcad#4752).
+    ("drafting_import_dwg", FileIo),
+    // Property values with their digits grouped by three (mitcad#4791).
+    ("set_thousands_separator", Model),
+    // A 3D sketch's Mirror, Rectangular Pattern and Circular Pattern and
+    // their edit (mitcad#4707).
+    ("sketch3d.mirror", Model),
+    ("sketch3d.rectangular_pattern", Model),
+    ("sketch3d.circular_pattern", Model),
+    ("sketch3d.edit_pattern", Model),
+    // A project's design policy, given by the application from the
+    // project's settings (mitcad#4973): an external client cannot set it.
+    ("set_project_policy", Internal),
+    // Optimize Design: unused resources removed in one undo step
+    // (mitcad#5143).
+    ("remove_unused_resources", Model),
+    // Edit Convert to Curve of a linked conversion (mitcad#4153).
+    ("sketch.edit_convert_to_curve", Model),
+    // Hidden and tangent edges per body in a drawing's view (mitcad#5158,
+    // `drawing_body_edges.rs`).
+    ("edit_drawing_body_edges", Model),
+    // The window's movement level, given by the application from its Mode
+    // (mitcad#5279): an external client cannot set it.
+    ("set_movement_level", Internal),
+    // A sketch's joint separated again (mitcad#5551).
+    ("sketch.separate_point", Model),
+    // Simplify Spline (mitcad#5550).
+    ("sketch.simplify_spline", Model),
+    // Tables' formats kept in a sheet's template (mitcad#5676,
+    // `drawing_table_formats.rs`).
+    ("save_drawing_table_format", Model),
+    ("apply_drawing_table_format", Model),
+    // Sketch interop of 2D drafting (mitcad#4754).
+    ("drafting_from_sketch", Model),
+    ("drafting_to_sketch", Model),
+    // External references of 2D drafting (mitcad#4755): attach, reload and
+    // bind by insert read the reference's file.
+    ("drafting_attach_xref", FileIo),
+    ("drafting_reload_xref", FileIo),
+    ("drafting_bind_xref", FileIo),
+    ("drafting_detach_xref", Model),
+    // A dynamic block reference's visibility state (mitcad#4755).
+    ("drafting_set_visibility_state", Model),
+    // Purge, Audit and Overkill of 2D drafting (mitcad#4757).
+    ("drafting_purge", Model),
+    ("drafting_audit", Model),
+    ("drafting_overkill", Model),
+    // A dynamic block reference's values (mitcad#5191).
+    ("drafting_set_dynamic_value", Model),
+    // Layer delete and merge, layer states and the all-layers tools of 2D
+    // drafting (mitcad#5224): a state's import reads a drawing file
+    // (command_class_with).
+    ("drafting_delete_layers", Model),
+    ("drafting_merge_layers", Model),
+    ("drafting_layer_state", Model),
+    ("drafting_all_layers", Model),
+    // Regions of 2D drafting (mitcad#5218).
+    ("drafting_boundary", Model),
+    ("drafting_region", Model),
+    ("drafting_region_boolean", Model),
+    // Raster images and PDF underlays of 2D drafting (mitcad#5219): attaching
+    // reads the image or PDF file.
+    ("drafting_attach_image", FileIo),
+    ("drafting_attach_pdf", FileIo),
+    ("drafting_clip_image", Model),
+    ("drafting_adjust_image", Model),
+    ("drafting_underlay_layer", Model),
+    ("drafting_detach_image", Model),
+    ("drafting_image_settings", Model),
+    // Edit Spline (mitcad#5220).
+    ("drafting_edit_spline", Model),
+    // Edit Polyline of 2D drafting (mitcad#5221).
+    ("drafting_edit_polyline", Model),
+    // The plot style mode and the current plot style of 2D drafting
+    // (mitcad#5225).
+    ("drafting_plot_style_mode", Model),
+    ("drafting_current_plot_style", Model),
+    // External references clipped and edited in place (mitcad#5215): the
+    // model's own, but an edit opened with the design's folder and a save
+    // read and write the reference's file (`command_class_with`).
+    ("drafting_clip_xref", Model),
+    ("drafting_set_clip_frame", Model),
+    ("drafting_edit_xref", Model),
+    ("drafting_close_xref_edit", Model),
+    // Named views of 2D drafting (mitcad#5226).
+    ("drafting_named_view", Model),
+    // A drawing's variables set by name, what new entities take
+    // (mitcad#5543).
+    ("drafting_set_variables", Model),
+    // The model space put on a sheet (mitcad#5584).
+    ("drafting_add_viewport", Model),
+    ("drafting_edit_viewport", Model),
+    // Display States (mitcad#5530, `display_states.rs`): display state
+    // saved in the design.
+    ("add_display_state", Model),
+    ("apply_display_state", Model),
+    ("rename_display_state", Model),
+    ("delete_display_state", Model),
+    // Insert DXF's one sketch per layer (mitcad#5748): reads the drawing.
+    ("sketch.import_dxf_layers", FileIo),
 ];
 
 /// Every query (its `query`) with its class. A `cache` query with `disk`
@@ -698,7 +1082,8 @@ const QUERIES: &[(&str, ApiClass)] = &[
     ("property_types", Model),
     ("property_search", Model),
     // Mount frames (mitcad#525); a preview reads its part as
-    // insert_component does: from a library or a file.
+    // insert_component does: from a library or a file; a library's
+    // component is the model's own (`query_class_with`, mitcad#2691).
     ("mount_frames", Model),
     ("mount_preview", FileIo),
     // Pulleys: derived values and belts (mitcad#562).
@@ -845,9 +1230,13 @@ const QUERIES: &[(&str, ApiClass)] = &[
     ("cam_operations", Model),
     ("cam_toolpaths", Model),
     ("cam_post", Model),
+    ("cam_points_path", Model),
+    ("cam_holes", Model),
     ("cam_machines", Model),
     ("cam_dialects", Model),
     ("cam_library", FileIo),
+    ("cam_fixture_library", FileIo),
+    ("cam_table_from_file", FileIo),
     // The stock simulation (mitcad#1013, phase 3).
     ("cam_simulate", Model),
     // The design at values of a parameter, tried on a copy (mitcad#1730).
@@ -915,6 +1304,231 @@ const QUERIES: &[(&str, ApiClass)] = &[
     // and the sheets are written as files.
     ("drawing_book", FileIo),
     ("drawing_book_sheets", FileIo),
+    // A point cloud's alignment worked out without moving it (mitcad#2516).
+    ("point_cloud_alignment", Model),
+    // A lathe tool's insert and holder worked out without keeping the tool
+    // (mitcad#2502).
+    ("cam_tool_shape", Model),
+    // The holder library (TL6a): tables, nothing read or kept.
+    ("cam_holders", Model),
+    ("cam_holder_from_body", Model),
+    // Simulate's tool bodies (S4a): outlines, nothing computed.
+    ("cam_tool_bodies", Model),
+    ("cam_table", Model),
+    ("cam_fixtures", Model),
+    // Minimum Radius (mitcad#2518).
+    ("min_radius_analysis", Model),
+    // Construction sets (mitcad#2514).
+    ("construction_sets", Model),
+    // Minimum Distance (mitcad#2519).
+    ("minimum_distance", Model),
+    // Continuity Analysis (mitcad#2521).
+    ("edge_continuity", Model),
+    // Surface quality analyses (mitcad#2517).
+    ("surface_analysis", Model),
+    // Curvature combs of sketch curves and edges (mitcad#2520).
+    ("curvature_comb", Model),
+    // A cut sheet's cutting paths (mitcad#2553).
+    ("cut_sheet_cutting", Model),
+    // Gear Drive's values and the drive a component is (mitcad#2608).
+    ("gear_drive_values", Model),
+    ("gear_drive", Model),
+    // The design's form (mitcad#2691).
+    ("form", Model),
+    // The component libraries on this computer, read through the library
+    // resolver, which never fetches (mitcad#2691).
+    ("installed_libraries", Model),
+    // Accessibility Analysis (mitcad#2638).
+    ("accessibility_analysis", Model),
+    // Thickness Analysis (mitcad#2639).
+    ("thickness_analysis", Model),
+    // A Midsurface's patches with their walls' thicknesses (mitcad#2643).
+    ("midsurface_patches", Model),
+    // The design's welds (mitcad#2644).
+    ("welds", Model),
+    // The work a CAM setup would have with the setup panel's fields
+    // (mitcad#2762).
+    ("cam_setup_work", Model),
+    ("cam_height_of", Model),
+    // A CAM operation's Auto Bottom before it is kept (mitcad#2792).
+    ("cam_auto_bottom", Model),
+    // A linked circuit board's options (mitcad#2648).
+    ("board_options", Model),
+    // Turn Threading's panel (mitcad#2782).
+    ("cam_thread_standard", Model),
+    ("cam_turn_face", Model),
+    // What a CAM operation's empty fields work out to (mitcad#2813).
+    ("cam_operation_auto", Model),
+    // The post Save as My Post starts from (mitcad#2838).
+    ("cam_my_post_template", Model),
+    // Trace Image's preview (mitcad#2674).
+    ("image_reference_trace", Model),
+    // Machines and Tools…' tool tables (mitcad#2839): a library's machine
+    // and a tool file read by their paths; the operations that use a
+    // machine's tools, tools placed on a machine and its files' texts.
+    ("cam_library_machine", FileIo),
+    ("cam_tools_read", FileIo),
+    ("cam_tool_uses", Model),
+    ("cam_tool_libraries", FileIo),
+    ("cam_cutting_data", FileIo),
+    ("cam_crib_changes", FileIo),
+    ("cam_crib_groups", FileIo),
+    ("cam_design_tool_changes", FileIo),
+    ("cam_cutting_calculate", Model),
+    ("cam_timeline", Model),
+    ("cam_setup_sheet", Model),
+    ("cam_hole_plan", Model),
+    ("cam_playback", Model),
+    ("cam_tools_place", Model),
+    ("cam_tools_export", Model),
+    // Purchased items of a design (mitcad#2913).
+    ("purchased_items", Model),
+    // A Contour's outlines and their arrows (mitcad#3018).
+    ("cam_contour_outlines", Model),
+    // The loop of an edge for a contour's Select Chain (mitcad#3013).
+    ("cam_edge_chain", Model),
+    // A Kerf Cuts feature's layout (mitcad/Mitcad#964).
+    ("kerf_cuts", Model),
+    // A sketch curve's ends in space, for Blend Curve's picks (mitcad#3116).
+    ("sketch_curve_ends", Model),
+    // The body under a point of a drawing's view and its hatching
+    // (mitcad#3135, `drawing_hatches.rs`).
+    ("drawing_hatch", Model),
+    // The bodies placed near one placed body (mitcad#3114).
+    ("surrounding_bodies", Model),
+    // Shipped bend tables and a bend table's CSV text (mitcad#3122).
+    ("sheet_bend_table", Model),
+    // Check Geometry (mitcad#3113).
+    ("check_geometry", Model),
+    // Where Used of a parameter (mitcad#3112).
+    ("parameter_uses", Model),
+    // A thread size's undercut from the public tables (mitcad#3137).
+    ("thread_undercut", Model),
+    // A sheet's bend table in the bends' order (mitcad#3124).
+    ("bend_table", Model),
+    // The design's decimals of masses, areas and volumes (mitcad#3189).
+    ("physical_decimals", Model),
+    // The sheet a Contour Roll's profile would join (mitcad#3216).
+    ("contour_roll_join", Model),
+    // A mesh body's triangles by number or nearest a point (mitcad#3366).
+    ("mesh_triangles", Model),
+    // Every parameter's references with their model paths (mitcad#3255).
+    ("parameter_locations", Model),
+    // What a Material pick on a component or bodies would change
+    // (mitcad#3365).
+    ("material_targets", Model),
+    // Terrain Volume of a point cloud's ground (mitcad#3363).
+    ("terrain_volume", Model),
+    // Property forms (mitcad#3247).
+    ("property_forms", Model),
+    ("property_form", Model),
+    // Assembly projections (mitcad#3496): a design's, with the files they
+    // are followed to, and their sources in an assembly.
+    ("assembly_projections", FileIo),
+    ("assembly_projection_sources", Model),
+    // The Timeline features that insert, move or join picks (mitcad#3536).
+    ("placement_features", Model),
+    // What Save as Single Body would take and leave out (mitcad#3421).
+    ("save_as_single_body", Model),
+    // Drawing sheet items for the clipboard (mitcad#3651).
+    ("copy_drawing_items", Model),
+    // The linked designs' drawings and views to place (mitcad#3661), read
+    // from their files.
+    ("linked_drawing_views", FileIo),
+    // Re-attach's proposed face for a reference a link read again left
+    // broken (mitcad#3643).
+    ("reattach_proposal", Model),
+    // Update Link's preview reads the linked files (mitcad#3643).
+    ("link_update_preview", FileIo),
+    // The nests with their sheets' setups (mitcad#3362).
+    ("cam_nests", Model),
+    // The saved Positions of an assembly (mitcad#3395).
+    ("assembly_positions", Model),
+    // What Discard History would do (mitcad#3720).
+    ("discard_history", Model),
+    // Symmetry Check (mitcad#3867).
+    ("symmetry_check", Model),
+    // The rows offered for chosen parts of a design (mitcad#3958): reads
+    // the design file.
+    ("link_part_rows", FileIo),
+    // A body's own timeline (mitcad#3834).
+    ("body_timeline", Model),
+    // Bodies copied for a paste into any design (mitcad#4094).
+    ("copy_bodies", Model),
+    // Mount Component (mitcad#4345).
+    ("build_mount_preview", Model),
+    ("build_mount_holes", Model),
+    ("build_mounts", Model),
+    // Thread libraries of one's own (mitcad#4520): their list files read.
+    ("thread_library", FileIo),
+    ("thread_library_import", FileIo),
+    // A shaft mounted into a hole: its preview (mitcad#4605).
+    ("build_mount_shaft_preview", Model),
+    // A project's design policy in an open design (mitcad#4973).
+    ("project_policy", Model),
+    // A sheet's shaded views' paint order checked (mitcad#5141).
+    ("drawing_shading_check", Model),
+    // Optimize Design: the resources nothing uses (mitcad#5143).
+    ("unused_resources", Model),
+    // The window's movement level (mitcad#5279).
+    ("movement_level", Model),
+    // 2D drafting in a drawing's spaces (mitcad#4734).
+    ("drafting_pick", Model),
+    ("drafting_query", Model),
+    // The drafting command line's commands and aliases (mitcad#4735).
+    ("drafting_commands", Model),
+    // Where a click at the pointer lands in a drawing's space (mitcad#4738).
+    ("drafting_snap", Model),
+    // Layers and the Properties palette of 2D drafting (mitcad#4743).
+    ("drafting_layers", Model),
+    ("drafting_properties", Model),
+    // The drafting view's tiles by chunk token (mitcad#4737).
+    ("drafting_view", Model),
+    // The selection with its grips and highlight (mitcad#4739).
+    ("drafting_selection", Model),
+    // Text styles of 2D drafting (mitcad#4744).
+    ("drafting_text_styles", Model),
+    // A drawing's blocks (mitcad#4747).
+    ("drafting_blocks", Model),
+    // The drafting clipboard (mitcad#4750).
+    ("drafting_copy", Model),
+    // A drawing's annotation scales (mitcad#4901).
+    ("drafting_scales", Model),
+    // Where a drawing's shape fonts come from (mitcad#4903).
+    ("drafting_fonts", Model),
+    // A drawing's plot settings and page setups (mitcad#4749).
+    ("drafting_plot_setup", Model),
+    // A drawing's dimension styles and their variables (mitcad#5031).
+    ("drafting_dim_styles", Model),
+    // A drawing's constraints and their groups' standing (mitcad#4753).
+    ("drafting_constraints", Model),
+    // A drafting clip as the sketch's Paste preview draws it (mitcad#4754).
+    ("drafting_clip_outline", Model),
+    // A drawing's external references, whether their files are there, and
+    // its dynamic blocks (mitcad#4755).
+    ("drafting_xrefs", FileIo),
+    ("drafting_dynamic_blocks", Model),
+    // What a purge of a drawing would remove (mitcad#4757).
+    ("drafting_purgeable", Model),
+    // A drawing's image files and PDF pages, whether their files are there
+    // (mitcad#5219).
+    ("drafting_images", FileIo),
+    // A multiline text in the in-place editor's form and back (mitcad#5222).
+    ("drafting_mtext_format", Model),
+    ("drafting_mtext_codes", Model),
+    // The file Open Reference opens (mitcad#5215).
+    ("drafting_xref_file", FileIo),
+    // A drawing's named views and active view (mitcad#5226).
+    ("drafting_named_views", Model),
+    // What the running drafting command's next step would do with the
+    // pointer (mitcad#5542).
+    ("drafting_preview", Model),
+    // The scale and place of a window fitted into a frame, and a space's
+    // extents (mitcad#5584).
+    ("drafting_viewport_fit", Model),
+    ("drafting_extents", Model),
+    // Display States (mitcad#5530).
+    ("display_states", Model),
 ];
 
 fn class_in(table: &[(&str, ApiClass)], name: &str) -> Option<ApiClass> {
@@ -930,7 +1544,13 @@ pub fn command_class(name: &str) -> Option<ApiClass> {
 }
 
 /// The maps of an appearance texture besides its base colour image.
-const TEXTURE_MAPS: [&str; 4] = ["normal", "roughness", "metalness", "occlusion"];
+const TEXTURE_MAPS: [&str; 5] = [
+    "normal",
+    "roughness",
+    "metalness",
+    "occlusion",
+    "displacement",
+];
 
 /// The first file path a texture of a command would be read from: an
 /// image (the base colour's or a map's) that is neither embedded (`data`)
@@ -948,7 +1568,9 @@ fn texture_path(texture: Option<&serde_json::Value>) -> Option<String> {
             .unwrap_or_default()
             .to_owned()
     };
-    if reads(texture) {
+    // A set without a base colour image (mitcad#4093) has no path of its
+    // own: its maps' are read.
+    if reads(texture) && !path_of(texture).is_empty() {
         return Some(path_of(texture));
     }
     TEXTURE_MAPS
@@ -999,6 +1621,35 @@ pub fn file_path_read(request: &serde_json::Value) -> Option<String> {
 /// [`command_class`].
 pub fn command_class_with(request: &serde_json::Value) -> Option<ApiClass> {
     let name = request.get("cmd")?.as_str()?;
+    // The drafting command line given the design's folder lets the
+    // external reference commands read drawing files (mitcad#4755).
+    if name == "drafting_command_line" && request.get("base").is_some_and(|b| !b.is_null()) {
+        return Some(FileIo);
+    }
+    // A layer state's import reads another drawing file (mitcad#5224).
+    if name == "drafting_layer_state"
+        && request.get("operation").and_then(serde_json::Value::as_str) == Some("import")
+    {
+        return Some(FileIo);
+    }
+    // An external reference edited in place (mitcad#5215): opened with the
+    // design's folder its file is read; Save (the default) writes it.
+    if name == "drafting_edit_xref" && request.get("base").is_some_and(|b| !b.is_null()) {
+        return Some(FileIo);
+    }
+    if name == "drafting_close_xref_edit"
+        && request.get("save").and_then(serde_json::Value::as_bool) != Some(false)
+    {
+        return Some(FileIo);
+    }
+    // A thread or a tapped hole that chooses a library size reads the
+    // thread libraries' list files (mitcad#4520).
+    if matches!(name, "add_feature" | "edit_feature")
+        && (request.pointer("/def/custom/library_size").is_some()
+            || request.pointer("/def/thread/custom/library_size").is_some())
+    {
+        return Some(FileIo);
+    }
     if matches!(
         name,
         "create_appearance"
@@ -1096,7 +1747,118 @@ pub fn command_class_with(request: &serde_json::Value) -> Option<ApiClass> {
     {
         return Some(FileIo);
     }
+    // Replace Component with another component of the design reads no
+    // file (mitcad#2640).
+    if name == "replace_component"
+        && request.get("path").is_none()
+        && request.get("library").is_none()
+    {
+        return Some(Model);
+    }
+    // An installed library's component inserted (mitcad#2691): the
+    // library resolver reads only the libraries on this computer and never
+    // fetches; a design file stays file IO.
+    if name == "insert_component" && installed_library_form(request) {
+        return Some(Model);
+    }
+    // A plot style table made, edited or taken out of a drawing is the
+    // model's own; loaded from a file (path) or written to one (save) it
+    // is file IO (mitcad#5225).
+    if name == "drafting_plot_style_table" {
+        let file = |key: &str| request.get(key).is_some_and(|v| !v.is_null());
+        return Some(if file("path") || file("save") {
+            FileIo
+        } else {
+            Model
+        });
+    }
     command_class(name)
+}
+
+/// The fields of `insert_component` and `mount_preview` that name or read
+/// a design file instead of a library's component.
+const FILE_FIELDS: [&str; 4] = ["path", "base", "copy_into_project", "parts"];
+
+/// Whether a call reads a library's component and no design file
+/// (mitcad#2691): `library` is an object, and no field of
+/// [`FILE_FIELDS`] is given (null and false give none).
+fn installed_library_form(request: &serde_json::Value) -> bool {
+    request
+        .get("library")
+        .is_some_and(serde_json::Value::is_object)
+        && FILE_FIELDS.iter().all(|field| {
+            request
+                .get(*field)
+                .is_none_or(|value| value.is_null() || value.as_bool() == Some(false))
+        })
+}
+
+/// The class of a query with its fields: `mount_preview` of a library's
+/// component reads no design file and is the model's own (mitcad#2691);
+/// others as [`query_class`].
+pub fn query_class_with(request: &serde_json::Value) -> Option<ApiClass> {
+    let name = request.get("query")?.as_str()?;
+    if name == "mount_preview" && installed_library_form(request) {
+        return Some(Model);
+    }
+    // `thread_sizes` with the libraries' sizes reads their list files
+    // (mitcad#4520).
+    if name == "thread_sizes"
+        && request.get("library").and_then(serde_json::Value::as_bool) == Some(true)
+    {
+        return Some(FileIo);
+    }
+    query_class(name)
+}
+
+/// The library part a call's model form reads through the library
+/// resolver (mitcad#2691): `insert_component` and the queries
+/// `mount_preview`, `configure` and `form` with `library` (`{"id", "url",
+/// "rev", "component"}`); None for every other call and for a `library`
+/// without its `id` and `component`, which the API refuses itself.
+pub fn library_read(request: &serde_json::Value) -> Option<mitcad_model::LibraryRequest> {
+    let reads = request.get("cmd").and_then(serde_json::Value::as_str) == Some("insert_component")
+        || matches!(
+            request.get("query").and_then(serde_json::Value::as_str),
+            Some("mount_preview" | "configure" | "form")
+        );
+    if !reads {
+        return None;
+    }
+    let library = request.get("library")?.as_object()?;
+    let text = |field: &str| {
+        library
+            .get(field)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    Some(mitcad_model::LibraryRequest {
+        library: text("id")?,
+        url: text("url").unwrap_or_default(),
+        rev: text("rev").unwrap_or_default(),
+        component: text("component")?,
+    })
+}
+
+/// The library a call's model form reads ([`library_read`]) when it is not
+/// installed on this computer (mitcad#2691): its id, with the version
+/// asked for. None when the call reads no library or `resolver` has it at
+/// that version. The resolver reads only the libraries on this computer;
+/// an external client cannot fetch or install one, so it is refused with
+/// this instead of the resolver's own words.
+pub fn uninstalled_library(
+    resolver: Option<&dyn mitcad_model::LinkResolver>,
+    request: &serde_json::Value,
+) -> Option<String> {
+    let wanted = library_read(request)?;
+    if resolver.is_some_and(|resolver| resolver.installed(&wanted)) {
+        return None;
+    }
+    Some(if wanted.rev.trim().is_empty() {
+        wanted.library
+    } else {
+        format!("{} {}", wanted.library, wanted.rev.trim())
+    })
 }
 
 /// The class of a query (its `query`), or None for a name the API lacks.
@@ -1260,7 +2022,15 @@ const MODEL_FORMS: &[&str] = &[
     "build_swap_fasteners",
     // With the points' text, not a path (mitcad#2232).
     "sketch.import_points",
+    // An installed library's component, not a design file (mitcad#2691).
+    "insert_component",
+    // A plot style table made, edited or taken out (mitcad#5225).
+    "drafting_plot_style_table",
 ];
+
+/// The queries of another class that are the model's own in some form
+/// ([`query_class_with`]: without a design file to read, mitcad#2691).
+const QUERY_MODEL_FORMS: &[&str] = &["mount_preview"];
 
 /// The commands an external client may run, in some form (mitcad#714:
 /// what MCP lists and names in its errors), in the order of the table.
@@ -1272,12 +2042,12 @@ pub fn external_commands() -> Vec<&'static str> {
         .collect()
 }
 
-/// The queries an external client may run (mitcad#714), in the order of
-/// the table.
+/// The queries an external client may run, in some form (mitcad#714), in
+/// the order of the table.
 pub fn external_queries() -> Vec<&'static str> {
     QUERIES
         .iter()
-        .filter(|(_, class)| *class == Model)
+        .filter(|(name, class)| *class == Model || QUERY_MODEL_FORMS.contains(name))
         .map(|(name, _)| *name)
         .collect()
 }
@@ -1643,13 +2413,15 @@ mod tests {
             json!({"cmd": "build_panel", "part": {"source": "S1"}}),
             json!({"cmd": "build_swap_fasteners", "part": {"source": "S1"}}),
             json!({"cmd": "sketch.import_points", "sketch": "F1", "text": "0 0\n1 1"}),
+            json!({"cmd": "insert_component", "library": {"id": "test-boxes", "component": "box"}}),
+            json!({"cmd": "drafting_plot_style_table", "drawing": "D1", "remove": "a.ctb"}),
         ] {
             let name = request["cmd"].as_str().unwrap();
             assert!(MODEL_FORMS.contains(&name), "{name}");
             assert!(commands.contains(&name), "{name}");
             assert_eq!(command_class_with(&request), Some(Model), "{name}");
         }
-        assert_eq!(MODEL_FORMS.len(), 8);
+        assert_eq!(MODEL_FORMS.len(), 10);
         assert!(commands.contains(&"add_feature"));
         assert!(commands.contains(&"sketch.add_line"));
         for name in [
@@ -1663,11 +2435,128 @@ mod tests {
         let queries = external_queries();
         assert!(queries.contains(&"bodies") && queries.contains(&"faces"));
         assert!(!queries.contains(&"dxf_info") && !queries.contains(&"compare_step"));
-        assert!(queries.iter().all(|name| external_query_allowed(name)));
+        assert!(
+            queries
+                .iter()
+                .all(|name| external_query_allowed(name) || QUERY_MODEL_FORMS.contains(name))
+        );
+        assert!(queries.contains(&"mount_preview") && !external_query_allowed("mount_preview"));
         let features = <mitcad_model::features::FeatureDef>::TYPE_NAMES;
         assert_eq!(features[0], "sketch");
         assert!(features.contains(&"construction_plane") && features.contains(&"split_body"));
         let unique: BTreeSet<&str> = features.iter().copied().collect();
         assert_eq!(unique.len(), features.len());
+    }
+
+    /// A resolver of one installed library, `test-boxes` at v1.0.0 (its
+    /// newest version when none is asked for).
+    struct Installed;
+
+    impl mitcad_model::LinkResolver for Installed {
+        fn library_source(
+            &self,
+            _: &mitcad_model::LibraryRequest,
+        ) -> Result<mitcad_model::LibrarySource, String> {
+            Err("not read here".to_owned())
+        }
+
+        fn installed(&self, request: &mitcad_model::LibraryRequest) -> bool {
+            request.library == "test-boxes" && matches!(request.rev.as_str(), "" | "v1.0.0")
+        }
+    }
+
+    /// An installed library's configurable component through MCP
+    /// (mitcad#2691): inserted, previewed and configured in its library
+    /// form; a design file and a library not on this computer are refused.
+    #[test]
+    fn an_installed_library_component_is_the_models_own_and_a_file_is_not() {
+        let library = json!({"id": "test-boxes", "rev": "v1.0.0", "component": "box"});
+        let insert = json!({"cmd": "insert_component", "library": library,
+                            "parameters": {"Width": 120, "Lid": true}, "link": true,
+                            "name": "Cable box", "transform": {"translation": [0, 0, 10]}});
+        assert_eq!(command_class_with(&insert), Some(Model));
+        // A field that reads no file, given as null or false, keeps it so.
+        let mut unset = insert.clone();
+        unset["path"] = json!(null);
+        unset["copy_into_project"] = json!(false);
+        assert_eq!(command_class_with(&unset), Some(Model));
+        // A design file, by path or with a library beside it.
+        for file in [
+            json!({"cmd": "insert_component", "path": "box.mitcad"}),
+            json!({"cmd": "insert_component", "path": "box.mitcad", "library": library}),
+            json!({"cmd": "insert_component", "library": library, "base": "/designs"}),
+            json!({"cmd": "insert_component", "library": library, "copy_into_project": true}),
+            json!({"cmd": "insert_component", "library": library, "parts": {"bodies": ["F1.b0"]}}),
+            json!({"cmd": "insert_component", "library": "test-boxes"}),
+            json!({"cmd": "insert_component"}),
+        ] {
+            assert_eq!(command_class_with(&file), Some(FileIo), "{file}");
+        }
+        // The queries that read the part before it is inserted.
+        let preview = json!({"query": "mount_preview", "library": library});
+        assert_eq!(query_class_with(&preview), Some(Model));
+        assert_eq!(
+            query_class_with(&json!({"query": "mount_preview", "path": "box.mitcad"})),
+            Some(FileIo)
+        );
+        let configure = json!({"query": "configure", "library": library, "values": {"Width": 90}});
+        assert_eq!(query_class_with(&configure), Some(Model));
+        assert_eq!(query_class_with(&json!({"query": "bodies"})), Some(Model));
+        // Installed: nothing refused. Not installed, or another version:
+        // the library, as the refusal names it.
+        let resolver: &dyn mitcad_model::LinkResolver = &Installed;
+        for call in [&insert, &preview, &configure] {
+            assert_eq!(uninstalled_library(Some(resolver), call), None, "{call}");
+        }
+        let newest = json!({"cmd": "insert_component",
+                            "library": {"id": "test-boxes", "component": "box"}});
+        assert_eq!(uninstalled_library(Some(resolver), &newest), None);
+        let other = json!({"cmd": "insert_component",
+                           "library": {"id": "test-shelves", "component": "board"}});
+        assert_eq!(
+            uninstalled_library(Some(resolver), &other).as_deref(),
+            Some("test-shelves")
+        );
+        let version = json!({"query": "mount_preview", "library": {"id": "test-boxes",
+                             "rev": "v2.0.0", "component": "box"}});
+        assert_eq!(
+            uninstalled_library(Some(resolver), &version).as_deref(),
+            Some("test-boxes v2.0.0")
+        );
+        // Without libraries (the headless server) every library is refused.
+        assert_eq!(
+            uninstalled_library(None, &insert).as_deref(),
+            Some("test-boxes v1.0.0")
+        );
+        // A call that reads no library is not looked at.
+        for call in [
+            json!({"cmd": "set_component_parameters", "component": "Cable box",
+                   "parameters": {"Width": 150}}),
+            json!({"query": "configure", "component": "Cable box"}),
+            json!({"cmd": "add_feature", "library": library}),
+        ] {
+            assert_eq!(library_read(&call), None, "{call}");
+            assert_eq!(uninstalled_library(None, &call), None, "{call}");
+        }
+        // Changing an inserted component's options reads only the source the
+        // design keeps.
+        assert_eq!(command_class("set_component_parameters"), Some(Model));
+        assert_eq!(query_class("configure"), Some(Model));
+        assert_eq!(query_class("form"), Some(Model));
+        // What is installed is listed without a library to read.
+        assert!(external_query_allowed("installed_libraries"));
+        // The name-based checks stay those of the class.
+        assert!(!external_command_allowed("insert_component"));
+        assert!(external_commands().contains(&"insert_component"));
+    }
+
+    /// The commands the memory guard does not stop (mitcad#4281) are
+    /// commands of the model's, so that a misspelt name in the list
+    /// cannot leave one of them guarded.
+    #[test]
+    fn unguarded_commands_are_commands() {
+        for name in mitcad_model::monitor::memory_guard::UNGUARDED_COMMANDS {
+            assert!(command_class(name).is_some(), "{name}");
+        }
     }
 }

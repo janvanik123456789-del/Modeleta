@@ -624,6 +624,35 @@ QJsonObject balloonOn(const QString& drawing, int /*sheet*/, const ToolPicks& pi
   return picked(picks, 1, true) ? annotationOn(drawing, picks, QStringLiteral("balloon")) : QJsonObject();
 }
 
+// CADCAT: an empty table of the size asked before, its upper left corner
+// at the click.
+QJsonObject freeTable(const QString& drawing, int sheet, const ToolPicks& picks,
+                      const QHash<QString, QString>& options) {
+  if (picks.points.isEmpty()) {
+    return {};
+  }
+  const int across = std::max(1, options.value(QStringLiteral("columns")).toInt());
+  const int down = std::max(1, options.value(QStringLiteral("rows")).toInt());
+  const double width = std::min(30.0, 180.0 / across);
+  QJsonArray widths;
+  QJsonArray cells;
+  for (int column = 0; column < across; ++column) {
+    widths.append(QJsonObject{{QStringLiteral("width"), width}});
+    cells.append(QJsonObject());
+  }
+  QJsonArray rows;
+  for (int row = 0; row < down; ++row) {
+    rows.append(QJsonObject{{QStringLiteral("height"), 6.0}, {QStringLiteral("cells"), cells}});
+  }
+  return {{QStringLiteral("cmd"), QStringLiteral("add_drawing_annotation")},
+          {QStringLiteral("drawing"), drawing},
+          {QStringLiteral("sheet"), sheet},
+          {QStringLiteral("type"), QStringLiteral("custom_table")},
+          {QStringLiteral("at"), point(picks.points.last())},
+          {QStringLiteral("custom_table"),
+           QJsonObject{{QStringLiteral("columns"), widths}, {QStringLiteral("rows"), rows}}}};
+}
+
 void addTableTools(QVector<DrawingToolDef>& tools) {
   const auto choice = [](const QString& id, const QString& label, const QList<QPair<QString, QString>>& choices,
                          const QString& value) {
@@ -651,6 +680,9 @@ void addTableTools(QVector<DrawingToolDef>& tools) {
                  ToolOption{QStringLiteral("balloons"), Text::tr("Balloons"), ToolOption::Kind::Check, {},
                             QStringLiteral("true")}},
                 &partsList, true, Text::tr("Click where the list goes"), nullptr, nullptr, true});
+  tools.append({QStringLiteral("drawing.free_table"), Text::tr("Table"), QStringLiteral("drawing-hole-table"),
+                Text::tr("A table filled in by hand"), SheetPick::Point,
+                Text::tr("Click where the table's upper left corner goes"), {}, &freeTable});
   tools.append({QStringLiteral("drawing.balloon"), Text::tr("Balloon"), QStringLiteral("drawing-balloon"),
                 Text::tr("Shows a component's number in the bill of materials"), SheetPick::Picks,
                 Text::tr("Click an edge of the component on a view"), {}, &balloonOn, true,

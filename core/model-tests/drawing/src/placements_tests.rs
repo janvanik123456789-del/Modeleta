@@ -112,7 +112,7 @@ fn a_laid_out_top_view_draws_every_shown_placement_at_its_place() {
     let export = |doc: &mut Document<MockKernel>| {
         run(
             doc,
-            json!({"cmd": "export_drawing", "path": path, "sheet": "A3", "views": ["top"],
+            json!({"cmd": "export_drawing", "text_as_lines": false, "path": path, "sheet": "A3", "views": ["top"],
                    "scale": "1:10", "dimensions": false, "hole_table": false}),
         )
     };
@@ -150,7 +150,7 @@ fn a_laid_out_top_view_draws_every_shown_placement_at_its_place() {
     // Pin's body alone: at its two shown placements.
     let result = run(
         &mut doc,
-        json!({"cmd": "export_drawing", "path": path, "sheet": "A3", "views": ["top"],
+        json!({"cmd": "export_drawing", "text_as_lines": false, "path": path, "sheet": "A3", "views": ["top"],
                "scale": "1:10", "dimensions": false, "hole_table": false, "bodies": ["F4.b0"]}),
     );
     assert_eq!(result["bodies"], json!(["F4.b0"]), "{result}");
@@ -177,7 +177,7 @@ fn a_kept_drawings_export_counts_its_placements() {
     let path = dir.join("kept.svg").to_string_lossy().into_owned();
     let result = run(
         &mut doc,
-        json!({"cmd": "export_drawing", "drawing": "Drawing1", "path": path}),
+        json!({"cmd": "export_drawing", "text_as_lines": false, "drawing": "Drawing1", "path": path}),
     );
     assert_eq!(result["bodies"], json!(["F2.b0", "F4.b0"]), "{result}");
     assert_eq!(result["placements"], 3, "{result}");

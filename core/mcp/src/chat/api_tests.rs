@@ -94,6 +94,39 @@ fn lines(events: &[Vec<String>]) -> Vec<String> {
     events.iter().flatten().cloned().collect()
 }
 
+/// A dummy thought signature (mitcad#5707): opaque to MitCad.
+const SIGNATURE: &str = "ZHVtbXktdGhvdWdodC1zaWduYXR1cmU=";
+
+/// One server-sent event of an OpenAI-compatible stream.
+fn openai_chunk(delta: Value, finish: Value) -> String {
+    format!(
+        "data: {}",
+        json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+    )
+}
+
+/// A conversation resumed from a kept transcript on a Custom endpoint and
+/// connected to MitCad's listener.
+fn resumed_openai(transcript: &str) -> ApiStream {
+    let mut stream = ApiStream::new("openai").unwrap();
+    let started = control(
+        &mut stream,
+        json!({"op": "start", "url": "https://models.example.com/v1", "model": "m1",
+               "session": SESSION, "resume": true, "transcript": transcript}),
+    );
+    let initialize = line_of(&started[0]);
+    let answered =
+        stream.feed(&json!({"jsonrpc": "2.0", "id": initialize["id"], "result": {}}).to_string());
+    let list = line_of(&answered[1]);
+    let ready = stream.feed(
+        &json!({"jsonrpc": "2.0", "id": list["id"], "result": {"tools": [{"name": "model_query",
+               "inputSchema": {"type": "object"}}]}})
+        .to_string(),
+    );
+    assert_eq!(ready[0]["resume_failed"], false);
+    stream
+}
+
 #[test]
 fn endpoint_addresses_are_https_or_this_computer() {
     assert_eq!(
@@ -186,7 +219,7 @@ fn anthropic_tool_loop_streams_calls_and_keeps_thinking_blocks() {
     let sent = control(
         &mut stream,
         json!({"op": "message", "text": "a 30 x 20 x 10 mm box", "context": "Selected: F1",
-               "images": [{"media_type": "image/png", "data": "iVBORw0KGgo="}]}),
+               "images": [{"media_type": "image/png", "data": super::pictures::test_png(4, 3, 0)}]}),
     );
     assert_eq!(kinds(&sent), ["http"]);
     let http = &sent[0];
@@ -301,6 +334,13 @@ fn anthropic_tool_loop_streams_calls_and_keeps_thinking_blocks() {
     assert_eq!(call["params"]["name"], "model_command");
     assert_eq!(call["params"]["arguments"]["command"]["cmd"], "add_feature");
 
+    assert!(
+        control(
+            &mut stream,
+            json!({"op":"steer","id":"use-this","text":"Make it taller.","context":"Selected: F2"})
+        )
+        .is_empty()
+    );
     let result = stream.feed(
         &json!({"jsonrpc": "2.0", "id": call["id"], "result": {
             "content": [{"type": "text", "text": "{\"changes\": 1}"},
@@ -308,11 +348,13 @@ fn anthropic_tool_loop_streams_calls_and_keeps_thinking_blocks() {
             "isError": false}})
         .to_string(),
     );
-    assert_eq!(kinds(&result), ["tool_result", "http"]);
+    assert_eq!(kinds(&result), ["tool_result", "steering", "http"]);
+    assert_eq!(result[1]["id"], "use-this");
+    assert_eq!(result[1]["state"], "accepted");
     assert_eq!(result[0]["id"], "toolu_1");
     assert_eq!(result[0]["error"], false);
     assert_eq!(result[0]["text"], "{\"changes\": 1}\n[image]");
-    let next = body_of(&result[1]);
+    let next = body_of(&result[2]);
     let assistant = &next["messages"][1];
     assert_eq!(assistant["role"], "assistant");
     // The thinking block goes back unchanged, with its signature.
@@ -329,8 +371,10 @@ fn anthropic_tool_loop_streams_calls_and_keeps_thinking_blocks() {
     assert_eq!(results["content"][0]["tool_use_id"], "toolu_1");
     assert_eq!(results["content"][0]["is_error"], false);
     assert_eq!(results["content"][0]["content"][1]["type"], "image");
+    assert_eq!(results["content"][1]["text"], "Make it taller.");
+    assert_eq!(results["content"][2]["text"], "Selected: F2");
 
-    let second = result[1]["id"].as_u64().unwrap();
+    let second = result[2]["id"].as_u64().unwrap();
     let streamed = lines(&[
         anthropic_event(
             "content_block_start",
@@ -380,26 +424,35 @@ fn openai_tool_calls_stream_in_pieces() {
     assert_eq!(body["tools"][0]["type"], "function");
     assert_eq!(body["tools"][0]["function"]["parameters"]["type"], "object");
     let id = http["id"].as_u64().unwrap();
-    let chunk = |delta: Value, finish: Value| {
-        format!(
-            "data: {}",
-            json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
-        )
-    };
+    // Two calls whose chunks interleave, their arguments in pieces; only
+    // the first carries a thought signature (as a Gemini model's first call
+    // of a round does, mitcad#5707), and only in its first chunk.
     let streamed = [
-        chunk(
+        openai_chunk(
             json!({"role": "assistant", "content": "Adding it."}),
             Value::Null,
         ),
         String::new(),
-        chunk(
+        openai_chunk(
             json!({"tool_calls": [{"index": 0, "id": "call_a", "type": "function",
-                                   "function": {"name": "model_command", "arguments": "{\"command\":"}}]}),
+                                   "function": {"name": "model_command", "arguments": "{\"command\":"},
+                                   "extra_content": {"google": {"thought_signature": SIGNATURE}}}]}),
             Value::Null,
         ),
         String::new(),
-        chunk(
+        openai_chunk(
+            json!({"tool_calls": [{"index": 1, "id": "call_b", "type": "function",
+                                   "function": {"name": "model_query", "arguments": "{\"query\":"}}]}),
+            Value::Null,
+        ),
+        String::new(),
+        openai_chunk(
             json!({"tool_calls": [{"index": 0, "function": {"arguments": " {\"cmd\": \"undo\"}}"}}]}),
+            Value::Null,
+        ),
+        String::new(),
+        openai_chunk(
+            json!({"tool_calls": [{"index": 1, "function": {"arguments": " {\"q\": \"document\"}}"}}]}),
             json!("tool_calls"),
         ),
         String::new(),
@@ -407,40 +460,77 @@ fn openai_tool_calls_stream_in_pieces() {
         String::new(),
     ];
     let refs: Vec<&str> = streamed.iter().map(String::as_str).collect();
-    assert_eq!(kinds(&sse(&mut stream, id, &refs)), ["text"]);
+    let shown = sse(&mut stream, id, &refs);
+    assert_eq!(kinds(&shown), ["text"]);
     let ended = control(
         &mut stream,
         json!({"op": "http_end", "id": id, "status": 200}),
     );
-    assert_eq!(kinds(&ended), ["tool", "mcp"]);
+    assert_eq!(kinds(&ended), ["tool", "tool", "mcp", "mcp"]);
     assert_eq!(ended[0]["id"], "call_a");
-    assert_eq!(ended[0]["input"]["command"]["cmd"], "undo");
-    let call = line_of(&ended[1]);
+    assert_eq!(ended[0]["input"], json!({"command": {"cmd": "undo"}}));
+    assert_eq!(ended[1]["id"], "call_b");
+    assert_eq!(ended[1]["input"], json!({"query": {"q": "document"}}));
+    let first_call = line_of(&ended[2]);
+    let second_call = line_of(&ended[3]);
+    assert_eq!(first_call["params"]["name"], "model_command");
+    assert_eq!(
+        first_call["params"]["arguments"],
+        json!({"command": {"cmd": "undo"}})
+    );
+    assert_eq!(second_call["params"]["name"], "model_query");
+    // The signature is in no panel event and no tool's arguments.
+    for event in shown.iter().chain(&ended) {
+        assert!(!event.to_string().contains(SIGNATURE), "{event}");
+    }
+    // The results come in the other order.
+    let answered = stream.feed(
+        &json!({"jsonrpc": "2.0", "id": second_call["id"], "result": {
+            "content": [{"type": "text", "text": "a document"}]}})
+        .to_string(),
+    );
+    assert_eq!(kinds(&answered), ["tool_result"]);
+    assert_eq!(answered[0]["id"], "call_b");
     let result = stream.feed(
-        &json!({"jsonrpc": "2.0", "id": call["id"], "result": {
+        &json!({"jsonrpc": "2.0", "id": first_call["id"], "result": {
             "content": [{"type": "text", "text": "refused"}], "isError": true}})
         .to_string(),
     );
     assert_eq!(kinds(&result), ["tool_result", "http"]);
+    assert_eq!(result[0]["id"], "call_a");
     assert_eq!(result[0]["error"], true);
+    assert!(!result[0].to_string().contains(SIGNATURE));
     let next = body_of(&result[1]);
     let assistant = &next["messages"][2];
     assert_eq!(assistant["content"], "Adding it.");
-    assert_eq!(assistant["tool_calls"][0]["id"], "call_a");
+    // The signature goes back exactly, in its place on its own call; the
+    // other call stays unsigned.
     assert_eq!(
-        assistant["tool_calls"][0]["function"]["arguments"],
-        "{\"command\": {\"cmd\": \"undo\"}}"
+        assistant["tool_calls"],
+        json!([
+            {"id": "call_a", "type": "function",
+             "function": {"name": "model_command",
+                          "arguments": "{\"command\": {\"cmd\": \"undo\"}}"},
+             "extra_content": {"google": {"thought_signature": SIGNATURE}}},
+            {"id": "call_b", "type": "function",
+             "function": {"name": "model_query",
+                          "arguments": "{\"query\": {\"q\": \"document\"}}"}},
+        ])
     );
     assert_eq!(next["messages"][3]["role"], "tool");
     assert_eq!(next["messages"][3]["tool_call_id"], "call_a");
     assert_eq!(next["messages"][3]["content"], "refused");
+    assert_eq!(next["messages"][4]["role"], "tool");
+    assert_eq!(next["messages"][4]["tool_call_id"], "call_b");
+    assert_eq!(next["messages"][4]["content"], "a document");
+    assert_eq!(next["messages"].as_array().unwrap().len(), 5);
 
     // An answer without its end is no whole answer.
     let second = result[1]["id"].as_u64().unwrap();
     sse(
         &mut stream,
         second,
-        &[&chunk(json!({"content": "Do"}), Value::Null), ""],
+        &[&openai_chunk(json!({"content": "Do"}), Value::Null), ""],
     );
     let cut = control(
         &mut stream,
@@ -840,37 +930,109 @@ fn a_refused_answer_with_only_a_call_keeps_nothing() {
 
 #[test]
 fn the_kept_conversation_resumes_or_a_new_one_starts() {
+    // A kept round of two calls, one with a thought signature (mitcad#5707).
+    let signed_round = json!({"role": "assistant", "content": null, "tool_calls": [
+        {"id": "call_s", "type": "function",
+         "function": {"name": "model_query", "arguments": "{}"},
+         "extra_content": {"google": {"thought_signature": SIGNATURE}}},
+        {"id": "call_u", "type": "function",
+         "function": {"name": "model_query", "arguments": "{}"}}]});
     let kept = json!({"format": "mitcad-chat-api", "provider": "openai", "messages": [
-        {"role": "user", "content": "first"}, {"role": "assistant", "content": "ok"}]})
+        {"role": "user", "content": "first"},
+        signed_round,
+        {"role": "tool", "tool_call_id": "call_s", "content": "a document"},
+        {"role": "tool", "tool_call_id": "call_u", "content": "a document"},
+        {"role": "assistant", "content": "ok"}]})
     .to_string();
-    let mut stream = ApiStream::new("openai").unwrap();
-    let started = control(
-        &mut stream,
-        json!({"op": "start", "url": "https://models.example.com/v1", "model": "m1",
-               "session": SESSION, "resume": true, "transcript": kept}),
-    );
-    let initialize = line_of(&started[0]);
-    let answered =
-        stream.feed(&json!({"jsonrpc": "2.0", "id": initialize["id"], "result": {}}).to_string());
-    let list = line_of(&answered[1]);
-    let ready = stream.feed(
-        &json!({"jsonrpc": "2.0", "id": list["id"], "result": {"tools": [{"name": "model_query",
-               "inputSchema": {"type": "object"}}]}})
-        .to_string(),
-    );
-    assert_eq!(ready[0]["resume_failed"], false);
+    let mut stream = resumed_openai(&kept);
     let sent = control(&mut stream, json!({"op": "message", "text": "second"}));
     let body = body_of(&sent[0]);
     assert_eq!(body["messages"][1]["content"], "first");
-    assert_eq!(body["messages"][3]["content"][0]["text"], "second");
+    // The reopened conversation gives the signature back exactly; the
+    // unsigned call stays unsigned.
+    assert_eq!(body["messages"][2], signed_round);
+    assert!(
+        body["messages"][2]["tool_calls"][1]
+            .get("extra_content")
+            .is_none()
+    );
+    assert_eq!(body["messages"][3]["tool_call_id"], "call_s");
+    assert_eq!(body["messages"][4]["tool_call_id"], "call_u");
+    assert_eq!(body["messages"][6]["content"][0]["text"], "second");
+
+    // A later round's signed call joins the earlier one, and both are kept.
+    let later = "bGF0ZXItcm91bmQtc2lnbmF0dXJl";
+    let id = sent[0]["id"].as_u64().unwrap();
+    let streamed = [
+        openai_chunk(
+            json!({"tool_calls": [{"index": 0, "id": "call_n", "type": "function",
+                                   "function": {"name": "model_query", "arguments": "{}"},
+                                   "extra_content": {"google": {"thought_signature": later}}}]}),
+            json!("tool_calls"),
+        ),
+        String::new(),
+        "data: [DONE]".to_owned(),
+        String::new(),
+    ];
+    let refs: Vec<&str> = streamed.iter().map(String::as_str).collect();
+    assert!(sse(&mut stream, id, &refs).is_empty());
+    let ended = control(
+        &mut stream,
+        json!({"op": "http_end", "id": id, "status": 200}),
+    );
+    assert_eq!(kinds(&ended), ["tool", "mcp"]);
+    assert!(!ended[0].to_string().contains(later));
+    let call = line_of(&ended[1]);
+    let result = stream.feed(
+        &json!({"jsonrpc": "2.0", "id": call["id"], "result": {
+            "content": [{"type": "text", "text": "a body"}]}})
+        .to_string(),
+    );
+    assert_eq!(kinds(&result), ["tool_result", "http"]);
+    let next = body_of(&result[1]);
+    let signed_later = json!({"role": "assistant", "content": null, "tool_calls": [
+        {"id": "call_n", "type": "function",
+         "function": {"name": "model_query", "arguments": "{}"},
+         "extra_content": {"google": {"thought_signature": later}}}]});
+    assert_eq!(next["messages"][2], signed_round);
+    assert_eq!(next["messages"][7], signed_later);
+    assert_eq!(next["messages"][8]["tool_call_id"], "call_n");
+    let id = result[1]["id"].as_u64().unwrap();
+    let streamed = [
+        openai_chunk(json!({"content": "Done."}), json!("stop")),
+        String::new(),
+        "data: [DONE]".to_owned(),
+        String::new(),
+    ];
+    let refs: Vec<&str> = streamed.iter().map(String::as_str).collect();
+    assert_eq!(kinds(&sse(&mut stream, id, &refs)), ["text"]);
+    let end = control(
+        &mut stream,
+        json!({"op": "http_end", "id": id, "status": 200}),
+    );
+    assert_eq!(kinds(&end), ["turn_end", "transcript"]);
+    let transcript = end[1]["content"].as_str().unwrap();
+    let saved: Value = serde_json::from_str(transcript).unwrap();
+    assert_eq!(saved["messages"][1], signed_round);
+    assert_eq!(saved["messages"][6], signed_later);
+
+    // Saved and reopened again: both signatures go back where they were.
+    let mut reopened = resumed_openai(transcript);
+    let sent = control(&mut reopened, json!({"op": "message", "text": "third"}));
+    let body = body_of(&sent[0]);
+    assert_eq!(body["messages"][2], signed_round);
+    assert_eq!(body["messages"][7], signed_later);
+    assert_eq!(body["messages"][9]["content"], "Done.");
+    assert_eq!(body["messages"][10]["content"][0]["text"], "third");
 
     // Another provider's (or a broken) conversation is not resumed.
     let mut other = ApiStream::new("anthropic").unwrap();
     let started = control(
         &mut other,
         json!({"op": "start", "url": "https://api.anthropic.com", "session": SESSION,
-               "resume": true, "transcript": kept}),
+               "resume": true, "transcript": kept, "handoff": "Earlier discussion."}),
     );
+    assert!(control(&mut other, json!({"op":"message","text":"Follow-up."})).is_empty());
     let initialize = line_of(&started[0]);
     let answered =
         other.feed(&json!({"jsonrpc": "2.0", "id": initialize["id"], "result": {}}).to_string());
@@ -879,6 +1041,13 @@ fn the_kept_conversation_resumes_or_a_new_one_starts() {
         &json!({"jsonrpc": "2.0", "id": list["id"], "result": {"tools": [{"name": "model_query"}]}}).to_string(),
     );
     assert_eq!(ready[0]["resume_failed"], true);
+    assert_eq!(ready[0]["handoff"], true);
+    let body = body_of(&ready[1]);
+    assert_eq!(
+        body["messages"][0]["content"][0]["text"],
+        "Earlier discussion."
+    );
+    assert_eq!(body["messages"][0]["content"][1]["text"], "Follow-up.");
 }
 
 #[test]
@@ -963,4 +1132,103 @@ fn the_models_of_a_service() {
     .unwrap();
     assert_eq!(down["ok"], false);
     assert_eq!(down["text"], "Connection refused");
+}
+
+#[test]
+fn a_message_gives_a_restored_conversation_before_its_text() {
+    // mitcad#3289: the API agents' new session gets the conversation
+    // restored from the design file with the message, first.
+    let handoff = "MitCad: this conversation was saved with the design … [user] a box …";
+    let mut anthropic = connected("anthropic", "https://api.anthropic.com", "");
+    let sent = control(
+        &mut anthropic,
+        json!({"op": "message", "text": "make it 40 mm", "handoff": handoff}),
+    );
+    let body = body_of(&sent[0]);
+    assert_eq!(body["messages"][0]["content"][0]["text"], handoff);
+    assert_eq!(body["messages"][0]["content"][1]["text"], "make it 40 mm");
+    let mut openai = connected("ollama", "http://localhost:11434/v1", "llama3.1");
+    let sent = control(
+        &mut openai,
+        json!({"op": "message", "text": "make it 40 mm", "handoff": handoff}),
+    );
+    let body = body_of(&sent[0]);
+    let user = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "user")
+        .unwrap()
+        .clone();
+    assert_eq!(user["content"][0]["text"], handoff);
+    assert_eq!(user["content"][1]["text"], "make it 40 mm");
+}
+
+#[test]
+fn a_refused_message_with_pictures_says_so_and_is_unsent() {
+    // mitcad#3312: a custom endpoint that takes no pictures refuses the
+    // request only when it is sent; the turn says the message had pictures
+    // and that it is not in the conversation, so the panel gives it back.
+    let mut stream = connected("openai", "https://models.example.com/v1", "text-only");
+    let jpeg = super::pictures::test_jpeg(64, 48);
+    let sent = control(
+        &mut stream,
+        json!({"op": "message", "text": "build this",
+               "images": [{"media_type": "image/jpeg", "data": jpeg}]}),
+    );
+    let body = body_of(&sent[0]);
+    let parts = &body["messages"][1]["content"];
+    assert_eq!(
+        parts[1]["image_url"]["url"],
+        format!("data:image/jpeg;base64,{jpeg}")
+    );
+    let id = sent[0]["id"].as_u64().unwrap();
+    control(
+        &mut stream,
+        json!({"op": "http_line", "id": id, "status": 400,
+               "line": "{\"error\":{\"message\":\"image input is not supported\"}}"}),
+    );
+    let ended = control(
+        &mut stream,
+        json!({"op": "http_end", "id": id, "status": 400}),
+    );
+    assert_eq!(kinds(&ended), ["turn_end", "transcript"]);
+    assert_eq!(ended[0]["error"], true);
+    assert_eq!(ended[0]["unsent"], true);
+    let text = ended[0]["text"].as_str().unwrap();
+    assert!(text.contains("image input is not supported"));
+    assert!(text.ends_with("The message had pictures, which this model or service may not take."));
+
+    // The text alone again: taken, and an answer's refusal without
+    // pictures says nothing of them.
+    let again = control(&mut stream, json!({"op": "message", "text": "build this"}));
+    let body = body_of(&again[0]);
+    assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+    let id = again[0]["id"].as_u64().unwrap();
+    let ended = control(
+        &mut stream,
+        json!({"op": "http_end", "id": id, "status": 400}),
+    );
+    assert!(!ended[0]["text"].as_str().unwrap().contains("pictures"));
+
+    // Over a limit: the message is not taken at all.
+    let large = super::pictures::test_png(10, 10, super::pictures::MAX_PICTURE_BYTES + 1);
+    let error = stream
+        .control(&json!({"op": "message", "text": "x",
+                         "images": [{"media_type": "image/png", "data": large}]}))
+        .unwrap_err();
+    assert!(error.contains("4 MB"));
+}
+
+#[test]
+fn an_unread_correction_is_returned_on_interrupt() {
+    let mut stream = connected("anthropic", "https://api.anthropic.com", "");
+    control(&mut stream, json!({"op":"message","text":"First"}));
+    let correction = json!({"op":"steer","id":"a","text":"Correction","context":"Selection"});
+    assert!(control(&mut stream, correction.clone()).is_empty());
+    let stopped = control(&mut stream, json!({"op":"interrupt"}));
+    let receipt = stopped.iter().find(|e| e["kind"] == "steering").unwrap();
+    assert_eq!(receipt["id"], "a");
+    assert_eq!(receipt["state"], "paused");
+    assert_eq!(control(&mut stream, correction)[0]["state"], "next");
 }

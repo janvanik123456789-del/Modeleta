@@ -181,8 +181,7 @@ impl<K: Kernel> DrawingDxfOps<K> for Document<K> {
                     id,
                     from,
                     to,
-                    pen: SketchPen::default(),
-                },
+                    pen: SketchPen::default(), rectangle: None, refs: Vec::new() },
                 Piece::Arc(center, radius, start, end) => {
                     let mut to = end;
                     while to <= start + 1e-12 {
@@ -194,8 +193,7 @@ impl<K: Kernel> DrawingDxfOps<K> for Document<K> {
                         radius,
                         start,
                         end: to,
-                        pen: SketchPen::default(),
-                    }
+                        pen: SketchPen::default(), refs: Vec::new() }
                 }
                 Piece::Text(text, at, height) => SketchItem::Text {
                     id,
@@ -206,8 +204,7 @@ impl<K: Kernel> DrawingDxfOps<K> for Document<K> {
                     color: None,
                     format: Default::default(),
                     rich: Vec::new(),
-                    width: None,
-                },
+                    width: None, style: Default::default() },
             };
             if item.check().is_err() {
                 skipped += 1;

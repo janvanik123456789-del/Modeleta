@@ -22,9 +22,17 @@ mitcad-model-drawing = { path = "../model-drawing" }
 mitcad-3mf = { path = "../3mf" }
 # CAM: toolpaths, posts and the spindle's collision check (mitcad#1013).
 mitcad-cam = { path = "../cam" }
+# The process's processor time of each step of a timed script, logged with
+# MITCAD_LOG_TIMING (mitcad#5512); a crate without dependencies.
+mitcad-test-time = { path = "../test-time" }
 serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
 # The mock kernel and the shared fixtures of the model's tests.
 mitcad-model = { workspace = true, features = ["testing"] }
+# The model code that the api reaches, compiled once for the mock kernel
+# there (mitcad#3741): this crate's tests link it instead of compiling it
+# again. A dev-dependency on a crate above this one, which cargo allows;
+# the tests' own api is still this crate's.
+mitcad-model-tests-support = { path = "../model-tests/support" }

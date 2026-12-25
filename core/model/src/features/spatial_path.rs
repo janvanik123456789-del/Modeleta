@@ -18,7 +18,9 @@
 //! spline) is a closed path by itself (mitcad#1550), and so is a curve
 //! that starts and ends at one point; it is no piece of a longer path. A
 //! reference curve (geometry from outside the sketch) is no path piece:
-//! draw a curve on it.
+//! draw a curve on it. Only a surface extrusion along a direction of its
+//! own takes a listed reference curve, extruded where its source's curve
+//! lies (mitcad#2856, [`wall_set`]).
 //!
 //! **Closed paths** (mitcad#1550). Curves that close a loop without
 //! branching are a closed path: it runs from the first listed curve's start
@@ -64,7 +66,7 @@ use serde::{Deserialize, Serialize};
 use super::path::curves_serde;
 use super::spatial_sketch::{
     SpatialConstraintKind, SpatialCurve, SpatialCurveKind, SpatialSketchDef, SpatialSketchOutput,
-    spatial_output,
+    component_reference_curve, spatial_output,
 };
 use super::{CheckContext, EvalContext, FeatureDef, References, is_false};
 use crate::ids::{EntityUid, FeatureUid};
@@ -75,7 +77,7 @@ use crate::notice::{NoticePlace, said, said_at};
 use crate::profile::SketchFrame;
 use crate::sketch::{ConstraintKind, Ref};
 use crate::sweeps::PathCurve;
-use mitcad_model_base::curves::{curve_ends, reversed, tolerance};
+use mitcad_model_base::curves::{curve_ends, join_tolerance, reversed};
 use mitcad_vec3::distance;
 
 /// A path along curves of a 3D sketch (see the module documentation).
@@ -167,7 +169,7 @@ impl Joints {
                 SpatialConstraintKind::InPlane {
                     relation:
                         ConstraintKind::Coincident {
-                            point,
+                            point: Ref::Point(point),
                             entity: Ref::Point(other),
                         },
                     ..
@@ -249,6 +251,18 @@ pub(crate) fn check_curves(
     check_selection(def, curves, name)
 }
 
+/// [`check_curves`] for the curves a surface extrusion along a direction
+/// of its own extrudes where they lie (mitcad#2856): its reference curves
+/// too (geometry from outside the sketch: an edge, another sketch's curve,
+/// an Intersection Curve's or a Helix Curve's curve).
+pub(crate) fn check_wall_curves(
+    def: &SpatialSketchDef,
+    curves: &[EntityUid],
+    name: &str,
+) -> Result<(), String> {
+    check_listed(def, curves, name, true)
+}
+
 /// The curves of a 3D sketch as a set, not a path (mitcad#1550, see
 /// [`super::SketchCurves::check_any`]): the sketch's support frame and the
 /// listed curves in the component's coordinates, each along its own
@@ -260,12 +274,63 @@ pub(crate) fn curve_set<K: Kernel>(
     curves: &[EntityUid],
     chain: bool,
 ) -> Result<(SketchFrame, Vec<PathCurve>), String> {
+    listed_curves(ctx, sketch, curves, chain, false)
+}
+
+/// [`curve_set`] with the listed reference curves too (mitcad#2856), each
+/// its source's geometry where the sketch found it last, in the
+/// component's coordinates: the curves a surface extrusion along a
+/// direction of its own extrudes where they lie
+/// ([`check_wall_curves`]).
+pub(crate) fn wall_set<K: Kernel>(
+    ctx: &mut EvalContext<'_, K>,
+    sketch: FeatureUid,
+    curves: &[EntityUid],
+    chain: bool,
+) -> Result<(SketchFrame, Vec<PathCurve>), String> {
+    listed_curves(ctx, sketch, curves, chain, true)
+}
+
+/// [`curve_set`], with listed reference curves when `references`.
+fn listed_curves<K: Kernel>(
+    ctx: &mut EvalContext<'_, K>,
+    sketch: FeatureUid,
+    curves: &[EntityUid],
+    chain: bool,
+    references: bool,
+) -> Result<(SketchFrame, Vec<PathCurve>), String> {
     let output = spatial_output(ctx, sketch)?;
     let name = ctx.feature_name(sketch);
     let Some(FeatureDef::SpatialSketch(def)) = ctx.env.feature(sketch).map(|f| &f.def) else {
         return Err(format!("{name} is not a 3D sketch"));
     };
-    check_selection(def, curves, &name)?;
+    listed_curves_of(def, &output, &name, curves, chain, references)
+}
+
+/// [`curve_set`] from the sketch's definition `def` and its last output
+/// (`name` is the sketch's, for messages): what Save Component as Design
+/// freezes a path along a 3D sketch's curves outside the saved component
+/// from (mitcad#5456).
+pub(crate) fn curve_set_of(
+    def: &SpatialSketchDef,
+    output: &SpatialSketchOutput,
+    name: &str,
+    curves: &[EntityUid],
+    chain: bool,
+) -> Result<(SketchFrame, Vec<PathCurve>), String> {
+    listed_curves_of(def, output, name, curves, chain, false)
+}
+
+/// [`listed_curves`] from the sketch's definition and output.
+fn listed_curves_of(
+    def: &SpatialSketchDef,
+    output: &SpatialSketchOutput,
+    name: &str,
+    curves: &[EntityUid],
+    chain: bool,
+    references: bool,
+) -> Result<(SketchFrame, Vec<PathCurve>), String> {
+    check_listed(def, curves, name, references)?;
     let mut ids = curves.to_vec();
     if chain {
         let joints = Joints::new(def);
@@ -281,9 +346,25 @@ pub(crate) fn curve_set<K: Kernel>(
     let pieces = ids
         .iter()
         .map(|id| {
+            // A reference curve (only listed, mitcad#2856): its source's
+            // geometry as the sketch found it.
+            let reference = match def.curve(*id) {
+                Some(c) if c.is_reference() => Some(
+                    output
+                        .references
+                        .get(id)
+                        .and_then(|r| component_reference_curve(&frame, r))
+                        .ok_or_else(|| unsolved(name, *id))?,
+                ),
+                _ => None,
+            };
+            let curve = match reference {
+                Some(curve) => curve,
+                None => output.curve(*id).ok_or_else(|| unsolved(name, *id))?,
+            };
             Ok(PathCurve {
                 name: id.curve_name(),
-                curve: output.curve(*id).ok_or_else(|| unsolved(&name, *id))?,
+                curve,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -293,6 +374,17 @@ pub(crate) fn curve_set<K: Kernel>(
 /// The listed curves are curves of the sketch that can be path pieces,
 /// each listed once.
 fn check_selection(def: &SpatialSketchDef, curves: &[EntityUid], name: &str) -> Result<(), String> {
+    check_listed(def, curves, name, false)
+}
+
+/// [`check_selection`], reference curves allowed when `references`
+/// (mitcad#2856).
+fn check_listed(
+    def: &SpatialSketchDef,
+    curves: &[EntityUid],
+    name: &str,
+    references: bool,
+) -> Result<(), String> {
     if curves.is_empty() {
         return Err("no curves selected".to_owned());
     }
@@ -309,6 +401,9 @@ fn check_selection(def: &SpatialSketchDef, curves: &[EntityUid], name: &str) -> 
                 format!("{name} has no curve {}", id.curve_name()),
             )
         })?;
+        if references && curve.is_reference() {
+            continue;
+        }
         if let Some(why) = not_a_piece(curve) {
             return Err(said(
                 format!(
@@ -525,7 +620,8 @@ pub fn pieces(
             curve: if leg.forward { curve } else { reversed(curve) },
         });
     }
-    let tolerance = tolerance(&pieces);
+    // By the pieces' size wherever they lie (mitcad#3563).
+    let tolerance = join_tolerance(&pieces);
     for pair in pieces.windows(2) {
         let (Some((_, end)), Some((start, _))) =
             (curve_ends(&pair[0].curve), curve_ends(&pair[1].curve))
@@ -586,8 +682,21 @@ impl SpatialPath {
         else {
             return Err(format!("{name} is not a 3D sketch"));
         };
-        let legs = route(def, self, &name, &|p| output.point(p))?;
-        pieces(&output, &legs, &name)
+        self.resolve_of(def, &output, &name)
+    }
+
+    /// [`Self::resolve`] from the sketch's definition `def` and its last
+    /// output (`name` is the sketch's, for messages): what Save Component
+    /// as Design freezes a path along a 3D sketch outside the saved
+    /// component from (mitcad#5456).
+    pub(crate) fn resolve_of(
+        &self,
+        def: &SpatialSketchDef,
+        output: &SpatialSketchOutput,
+        name: &str,
+    ) -> Result<Vec<PathCurve>, String> {
+        let legs = route(def, self, name, &|p| output.point(p))?;
+        pieces(output, &legs, name)
     }
 }
 

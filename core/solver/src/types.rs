@@ -178,6 +178,15 @@ pub enum Constraint {
         b: EntityId,
         axis: EntityId,
     },
+    /// Two arcs mirrored about a line with their centres left to other
+    /// constraints (mitcad#3491): the end of `a` and the start of `b`
+    /// mirrored, and the end of `b` in the mirrored direction of `a`'s
+    /// start, as [`Constraint::SymmetricEntities`] holds them.
+    SymmetricEnds {
+        a: EntityId,
+        b: EntityId,
+        axis: EntityId,
+    },
     /// Distance between two points.
     Distance {
         a: PointId,
@@ -200,12 +209,26 @@ pub enum Constraint {
     /// The gap between a circle (or arc) and a line (meant for a line the
     /// circle does not cross): the distance of its centre from the line
     /// minus its radius; with `far` (mitcad#2451) plus its radius, to the
-    /// circle's far side.
+    /// circle's far side. With `inside` (mitcad#3901), for a line that cuts
+    /// the circle: the depth of the cap across the line, the radius minus
+    /// the centre's distance on the cap's side (plus it once the centre is
+    /// across too). The cap is chosen when the dimension is added: an
+    /// arc's is on the side of the arc's middle, a circle's on the side
+    /// away from its centre, unless `left` says which (mitcad#3971).
     TangentDistance {
         circle: EntityId,
         line: EntityId,
         value: f64,
         far: bool,
+        inside: bool,
+        /// Inside: the side of the line the cap is on, left of the line's
+        /// direction from its first point to its second (`Some(true)`) or
+        /// right of it (`Some(false)`), whatever the geometry is when the
+        /// constraint is added. A full circle has nothing else that tells
+        /// its cap once a depth past the radius has taken its centre across
+        /// the line (mitcad#3971); None takes the cap from the geometry as
+        /// above. Not used without `inside`.
+        left: Option<bool>,
     },
     /// The gap between two circles or arcs (meant for concentric ones): the
     /// difference of their radii, on the side `b` is when the dimension is
@@ -403,6 +426,156 @@ pub enum Constraint {
         b_left: f64,
         s: f64,
     },
+    // Radial rows of sketch circular patterns (mitcad#2693).
+    /// `b` is `a` turned by `angle` (radians, counter-clockwise) about
+    /// `center` and moved `distance` outward along the direction from
+    /// `center` to the middle of `middle` (the mean of its points), turned
+    /// by `angle` too: `b = c + R (a - c) + distance R unit(mean(middle) -
+    /// c)`. The direction follows the points and the centre, so a row of
+    /// copies stays on the line from the centre through them. `middle` is
+    /// not empty.
+    MovedOut {
+        center: PointId,
+        a: PointId,
+        b: PointId,
+        angle: f64,
+        distance: f64,
+        middle: Vec<PointId>,
+    },
+    /// The vector from `b0` to `b` is the vector from `a0` to `a` turned by
+    /// `angle`: `b - b0 = R (a - a0)`, so that `b` keeps its place next to
+    /// `b0` as `a` next to `a0` (the other points of a copy whose first
+    /// point [`Constraint::MovedOut`] places).
+    TurnedVector {
+        a0: PointId,
+        a: PointId,
+        b0: PointId,
+        b: PointId,
+        angle: f64,
+    },
+    // Arc sweeps (mitcad#3389).
+    /// An arc's sweep: the angle from its start to its end,
+    /// counter-clockwise, in `(0, 2 pi)`.
+    ArcSweep {
+        arc: EntityId,
+        value: f64,
+    },
+    // Symmetry about a point (mitcad#3394).
+    /// Two lines, two circles or two arcs a half turn apart about `center`:
+    /// each defining point of `b` is the half-turn image of the matching
+    /// one of `a` (`q = 2 center - p`), so that `center` is the middle of
+    /// each pair. A line's ends pair as they are nearest when the
+    /// constraint is added; an arc's start pairs with the other's start (a
+    /// half turn keeps the direction of an arc). Without `radii` (as
+    /// [`Constraint::SymmetricCentres`]) the radii of circles and arcs are
+    /// left to other constraints: the centres are a half turn apart and
+    /// each end of an arc lies in the turned direction of the other's. A
+    /// direction is held by the wrapped oriented angle (mitcad#3455), which
+    /// is not zero at the opposite direction: a large drag does not flip
+    /// an arc's end to the far side of its circle. Two points a half turn
+    /// apart are [`Constraint::Rotated`] by pi.
+    SymmetricAbout {
+        a: EntityId,
+        b: EntityId,
+        center: PointId,
+        radii: bool,
+    },
+    // Tangent handles of fitted splines (mitcad#3619). Each needs the
+    // handle's tangent free
+    // ([`crate::System::add_fitted_spline_with_handles`]).
+    /// The handle level: its tip at its fit point's height.
+    HandleHorizontal(Handle),
+    /// The handle plumb.
+    HandleVertical(Handle),
+    /// The handle along a line or another handle (either way).
+    HandleParallel(Handle, HandleDir),
+    /// The handle at right angles to a line or another handle.
+    HandlePerpendicular(Handle, HandleDir),
+    /// Two handles of the same length (fit point to tip).
+    HandleEqual(Handle, Handle),
+    /// The length of a handle from its fit point to its tip.
+    HandleLength {
+        handle: Handle,
+        value: f64,
+    },
+    /// The angle from a handle (fit point to tip) to a line (start to end,
+    /// reversed with `reverse`) or another handle, 0 to pi, on the side
+    /// it is when the dimension is added.
+    HandleAngle {
+        handle: Handle,
+        to: HandleDir,
+        value: f64,
+        reverse: bool,
+    },
+    // Guided copies and size increments of sketch rectangular patterns
+    // (mitcad#3525).
+    /// `b` is `a` moved by `by` and then any distance along `direction`
+    /// (a unit vector): `(b - a - by) x direction = 0`, one equation, so
+    /// that another constraint (the point on a guide curve) sets how far.
+    Slid {
+        a: PointId,
+        b: PointId,
+        by: [f64; 2],
+        direction: [f64; 2],
+    },
+    /// The radius of circle `b` is that of circle `a` plus `by` (signed):
+    /// `r_b - r_a - by = 0`.
+    RadiusStep {
+        a: EntityId,
+        b: EntityId,
+        by: f64,
+    },
+    // Circles tangent to offsets of curves (mitcad#3847).
+    /// The circle or arc `circle` tangent to the offset of `curve` by
+    /// `left` (as [`Constraint::PointOnOffset`]'s): its centre on the
+    /// offset of `curve` by `left + side r`, `r` its radius and `side` 1 or
+    /// -1 (the side of the offset the circle is on, along the curve's left
+    /// normal), so that it touches the offset where its normal is the
+    /// curve's: `c = S(t) + (left + side r) n(t)`, at the parameter `at`
+    /// gives (the contact's).
+    TangentToOffset {
+        circle: EntityId,
+        curve: EntityId,
+        left: f64,
+        side: f64,
+        at: OffsetAt,
+    },
+    // Perpendicular to the offset of a curve (mitcad#3902).
+    /// The line `line` at right angles to the offset of `curve` by `left`
+    /// (as [`Constraint::PointOnOffset`] takes it, the offset itself not an
+    /// entity) where they meet: along the curve's normal at the place `at`
+    /// gives, the offset point there on the line. Where a
+    /// [`Constraint::PointOnOffset`] of the same curve and side holds a
+    /// point of the line (its end, or a point on it), the contact is that
+    /// point's: only the direction is added. Else the contact is free
+    /// along the curve as `at` says ([`OffsetAt::Along`] starting where the
+    /// offset is most nearly at right angles to the line and on it).
+    OffsetPerpendicular {
+        line: EntityId,
+        curve: EntityId,
+        left: f64,
+        at: OffsetAt,
+    },
+}
+
+// Tangent handles of fitted splines (mitcad#3619).
+/// A tangent handle of a fitted spline: the tip before (`after` false) or
+/// after its fit point number `fit` (in the order the fit points were
+/// given), a third of the stretch's parameter span along the derivative
+/// `C'(t)` there, as a Bezier control point of a cubic stretch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Handle {
+    pub spline: EntityId,
+    pub fit: usize,
+    pub after: bool,
+}
+
+/// The direction a handle relation refers to: a line's (start to end) or
+/// another handle's (fit point to tip).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandleDir {
+    Line(EntityId),
+    Handle(Handle),
 }
 
 // Points on offsets of curves (mitcad#2278).
@@ -444,6 +617,9 @@ impl Constraint {
             | ArcLength { value, .. }
             | MajorRadius { value, .. }
             | MinorRadius { value, .. }
+            | ArcSweep { value, .. }
+            | HandleLength { value, .. }
+            | HandleAngle { value, .. }
             | Spacing { value, .. } => Some(value),
             _ => None,
         }
@@ -472,6 +648,9 @@ impl Constraint {
             | ArcLength { value, .. }
             | MajorRadius { value, .. }
             | MinorRadius { value, .. }
+            | ArcSweep { value, .. }
+            | HandleLength { value, .. }
+            | HandleAngle { value, .. }
             | Spacing { value, .. } => *value = v,
             _ => {}
         }
@@ -479,7 +658,10 @@ impl Constraint {
 
     /// True for dimensions measured as an angle (radians).
     pub(crate) fn is_angular(&self) -> bool {
-        matches!(self, Constraint::Angle { .. })
+        matches!(
+            self,
+            Constraint::Angle { .. } | Constraint::ArcSweep { .. } | Constraint::HandleAngle { .. }
+        )
     }
 }
 
@@ -613,7 +795,9 @@ pub enum DragGoal {
         point: PointId,
         target: [f64; 2],
     },
-    /// Radius of a circle (arcs: drag an end point instead).
+    /// Radius of a circle (arcs: drag an end point instead), or the minor
+    /// radius of an ellipse or an elliptical arc (mitcad#3899), whose ends
+    /// then keep their ellipse parameters as far as the constraints allow.
     Radius {
         entity: EntityId,
         target: f64,

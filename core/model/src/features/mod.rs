@@ -103,12 +103,14 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-pub use base::{BaseBody, BaseDef, Brep};
+pub use base::{BaseBody, BaseDef, Brep, LinkedSource};
 pub use chamfer::{ChamferCorner, ChamferDef, ChamferSetDef, ChamferSizeDef};
 pub use construction::{ConstructionAxisDef, ConstructionPlaneDef, ConstructionPointDef};
 pub use extrude::{Extent, ExtrudeDef, Operation, ProfileRef};
 pub use extrude::{Side, Start, Thin, ThinSide};
-pub use fillet::{Continuity, FilletDef, FilletSetDef, FilletSizeDef, MidRadius};
+pub use fillet::{
+    Continuity, CurvatureSection, FilletDef, FilletSetDef, FilletSizeDef, MidRadius, VariableLaw,
+};
 pub use geom_ref::{GeomRef, PathRef, Want};
 pub use hole::{HoleDef, HoleExtent, HoleKind, HolePlacement, HoleThread, SketchPoint};
 pub use reference::{ExtentObject, FaceRef};
@@ -123,7 +125,7 @@ pub use {
     moves::{MoveDef, MoveSpec},
     pattern::{
         CircularAxis, CircularPatternDef, ComputeOption, PathPatternDef, PatternDirection,
-        PatternObjects, RectangularPatternDef, SpacingType,
+        PatternObjects, RectangularLayout, RectangularPatternDef, SpacingType,
     },
     primitive::{BoxDef, CylinderDef, SphereDef, TorusDef, TorusPosition},
     scale::{ScaleDef, ScaleSpec},
@@ -156,6 +158,8 @@ pub use joint::{
     AsBuiltJointDef, FrameOverride, JointDef, JointOrigin, JointOriginDef, JointPosition, Limit,
     Limits, OccurrencePath, RelativeFrame, RigidGroupDef,
 };
+// A joint origin's direction on a point (mitcad#3185).
+pub use joint::OriginDirection;
 // Assembly constraints (mitcad#148).
 pub use constraint_set::{ConstraintRow, ConstraintSetDef, ConstraintType};
 // Placeholders of imported items that did not come in (mitcad#170).
@@ -178,6 +182,8 @@ pub mod sheet_relief;
 pub use sheet_relief::SheetCornerReliefDef;
 // The faces a pattern's optimized compute option copies.
 mod face_copy;
+// Patterns of identical copies built once and combined at once (mitcad#2694).
+mod copy_once;
 // Faces, edges and vertices found again after a sketch change (mitcad#272).
 pub(crate) mod renamed;
 // Body ids of a split's pieces kept by matching remembered pieces (mitcad#408).
@@ -411,6 +417,166 @@ pub use primitive::ConeDef;
 // End caps: a plate closing a tube's or a profile's open end (mitcad#2243).
 pub mod end_cap;
 pub use end_cap::EndCapDef;
+// Isoparametric Curve: a face's u or v curves as 3D curves (mitcad#2522).
+pub mod isoparametric_curve;
+pub use isoparametric_curve::IsoparametricCurveDef;
+// Lofted Flange: a sheet transition between two profiles (mitcad#2512).
+pub mod sheet_lofted;
+pub use sheet_lofted::SheetLoftedFlangeDef;
+// Mesh tools that change a mesh's shape: Smooth, Combine, Offset and Shell,
+// Align and Plane Cut (mitcad#2515).
+pub mod mesh_shape_tools;
+pub use mesh_shape_tools::{
+    MeshAlignDef, MeshCombineDef, MeshCombineOp, MeshCutKeep, MeshOffsetDef, MeshOffsetMode,
+    MeshOffsetSide, MeshPlaneCutDef, MeshPointPair, MeshRegion, MeshSmoothDef,
+};
+// Wood Joint: woodworking joints between two parts, on Mortise and
+// Tenon's model (mitcad#2604).
+pub mod wood_joint;
+pub use wood_joint::{WoodJointDef, WoodJointKind};
+// Bead: ribs pressed into a sheet along sketch lines (mitcad#2645).
+pub mod sheet_bead;
+pub use sheet_bead::SheetBeadDef;
+// Split for the print bed: a body cut into pieces that fit the printer's
+// bed, joined by pins or dovetails (mitcad#2691).
+pub mod split_for_bed;
+pub use split_for_bed::{BedCuts, Connector, SplitForBedDef};
+// Table Pattern: a copy of features for each row of a design table, at
+// the row's place and with the row's values (mitcad#2691).
+pub mod table_pattern;
+pub use table_pattern::{TablePatternDef, TablePlacement};
+// Shaft Spline: ISO 4156, DIN 5480 and ISO 14 splines on shafts and in
+// bores (mitcad#2646).
+pub mod shaft_spline;
+pub use shaft_spline::{ShaftSplineDef, SplineFit, SplineRoot, SplineStandard};
+// Midsurface: the mid-surface of a thin-walled solid (mitcad#2643).
+pub mod midsurface;
+pub use midsurface::{FacePair, MidsurfaceDef};
+// Weld: fillet, groove, spot and stake welds between two parts, their
+// beads solid bodies or cosmetic curves (mitcad#2644).
+pub mod weld;
+pub use weld::{WeldBead, WeldDef, WeldPiece, WeldRuns, WeldSides, WeldType};
+// Kerf Cuts: kerfs cut into a board so that it bends to a radius
+// (mitcad/Mitcad#964).
+pub mod kerf_cuts;
+pub use kerf_cuts::{KerfCutsDef, KerfCutsOutput};
+// Blend Curve: a 3D curve between two sketch curve ends, G1 or G2 at each
+// (mitcad#3116).
+pub mod blend_curve;
+pub use blend_curve::{BlendCurveDef, BlendEndRef, CurveEnd, EndCurve};
+// Contour Roll: a rolled sheet from an open profile turned about an axis
+// (mitcad#3126).
+pub mod sheet_contour_roll;
+pub use sheet_contour_roll::{RollUnroll, SheetContourRollDef};
+// Extend: a free edge of a sheet's flat panel moved outward in its plane
+// (mitcad#3117).
+pub mod sheet_extend;
+pub use sheet_extend::SheetExtendDef;
+// Punch: library forms (louver, dimple, knockout, lance, flanged hole)
+// placed at points of a flat panel of a sheet (mitcad#3121).
+pub mod sheet_punch;
+pub use sheet_punch::SheetPunchDef;
+// Contour Flange on an edge of a sheet: a cross-section's bends and walls
+// added to the sheet (mitcad#3127).
+pub mod sheet_contour_flange;
+pub use sheet_contour_flange::{SheetContourExtent, SheetContourFlangeDef};
+// Corner Seam and Rip on an existing sheet (mitcad#3123).
+pub mod sheet_seam;
+pub use sheet_seam::{SheetCornerSeamDef, SheetRipDef, SheetRipMode, SheetSeamType};
+// Curves of one sketch or several cut at the joins that close them, for
+// Boundary Surface's loop and profiles of curves (mitcad#3212).
+pub mod curve_loop;
+pub use curve_loop::{CurvePortion, ProfileCurves};
+// Keep Pieces: Split Body's Separate Pieces, the picked solids and sheets
+// of a body kept without a splitting tool (mitcad#3208).
+pub mod keep_pieces;
+pub use keep_pieces::KeepPiecesDef;
+// Reference Faces and Reference Edges: faces or an edge chain of bodies,
+// also of other components, reused linked to their sources and detachable
+// (mitcad#3200).
+pub mod reference_geometry;
+pub use reference_geometry::{
+    DetachedEdges, DetachedFaces, ReferenceEdgesDef, ReferenceFacesDef, ReferenceSource,
+};
+// Profile offsets of a solid Extrude or Revolve: its profiles offset in
+// their sketch plane before the solid is built (mitcad#3211).
+pub mod profile_offset;
+pub use profile_offset::ProfileOffset;
+// Components in Rectangular, Circular and Path Pattern and Mirror, and sets
+// of components that follow a pattern of holes (mitcad#3111).
+pub mod component_pattern;
+pub use component_pattern::FollowPattern;
+// 3D Equation Curve: a feature curve of formulas x(t), y(t), z(t) in a
+// frame, without a sketch (mitcad#3222).
+pub mod equation_curve;
+pub use equation_curve::EquationCurveDef;
+// Router Edge: a router bit's profile along edges of a face or along a
+// path on it (mitcad#2604, step 6).
+pub mod router_edge;
+pub use router_edge::{RouterChain, RouterEdgeDef, RouterEnds, RouterRun};
+// Curve on Face and Offset Curve: a free curve through points on a face
+// and a curve offset along a face (mitcad#3532).
+pub mod curve_on_face;
+pub use curve_on_face::CurveOnFaceDef;
+pub mod offset_curve;
+pub use offset_curve::OffsetCurveDef;
+// Pocket Insert (mitcad#3672): one seated joint and its pocket and slot.
+pub mod pocket_insert;
+pub use pocket_insert::PocketInsertDef;
+// Composite Curve: curves of sketches, edges and curve features joined end
+// to end into one curve feature (mitcad#3866).
+pub mod composite_curve;
+pub use composite_curve::{CompositeCurveDef, CompositePick, CurveRun, curve_run};
+// Print Regions (mitcad#3837): areas painted for multicolour printing, or
+// split into closed pieces.
+pub mod print_regions;
+pub use print_regions::{AngleGrowth, HeightBand, PrintRegion, PrintRegionPick, PrintRegionsDef};
+
+// Chamfer's vertex form: corners cut off (mitcad#3943).
+pub use chamfer::{ChamferEdgeDistanceDef, ChamferVertexDef, ChamferVertexSizeDef};
+// Curve Through Points: a spline or a straight path with corner radii
+// through points picked in order, without a sketch (mitcad#4130).
+pub mod curve_through_points;
+pub use curve_through_points::{
+    CurveThroughPointsDef, PointsEnd, ThroughEnd, ThroughForm, ThroughPoint,
+};
+// Open sketch curves of a split's or a trim's tool lengthened by Extend
+// Splitting Tool (mitcad#4509).
+pub(crate) mod tool_curves;
+// Measured Parameter: a value Measure measures kept in a read-only
+// parameter at its place in the timeline (mitcad#4708).
+pub mod measured_parameter;
+pub use measured_parameter::{MeasuredParameterDef, MeasuredPick, MeasuredValue};
+// Knurl: a knurled band of DIN 82 / ISO 13444 on cylindrical faces
+// (mitcad#4614).
+pub mod knurl;
+pub use knurl::{KnurlDef, KnurlForm};
+// Support Regions: areas of a body marked as support enforcers or
+// blockers for the slicer (mitcad#4406).
+pub mod support_regions;
+pub use support_regions::{SupportRegion, SupportRegionsDef};
+// Wrap Body: bodies bent round an axis parallel to a neutral face
+// (mitcad#5024).
+pub mod wrap_body;
+pub use wrap_body::WrapBodyDef;
+// The curves of a surface Extrude or Revolve: a sketch's curves or a curve
+// feature's curve (mitcad#5021).
+pub mod sheet_curves;
+pub use sheet_curves::{FeatureCurveRef, SheetCurves};
+// The tool of Trim and Split Face: a face operation's tool or a curve
+// feature's curve on the surface (mitcad#5358).
+pub mod cut_tool;
+pub use cut_tool::CutTool;
+// Increments, a boundary and copies placed by hand of Rectangular,
+// Circular and Path Pattern (mitcad#5440).
+pub mod pattern_steps;
+pub use pattern_steps::{CopyOverride, ParamStep, PatternBoundary};
+// Tube: a cylinder less a coaxial cylinder, beside the other primitives
+// (mitcad#5761).
+pub use primitive::TubeDef;
+// A Sweep's, Pipe's or Loft's path that meets itself or passes closer to
+// itself than the profile is wide, across its pieces (mitcad#5639).
+pub(crate) mod path_meets;
 
 use crate::assembly::Assembly;
 use crate::datum::Datum;
@@ -664,6 +830,68 @@ feature_types! {
     Cone(ConeDef),
     // End caps of tubes and profiles (mitcad#2243).
     EndCap(EndCapDef),
+    // Isoparametric Curve (mitcad#2522).
+    IsoparametricCurve(IsoparametricCurveDef),
+    // Lofted Flange (mitcad#2512).
+    SheetLoftedFlange(SheetLoftedFlangeDef),
+    // Mesh Smooth, Combine, Offset and Shell, Align, Plane Cut (mitcad#2515).
+    MeshSmooth(MeshSmoothDef), MeshCombine(MeshCombineDef), MeshOffset(MeshOffsetDef),
+    MeshAlign(MeshAlignDef), MeshPlaneCut(MeshPlaneCutDef),
+    // Wood Joint (mitcad#2604).
+    WoodJoint(WoodJointDef),
+    // Bead (mitcad#2645).
+    SheetBead(SheetBeadDef),
+    // Split for the print bed (mitcad#2691).
+    SplitForBed(SplitForBedDef),
+    // Table Pattern (mitcad#2691).
+    TablePattern(TablePatternDef),
+    // Shaft Spline (mitcad#2646).
+    ShaftSpline(ShaftSplineDef),
+    // Midsurface (mitcad#2643).
+    Midsurface(MidsurfaceDef),
+    // Weld: welds between parts in the 3D model (mitcad#2644).
+    Weld(WeldDef),
+    // Kerf Cuts (mitcad/Mitcad#964).
+    KerfCuts(KerfCutsDef),
+    // Blend Curve between sketch curve ends (mitcad#3116).
+    BlendCurve(BlendCurveDef),
+    // Contour Roll (mitcad#3126).
+    SheetContourRoll(SheetContourRollDef),
+    // Extend of a sheet's edge (mitcad#3117).
+    SheetExtend(SheetExtendDef),
+    // Punch (mitcad#3121).
+    SheetPunch(SheetPunchDef),
+    // Contour Flange on an edge (mitcad#3127).
+    SheetContourFlange(SheetContourFlangeDef),
+    // Corner Seam and Rip (mitcad#3123).
+    SheetCornerSeam(SheetCornerSeamDef), SheetRip(SheetRipDef),
+    // Keep Pieces, Split Body's Separate Pieces (mitcad#3208).
+    KeepPieces(KeepPiecesDef),
+    // Reference Faces and Reference Edges (mitcad#3200).
+    ReferenceFaces(ReferenceFacesDef), ReferenceEdges(ReferenceEdgesDef),
+    // 3D Equation Curve (mitcad#3222).
+    EquationCurve(EquationCurveDef),
+    // Router Edge (mitcad#2604, step 6).
+    RouterEdge(RouterEdgeDef),
+    // Curve on Face and Offset Curve (mitcad#3532).
+    CurveOnFace(CurveOnFaceDef), OffsetCurve(OffsetCurveDef),
+    PocketInsert(PocketInsertDef),
+    // Composite Curve (mitcad#3866).
+    CompositeCurve(CompositeCurveDef),
+    // Print Regions (mitcad#3837).
+    PrintRegions(PrintRegionsDef),
+    // Curve Through Points (mitcad#4130).
+    CurveThroughPoints(CurveThroughPointsDef),
+    // Measured Parameter (mitcad#4708).
+    MeasuredParameter(MeasuredParameterDef),
+    // Knurl (mitcad#4614).
+    Knurl(KnurlDef),
+    // Support Regions (mitcad#4406).
+    SupportRegions(SupportRegionsDef),
+    // Wrap Body (mitcad#5024).
+    WrapBody(WrapBodyDef),
+    // Tube (mitcad#5761).
+    Tube(TubeDef),
 }
 
 /// Brings a feature definition in an earlier form up to date before it is
@@ -686,17 +914,20 @@ impl<P> FeatureDef<P> {
             FeatureDef::Extrude(e) => e.active_cut_scope(),
             FeatureDef::Revolve(r) => r.active_cut_scope(),
             FeatureDef::Hole(h) => h.cut_scope.as_ref(),
+            // A Combine cut across components (mitcad#3176).
+            FeatureDef::Combine(c) => c.active_cut_scope(),
             _ => None,
         }
     }
 
     /// The stored cut scope of an Extrude, Revolve or Hole, active or not
-    /// (mitcad#2131).
+    /// (mitcad#2131), and of a Combine (mitcad#3176).
     pub(crate) fn stored_cut_scope(&self) -> Option<&extrude_scope::CutScope> {
         match self {
             FeatureDef::Extrude(e) => e.cut_scope.as_ref(),
             FeatureDef::Revolve(r) => r.cut_scope.as_ref(),
             FeatureDef::Hole(h) => h.cut_scope.as_ref(),
+            FeatureDef::Combine(c) => c.cut_scope.as_ref(),
             _ => None,
         }
     }
@@ -709,6 +940,7 @@ impl<P> FeatureDef<P> {
             FeatureDef::Extrude(e) => Some(&mut e.cut_scope),
             FeatureDef::Revolve(r) => Some(&mut r.cut_scope),
             FeatureDef::Hole(h) => Some(&mut h.cut_scope),
+            FeatureDef::Combine(c) => Some(&mut c.cut_scope),
             _ => None,
         }
     }
@@ -729,6 +961,48 @@ impl FeatureDef {
         let mut references = self.info().references();
         references.params = self.params();
         references
+    }
+
+    /// The links of the sketch profiles it takes from sketches of other
+    /// components (mitcad#3553), each with its sketch: its profile
+    /// references' (`FeatureInfo::profiles`), a loft's profile sections'
+    /// and a Flex item's custom profile's.
+    pub fn profile_links(&self) -> Vec<(FeatureUid, &crate::links::OccurrenceLink)> {
+        let mut out: Vec<(FeatureUid, &crate::links::OccurrenceLink)> = self
+            .info()
+            .profiles()
+            .iter()
+            .filter_map(|p| p.link.as_ref().map(|link| (p.sketch, link)))
+            .collect();
+        match self {
+            FeatureDef::Loft(loft) => {
+                out.extend(loft.sections.iter().filter_map(|section| match section {
+                    LoftSectionDef::Profile {
+                        sketch,
+                        link: Some(link),
+                        ..
+                    } => Some((*sketch, link)),
+                    _ => None,
+                }));
+            }
+            FeatureDef::Flex(flex) => {
+                out.extend(
+                    flex.profile
+                        .iter()
+                        .filter_map(|p| p.link.as_ref().map(|link| (p.sketch, link))),
+                );
+            }
+            // A Cell Grid's Keep-Out Profiles (mitcad#4775).
+            FeatureDef::CellGrid(grid) => {
+                out.extend(
+                    grid.keepouts
+                        .iter()
+                        .filter_map(|p| p.link.as_ref().map(|link| (p.sketch, link))),
+                );
+            }
+            _ => {}
+        }
+        out
     }
 
     /// The motion of a Move, a Move of occurrences or a Move Face, whose
@@ -754,27 +1028,70 @@ impl FeatureDef {
 
     /// Whether the feature makes a 3D curve ([`FeatureOutput::curve`]) that
     /// later features take as a path, project or grow from: an Intersection
-    /// Curve (mitcad#1405), a Helix Curve (mitcad#1777) or a Line.
+    /// Curve (mitcad#1405), a Helix Curve (mitcad#1777), an Isoparametric
+    /// Curve (mitcad#2522), a Blend Curve (mitcad#3116), a Reference Edges
+    /// (mitcad#3200), a 3D Equation Curve (mitcad#3222), a Curve on Face or
+    /// an Offset Curve (mitcad#3532), a Composite Curve (mitcad#3866), a
+    /// Curve Through Points (mitcad#4130) or a Line: the curve features
+    /// ([`FeatureDef::curve_feature`]); also a cosmetic weld and a Move of
+    /// curves.
     pub fn makes_curve(&self) -> bool {
-        matches!(
-            self,
-            FeatureDef::IntersectionCurve(_)
-                | FeatureDef::HelixCurve(_)
-                | FeatureDef::SpiralCurve(_)
-                | FeatureDef::Line(_)
-                | FeatureDef::Spline(_)
-                | FeatureDef::Corner(_)
-                | FeatureDef::ConnectCurve(_)
-                | FeatureDef::CurveMove(_)
-                | FeatureDef::Polyline(_)
-                | FeatureDef::Circle(_)
-                | FeatureDef::CurveCopy(_)
-                | FeatureDef::SplitCurve(_)
-                | FeatureDef::JoinCurve(_)
-                | FeatureDef::Boundary(_)
-                | FeatureDef::Intersect(_)
-                | FeatureDef::ProjectCurve(_)
-        )
+        self.curve_feature() || self.cosmetic_weld()
+            // Modeleta's own curve features.
+            || matches!(
+                self,
+                FeatureDef::IntersectionCurve(_)
+                    | FeatureDef::HelixCurve(_)
+                    | FeatureDef::SpiralCurve(_)
+                    | FeatureDef::Line(_)
+                    | FeatureDef::Spline(_)
+                    | FeatureDef::Corner(_)
+                    | FeatureDef::ConnectCurve(_)
+                    | FeatureDef::CurveMove(_)
+                    | FeatureDef::Polyline(_)
+                    | FeatureDef::Circle(_)
+                    | FeatureDef::CurveCopy(_)
+                    | FeatureDef::SplitCurve(_)
+                    | FeatureDef::JoinCurve(_)
+                    | FeatureDef::Boundary(_)
+                    | FeatureDef::Intersect(_)
+                    | FeatureDef::ProjectCurve(_)
+            )
+            // A Move of curves (mitcad#3223): the moved curves are its own.
+            || matches!(self, FeatureDef::Move(m) if !m.curves.is_empty())
+    }
+
+    /// The types whose every feature is a curve feature
+    /// ([`FeatureDef::curve_feature`]): the one list the application's
+    /// curve features follow (mitcad#5358, the timeline's `curve_feature`).
+    pub const CURVE_FEATURE_TYPES: &'static [&'static str] = &[
+        IntersectionCurveDef::<ParamId>::TYPE,
+        HelixCurveDef::<ParamId>::TYPE,
+        IsoparametricCurveDef::<ParamId>::TYPE,
+        BlendCurveDef::<ParamId>::TYPE,
+        ReferenceEdgesDef::<ParamId>::TYPE,
+        EquationCurveDef::<ParamId>::TYPE,
+        CurveOnFaceDef::<ParamId>::TYPE,
+        OffsetCurveDef::<ParamId>::TYPE,
+        CompositeCurveDef::<ParamId>::TYPE,
+        CurveThroughPointsDef::<ParamId>::TYPE,
+    ];
+
+    /// Whether it is a curve feature: one whose output is its 3D curve
+    /// alone, construction geometry with a light bulb of its own (the
+    /// application's Construction folder, its picks in the view and the
+    /// inputs that take a curve feature's curve; mitcad#5358). Every type
+    /// of [`FeatureDef::CURVE_FEATURE_TYPES`]; a cosmetic weld and a Move
+    /// of curves make curves too ([`FeatureDef::makes_curve`]) but are not
+    /// curve features.
+    pub fn curve_feature(&self) -> bool {
+        Self::CURVE_FEATURE_TYPES.contains(&self.type_name())
+    }
+
+    /// Whether it is a weld whose bead is cosmetic: its runs drawn as
+    /// curves (mitcad#2644).
+    pub fn cosmetic_weld(&self) -> bool {
+        matches!(self, FeatureDef::Weld(w) if w.bead == WeldBead::Cosmetic)
     }
 }
 
@@ -902,6 +1219,39 @@ pub trait Evaluate<K: Kernel> {
     fn preview_tool(&self, _ctx: &mut EvalContext<'_, K>) -> Option<K::Shape> {
         None
     }
+
+    // Scaled copies of a feature's tool (mitcad#5626).
+
+    /// The point where feature `feature`'s tool meets the face or sketch
+    /// plane it starts on: a hole's start on its face, an extrusion's
+    /// middle on its start plane. A Size per Step scales the copies of a
+    /// pattern of features about it carried to each copy, so that a
+    /// smaller cut still opens its face and a smaller boss still stands on
+    /// it. None: the tool's centre of mass.
+    fn scale_anchor(
+        &self,
+        _ctx: &mut EvalContext<'_, K>,
+        _feature: FeatureUid,
+    ) -> Option<Result<[f64; 3], String>> {
+        None
+    }
+
+    /// The tool of feature `feature` (this definition) built again as its
+    /// copy at `placement`, a rigid motion with a uniform `factor` (a Size
+    /// per Step's copy scaled about [`Evaluate::scale_anchor`]), or with
+    /// `factor` within a plane only (a Size per Step across the pattern
+    /// only, mitcad#5710): a hole
+    /// keeps its start on the face, its depth and its extent, and only its
+    /// diameters take the factor. None: patterns move the tool scaled.
+    fn scaled_tool(
+        &self,
+        _ctx: &mut EvalContext<'_, K>,
+        _feature: FeatureUid,
+        _placement: &Transform,
+        _factor: f64,
+    ) -> Option<Result<K::Shape, String>> {
+        None
+    }
 }
 
 /// What a feature produced. A failed feature produces nothing and the body
@@ -921,6 +1271,8 @@ pub struct FeatureOutput<S> {
     pub datum: Option<Datum>,
     /// Occurrences it moves (F6).
     pub placements: Vec<PlacementChange>,
+    /// A Pocket Insert's seating frames, prepared before its cut is applied.
+    pub pocket_joint: Option<pocket_insert::PocketJointFrames>,
     /// A derived part's mount frames by name, in its component's
     /// coordinates (mitcad#375).
     pub mounts: BTreeMap<String, Transform>,
@@ -931,8 +1283,9 @@ pub struct FeatureOutput<S> {
     pub measured: Vec<(ParamId, f64)>,
     /// A tapped hole's walls whose modelled thread has its crest off them
     /// (leaving no piece of them, or only pieces outside the thread's
-    /// part), as they were before the thread (mitcad#436, mitcad#628): the
-    /// threads query lists the thread from them.
+    /// part), or with a thread undercut's recess (mitcad#3137), as they were
+    /// before the thread (mitcad#436, mitcad#628): the threads query lists
+    /// the thread from them.
     pub threaded_walls: Vec<hole::ThreadedWall>,
     /// A thread's faces whose diameter does not fit it, with what sets
     /// each (mitcad#1632): Auto Fix changes that.
@@ -952,6 +1305,27 @@ pub struct FeatureOutput<S> {
     /// it set (in `changes`, owned by `assembly_cut::MACHINED_HOLDER`) and
     /// the definition bodies they stand for there.
     pub machined: Vec<crate::assembly_cut::MachinedChange>,
+    /// The body each new body was made from (mitcad#3103): a pattern's or
+    /// mirror's copies, Move/Copy's copies, a split's or a combine's
+    /// further pieces, by the body they came from. A body without a
+    /// material or appearance of its own shows and weighs as that body
+    /// does (`Document::made_from`).
+    pub made_from: BTreeMap<BodyUid, BodyUid>,
+    /// What the Router Edge milling operation runs of a Router Edge
+    /// (mitcad#2604, step 7): its bit and centre lines.
+    pub router: Option<router_edge::RouterRun>,
+    /// Where Plane Along Path's path begins and ends as the plane reaches
+    /// them (mitcad#3529): its preview's markers at Distance 0 and 1.
+    pub path_limits: Option<construction::PathLimits>,
+    /// The 3D Equation Curve each piece of `curve` is made from, in the
+    /// order of its pieces, where any is (a Composite Curve's,
+    /// mitcad#3866): what a path along the curve checks those pieces with
+    /// (`path::equation_sources`). None: no piece is.
+    pub(crate) curve_equations: Option<Vec<Option<path::EquationSource>>>,
+    /// The sources of a Mirror of components whose copies came out turned,
+    /// not mirrored (mitcad#5521): the document gives each a mirrored
+    /// component of its own.
+    pub(crate) unmirrored: Vec<component_pattern::Unmirrored>,
 }
 
 impl<S> Default for FeatureOutput<S> {
@@ -965,6 +1339,7 @@ impl<S> Default for FeatureOutput<S> {
             tool: None,
             datum: None,
             placements: Vec::new(),
+            pocket_joint: None,
             mounts: BTreeMap::new(),
             end_tilts: [None; 2],
             measured: Vec::new(),
@@ -974,6 +1349,11 @@ impl<S> Default for FeatureOutput<S> {
             curve: None,
             drawn: None,
             machined: Vec::new(),
+            made_from: BTreeMap::new(),
+            router: None,
+            path_limits: None,
+            curve_equations: None,
+            unmirrored: Vec::new(),
         }
     }
 }
@@ -1101,6 +1481,10 @@ impl CheckContext<'_> {
     }
 }
 
+/// The error of a pick of a body a replaced component had and its
+/// replacement does not ([`BodyUid::is_missing`], mitcad#2707), in words.
+const MISSING_BODY: &str = "it uses a body of a replaced component that the replacement does not have; give it another body";
+
 /// What evaluation reads besides the kernel.
 pub(crate) struct Env<'a, S> {
     pub sheets: &'a crate::sheet::SheetStates,
@@ -1125,7 +1509,10 @@ pub(crate) struct Env<'a, S> {
     pub history: &'a [FeatureResult<S>],
     /// Every component's bodies, for linked geometry (mitcad#100).
     pub components: &'a BTreeMap<ComponentUid, Arc<BodyState<S>>>,
-    /// Every occurrence's placement at this point of the timeline.
+    /// Every occurrence's placement at this point of the timeline: where
+    /// it is built, also while it is posed, except for a feature that
+    /// places occurrences, which sees the poses (mitcad#4340,
+    /// `assembly_pose::reads_pose`).
     pub placements: &'a BTreeMap<OccurrenceUid, Transform>,
     /// Where the occurrences inside flexible occurrences are at this point
     /// (mitcad#1793), read by linked geometry (mitcad#1805).
@@ -1145,8 +1532,8 @@ pub(crate) struct Env<'a, S> {
     pub changed_pieces: &'a BTreeMap<BodyUid, String>,
     pub gone_pieces: &'a BTreeMap<BodyUid, FeatureUid>,
     /// The bodies' attributes (`DocState::body_attributes`): print-shaped
-    /// holes read their bodies' print bed faces (mitcad#1515), through
-    /// [`EvalContext::print_bed_face`].
+    /// holes read their bodies' print orientations (mitcad#1515,
+    /// mitcad#2910), through [`EvalContext::print_orientation`].
     pub body_attributes: &'a BTreeMap<BodyUid, crate::document::BodyAttributes>,
     /// The layer height the design prints with
     /// (`DocState::design_layer_height`), None without one: print-bridged
@@ -1157,10 +1544,51 @@ pub(crate) struct Env<'a, S> {
     /// without one: a Flex item with a fixed length hangs its slack that
     /// way (mitcad#1713), through [`EvalContext::gravity`].
     pub gravity: Option<[f64; 3]>,
+    /// The design's printer's bed, X and Y, and its height (0 without
+    /// one), mm (`DocState::design_print_volume`), None without a bed
+    /// size: Split for the print bed reads it (mitcad#2691), through
+    /// [`EvalContext::print_volume`].
+    pub print_volume: Option<[f64; 3]>,
     /// The occurrences assembly cuts machined before this point
     /// (mitcad#2131): a cut that reaches one cuts its pieces, which are in
     /// `components` under `assembly_cut::MACHINED_HOLDER`.
     pub machined: &'a crate::assembly_cut::Machined,
+    /// The design's tables (mitcad#2691): a table pattern's rows, read
+    /// through [`EvalContext::table`].
+    pub tables: &'a crate::tables::Tables,
+    /// The conditions under which features are suppressed
+    /// (`Bindings::suppressed_when`): a table pattern's row evaluates its
+    /// features' conditions with its own values (mitcad#2691), through
+    /// [`EvalContext::suppression_condition`].
+    pub conditions: &'a BTreeMap<FeatureUid, String>,
+    /// The edges each feature found by their names in the recomputes
+    /// before this one (`recompute::Cache::found_edges`, mitcad#3673): a
+    /// refusal of an edge the feature found before whose faces no longer
+    /// meet says so ([`EvalContext::missing_edge`]).
+    pub found_edges: &'a crate::recompute::FoundEdges,
+    /// The saved assembly Positions the features see geometry in
+    /// (mitcad#3395, `recompute/positions.rs`), read through
+    /// [`EvalContext::linked`] for a link that names one.
+    pub positions: &'a crate::recompute::PositionStates<S>,
+    /// The bodies' names as the browser shows them (`DocState::
+    /// body_names`; a body gets its default name, `Body57`, after the
+    /// command that made it), read through [`EvalContext::body_label`]
+    /// for messages that name a body (mitcad#4219). Not a read: a
+    /// rename does not evaluate a feature again.
+    pub body_names: &'a BTreeMap<BodyUid, String>,
+    /// Where each feature's edges were when their names last found them
+    /// (`recompute::Cache::edge_places`, mitcad#4547): a name that ties
+    /// between edges after a sketch change takes the one nearest to its
+    /// place ([`EvalContext::edge_on`]). Not a read: a place is written
+    /// only by an evaluation whose name found its edge, and read only by
+    /// one whose name did not, which a change of the feature's inputs
+    /// made; the same inputs give the same places again.
+    pub edge_places: &'a crate::recompute::EdgePlaces,
+    /// The open command previews this feature (mitcad#4588): a saved
+    /// explicit cut scope then finds every component its cut reaches, for
+    /// the Affected components list, where a recompute reads only what the
+    /// scope names (`extrude_scope::CutScope::discover`).
+    pub lists_targets: bool,
 }
 
 // (References only: an evaluation and its preview's extra see the same,
@@ -1248,17 +1676,88 @@ pub struct EvalContext<'a, K: Kernel> {
     /// `datum_links`, mitcad#1035, mitcad#1039): their datums and sketch
     /// frames are moved into the feature's coordinates.
     pub(crate) datum_links: std::collections::BTreeMap<FeatureUid, crate::links::OccurrenceLink>,
+    /// The origin datums of other components that the feature's references
+    /// name, by their links (a construction plane's `origin_links`,
+    /// mitcad#5112): moved into the feature's coordinates.
+    pub(crate) origin_links:
+        std::collections::BTreeMap<crate::datum::OriginDatum, crate::links::OccurrenceLink>,
     next_body: u32,
     /// The pieces of bodies it splits (mitcad#408).
     pub(crate) pieces: pieces::PieceState,
     /// How long unpacking the restored shapes it read took (mitcad#886):
     /// not part of the evaluation's time.
     pub(crate) unpack_time: std::time::Duration,
+    /// The pieces a Split Body made before it kept some (mitcad#2504), for
+    /// its panel's dots: kept with its result also when it failed (no
+    /// piece left to keep).
+    pub(crate) piece_choices: Vec<split_body::PieceChoice>,
+    /// A table pattern's rows' values, by element (mitcad#2691): Adjust
+    /// builds each copy's tool with its row's (`table_pattern::row_tool`).
+    pub(crate) table_rows: Option<Arc<table_pattern::Rows>>,
+    /// A table pattern's row (mitcad#2691): [`Evaluate::placed_tool`]
+    /// builds the tool again even where moving the finished one would do,
+    /// since the row's values may change it.
+    pub(crate) rebuild_tools: bool,
+    /// A Midsurface's patches with their walls' thicknesses (mitcad#2643):
+    /// the `midsurface_patches` query.
+    pub(crate) midsurface: Vec<crate::kernel::MidsurfacePatch>,
+    /// A pattern's copies Adjust made (mitcad#3050): the box around each
+    /// element's copies, by element number, as built there (a tool rebuilt
+    /// at the copy's place), for [`Self::element_points`].
+    pub(crate) copy_boxes: BTreeMap<u32, crate::kernel::BoundingBox>,
+    /// A pattern of faces' original faces' box (mitcad#3050), for
+    /// [`Self::element_points`].
+    pub(crate) faces_box: Option<crate::kernel::BoundingBox>,
+    /// Where a pattern's elements are, by element number as
+    /// [`Self::elements`] (mitcad#3050: its panel's dots): None where the
+    /// originals have no box to place one by.
+    pub(crate) element_points: Vec<Option<[f64; 3]>>,
+    /// Where a path pattern's copies run along its path (mitcad#3419): its
+    /// panel's Start Point, run and bend markers.
+    pub(crate) path_run: Option<pattern::PathRun>,
+    /// Where a flange's sizes are drawn while its panel is open
+    /// (mitcad#3717), also when it failed after its bend was placed.
+    pub(crate) flange_sizes: Option<crate::features::sheet_folded::FlangeSizes>,
+    /// What a Kerf Cuts feature's evaluation found (mitcad/Mitcad#964): kept with
+    /// its result also when the cut failed (the layout and the board).
+    pub(crate) kerf_cuts: Option<kerf_cuts::KerfCutsOutput>,
+    /// The edges of bodies it found by their names, as the definition
+    /// names them (mitcad#3673, [`EvalContext::edge_on`]): the cache keeps
+    /// them for a later recompute's refusal of one that is gone.
+    pub(crate) found_edges: Vec<EdgeName>,
+    /// Previously found edges whose faces no longer meet (mitcad#3694).
+    pub(crate) gone_edges: Vec<EdgeName>,
+    /// The saved Position the last link [`Self::linked`] resolved names,
+    /// with its source component (mitcad#3395): that component's bodies
+    /// are read in the Position until another link is resolved.
+    in_position: Option<(u32, ComponentUid)>,
+    /// The corners a Fillet or Chamfer sets back, each with its worked-out
+    /// setback (mitcad#3952): its panel starts a listed corner's distance
+    /// at it; kept also when the fillet or chamfer failed.
+    pub(crate) setback_corners: Option<Vec<crate::kernel::CornerSetback>>,
+    /// The middles of the edges it found by their names, each as the
+    /// definition names it (mitcad#4547, [`EvalContext::edge_on`]): the
+    /// cache keeps them for a later evaluation whose name ties.
+    pub(crate) edge_places: Vec<(EdgeName, [f64; 3])>,
+    /// What a pattern with a Boundary or increments made of its elements
+    /// (mitcad#5454): kept with its result, for the patterns and mirrors
+    /// of it and its panel's dots.
+    pub(crate) copy_steps: Option<pattern_steps::CopySteps>,
 }
 
 impl<'a, K: Kernel> EvalContext<'a, K> {
     pub(crate) fn new(kernel: &'a K, uid: FeatureUid, env: Env<'a, K::Shape>) -> Self {
         let pieces = pieces::PieceState::new(uid, env.split_pieces.get(&uid).cloned());
+        // The sketches whose profiles it takes from other components
+        // (mitcad#3553), so that its other picks in them follow them too
+        // (`EvalContext::linked_sketch`). A construction feature's or
+        // Flex item's own `datum_links` replace these when it evaluates.
+        let mut datum_links = std::collections::BTreeMap::new();
+        if let Some(entry) = env.feature(uid) {
+            for (sketch, link) in entry.def.profile_links() {
+                datum_links.entry(sketch).or_insert_with(|| link.clone());
+            }
+        }
         Self {
             pieces,
             sheet_footprint: BTreeSet::new(),
@@ -1280,9 +1779,26 @@ impl<'a, K: Kernel> EvalContext<'a, K> {
             spatial: None,
             flex: None,
             geom_links: std::collections::BTreeMap::new(),
-            datum_links: std::collections::BTreeMap::new(),
+            datum_links,
+            origin_links: std::collections::BTreeMap::new(),
             next_body: 0,
             unpack_time: std::time::Duration::ZERO,
+            piece_choices: Vec::new(),
+            table_rows: None,
+            rebuild_tools: false,
+            midsurface: Vec::new(),
+            copy_boxes: BTreeMap::new(),
+            faces_box: None,
+            element_points: Vec::new(),
+            path_run: None,
+            flange_sizes: None,
+            kerf_cuts: None,
+            found_edges: Vec::new(),
+            gone_edges: Vec::new(),
+            in_position: None,
+            setback_corners: None,
+            edge_places: Vec::new(),
+            copy_steps: None,
         }
     }
 
@@ -1374,16 +1890,28 @@ impl<'a, K: Kernel> EvalContext<'a, K> {
         self.warn(message);
     }
 
-    /// A body's print bed face as it was assigned (mitcad#731), None
-    /// without one; a read, so that a result that used it is evaluated
-    /// again when it changes (print-shaped holes, mitcad#1515).
-    pub(crate) fn print_bed_face(&mut self, body: BodyUid) -> Option<String> {
-        let face = crate::recompute::print_bed_of(self.env.body_attributes, body).cloned();
-        let read = Read::PrintBed(body, face.clone());
+    /// A body's print orientation as it was assigned: its print bed face
+    /// (mitcad#731) or its direction (mitcad#2910), None without one; a
+    /// read, so that a result that used it is evaluated again when it
+    /// changes (print-shaped holes, mitcad#1515). A piece of a Split for
+    /// the print bed without one of its own has its body's as a direction
+    /// (mitcad#2942, [`EvalContext::bed_piece_orientation`]).
+    pub(crate) fn print_orientation(
+        &mut self,
+        body: BodyUid,
+    ) -> Option<crate::document::PrintOrientation> {
+        let orientation = self
+            .env
+            .body_attributes
+            .get(&body)
+            .and_then(crate::document::PrintOrientation::of);
+        let read = Read::PrintBed(body, orientation.as_ref().map(|o| o.key()));
         if !self.reads.contains(&read) {
             self.reads.push(read);
         }
-        face
+        // A piece of a Split for the print bed without one of its own takes
+        // its body's (mitcad#2942).
+        orientation.or_else(|| self.bed_piece_orientation(body))
     }
 
     /// The layer height the design prints with, its print process's
@@ -1409,6 +1937,19 @@ impl<'a, K: Kernel> EvalContext<'a, K> {
             self.reads.push(read);
         }
         gravity
+    }
+
+    /// The design's printer's bed, X and Y, and its height (0 without
+    /// one), mm, None without a bed size (mitcad#2691); a read, so that a
+    /// result that used it is evaluated again when it changes (Split for
+    /// the print bed).
+    pub(crate) fn print_volume(&mut self) -> Option<[f64; 3]> {
+        let volume = self.env.print_volume;
+        let read = Read::PrintVolume(volume.map(|v| v.map(f64::to_bits)));
+        if !self.reads.contains(&read) {
+            self.reads.push(read);
+        }
+        volume
     }
 
     /// Information about the feature that needs no action (mitcad#1106).
@@ -1504,6 +2045,17 @@ impl<'a, K: Kernel> EvalContext<'a, K> {
         self.kernel.unite(shapes)
     }
 
+    /// The document's join tolerance (mitcad#298), read: a result that
+    /// used it is evaluated again when it changes (a Combine's test of
+    /// whether it left its target unchanged, mitcad#2810).
+    pub(crate) fn join_tolerance(&mut self) -> Option<f64> {
+        let read = Read::JoinTolerance(self.env.join_tolerance.map(f64::to_bits));
+        if !self.reads.contains(&read) {
+            self.reads.push(read);
+        }
+        self.env.join_tolerance
+    }
+
     pub fn param(&mut self, id: ParamId) -> Result<f64, String> {
         let value = self.env.params.value(id);
         self.reads
@@ -1550,6 +2102,35 @@ impl<'a, K: Kernel> EvalContext<'a, K> {
         self.env.params.name(id)
     }
 
+    /// The design's table `name` (mitcad#2691); a read, so that a result
+    /// that used it is evaluated again when it changes.
+    pub(crate) fn table(&mut self, name: &str) -> Result<&'a crate::tables::Table, String> {
+        let tables = self.env.tables;
+        let table = tables.get(name);
+        self.reads.push(Read::Table(
+            name.to_owned(),
+            crate::tables::fingerprint(table),
+        ));
+        table.ok_or_else(|| {
+            if tables.is_empty() {
+                format!("the design has no table {name}")
+            } else {
+                format!("the design has no table {name} (its tables: {tables})")
+            }
+        })
+    }
+
+    /// The condition under which feature `uid` is suppressed, None without
+    /// one (mitcad#2691: a table pattern's rows evaluate it with their
+    /// values).
+    pub(crate) fn suppression_condition(&mut self, uid: FeatureUid) -> Option<&'a str> {
+        let conditions = self.env.conditions;
+        let text = conditions.get(&uid).map(String::as_str);
+        self.reads
+            .push(Read::Condition(uid, crate::recompute::condition_key(text)));
+        text
+    }
+
     /// The evaluated output of a sketch before this feature.
     pub fn sketch(&mut self, uid: FeatureUid) -> Result<Arc<SketchOutput>, String> {
         let output = self.env.sketches.get(&uid);
@@ -1573,6 +2154,9 @@ impl<'a, K: Kernel> EvalContext<'a, K> {
             // Another piece of a split than before (mitcad#408).
             self.warn_changed_piece(uid);
             return Ok(shape);
+        }
+        if uid.is_missing() {
+            return Err(MISSING_BODY.to_owned());
         }
         let creator = self.feature_name(uid.feature);
         Err(match self.env.owners.get(&uid) {
@@ -1626,6 +2210,10 @@ impl<'a, K: Kernel> EvalContext<'a, K> {
         &mut self,
         link: &crate::links::OccurrenceLink,
     ) -> Result<(ComponentUid, Transform), String> {
+        self.in_position = None;
+        if let Some(id) = link.position {
+            return self.linked_in_position(link, id);
+        }
         let assembly = self.env.assembly;
         for uid in link.source.0.iter().chain(&link.target.0) {
             self.placement(*uid);
@@ -1680,8 +2268,167 @@ impl<'a, K: Kernel> EvalContext<'a, K> {
         Ok((source, inside.unwrap_or(transform)))
     }
 
+    /// [`Self::linked`] of a link that names a saved Position
+    /// (mitcad#3395, `recompute/positions.rs`): both occurrences where the
+    /// Position places them, inside flexible ones too, each read recorded
+    /// as one in the Position. The source component's bodies are then read
+    /// in the Position ([`Self::body_in`], [`Self::bodies_in`]). Refused
+    /// in words when the Position is gone or cannot be evaluated, and when
+    /// an occurrence of the link is gone.
+    fn linked_in_position(
+        &mut self,
+        link: &crate::links::OccurrenceLink,
+        id: u32,
+    ) -> Result<(ComponentUid, Transform), String> {
+        let positions = self.env.positions;
+        self.reads.push(Read::PositionProblem(
+            id,
+            crate::recompute::position_problem_key(positions, id),
+        ));
+        let state = match positions.get(&id) {
+            None => return Err(crate::assembly_positions::MISSING_POSITION.to_owned()),
+            Some(Err(problem)) => return Err(problem.clone()),
+            Some(Ok(state)) => state,
+        };
+        let assembly = self.env.assembly;
+        let gone = |e: String| {
+            crate::notice::FeatureError::new(
+                "the occurrence it is projected from, or the one of this sketch, is no longer \
+                 in the design",
+            )
+            .with_detail(e)
+            .text()
+        };
+        let source = link.source_component(assembly).map_err(gone)?;
+        let component = self.component();
+        let target = link.target_path(assembly, component).map_err(gone)?;
+        for uid in link.source.0.iter().chain(&target) {
+            if assembly
+                .occurrence(*uid)
+                .is_some_and(|o| o.pattern.is_some())
+                && !state.placements.contains_key(uid)
+            {
+                return Err(crate::notice::FeatureError::new(
+                    "a copy of a pattern that it uses is not placed in the saved position",
+                )
+                .with_detail(format!("pattern occurrence {uid}, position {id}"))
+                .text());
+            }
+        }
+        let reads = &mut self.reads;
+        let placed_in = |o: OccurrenceUid| {
+            state
+                .placements
+                .get(&o)
+                .copied()
+                .or_else(|| assembly.occurrence(o).map(|o| o.transform))
+                .unwrap_or(Transform::IDENTITY)
+        };
+        let transform = link.transform(assembly, component, &mut |o| {
+            let placed = state.placements.get(&o);
+            reads.push(Read::InPosition(
+                id,
+                Box::new(Read::Placement(
+                    o,
+                    placed.map(crate::recompute::placement_bits),
+                )),
+            ));
+            placed_in(o)
+        })?;
+        // Inside flexible occurrences where the Position has them
+        // (mitcad#1805), as `linked` reads the design's.
+        let inside = crate::links::flexed_transform(
+            &link.source.0,
+            &target,
+            &mut |o| placed_in(o),
+            &mut |prefix, o| {
+                for i in 0..prefix.len() {
+                    let key = (prefix[i..].to_vec(), o);
+                    let placed = state.flexed.get(&key).copied();
+                    reads.push(Read::InPosition(
+                        id,
+                        Box::new(Read::Flexed(
+                            key,
+                            placed.as_ref().map(crate::recompute::placement_bits),
+                        )),
+                    ));
+                    if placed.is_some() {
+                        return placed;
+                    }
+                }
+                None
+            },
+        );
+        self.in_position = Some((id, source));
+        Ok((source, inside.unwrap_or(transform)))
+    }
+
+    /// The bodies of `component` in the saved Position the last link
+    /// resolved names (mitcad#3395), when it is that link's source: None
+    /// otherwise, and the design's are read.
+    fn position_of(&self, component: ComponentUid) -> Option<u32> {
+        match self.in_position {
+            Some((id, from)) if from == component && component != self.component() => Some(id),
+            _ => None,
+        }
+    }
+
+    /// A body of `component` in the saved Position `id` (mitcad#3395).
+    fn body_in_position(
+        &mut self,
+        id: u32,
+        component: ComponentUid,
+        uid: BodyUid,
+    ) -> Result<K::Shape, String> {
+        let body = match self.env.positions.get(&id) {
+            Some(Ok(state)) => state.components.get(&component).and_then(|b| b.get(&uid)),
+            _ => None,
+        };
+        self.reads.push(Read::InPosition(
+            id,
+            Box::new(Read::BodyIn(component, uid, body.map(|b| b.version))),
+        ));
+        body.map(|b| b.value.clone()).ok_or_else(|| {
+            crate::notice::FeatureError::new(
+                "the body it is projected from is not there in the saved position",
+            )
+            .with_detail(format!(
+                "body {uid} is not in {} in position {id}",
+                self.env.assembly.name(component)
+            ))
+            .text()
+        })
+    }
+
+    /// All bodies of `component` in the saved Position `id` (mitcad#3395).
+    fn bodies_in_position(&mut self, id: u32, component: ComponentUid) -> Vec<(BodyUid, K::Shape)> {
+        let bodies: Vec<(BodyUid, &Versioned<K::Shape>)> = match self.env.positions.get(&id) {
+            Some(Ok(state)) => state
+                .components
+                .get(&component)
+                .into_iter()
+                .flat_map(|b| b.iter())
+                .map(|(uid, b)| (*uid, b))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let read: Vec<(BodyUid, Version)> =
+            bodies.iter().map(|(uid, b)| (*uid, b.version)).collect();
+        self.reads.push(Read::InPosition(
+            id,
+            Box::new(Read::BodiesIn(component, read)),
+        ));
+        bodies
+            .into_iter()
+            .map(|(uid, b)| (uid, b.value.clone()))
+            .collect()
+    }
+
     /// An occurrence's placement at this point of the timeline: its own
-    /// transform, moved by the features before this one.
+    /// transform, moved by the features before this one. A posed
+    /// occurrence is where it is built (mitcad#4340: a pose changes no
+    /// shape), except for a feature that places occurrences
+    /// ([`Env::placements`]).
     pub fn placement(&mut self, uid: OccurrenceUid) -> Transform {
         let placed = self.env.placements.get(&uid).copied();
         self.reads.push(Read::Placement(
@@ -1698,6 +2445,9 @@ impl<'a, K: Kernel> EvalContext<'a, K> {
         if component == self.component() {
             return self.body(uid);
         }
+        if let Some(id) = self.position_of(component) {
+            return self.body_in_position(id, component, uid);
+        }
         let env = self.env;
         let body = env.components.get(&component).and_then(|b| b.get(&uid));
         self.reads
@@ -1712,6 +2462,9 @@ impl<'a, K: Kernel> EvalContext<'a, K> {
                 .clone()
         })
         .ok_or_else(|| {
+            if uid.is_missing() {
+                return MISSING_BODY.to_owned();
+            }
             format!(
                 "body {uid} (from {}) is not in {} at this point of the timeline",
                 self.feature_name(uid.feature),
@@ -1724,6 +2477,9 @@ impl<'a, K: Kernel> EvalContext<'a, K> {
     pub fn bodies_in(&mut self, component: ComponentUid) -> Vec<(BodyUid, K::Shape)> {
         if component == self.component() {
             return self.bodies();
+        }
+        if let Some(id) = self.position_of(component) {
+            return self.bodies_in_position(id, component);
         }
         let env = self.env;
         let bodies: Vec<(BodyUid, &Versioned<K::Shape>)> = env
@@ -1802,22 +2558,92 @@ impl<'a, K: Kernel> EvalContext<'a, K> {
             .map_or_else(|| uid.to_string(), |f| f.name.clone())
     }
 
+    /// The body's name as the browser shows it (mitcad#4219), None while
+    /// it has none yet (a body the same command made) or an empty one:
+    /// a message then says what the body is to the feature instead.
+    pub fn body_label(&self, uid: BodyUid) -> Option<String> {
+        self.env
+            .body_names
+            .get(&uid)
+            .filter(|name| !name.trim().is_empty())
+            .cloned()
+    }
+
     /// Explains why the body has no such edge, naming the feature after
     /// which it disappeared (mitcad#1612: the person reads "an edge no
     /// longer exists after Extrude2", the edge painted; agents read its
-    /// name).
-    pub fn missing_edge(&self, body: BodyUid, edge: &EdgeName) -> String {
-        let (said, named) = self.missing_edge_said(body, edge);
+    /// name). An edge the feature found in an earlier recompute whose two
+    /// faces are still on `shape` but no longer meet is gone because of
+    /// that (mitcad#3673): the person reads so, the two faces painted.
+    pub fn missing_edge(&mut self, body: BodyUid, shape: &K::Shape, edge: &EdgeName) -> String {
+        let place = crate::notice::NoticePlace::edge(edge.to_string()).in_body(&body.to_string());
+        if let Some((said, named)) = self.missing_edge_said(body, edge) {
+            return crate::notice::placed(said, place, named);
+        }
+        if let Some(apart) = self.faces_apart(body, shape, edge) {
+            self.gone_edges.push(edge.clone());
+            return apart;
+        }
         crate::notice::placed(
-            said,
-            crate::notice::NoticePlace::edge(edge.to_string()).in_body(&body.to_string()),
-            named,
+            "the body has no such edge",
+            place,
+            format!("the body has no edge {edge}"),
+        )
+    }
+
+    /// The refusal of an edge that is gone because its faces no longer
+    /// meet (mitcad#3673): the feature found it in an earlier recompute
+    /// (`recompute::Cache::found_edges`), and both its faces are on the
+    /// body, by their names or found again by them (`renamed::find_face`),
+    /// with no edge between them. None otherwise: an edge between faces
+    /// that never met, a name that was never an edge, keeps the general
+    /// refusal. (One the timeline lost after an earlier feature, or of a
+    /// feature that failed, is told so before: [`Self::missing_edge_said`].)
+    fn faces_apart(&self, body: BodyUid, shape: &K::Shape, edge: &EdgeName) -> Option<String> {
+        let found_before = self
+            .env
+            .found_edges
+            .get(&self.uid)
+            .is_some_and(|found| found.contains(edge));
+        if !found_before {
+            return None;
+        }
+        let on_body = |face: &crate::topo::FaceName| -> Option<crate::topo::FaceName> {
+            if self.kernel.count_faces(shape, face).is_ok_and(|n| n > 0) {
+                return Some(face.clone());
+            }
+            match renamed::find_face(self.kernel, shape, face) {
+                Ok(Some(found)) => Some(found),
+                _ => None,
+            }
+        };
+        let [a, b] = edge.faces();
+        let (a, b) = (on_body(a)?, on_body(b)?);
+        // They meet nowhere on the body now (a name found again may meet
+        // the other under another index).
+        let between = crate::topo::EdgeName::new(a.clone(), b.clone());
+        if self.kernel.count_edges(shape, &between) > 0 {
+            return None;
+        }
+        let in_body = body.to_string();
+        Some(
+            crate::notice::FeatureError::new(
+                "an edge is gone: the two faces it ran between no longer meet",
+            )
+            .at(crate::notice::NoticePlace::edge(edge.to_string()).in_body(&in_body))
+            .at(crate::notice::NoticePlace::face(a.to_string()).in_body(&in_body))
+            .at(crate::notice::NoticePlace::face(b.to_string()).in_body(&in_body))
+            .with_detail(format!(
+                "edge {edge} is gone: its faces {a} and {b} are on the body but no longer meet"
+            ))
+            .text(),
         )
     }
 
     /// What the person reads and what agents read, each a whole message
-    /// (mitcad#1626).
-    fn missing_edge_said(&self, body: BodyUid, edge: &EdgeName) -> (String, String) {
+    /// (mitcad#1626), of an edge the timeline lost after an earlier
+    /// feature or of a feature that failed; None for any other.
+    fn missing_edge_said(&self, body: BodyUid, edge: &EdgeName) -> Option<(String, String)> {
         let mut existed = false;
         let mut lost_after = None;
         for result in self.env.history {
@@ -1832,10 +2658,10 @@ impl<'a, K: Kernel> EvalContext<'a, K> {
         }
         if let Some(feature) = lost_after {
             let name = self.feature_name(feature);
-            return (
+            return Some((
                 format!("an edge no longer exists after {name}"),
                 format!("edge {edge} no longer exists after {name}"),
-            );
+            ));
         }
         for feature in edge.features() {
             let failed = self
@@ -1846,16 +2672,13 @@ impl<'a, K: Kernel> EvalContext<'a, K> {
                 .is_some_and(|r| !r.status.is_ok());
             if failed {
                 let name = self.feature_name(feature);
-                return (
+                return Some((
                     format!("an edge does not exist because {name} failed"),
                     format!("edge {edge} does not exist because {name} failed"),
-                );
+                ));
             }
         }
-        (
-            "the body has no such edge".to_owned(),
-            format!("the body has no edge {edge}"),
-        )
+        None
     }
 
     /// Checks that every edge resolves on the shape and gives the names
@@ -1956,6 +2779,58 @@ mod tests {
         ] {
             let error = serde_json::from_str::<FeatureDef<String>>(json).unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+
+    /// The application's curve features follow the model's (mitcad#5358,
+    /// GitHub mitcad/Mitcad#1727: an Offset Curve and a Curve on Face were
+    /// missing there): the timeline marks each `curve_feature`, and the
+    /// application's own list of their types
+    /// (`DocumentSnapshot::Feature::makesCurve` in
+    /// `app/browser/DocumentSnapshot.hpp`, for the places that have only a
+    /// type) names every type of [`FeatureDef::CURVE_FEATURE_TYPES`].
+    #[test]
+    fn the_application_lists_every_curve_feature_type() {
+        for name in FeatureDef::CURVE_FEATURE_TYPES {
+            assert!(FeatureDef::TYPE_NAMES.contains(name), "{name}");
+        }
+        for (json, curve) in [
+            (
+                r#"{"type": "offset_curve", "source": {"feature": "F2"},
+                    "face": {"body": "F1.b0", "face": "F1:side0"}, "distance": "d1"}"#,
+                true,
+            ),
+            (
+                r#"{"type": "curve_on_face", "face": {"body": "F1.b0", "face": "F1:top"},
+                    "points": [[0, 0, 10], [5, 5, 10]]}"#,
+                true,
+            ),
+            (r#"{"type": "sketch", "shapes": []}"#, false),
+        ] {
+            let def: FeatureDef<String> = serde_json::from_str(json).unwrap();
+            let def = def
+                .map_params(&mut |_, _| Ok::<_, ()>(ParamId::from_raw(1)))
+                .unwrap();
+            assert_eq!(def.curve_feature(), curve, "{json}");
+            assert_eq!(def.makes_curve(), curve, "{json}");
+        }
+        let header = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../app/browser/DocumentSnapshot.hpp");
+        let Ok(source) = std::fs::read_to_string(&header) else {
+            // The crate without the application's sources.
+            return;
+        };
+        let start = source
+            .find("static bool makesCurve(const QString& featureType)")
+            .unwrap_or_else(|| panic!("{}: no makesCurve", header.display()));
+        let body = &source[start..];
+        let body = &body[..body.find("\n    }").expect("the end of makesCurve")];
+        for name in FeatureDef::CURVE_FEATURE_TYPES {
+            assert!(
+                body.contains(&format!("QStringLiteral(\"{name}\")")),
+                "{}: makesCurve does not list {name}",
+                header.display()
+            );
         }
     }
 }

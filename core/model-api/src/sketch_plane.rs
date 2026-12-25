@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! `sketch.redefine_plane` (mitcad#787, Redefine Sketch Plane): a sketch
 //! moved to another plane or planar face and placed there by an offset, a
-//! move, a rotation and a flip; see `commands.md`, "Redefine Sketch Plane".
+//! move, a rotation and a flip; see `reference/sketch-geometry.md`, "Redefine Sketch Plane".
 //! The model does the change ([`Document::redefine_sketch_plane`]); here a
 //! sketch on a new plane is also stood upright, as Create Sketch's are, in
 //! the same undo step.
@@ -15,6 +15,7 @@ use mitcad_model::features::{FeatureDef, OccurrencePath, SketchPlane, ValueInput
 use mitcad_model::ids::FeatureUid;
 use mitcad_model::kernel::Kernel;
 use mitcad_model::parameters::ParamId;
+use mitcad_model::sketch::origin::SketchOrigin;
 use mitcad_model::transform::Transform;
 use mitcad_model::{Document, SketchPlaneChange};
 
@@ -49,6 +50,23 @@ pub(super) struct RedefinePlane {
     /// Create Sketch's `upright` (mitcad#692).
     #[serde(default)]
     upright: bool,
+    /// The origin chosen on the plane, as `sketch.create` takes it, or
+    /// `"plane"` for the plane's own (mitcad#3204); left out, kept on the
+    /// same plane and dropped on another one.
+    #[serde(default)]
+    origin: Option<Value>,
+}
+
+/// `sketch.redefine_plane`'s `origin`: `"plane"` takes the chosen origin
+/// away, anything else is an origin (mitcad#3204).
+fn origin_change(value: Option<Value>) -> Result<Option<Option<SketchOrigin>>, ApiError> {
+    match value {
+        None => Ok(None),
+        Some(Value::String(text)) if text == "plane" => Ok(Some(None)),
+        Some(value) => serde_json::from_value(value)
+            .map(|origin| Some(Some(origin)))
+            .map_err(|e| ApiError(format!("origin: {e}; \"plane\" takes it away"))),
+    }
 }
 
 /// The document's methods of this module used across the api, as an
@@ -72,12 +90,19 @@ impl<K: Kernel> SketchPlaneOps<K> for Document<K> {
             y: command.y,
             angle: command.angle,
             flip: command.flip,
+            origin: origin_change(command.origin)?,
         };
         let changed = self.redefine_sketch_plane(uid, &change)?;
         let mut created = changed.created;
         // A sketch on a curved face is upright on it already (mitcad#1768).
         let developed = command.plane.as_ref().is_some_and(|p| p.is_developed());
-        if command.upright && changed.plane_changed && !developed {
+        // A coordinate system or a joint origin keeps its own X and Y
+        // (mitcad#5469).
+        let own_frame = command
+            .plane
+            .as_ref()
+            .is_some_and(|p| super::sketch::keeps_its_frame(self, p));
+        if command.upright && changed.plane_changed && !developed && !own_frame {
             let shown = command.context.as_ref().or(command.occurrence.as_ref());
             created.extend(self.stand_upright_on_plane(uid, shown)?);
             self.merge_undo(depth, &changed.label);
@@ -99,6 +124,7 @@ impl<K: Kernel> SketchPlaneOps<K> for Document<K> {
             "plane": def.plane,
             "plane_link": def.plane_link,
             "placement": placement,
+            "origin": def.origin,
             "plane_changed": changed.plane_changed,
             "label": changed.label,
             "parameters": created,

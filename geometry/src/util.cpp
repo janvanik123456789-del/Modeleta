@@ -7,6 +7,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -18,12 +19,15 @@
 #include <BRepBndLib.hxx>
 #include <BRepCheck.hxx>
 #include <BRepCheck_Analyzer.hxx>
+#include <BRepCheck_Edge.hxx>
 #include <BRepCheck_Result.hxx>
 #include <BRepCheck_Solid.hxx>
 #include <TopExp_Explorer.hxx>
 #include <BRepGProp.hxx>
 #include <BRepLib_CheckCurveOnSurface.hxx>
 #include <BRep_Builder.hxx>
+#include <BRep_CurveRepresentation.hxx>
+#include <BRep_TEdge.hxx>
 #include <BRep_TVertex.hxx>
 #include <BRep_Tool.hxx>
 #include <Bnd_Box.hxx>
@@ -31,6 +35,7 @@
 #include <Geom2d_Curve.hxx>
 #include <Geom_Curve.hxx>
 #include <Geom_Surface.hxx>
+#include <NCollection_DataMap.hxx>
 #include <NCollection_IndexedDataMap.hxx>
 #include <NCollection_List.hxx>
 #include <Precision.hxx>
@@ -38,7 +43,9 @@
 #include <TopExp.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Compound.hxx>
+#include <TopLoc_Location.hxx>
 #include <TopoDS_Edge.hxx>
+#include <TopoDS_Face.hxx>
 #include <TopoDS_Iterator.hxx>
 #include <TopoDS_Vertex.hxx>
 #include <gp_Pnt2d.hxx>
@@ -88,7 +95,26 @@ std::optional<double> curve_on_surface_gap(const TopoDS_Edge& edge, const TopoDS
   if (!check.IsDone() || !std::isfinite(check.MaxDistance())) {
     return std::nullopt;
   }
-  return check.MaxDistance();
+  // The check's optimiser can stop at a local maximum: on a filled face
+  // whose surface was approximated again (port patch 4214) it reported
+  // 9.2e-5 where points evenly along the edge lie up to 1.86e-4 apart
+  // (geometry.surface_modelling's G1 loops, Windows). The larger of it and
+  // an even sampling of both curves at the same parameters.
+  double gap = check.MaxDistance();
+  const BRepAdaptor_Curve along(edge);
+  const BRepAdaptor_Curve on_face(edge, face);
+  const double first = along.FirstParameter();
+  const double last = along.LastParameter();
+  constexpr int kSamples = 256;
+  for (int i = 0; i <= kSamples; ++i) {
+    const double t = first + (last - first) * static_cast<double>(i) / kSamples;
+    const double d = on_face.Value(t).Distance(along.Value(t));
+    if (!std::isfinite(d)) {
+      return std::nullopt;
+    }
+    gap = std::max(gap, d);
+  }
+  return gap;
 }
 
 namespace {
@@ -239,6 +265,14 @@ ShapeKey edge_key_of(const std::optional<gp_Pnt>& middle, const Measure& m) {
 
 ShapeKey shape_key(const TopoDS_Shape& shape) { return key_of(measure(shape)); }
 
+ShapePlace shape_place(const TopoDS_Shape& shape) {
+  // (Measured, not looked up by its bytes: a face kept there has the same
+  // bytes, so the same measure, and writing a copy of a face of thousands
+  // of new pieces costs more than the lookup saves.)
+  const Measure m = measured(shape);
+  return {m.centre, m.size, key_of(m)};
+}
+
 std::vector<std::size_t> piece_order(const std::vector<TopoDS_Shape>& pieces) {
   std::vector<PlaceKey<10>> keys(pieces.size());
   for (std::size_t i = 0; i < pieces.size(); ++i) {
@@ -305,8 +339,9 @@ std::string status_name(BRepCheck_Status status) {
 // What made the checker call `face` unorientable (mitcad#1504): the first
 // problem of one of its edges or wires in the face (an edge's curve off the
 // face's surface, a wire not closed in the face's parameters), which the
-// statuses of the face itself do not tell, as "; its <kind>: BRepCheck_...".
-std::string unorientable_cause(const BRepCheck_Analyzer& analyzer, const TopoDS_Shape& face) {
+// statuses of the face itself do not tell; detail::CheckFinding's cause,
+// "; its <kind>: BRepCheck_..." in its text.
+void unorientable_cause(const BRepCheck_Analyzer& analyzer, const TopoDS_Shape& face, CheckFinding& finding) {
   static const std::pair<TopAbs_ShapeEnum, const char*> kinds[] = {
       {TopAbs_EDGE, "edge"}, {TopAbs_WIRE, "wire"}, {TopAbs_VERTEX, "vertex"}};
   for (const auto& [type, kind] : kinds) {
@@ -317,17 +352,39 @@ std::string unorientable_cause(const BRepCheck_Analyzer& analyzer, const TopoDS_
       }
       for (const BRepCheck_Status status : result->StatusOnShape(face)) {
         if (status != BRepCheck_NoError) {
-          return std::string("; its ") + kind + ": " + status_name(status);
+          finding.cause_shape = it.Current();
+          finding.cause = status;
+          finding.cause_kind = kind;
+          return;
         }
       }
     }
   }
-  return "";
 }
 
-// The first problem the analyzer found, as " (<kind>: BRepCheck_...)" for
-// messages: of a sub-shape itself, or of one in the context of another.
-std::string first_problem(const BRepCheck_Analyzer& analyzer, const TopoDS_Shape& shape) {
+// The word for a shape's type in a finding's text and kind.
+const char* kind_name(TopAbs_ShapeEnum type) {
+  switch (type) {
+  case TopAbs_VERTEX:
+    return "vertex";
+  case TopAbs_EDGE:
+    return "edge";
+  case TopAbs_WIRE:
+    return "wire";
+  case TopAbs_FACE:
+    return "face";
+  case TopAbs_SHELL:
+    return "shell";
+  case TopAbs_SOLID:
+    return "solid";
+  default:
+    return "shape";
+  }
+}
+
+// The first problem the analyzer found: of a sub-shape itself, or of one in
+// the context of another; its text " (<kind>: BRepCheck_...)" for details.
+std::optional<CheckFinding> first_finding(const BRepCheck_Analyzer& analyzer, const TopoDS_Shape& shape) {
   static const std::pair<TopAbs_ShapeEnum, const char*> kinds[] = {
       {TopAbs_VERTEX, "vertex"}, {TopAbs_EDGE, "edge"},   {TopAbs_WIRE, "wire"},
       {TopAbs_FACE, "face"},     {TopAbs_SHELL, "shell"}, {TopAbs_SOLID, "solid"}};
@@ -339,10 +396,19 @@ std::string first_problem(const BRepCheck_Analyzer& analyzer, const TopoDS_Shape
       }
       for (const BRepCheck_Status status : result->Status()) {
         if (status != BRepCheck_NoError) {
-          const std::string cause =
-              status == BRepCheck_UnorientableShape && type == TopAbs_FACE ? unorientable_cause(analyzer, it.Current())
-                                                                           : std::string();
-          return std::string(" (") + kind + ": " + status_name(status) + cause + ")";
+          CheckFinding finding;
+          finding.shape = it.Current();
+          finding.status = status;
+          finding.kind = kind;
+          if (status == BRepCheck_UnorientableShape && type == TopAbs_FACE) {
+            unorientable_cause(analyzer, it.Current(), finding);
+          }
+          finding.text = std::string(" (") + kind + ": " + status_name(status) +
+                         (finding.cause != BRepCheck_NoError
+                              ? std::string("; its ") + finding.cause_kind + ": " + status_name(finding.cause)
+                              : std::string()) +
+                         ")";
+          return finding;
         }
       }
       // Sub-shapes checked in this one's context (wires of a face).
@@ -353,17 +419,114 @@ std::string first_problem(const BRepCheck_Analyzer& analyzer, const TopoDS_Shape
           }
           for (const BRepCheck_Status status : result->StatusOnShape(sub.Current())) {
             if (status != BRepCheck_NoError) {
-              return std::string(" (") + sub_kind + " of a " + kind + ": " + status_name(status) + ")";
+              CheckFinding finding;
+              finding.shape = sub.Current();
+              finding.status = status;
+              finding.kind = sub_kind;
+              finding.context = it.Current();
+              finding.context_kind = kind;
+              finding.text = std::string(" (") + sub_kind + " of a " + kind + ": " + status_name(status) + ")";
+              return finding;
             }
           }
         }
       }
     }
   }
-  return "";
+  // (mitcad#3157) A status the checker keeps only in the context of a
+  // shape that holds this one: a shell turned the wrong way in its solid, a
+  // face in its shell, an edge's curve off one of its faces. A cut whose
+  // result held only such a finding was refused with no words at all.
+  for (const auto& [type, kind] : kinds) {
+    for (TopExp_Explorer it(shape, type); it.More(); it.Next()) {
+      const occ::handle<BRepCheck_Result>& result = analyzer.Result(it.Current());
+      if (result.IsNull()) {
+        continue;
+      }
+      for (result->InitContextIterator(); result->MoreShapeInContext(); result->NextShapeInContext()) {
+        const TopoDS_Shape& holder = result->ContextualShape();
+        if (holder.IsSame(it.Current())) {
+          continue;
+        }
+        for (const BRepCheck_Status status : result->StatusOnShape()) {
+          if (status != BRepCheck_NoError) {
+            CheckFinding finding;
+            finding.shape = it.Current();
+            finding.status = status;
+            finding.kind = kind;
+            finding.context = holder;
+            finding.context_kind = kind_name(holder.ShapeType());
+            finding.text = std::string(" (") + kind + " in its " + finding.context_kind + ": " +
+                           status_name(status) + ")";
+            return finding;
+          }
+        }
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+// require_valid's check, its refusal in `explain`'s words where one is
+// given.
+void require_valid_explained(const TopoDS_Shape& shape, const char* operation, const ExplainInvalid* explain) {
+  throw_if_cancelled();
+  const std::size_t failed = failed_allocations_in_thread();
+  const BRepCheck_Analyzer analyzer(shape, true, true);
+  throw_if_allocation_failed(failed);
+  if (!analyzer.IsValid()) {
+    // The checker's findings (BRepCheck_… names) go to the detail and the
+    // log only; a person reads the words (mitcad#1851).
+    std::optional<CheckFinding> finding = first_finding(analyzer, shape);
+    if (!finding) {
+      finding = CheckFinding();
+    }
+    throw std::runtime_error(invalid_error(operation, *finding, explain != nullptr ? *explain : ExplainInvalid()));
+  }
 }
 
 } // namespace
+
+TopoDS_Shape CheckFinding::face() const {
+  if (!shape.IsNull() && shape.ShapeType() == TopAbs_FACE) {
+    return shape;
+  }
+  if (!context.IsNull() && context.ShapeType() == TopAbs_FACE) {
+    return context;
+  }
+  return TopoDS_Shape();
+}
+
+std::optional<CheckFinding> check_finding(const TopoDS_Shape& shape) {
+  throw_if_cancelled();
+  const std::size_t failed = failed_allocations_in_thread();
+  const BRepCheck_Analyzer analyzer(shape, true, true);
+  throw_if_allocation_failed(failed);
+  if (analyzer.IsValid()) {
+    return std::nullopt;
+  }
+  std::optional<CheckFinding> finding = first_finding(analyzer, shape);
+  return finding ? finding : std::optional<CheckFinding>(CheckFinding());
+}
+
+std::string invalid_error(const char* operation, const CheckFinding& finding, const ExplainInvalid& explain) {
+  const std::string invalid = std::string(operation) + " produced an invalid shape";
+  InvalidCause cause;
+  if (explain) {
+    try {
+      OCC_CATCH_SIGNALS
+      cause = explain(finding);
+    } catch (const Standard_Failure&) {
+      cause = InvalidCause();
+    }
+  }
+  const std::string said = cause.words.empty() ? invalid : invalid + ": " + cause.words;
+  std::string detail = said + finding.text;
+  if (!cause.detail.empty()) {
+    detail += "; " + cause.detail;
+  }
+  return placed_error(said, detail, cause.places);
+}
 
 // (The checker catches an allocation that fails and calls the sub-shape
 // invalid, mitcad#132: that is no answer. It runs on OCCT's thread pool,
@@ -378,16 +541,7 @@ bool is_valid(const TopoDS_Shape& shape) {
 }
 
 void require_valid(const TopoDS_Shape& shape, const char* operation) {
-  throw_if_cancelled();
-  const std::size_t failed = failed_allocations_in_thread();
-  const BRepCheck_Analyzer analyzer(shape, true, true);
-  throw_if_allocation_failed(failed);
-  if (!analyzer.IsValid()) {
-    // The checker's findings (BRepCheck_… names) go to the detail and the
-    // log only; a person reads the words (mitcad#1851).
-    const std::string said = std::string(operation) + " produced an invalid shape";
-    throw std::runtime_error(placed_error(said, said + first_problem(analyzer, shape)));
-  }
+  require_valid_explained(shape, operation, nullptr);
 }
 
 namespace {
@@ -406,6 +560,12 @@ struct LocalCheck {
   std::optional<TopoDS_Compound> faces;
   const char* whole = nullptr;
   std::vector<TopoDS_Shape> solids;
+  // (mitcad#5491) `faces` in two: the faces the result does not share with
+  // the inputs, checked in full, and those it shares that meet them at a
+  // vertex, checked all but whether their outlines cross (local_finding).
+  TopoDS_Compound changed;
+  TopoDS_Compound near;
+  std::size_t near_count = 0;
 };
 
 LocalCheck whole_check(const char* reason) {
@@ -565,12 +725,20 @@ LocalCheck faces_to_check(const TopoDS_Shape& result, const ShapeMap& kept) {
   BRep_Builder builder;
   TopoDS_Compound compound;
   builder.MakeCompound(compound);
+  LocalCheck local;
+  builder.MakeCompound(local.changed);
+  builder.MakeCompound(local.near);
   for (std::size_t i = 0; i < faces.size(); ++i) {
     if (near[i]) {
       builder.Add(compound, faces[i]);
+      if (check[i]) {
+        builder.Add(local.changed, faces[i]);
+      } else {
+        builder.Add(local.near, faces[i]);
+        ++local.near_count;
+      }
     }
   }
-  LocalCheck local;
   local.faces = compound;
   local.solids = std::move(several);
   return local;
@@ -578,6 +746,7 @@ LocalCheck faces_to_check(const TopoDS_Shape& result, const ShapeMap& kept) {
 
 std::atomic<std::size_t> g_local_checks{0};
 std::atomic<std::size_t> g_local_faces{0};
+std::atomic<std::size_t> g_local_near{0};
 
 void note_counts(const LocalCheck& check, WhereChanged* report) {
   std::size_t n = 0;
@@ -587,18 +756,84 @@ void note_counts(const LocalCheck& check, WhereChanged* report) {
       ++n;
     }
     g_local_faces += n;
+    g_local_near += check.near_count;
   }
   if (report != nullptr) {
     report->faces = n;
     report->whole = check.whole;
     report->solids = check.solids.size();
+    report->nearby = check.faces ? check.near_count : 0;
   }
 }
 
+// The first problem OCCT's checker finds in `shape`, with or without its
+// geometric controls; none where it finds it valid (Cancelled and failed
+// allocations as require_valid).
+std::optional<CheckFinding> analyzed(const TopoDS_Shape& shape, bool geometric) {
+  throw_if_cancelled();
+  const std::size_t failed = failed_allocations_in_thread();
+  const BRepCheck_Analyzer analyzer(shape, geometric, true);
+  throw_if_allocation_failed(failed);
+  if (analyzer.IsValid()) {
+    return std::nullopt;
+  }
+  std::optional<CheckFinding> finding = first_finding(analyzer, shape);
+  return finding ? finding : std::optional<CheckFinding>(CheckFinding());
+}
+
+// The first problem of an edge's curves on a face of `faces` (each edge in
+// each face that uses it, as the checker's geometric control of the edges
+// checks it: the edge's curve on the face against its curve in space);
+// none where there is none. An OCCT exception is a problem of that edge.
+std::optional<CheckFinding> edge_curves_finding(const TopoDS_Shape& faces) {
+  const auto problem = [](const TopoDS_Shape& edge, const TopoDS_Shape& face, BRepCheck_Status status) {
+    CheckFinding finding;
+    finding.shape = edge;
+    finding.status = status;
+    finding.kind = "edge";
+    finding.context = face;
+    finding.context_kind = "face";
+    finding.text = std::string(" (edge of a face: ") + status_name(status) + ")";
+    return finding;
+  };
+  for (TopExp_Explorer f(faces, TopAbs_FACE); f.More(); f.Next()) {
+    throw_if_cancelled();
+    const TopoDS_Shape& face = f.Current();
+    ShapeMap seen;
+    for (TopExp_Explorer e(face, TopAbs_EDGE); e.More(); e.Next()) {
+      if (seen.Contains(e.Current())) {
+        continue;
+      }
+      seen.Add(e.Current());
+      try {
+        OCC_CATCH_SIGNALS
+        const occ::handle<BRepCheck_Edge> check = new BRepCheck_Edge(TopoDS::Edge(e.Current()));
+        check->InContext(face);
+        for (const BRepCheck_Status status : check->Status()) {
+          if (status != BRepCheck_NoError) {
+            return problem(e.Current(), face, status);
+          }
+        }
+        if (!check->IsStatusOnShape(face)) {
+          return problem(e.Current(), face, BRepCheck_CheckFail);
+        }
+        for (const BRepCheck_Status status : check->StatusOnShape(face)) {
+          if (status != BRepCheck_NoError) {
+            return problem(e.Current(), face, status);
+          }
+        }
+      } catch (const Standard_Failure&) {
+        return problem(e.Current(), face, BRepCheck_CheckFail);
+      }
+    }
+  }
+  return std::nullopt;
+}
+
 // The first problem OCCT's check of a solid finds (how its shells lie in
-// each other and face), as " (solid: BRepCheck_...)"; empty when none.
-// Failed allocations are no answer, as in is_valid.
-std::string solids_problem(const std::vector<TopoDS_Shape>& solids) {
+// each other and face), its text " (solid: BRepCheck_...)"; none when
+// none. Failed allocations are no answer, as in is_valid.
+std::optional<CheckFinding> solids_problem(const std::vector<TopoDS_Shape>& solids) {
   for (const TopoDS_Shape& solid : solids) {
     throw_if_cancelled();
     const std::size_t failed = failed_allocations_in_thread();
@@ -606,11 +841,58 @@ std::string solids_problem(const std::vector<TopoDS_Shape>& solids) {
     throw_if_allocation_failed(failed);
     for (const BRepCheck_Status status : check->Status()) {
       if (status != BRepCheck_NoError) {
-        return " (solid: " + status_name(status) + ")";
+        CheckFinding finding;
+        finding.shape = solid;
+        finding.status = status;
+        finding.kind = "solid";
+        finding.text = " (solid: " + status_name(status) + ")";
+        return finding;
       }
     }
   }
-  return "";
+  return std::nullopt;
+}
+
+// The first problem of the check where changed (util.hpp,
+// mitcad#5491): the changed faces with OCCT's whole checker; the faces
+// that only meet them at a vertex with the checker without its geometric
+// controls (all but each edge's curves against each other and whether an
+// outline crosses itself), and each of their edges' curves on them as the
+// geometric control of the edges checks them; then the solids of several
+// shells. The faces are checked apart as the checker checks them: each face
+// and its wires on their own, each edge and vertex in each face and edge of
+// the faces given that uses it, so the two parts together check all the
+// checker would on both but the outline crossings of the faces kept as
+// they were. None where it finds nothing.
+std::optional<CheckFinding> local_finding(const LocalCheck& check) {
+  if (std::optional<CheckFinding> problem = analyzed(check.changed, true)) {
+    return problem;
+  }
+  if (check.near_count > 0) {
+    if (std::optional<CheckFinding> problem = analyzed(check.near, false)) {
+      return problem;
+    }
+    if (std::optional<CheckFinding> problem = edge_curves_finding(check.near)) {
+      return problem;
+    }
+  }
+  return solids_problem(check.solids);
+}
+
+// require_valid_where_changed, its refusal in `explain`'s words where one
+// is given.
+void require_valid_where_changed_explained(const TopoDS_Shape& result, const ShapeMap& kept, const char* operation,
+                                           WhereChanged* report, const ExplainInvalid* explain) {
+  throw_if_cancelled();
+  const LocalCheck check = faces_to_check(result, kept);
+  note_counts(check, report);
+  if (!check.faces) {
+    require_valid_explained(result, operation, explain);
+    return;
+  }
+  if (const std::optional<CheckFinding> problem = local_finding(check)) {
+    throw std::runtime_error(invalid_error(operation, *problem, explain != nullptr ? *explain : ExplainInvalid()));
+  }
 }
 
 } // namespace
@@ -622,33 +904,119 @@ bool is_valid_where_changed(const TopoDS_Shape& result, const ShapeMap& kept, Wh
   if (!check.faces) {
     return is_valid(result);
   }
-  return is_valid(*check.faces) && solids_problem(check.solids).empty();
+  return !local_finding(check);
 }
 
 void require_valid_where_changed(const TopoDS_Shape& result, const ShapeMap& kept, const char* operation,
                                  WhereChanged* report) {
-  throw_if_cancelled();
-  const LocalCheck check = faces_to_check(result, kept);
-  note_counts(check, report);
-  if (!check.faces) {
-    require_valid(result, operation);
-    return;
+  require_valid_where_changed_explained(result, kept, operation, report, nullptr);
+}
+
+void require_valid_where_changed(const TopoDS_Shape& result, const ShapeMap& kept, const char* operation,
+                                 WhereChanged* report, const ExplainInvalid& explain) {
+  require_valid_where_changed_explained(result, kept, operation, report, &explain);
+}
+
+ChecksWhereChanged checks_where_changed() {
+  return {g_local_checks.load(), g_local_faces.load(), g_local_near.load()};
+}
+
+namespace {
+
+// Each edge of the face and its curves on the face's surface (both of a
+// seam's), by identity, in the face's order: what FaceCurves compares. The
+// curves are read as the edge stores them; none is made (an edge on a
+// plane may store none, which OCCT makes anew on every request).
+std::vector<const void*> curves_on(const TopoDS_Face& face) {
+  std::vector<const void*> curves;
+  TopLoc_Location located;
+  const occ::handle<Geom_Surface>& surface = BRep_Tool::Surface(face, located);
+  for (TopExp_Explorer x(face, TopAbs_EDGE); x.More(); x.Next()) {
+    const TopoDS_Shape& edge = x.Current();
+    curves.push_back(edge.TShape().get());
+    const TopLoc_Location on = located.Predivided(edge.Location());
+    const auto* stored = static_cast<const BRep_TEdge*>(edge.TShape().get());
+    for (const occ::handle<BRep_CurveRepresentation>& curve : stored->Curves()) {
+      if (!curve->IsCurveOnSurface(surface, on)) {
+        continue;
+      }
+      curves.push_back(curve->PCurve().get());
+      curves.push_back(curve->IsCurveOnClosedSurface() ? curve->PCurve2().get() : nullptr);
+    }
   }
-  require_valid(*check.faces, operation);
-  const std::string problem = solids_problem(check.solids);
-  if (!problem.empty()) {
-    throw std::runtime_error(std::string(operation) + " produced an invalid shape" + problem);
+  return curves;
+}
+
+} // namespace
+
+FaceCurves::FaceCurves(const TopoDS_Shape& shape) {
+  ShapeMap faces;
+  TopExp::MapShapes(shape, TopAbs_FACE, faces);
+  m_faces.reserve(static_cast<std::size_t>(faces.Extent()));
+  for (int i = 1; i <= faces.Extent(); ++i) {
+    m_faces.emplace_back(faces(i), curves_on(TopoDS::Face(faces(i))));
   }
 }
 
-ChecksWhereChanged checks_where_changed() { return {g_local_checks.load(), g_local_faces.load()}; }
+int FaceCurves::add_kept(ShapeMap& kept) const {
+  int left = 0;
+  for (const auto& [face, curves] : m_faces) {
+    if (curves_on(TopoDS::Face(face)) == curves) {
+      kept.Add(face);
+    } else {
+      ++left;
+    }
+  }
+  return left;
+}
+
+namespace {
+
+using VertexAncestors =
+    NCollection_IndexedDataMap<TopoDS_Shape, NCollection_List<TopoDS_Shape>, TopTools_ShapeMapHasher>;
+
+// What a vertex's edges need of its tolerance: the vertex's distance from
+// their ends, on their curves and on their p-curves' surfaces, and their own
+// tolerances (with a margin). `faces_of`: the shape's faces by edge.
+double needed_tolerance(const TopoDS_Vertex& vertex, const NCollection_List<TopoDS_Shape>& edges,
+                        const VertexAncestors& faces_of) {
+  const gp_Pnt at = BRep_Tool::Pnt(vertex);
+  double needed = 0.0;
+  for (const TopoDS_Shape& e : edges) {
+    const TopoDS_Edge& edge = TopoDS::Edge(e);
+    needed = std::max(needed, BRep_Tool::Tolerance(edge));
+    if (BRep_Tool::Degenerated(edge)) {
+      continue;
+    }
+    const double t = BRep_Tool::Parameter(vertex, edge);
+    double first = 0.0;
+    double last = 0.0;
+    if (const occ::handle<Geom_Curve> curve = BRep_Tool::Curve(edge, first, last); !curve.IsNull()) {
+      needed = std::max(needed, curve->Value(t).Distance(at));
+    }
+    const int index = faces_of.FindIndex(edge);
+    if (index == 0) {
+      continue;
+    }
+    for (const TopoDS_Shape& f : faces_of(index)) {
+      const TopoDS_Face& face = TopoDS::Face(f);
+      const occ::handle<Geom2d_Curve> pcurve = BRep_Tool::CurveOnSurface(edge, face, first, last);
+      if (!pcurve.IsNull()) {
+        const gp_Pnt2d uv = pcurve->Value(t);
+        needed = std::max(needed, BRep_Tool::Surface(face)->Value(uv.X(), uv.Y()).Distance(at));
+      }
+    }
+  }
+  return 1.01 * needed + Precision::Confusion();
+}
+
+} // namespace
 
 int inflated_vertices(const TopoDS_Shape& shape, bool tighten) {
   // Above this (mm) a tolerance may be inflated.
   constexpr double kInflated = 1.0;
-  using Ancestors = NCollection_IndexedDataMap<TopoDS_Shape, NCollection_List<TopoDS_Shape>, TopTools_ShapeMapHasher>;
-  Ancestors edges_of;
-  Ancestors faces_of;
+  VertexAncestors edges_of;
+  VertexAncestors faces_of;
   TopExp::MapShapesAndUniqueAncestors(shape, TopAbs_VERTEX, TopAbs_EDGE, edges_of);
   int count = 0;
   for (int i = 1; i <= edges_of.Extent(); ++i) {
@@ -660,37 +1028,66 @@ int inflated_vertices(const TopoDS_Shape& shape, bool tighten) {
     if (faces_of.IsEmpty()) {
       TopExp::MapShapesAndUniqueAncestors(shape, TopAbs_EDGE, TopAbs_FACE, faces_of);
     }
-    // What the edges need: the vertex's distance from their ends, on their
-    // curves and on their p-curves' surfaces, and their own tolerances.
-    const gp_Pnt at = BRep_Tool::Pnt(vertex);
-    double needed = 0.0;
-    for (const TopoDS_Shape& e : edges_of(i)) {
-      const TopoDS_Edge& edge = TopoDS::Edge(e);
-      needed = std::max(needed, BRep_Tool::Tolerance(edge));
-      if (BRep_Tool::Degenerated(edge)) {
-        continue;
-      }
-      const double t = BRep_Tool::Parameter(vertex, edge);
-      double first = 0.0;
-      double last = 0.0;
-      if (const occ::handle<Geom_Curve> curve = BRep_Tool::Curve(edge, first, last); !curve.IsNull()) {
-        needed = std::max(needed, curve->Value(t).Distance(at));
-      }
-      const int index = faces_of.FindIndex(edge);
-      if (index == 0) {
-        continue;
-      }
-      for (const TopoDS_Shape& f : faces_of(index)) {
-        const TopoDS_Face& face = TopoDS::Face(f);
-        const occ::handle<Geom2d_Curve> pcurve = BRep_Tool::CurveOnSurface(edge, face, first, last);
-        if (!pcurve.IsNull()) {
-          const gp_Pnt2d uv = pcurve->Value(t);
-          needed = std::max(needed, BRep_Tool::Surface(face)->Value(uv.X(), uv.Y()).Distance(at));
-        }
-      }
-    }
-    needed = 1.01 * needed + Precision::Confusion();
+    const double needed = needed_tolerance(vertex, edges_of(i), faces_of);
     if (tolerance <= 10.0 * needed) {
+      continue;
+    }
+    ++count;
+    if (tighten) {
+      // (Set directly: BRep_Builder only widens a tolerance.)
+      occ::down_cast<BRep_TVertex>(vertex.TShape())->Tolerance(needed);
+    }
+  }
+  return count;
+}
+
+int vertices_wider_than_their_faces(const TopoDS_Shape& shape, bool tighten) {
+  // At or below this (mm) a tolerance is the kernel's own (ten times its
+  // confusion), never wider than a face worth keeping.
+  constexpr double kFloor = 10.0 * Precision::Confusion();
+  VertexAncestors edges_of;
+  VertexAncestors faces_of;
+  VertexAncestors faces_at;
+  TopExp::MapShapesAndUniqueAncestors(shape, TopAbs_VERTEX, TopAbs_EDGE, edges_of);
+  // Each face's width, twice its area over its perimeter (a strip's width,
+  // half a square's side), worked out once.
+  NCollection_DataMap<TopoDS_Shape, double, TopTools_ShapeMapHasher> widths;
+  const auto width_of = [&widths](const TopoDS_Shape& face) {
+    if (const double* known = widths.Seek(face)) {
+      return *known;
+    }
+    GProp_GProps area;
+    BRepGProp::SurfaceProperties(face, area);
+    GProp_GProps perimeter;
+    BRepGProp::LinearProperties(face, perimeter);
+    const double width = perimeter.Mass() > 0.0 ? 2.0 * std::abs(area.Mass()) / perimeter.Mass() : 0.0;
+    widths.Bind(face, width);
+    return width;
+  };
+  int count = 0;
+  for (int i = 1; i <= edges_of.Extent(); ++i) {
+    const TopoDS_Vertex& vertex = TopoDS::Vertex(edges_of.FindKey(i));
+    const double tolerance = BRep_Tool::Tolerance(vertex);
+    if (tolerance <= kFloor) {
+      continue;
+    }
+    if (faces_of.IsEmpty()) {
+      TopExp::MapShapesAndUniqueAncestors(shape, TopAbs_EDGE, TopAbs_FACE, faces_of);
+      TopExp::MapShapesAndUniqueAncestors(shape, TopAbs_VERTEX, TopAbs_FACE, faces_at);
+    }
+    const double needed = needed_tolerance(vertex, edges_of(i), faces_of);
+    if (tolerance <= 10.0 * needed) {
+      continue;
+    }
+    const int index = faces_at.FindIndex(vertex);
+    if (index == 0) {
+      continue;
+    }
+    double narrowest = std::numeric_limits<double>::infinity();
+    for (const TopoDS_Shape& face : faces_at(index)) {
+      narrowest = std::min(narrowest, width_of(face));
+    }
+    if (tolerance < narrowest) {
       continue;
     }
     ++count;

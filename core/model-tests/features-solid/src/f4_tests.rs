@@ -708,6 +708,31 @@ fn cuts_leave_out_copies_that_stay_away_from_the_bodies() {
 }
 
 #[test]
+fn copies_kept_to_the_bodies_reach_the_copies_of_those_bodies() {
+    // mitcad#2930: the block's extrusion (a new body) and a hole through it
+    // patterned together 100 along x, the hole's copies kept to the bodies
+    // it changed: the block's copy (x 100..160) is the copy of the body the
+    // hole cut, and the hole's copy at x = 110 cuts it.
+    let mut b = block();
+    let (cut, _) = hole(&mut b.doc);
+    let uid = add(
+        &mut b.doc,
+        json!({"type": "rectangular_pattern",
+               "objects": {"type": "features", "features": ["F2", cut]},
+               "direction1": {"axis": {"type": "origin", "axis": "x"}, "quantity": 2,
+                              "distance": 100},
+               "distance_type": "spacing", "original_bodies": true}),
+    );
+    assert_eq!(status(&b.doc, uid), FeatureStatus::Ok);
+    let copy = uids(&b.doc)
+        .into_iter()
+        .find(|u| u.starts_with(&uid.to_string()))
+        .expect("the block's copy is a body");
+    let history = shape(&b.doc, &copy).history;
+    assert!(history.contains("cut("), "{history}");
+}
+
+#[test]
 fn copies_of_features_can_keep_to_the_bodies_the_feature_changed() {
     let mut b = block();
     let (cut, _) = hole(&mut b.doc);
@@ -1072,6 +1097,68 @@ fn patterns_and_mirrors_repeat_fillets_and_chamfers_on_the_copies() {
 }
 
 #[test]
+fn a_patterns_chamfer_the_kernel_fails_is_recorded_with_its_input() {
+    // mitcad#2722: the chamfer a pattern repeats on its copies runs inside
+    // the pattern's evaluation; while a recording runs, each failure there
+    // is kept with the body and the definition the kernel was given.
+    use mitcad_model::dressup_record::Recording;
+    let mut b = block();
+    let (cut, region) = hole(&mut b.doc);
+    let side: FaceName = format!("{cut}:side(c1)").parse().unwrap();
+    let rim = EdgeName::new(side, FaceName::end(cut, region));
+    let chamfer = add(
+        &mut b.doc,
+        json!({"type": "chamfer", "body": "F2.b0", "edges": [rim],
+               "size": {"type": "equal_distance", "distance": 1.25}}),
+    );
+    assert_eq!(status(&b.doc, chamfer), FeatureStatus::Ok);
+    // (The chamfer itself stays as it was built; only its copies fail.)
+    b.doc.kernel().fail.borrow_mut().insert("chamfer");
+    let recording = Recording::start();
+    let pattern = add(
+        &mut b.doc,
+        json!({"type": "rectangular_pattern",
+               "objects": {"type": "features", "features": [cut, chamfer]},
+               "direction1": {"axis": "x", "quantity": 3, "distance": 20},
+               "distance_type": "spacing"}),
+    );
+    let records = recording.take();
+    assert!(
+        matches!(status(&b.doc, pattern), FeatureStatus::Failed(m)
+            if m.contains("Chamfer1 at element 1: chamfer failed")),
+        "{:?}",
+        status(&b.doc, pattern)
+    );
+    // Both copies at once, the first alone, then the first element's
+    // features one after another.
+    let elements: Vec<Vec<u32>> = records.iter().map(|r| r.elements.clone()).collect();
+    assert_eq!(elements, vec![vec![1, 2], vec![1], vec![1]]);
+    for record in &records {
+        assert_eq!(record.kind, "chamfer");
+        assert_eq!((record.pattern, record.feature), (pattern, chamfer));
+        assert!(record.error.contains("chamfer failed"), "{}", record.error);
+        assert!(!record.input.is_empty());
+        // The copies' edges, the distance as its value.
+        let def = record.def.to_string();
+        assert_eq!(record.def["type"], "chamfer", "{def}");
+        assert!(def.contains(&format!("{pattern}:inst1(")), "{def}");
+        assert!(def.contains("1.25"), "{def}");
+    }
+    // Without a recording nothing is kept.
+    b.doc.kernel().fail.borrow_mut().clear();
+    b.doc.undo();
+    b.doc.kernel().fail.borrow_mut().insert("chamfer");
+    add(
+        &mut b.doc,
+        json!({"type": "rectangular_pattern",
+               "objects": {"type": "features", "features": [cut, chamfer]},
+               "direction1": {"axis": "x", "quantity": 2, "distance": 20},
+               "distance_type": "spacing"}),
+    );
+    assert!(Recording::start().take().is_empty());
+}
+
+#[test]
 fn patterns_and_mirrors_repeat_threads_on_the_copies() {
     // The hole (Extrude2, F4) with a modelled thread on its wall (Thread1,
     // F5): a tapped hole as the .f3d import makes it (mitcad#719).
@@ -1223,6 +1310,9 @@ fn optimized_patterns_copy_the_faces_of_fillets_and_chamfers() {
     // the fillet are not worked out on any copy.
     assert_eq!(b.doc.kernel().count("feature_changes"), 1);
     assert_eq!(counts(&b.doc), before);
+    // The pieces of one face the copies split are joined again, once for
+    // the body the copies were applied to (mitcad#5153).
+    assert_eq!(b.doc.kernel().count("join_copied_pieces"), 1);
     // Each copy carries the faces of the hole, its chamfer and its fillet.
     let names: Vec<String> = shape(&b.doc, "F2.b0")
         .faces
@@ -1289,11 +1379,13 @@ fn optimized_patterns_copy_the_faces_of_fillets_and_chamfers() {
 
     // Features without a rounding are copied as their tools, as before.
     let calls = b.doc.kernel().count("feature_changes");
+    let joins = b.doc.kernel().count("join_copied_pieces");
     b.doc
         .edit_feature(pattern, &def(row_of_features(&[cut], "optimized")))
         .unwrap();
     assert_eq!(status(&b.doc, pattern), FeatureStatus::Ok);
     assert_eq!(b.doc.kernel().count("feature_changes"), calls);
+    assert_eq!(b.doc.kernel().count("join_copied_pieces"), joins);
 }
 
 #[test]
@@ -1311,11 +1403,7 @@ fn a_chamfer_patterned_alone_goes_on_the_edges_at_its_copies_places() {
     let holes = add(&mut b.doc, row(json!([cut])));
     let rim = |inst: Option<u32>| {
         let wrap = |face: FaceName| match inst {
-            Some(k) => mitcad_model::transform::Instance {
-                feature: holes,
-                index: k,
-            }
-            .face(face),
+            Some(k) => mitcad_model::transform::Instance::new(holes, k).face(face),
             None => face,
         };
         EdgeName::new(
@@ -3408,5 +3496,76 @@ fn a_chamfer_of_one_edge_of_a_chain_without_its_tangent_chain_evaluates() {
             .contains(&FaceName::chamfer(chamfer, edge.clone())),
         "{:?}",
         shape.faces
+    );
+}
+
+#[test]
+fn non_uniform_scales_take_positive_factors_on_each_axis() {
+    // mitcad#2963: factors below one on one axis scale that axis only; a
+    // factor of zero or below on any axis is refused, when added and when
+    // edited, and the body stays as the last valid Scale left it.
+    let mut b = block();
+    let scale_def = |x: f64, y: f64, z: f64| {
+        json!({"type": "scale", "bodies": ["F2.b0"], "point": {"type": "origin"},
+               "scale": {"type": "non_uniform", "x": x, "y": y, "z": z}})
+    };
+    let scale = add(&mut b.doc, scale_def(0.9, 1.0, 1.0));
+    assert_eq!(status(&b.doc, scale), FeatureStatus::Ok);
+    assert_bounds(&b.doc, "F2.b0", [0.0, 0.0, 0.0], [54.0, 40.0, 20.0]);
+    for (x, y, z) in [(0.0, 1.0, 1.0), (1.0, -0.9, 1.0), (1.0, 1.0, 0.0)] {
+        let added = b
+            .doc
+            .add_feature(&def(scale_def(x, y, z)), None)
+            .unwrap_err()
+            .to_string();
+        assert!(added.contains("greater than zero"), "{added}");
+        let edited = b
+            .doc
+            .edit_feature(scale, &def(scale_def(x, y, z)))
+            .unwrap_err()
+            .to_string();
+        assert!(edited.contains("greater than zero"), "{edited}");
+        assert_bounds(&b.doc, "F2.b0", [0.0, 0.0, 0.0], [54.0, 40.0, 20.0]);
+    }
+}
+
+#[test]
+fn circular_copies_of_new_body_features_join_their_body() {
+    // mitcad#2929: the block's own extrusion (a new body) turned half round
+    // a z axis through (40, 20): the copy over [20, 80] in x joins the
+    // block with `combine` (as a path pattern's, mitcad#673), a body of its
+    // own without it.
+    let pattern = |combine: bool| {
+        json!({"type": "circular_pattern", "objects": {"type": "features", "features": ["F2"]},
+               "axis": {"type": "fixed", "origin": [40, 20, 0], "direction": [0, 0, 1]},
+               "quantity": 2, "angle": std::f64::consts::TAU, "combine": combine})
+    };
+    let mut b = block();
+    let apart = add(&mut b.doc, pattern(false));
+    assert_eq!(status(&b.doc, apart), FeatureStatus::Ok);
+    assert_eq!(uids(&b.doc).len(), 2);
+    let mut b = block();
+    let joined = add(&mut b.doc, pattern(true));
+    assert_eq!(status(&b.doc, joined), FeatureStatus::Ok);
+    assert_eq!(uids(&b.doc), ["F2.b0"]);
+    assert_bounds(&b.doc, "F2.b0", [0.0, 0.0, 0.0], [80.0, 40.0, 20.0]);
+    assert!(shape(&b.doc, "F2.b0").history.starts_with("join("));
+    // Not for faces.
+    let error = b
+        .doc
+        .add_feature(
+            &def(json!({"type": "circular_pattern",
+                        "objects": {"type": "faces", "body": "F2.b0", "faces": ["F2:side(c1)"]},
+                        "axis": {"type": "fixed", "origin": [40, 20, 0], "direction": [0, 0, 1]},
+                        "quantity": 2, "angle": std::f64::consts::TAU, "combine": true})),
+            None,
+        )
+        .map(|_| ())
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("combine applies to bodies and features"),
+        "{error}"
     );
 }

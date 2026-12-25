@@ -493,7 +493,8 @@ impl Parameters {
 
 /// The unit of a feature value slot: slots whose name has `angle` in it
 /// (`size.angle`, `extent.angle`, `extent.angle2`, `dimensions[k3].angle`)
-/// or ends in `taper` (`extent.taper`, `side1.taper`) hold angles; counts,
+/// or ends in `taper` (`extent.taper`, `side1.taper`), and a Punch's
+/// `draft`, hold angles; counts (a Punch's `tabs` too),
 /// factors and ratios (`helix.revolutions`, `extent.fraction`,
 /// `start_condition.weight`, `tangency_weight`, `direction1.quantity`,
 /// `scale.factor`, a thread's `starts`) are unitless; everything else
@@ -504,9 +505,26 @@ pub fn slot_unit(slot: &str) -> Unit {
     if field == "text" && slot.starts_with("texts[") {
         return Unit::TEXT;
     }
-    if field.contains("angle") || field.ends_with("taper") {
+    // A sketch text's character spacing, percent (`texts[t5].spacing`,
+    // mitcad#4328); its height, x and y are lengths, its angle an angle.
+    if field == "spacing" && slot.starts_with("texts[") {
+        return Unit::NONE;
+    }
+    // A mount frame's system and a foot's systems (mitcad#3997).
+    if slot == "mount.system" || slot.starts_with("mount.systems[") {
+        return Unit::TEXT;
+    }
+    // A triangulated sheet development's triangles (mitcad#2442): a count,
+    // though its name has `angle` in it.
+    if slot == "triangles" {
+        return Unit::NONE;
+    }
+    // A Punch's dimple or collar draft (mitcad#3121, mitcad#3265).
+    if field.contains("angle") || field.ends_with("taper") || slot == "draft" {
         Unit::DEG
     } else if field == "revolutions"
+        // A Punch's knockout tabs (mitcad#3121, mitcad#3265).
+        || slot == "tabs"
         || field == "end_scale"
         || field.starts_with("fraction")
         || field.ends_with("weight")
@@ -536,6 +554,16 @@ pub fn slot_unit(slot: &str) -> Unit {
         || matches!(slot, "scale" | "scale_groups" | "scale_copies" | "ribs")
         || (slot.starts_with("scales[") && matches!(field, "scale" | "groups" | "copies"))
         || matches!(slot, "scale.factor" | "scale.x" | "scale.y" | "scale.z")
+        // A mount frame's cells and footprint (mitcad#2691).
+        || matches!(
+            slot,
+            "mount.cells_x" | "mount.cells_y" | "mount.footprint_x" | "mount.footprint_y"
+        )
+        // Decimate Mesh's share of the triangles to keep, in percent
+        // (mitcad#3528).
+        || slot == "keep"
+        // A pattern's Size per Step, in percent (mitcad#5440).
+        || field == "size_step"
     {
         Unit::NONE
     } else {
@@ -554,7 +582,12 @@ pub fn slot_unit(slot: &str) -> Unit {
 pub fn one_turn_slot(feature: &str, slot: &str) -> bool {
     let field = slot.rsplit('.').next().unwrap_or(slot);
     match feature {
-        "move" | "move_face" => slot == "transform.angle",
+        // A rotation, and a Move/Copy frame's turn about its Z axis
+        // (mitcad#3432).
+        "move" | "move_face" => matches!(
+            slot,
+            "transform.angle" | "transform.from_angle" | "transform.to_angle"
+        ),
         "revolve" => matches!(slot, "extent.angle" | "extent.angle1" | "extent.angle2"),
         "draft" => matches!(slot, "angle" | "angle2"),
         "chamfer" => field == "angle",
@@ -690,6 +723,15 @@ pub fn slot_limits(feature_type: &str, slot: &str) -> Option<Bounds> {
         }),
         // A mortise and tenon's tenons (`mortise_tenon.rs`, `MAX_TENONS`).
         ("mortise_tenon", "count") if slot == "count" => whole(1.0, Some(100.0)),
+        // A wood joint's loose pieces (1 to 100) or box joint fingers (2 to 1000;
+        // `wood_joint.rs`, mitcad#2604).
+        ("wood_joint", "count") if slot == "count" => whole(1.0, Some(1000.0)),
+        // A triangulated sheet development's triangles (`sheet_convert.rs`,
+        // mitcad#2442).
+        ("sheet_convert", "triangles") if slot == "triangles" => whole(2.0, Some(4000.0)),
+        // A shaft spline's teeth (`shaft_spline/profile.rs`, 6 to 100,
+        // mitcad#2646).
+        ("shaft_spline", "teeth") if slot == "teeth" => whole(6.0, Some(100.0)),
         _ => None,
     }
 }
@@ -774,6 +816,10 @@ mod tests {
         assert_eq!(slot_unit("size.angle"), Unit::DEG);
         assert_eq!(slot_unit("dimensions[k3].angle"), Unit::DEG);
         assert_eq!(slot_unit("extent.distance"), Unit::MM);
+        // A Punch's draft is an angle, its knockout's tabs a count
+        // (mitcad#3265: the panel's 30 deg was refused as no length).
+        assert_eq!(slot_unit("draft"), Unit::DEG);
+        assert_eq!(slot_unit("tabs"), Unit::NONE);
         assert!(fits_slot(Unit::NONE, Unit::MM));
         assert!(fits_slot(Unit::IN, Unit::MM));
         assert!(!fits_slot(Unit::DEG, Unit::MM));
@@ -839,5 +885,17 @@ mod tests {
             "2.5 teeth: use floor(…) or round(…) for a whole number"
         );
         assert_eq!(count_error("0 teeth".to_owned(), 0.0), "0 teeth");
+    }
+
+    #[test]
+    fn a_sheet_developments_triangles_are_a_count() {
+        // Its name has `angle` in it (mitcad#2442).
+        assert_eq!(slot_unit("triangles"), Unit::NONE);
+        assert_eq!(slot_unit("extent.angle"), Unit::DEG);
+        let limits = slot_limits("sheet_convert", "triangles").expect("limits");
+        assert_eq!(
+            (limits.min, limits.max, limits.step),
+            (Some(2.0), Some(4000.0), Some(1.0))
+        );
     }
 }

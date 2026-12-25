@@ -23,7 +23,7 @@ if (-not (Test-Path (Join-Path $build 'Qt6Core.dll'))) {
 Copy-Item "$qt\plugins\platforms\qoffscreen.dll" (Join-Path $build 'platforms') -Force
 
 $occt_tree = if ($env:MODELETA_VCPKG_INSTALLED) { $env:MODELETA_VCPKG_INSTALLED } else {
-    Join-Path $PSScriptRoot '..\VZORY\Mitcad-main\build\dev\vcpkg_installed\x64-windows'
+    Join-Path $PSScriptRoot '..\OCCT-094\installed\x64-windows'
 }
 $occt_bin = Join-Path $occt_tree 'bin'
 Copy-Item (Join-Path $occt_bin '*.dll') $build -Force

@@ -282,7 +282,8 @@ impl Turn {
             | GeomRef::SketchPoint { .. }
             | GeomRef::Mount { .. }
             | GeomRef::CurveEnd { .. }
-            | GeomRef::FrameAxis { .. } => reference.clone(),
+            | GeomRef::FrameAxis { .. }
+            | GeomRef::FeatureCurve(_) => reference.clone(),
         }
     }
 
@@ -308,8 +309,28 @@ impl Turn {
                     .map(|c| c.mapped(&|v| self.vector(v)))
                     .collect(),
             ),
-            PathRef::Edges { .. }
-            | PathRef::SketchCurve { .. }
+            // The points that pick free edges of the path (mitcad#2820).
+            PathRef::Edges {
+                body,
+                edges,
+                openings,
+                ends,
+                round,
+            } => PathRef::Edges {
+                body: *body,
+                edges: edges.clone(),
+                openings: openings
+                    .iter()
+                    .map(|o| {
+                        let mut turned = o.clone();
+                        turned.at.iter_mut().for_each(|p| *p = self.vector(*p));
+                        turned
+                    })
+                    .collect(),
+                ends: ends.clone(),
+                round: *round,
+            },
+            PathRef::SketchCurve { .. }
             | PathRef::SketchCurves { .. }
             | PathRef::FeatureCurve(_)
             | PathRef::Spatial(_) => path.clone(),
@@ -419,12 +440,39 @@ fn turn_fields(
         }
     };
     match out {
-        FeatureDef::Sketch(sketch) => turn_sketch_plane(sketch, turn),
+        FeatureDef::Sketch(sketch) => {
+            turn_sketch_plane(sketch, turn);
+            // The points that pick projected open edges of surfaces
+            // (mitcad#4138), in the coordinates of the edge's body, as a
+            // Blend Curve's free edge ends.
+            for projection in sketch
+                .projections
+                .iter_mut()
+                .chain(sketch.unlinked_projections.iter_mut())
+            {
+                let crate::sketch::ProjectionSource::FreeEdge(free) = &mut projection.source else {
+                    continue;
+                };
+                let turn = match &projection.link {
+                    Some(link) => ctx.of(link.source_component(ctx.assembly)?),
+                    None => turn,
+                };
+                free.at = turn.vector(free.at);
+            }
+        }
         // A 3D sketch's support keeps its placed frame the same way
         // (mitcad#2465): turned, it is carried onto the turned face as the
         // turned frame.
+        // On an origin plane it goes onto the turned plane with the own
+        // frame that turns its points with the design, as a planar sketch
+        // (mitcad#5038: before, its points stayed where they were).
         FeatureDef::SpatialSketch(sketch) => {
-            turn_placed_frame(&mut sketch.support, turn);
+            let linked = sketch.planar.plane_link.is_some();
+            turn_plane_and_frame(&mut sketch.support, &mut sketch.frame, linked, turn);
+            // Its Mirrors' and patterns' planes, directions and axes
+            // (mitcad#5038): references kept in their JSON form, turned as
+            // the body commands' typed ones are.
+            turn_pattern_refs(sketch, turn)?;
         }
         FeatureDef::Move(m) => turn_move(&mut m.transform, turn, negated),
         FeatureDef::MoveOccurrence(m) => turn_move(&mut m.transform, turn, negated),
@@ -461,6 +509,19 @@ fn turn_fields(
                 *relative = ctx.between(a, b, relative);
             }
         }
+        // A rigid group's recorded placements (mitcad#2946), as an as-built
+        // joint's.
+        FeatureDef::RigidGroup(group) => {
+            if let (Some(relative), Some((first, rest))) =
+                (&mut group.relative, group.occurrences.split_first())
+            {
+                let b = ctx.end(component, first)?;
+                for (t, member) in relative.iter_mut().zip(rest) {
+                    let a = ctx.end(component, member)?;
+                    *t = ctx.between(a, b, t);
+                }
+            }
+        }
         FeatureDef::JointOrigin(origin) => {
             if let Some(o) = &mut origin.frame_override {
                 turn_override(o, turn);
@@ -490,11 +551,32 @@ fn turn_fields(
                 v(direction);
             }
         }
-        FeatureDef::ConstructionPoint(point) => {
-            if let PointDefinition::Fixed { point } = &mut point.definition {
-                v(point);
+        FeatureDef::ConstructionPoint(point) => match &mut point.definition {
+            PointDefinition::Fixed { point } => v(point),
+            // A point offset from a face (mitcad#3953): the picked point
+            // and the placement's sides.
+            PointDefinition::FaceOffset { at, near, .. } => {
+                some(near);
+                if let Some(at) = at {
+                    some(&mut at.near);
+                    some(&mut at.align_side);
+                }
             }
-        }
+            // Coordinates along the component's own axes go with them, as
+            // a Move's X, Y and Z (`turn_move`).
+            PointDefinition::Coordinates {
+                frame: GeomRef::Origin(OriginDatum::Origin),
+                x,
+                y,
+                z,
+            } => {
+                let old = [*x, *y, *z];
+                let new: [ParamId; 3] = std::array::from_fn(|r| old[turn.from[r]]);
+                negated.extend((0..3).filter(|&r| turn.sign[r]).map(|r| new[r]));
+                (*x, *y, *z) = (new[0], new[1], new[2]);
+            }
+            _ => {}
+        },
         FeatureDef::Hole(hole) => match &mut hole.placement {
             HolePlacement::Face { points, .. } | HolePlacement::Plane { points, .. } => {
                 points.iter_mut().for_each(v);
@@ -550,7 +632,16 @@ fn turn_fields(
             some(&mut trim.direction);
             trim.keep.iter_mut().for_each(v);
         }
-        FeatureDef::SplitBody(split) => some(&mut split.direction),
+        FeatureDef::SplitBody(split) => {
+            some(&mut split.direction);
+            // The points that keep pieces (mitcad#2504); a side of the
+            // plane turns with the plane.
+            for keep in &mut split.keep {
+                if let crate::features::split_body::KeepPiece::Point(p) = keep {
+                    v(p);
+                }
+            }
+        }
         FeatureDef::SplitFace(split) => some(&mut split.direction),
         // A loft's constant binormal frame along its centre line (mitcad#543).
         FeatureDef::Loft(loft) => {
@@ -597,6 +688,55 @@ fn turn_fields(
                 v(&mut node.at);
             }
         }
+        // An Isoparametric Curve's At Point point (mitcad#2571), in the
+        // coordinates of its face's body: the feature's component, or with
+        // a link (mitcad#2554) the linked component, which turns unless it
+        // is linked from another file.
+        FeatureDef::IsoparametricCurve(iso) => {
+            if let Some(point) = &mut iso.point {
+                let link = match &iso.face {
+                    GeomRef::Face { body, .. } => iso.links.get(body),
+                    _ => None,
+                };
+                let turn = match link {
+                    Some(link) => ctx.of(link.source_component(ctx.assembly)?),
+                    None => turn,
+                };
+                *point = turn.vector(*point);
+            }
+        }
+        // A Curve on Face's fit points (mitcad#3532), in the coordinates of
+        // its face's body: the feature's component, or with a link the
+        // linked component, which turns unless it is linked from another
+        // file (as an Isoparametric Curve's point).
+        FeatureDef::CurveOnFace(curve) => {
+            let link = match &curve.face {
+                GeomRef::Face { body, .. } => curve.links.get(body),
+                _ => None,
+            };
+            let turn = match link {
+                Some(link) => ctx.of(link.source_component(ctx.assembly)?),
+                None => turn,
+            };
+            for point in &mut curve.points {
+                *point = turn.vector(*point);
+            }
+        }
+        // The points that pick a Blend Curve's free edge ends (mitcad#4096),
+        // in the coordinates of the edge's body, as a Curve on Face's.
+        FeatureDef::BlendCurve(blend) => {
+            for end in [&mut blend.first, &mut blend.second] {
+                let crate::features::EndCurve::FreeEdge { body, free_edges } = &mut end.curve
+                else {
+                    continue;
+                };
+                let turn = match blend.links.get(body) {
+                    Some(link) => ctx.of(link.source_component(ctx.assembly)?),
+                    None => turn,
+                };
+                free_edges.at.iter_mut().for_each(|p| *p = turn.vector(*p));
+            }
+        }
         _ => {}
     }
     // Joint origins: geometry and frame overrides are in the component
@@ -615,6 +755,7 @@ fn turn_fields(
             }
         } else {
             new.geometry = old.geometry;
+            new.direction = old.direction;
             new.frame_override = old.frame_override;
         }
     }
@@ -656,6 +797,11 @@ fn turn_move(spec: &mut MoveSpec, turn: Turn, negated: &mut Vec<ParamId>) {
                 *matrix = crate::assembly::matrix_rows(&turn.conjugate(&t));
             }
         }
+        // A free move by values keeps its values (mitcad#4583): its pivot
+        // and axes turn, so that they give the turned motion.
+        MoveSpec::FreeValues { pivot, axes, .. } => {
+            crate::features::moves::free_values_carried(pivot, axes, &turn.transform());
+        }
         MoveSpec::TranslateXyz { x, y, z } | MoveSpec::PointToPosition { x, y, z, .. } => {
             permute(x, y, z)
         }
@@ -664,7 +810,8 @@ fn turn_move(spec: &mut MoveSpec, turn: Turn, negated: &mut Vec<ParamId>) {
         | MoveSpec::PointToPoint { .. }
         | MoveSpec::Symmetry { .. }
         | MoveSpec::Scaling { .. }
-        | MoveSpec::Affinity { .. } => {}
+        | MoveSpec::Affinity { .. }
+        | MoveSpec::FrameToFrame { .. } => {}
     }
 }
 
@@ -674,6 +821,19 @@ fn turn_move(spec: &mut MoveSpec, turn: Turn, negated: &mut Vec<ParamId>) {
 /// planes give their frames when evaluated (the command corrects them); a
 /// face sketch's placed frame turns with the design.
 fn turn_sketch_plane(sketch: &mut SketchDef, turn: Turn) {
+    let linked = sketch.plane_link.is_some();
+    turn_plane_and_frame(&mut sketch.plane, &mut sketch.frame, linked, turn);
+}
+
+/// [`turn_sketch_plane`] on a plane and an own frame: a planar sketch's,
+/// or a 3D sketch's support and own frame (mitcad#5038), whose points are
+/// in that frame's coordinates and so turn with it.
+fn turn_plane_and_frame(
+    plane: &mut SketchPlane,
+    own_frame: &mut Option<Box<FrameDef>>,
+    linked: bool,
+    turn: Turn,
+) {
     // The frame a face sketch had when it was placed (mitcad#2409) turns
     // with the design, so that it is carried onto the turned face as the
     // turned frame. Also on another component's face: the frame is in the
@@ -681,13 +841,13 @@ fn turn_sketch_plane(sketch: &mut SketchDef, turn: Turn) {
     // component turned in its own coordinates and the occurrences R·T·R⁻¹,
     // or a linked one placed R·T); left as it was, it would be carried
     // about the line where the old and turned planes meet, off its place.
-    if turn_placed_frame(&mut sketch.plane, turn) {
+    if turn_placed_frame(plane, turn) {
         return;
     }
-    if sketch.plane_link.is_some() {
+    if linked {
         return;
     }
-    let origin = match sketch.plane {
+    let origin = match *plane {
         SketchPlane::Xy => OriginDatum::Xy,
         SketchPlane::Xz => OriginDatum::Xz,
         SketchPlane::Yz => OriginDatum::Yz,
@@ -695,10 +855,11 @@ fn turn_sketch_plane(sketch: &mut SketchDef, turn: Turn) {
             return;
         }
     };
-    let Datum::Plane(plane) = origin.datum() else {
+    let Datum::Plane(datum_plane) = origin.datum() else {
         return;
     };
-    let axes = [plane.x_axis, plane.y_axis, plane.normal()].map(|a| turn.vector(a));
+    let axes =
+        [datum_plane.x_axis, datum_plane.y_axis, datum_plane.normal()].map(|a| turn.vector(a));
     let Some(onto) = origin_plane_facing(axes[2]) else {
         return;
     };
@@ -718,7 +879,7 @@ fn turn_sketch_plane(sketch: &mut SketchDef, turn: Turn) {
                 + 0.0
         })
     };
-    let own = sketch.frame.as_deref().copied().unwrap_or(FrameDef {
+    let own = own_frame.as_deref().copied().unwrap_or(FrameDef {
         origin: [0.0; 3],
         x_axis: [1.0, 0.0, 0.0],
         y_axis: [0.0, 1.0, 0.0],
@@ -731,12 +892,12 @@ fn turn_sketch_plane(sketch: &mut SketchDef, turn: Turn) {
     let identity = frame.origin == [0.0; 3]
         && frame.x_axis == [1.0, 0.0, 0.0]
         && frame.y_axis == [0.0, 1.0, 0.0];
-    sketch.plane = match onto {
+    *plane = match onto {
         OriginDatum::Xz => SketchPlane::Xz,
         OriginDatum::Yz => SketchPlane::Yz,
         _ => SketchPlane::Xy,
     };
-    sketch.frame = (!identity).then(|| Box::new(frame));
+    *own_frame = (!identity).then(|| Box::new(frame));
 }
 
 /// A face plane's placed frame (mitcad#2409) turned with the design;
@@ -755,6 +916,45 @@ fn turn_placed_frame(plane: &mut SketchPlane, turn: Turn) -> bool {
     true
 }
 
+/// A 3D sketch's Mirrors' and patterns' references (mitcad#5038), which
+/// the sketch keeps as JSON (`SpatialPatternRef::Reference`, read as the
+/// body commands read theirs): each read as a reference, turned by
+/// [`Turn::reference`] (an origin plane or axis onto the turned one, sense
+/// kept, or the fixed plane or axis there) and written back. The sketch's
+/// own frame axes (`{"frame": …}`) turn with its frame.
+fn turn_pattern_refs(
+    sketch: &mut crate::features::SpatialSketchDef,
+    turn: Turn,
+) -> Result<(), String> {
+    use crate::sketch::spatial_pattern::{SpatialPatternKind, SpatialPatternRef};
+    let turned = |r: &mut SpatialPatternRef| -> Result<(), String> {
+        let SpatialPatternRef::Reference(value) = r else {
+            return Ok(());
+        };
+        let reference: GeomRef = serde_json::from_value(value.clone()).map_err(|e| {
+            format!("the plane, direction or axis of a mirror or pattern cannot be read: {e}")
+        })?;
+        *value = serde_json::to_value(turn.reference(&reference)).map_err(|e| e.to_string())?;
+        Ok(())
+    };
+    for pattern in &mut sketch.patterns {
+        match &mut pattern.kind {
+            SpatialPatternKind::Mirror { plane } => turned(plane)?,
+            SpatialPatternKind::Rectangular { directions } => {
+                for d in directions {
+                    turned(&mut d.along)?;
+                }
+            }
+            SpatialPatternKind::Circular { axes } => {
+                for a in axes {
+                    turned(&mut a.axis)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The joint origins a definition names, in [`joint_origins_mut`]'s order.
 fn joint_origins(def: &FeatureDef) -> Vec<JointOrigin> {
     let mut copy = def.clone();
@@ -768,7 +968,8 @@ fn joint_origins(def: &FeatureDef) -> Vec<JointOrigin> {
 fn joint_origins_mut(def: &mut FeatureDef) -> Vec<&mut JointOrigin> {
     match def {
         FeatureDef::Joint(joint) => vec![&mut joint.a, &mut joint.b],
-        FeatureDef::AsBuiltJoint(joint) => joint.origin.iter_mut().collect(),
+        // With the slide's line (mitcad#3856).
+        FeatureDef::AsBuiltJoint(joint) => joint.origins_mut().collect(),
         FeatureDef::ConstraintSet(set) => set
             .rows
             .iter_mut()
@@ -845,6 +1046,97 @@ pub(crate) fn turn_analysis(def: &mut AnalysisDef, ctx: &Turned<'_>) -> bool {
         // A cloud by its name, a body and its faces by their names
         // (mitcad#2240): the cloud turns with its component.
         AnalysisDef::PointCloudDeviation(_) => false,
+        // Bodies and faces by their names (mitcad#2518), which a turn
+        // keeps.
+        AnalysisDef::MinRadius(_) => false,
+        // Bodies, their faces, edges and vertices by their names and
+        // components by their occurrences (mitcad#2519): a turn keeps them.
+        AnalysisDef::MinimumDistance(_) => false,
+        // A Zebra's direction (mitcad#2517) turns as Draft Analysis' pull.
+        AnalysisDef::Zebra(zebra) => {
+            if zebra.direction.is_none() {
+                let z = GeomRef::Origin(OriginDatum::Z);
+                let turned = ctx.of(ComponentUid::ROOT).reference(&z);
+                if turned == z {
+                    return false;
+                }
+                zebra.direction = Some(turned);
+                return true;
+            }
+            let Some(direction) = &mut zebra.direction else {
+                return false;
+            };
+            let component = match &zebra.occurrence {
+                Some(path) => ctx
+                    .end(ComponentUid::ROOT, path)
+                    .unwrap_or(ComponentUid::ROOT),
+                None => ComponentUid::ROOT,
+            };
+            let turned = ctx.of(component).reference(direction);
+            let changed = turned != *direction;
+            *direction = turned;
+            changed
+        }
+        // Bodies and faces by their names (mitcad#2517): nothing turns.
+        AnalysisDef::Curvature(_) | AnalysisDef::Isocurve(_) | AnalysisDef::Environment(_) => false,
+        // An Accessibility Analysis' direction turns as Draft Analysis'
+        // pull, its plane as a section's (mitcad#2638), each in its
+        // occurrence's component; the design's +Z when it has neither.
+        AnalysisDef::Accessibility(access) => {
+            let component = match &access.occurrence {
+                Some(path) => ctx
+                    .end(ComponentUid::ROOT, path)
+                    .unwrap_or(ComponentUid::ROOT),
+                None => ComponentUid::ROOT,
+            };
+            let method = access.method;
+            let reference = match method {
+                crate::document::AccessMethod::Plane => &mut access.plane,
+                crate::document::AccessMethod::Direction => &mut access.direction,
+            };
+            match reference {
+                Some(reference) => {
+                    let turned = ctx.of(component).reference(reference);
+                    let changed = turned != *reference;
+                    *reference = turned;
+                    changed
+                }
+                None if method == crate::document::AccessMethod::Direction => {
+                    let z = GeomRef::Origin(OriginDatum::Z);
+                    let turned = ctx.of(ComponentUid::ROOT).reference(&z);
+                    if turned == z {
+                        return false;
+                    }
+                    access.direction = Some(turned);
+                    true
+                }
+                None => false,
+            }
+        }
+        // Bodies by their uids (mitcad#2664): nothing turns.
+        AnalysisDef::Interference(_) => false,
+        // Bodies by their uids (mitcad#2639): nothing turns.
+        AnalysisDef::Thickness(_) => false,
+        // Sketch curves and edges by their ids and names (mitcad#3636): a
+        // turn keeps them.
+        AnalysisDef::CurvatureComb(_) => false,
+        // A Symmetry Check's plane references (mitcad#3867) turn as Draft
+        // Analysis' pull, each in its occurrence's component.
+        AnalysisDef::Symmetry(symmetry) => {
+            let mut changed = false;
+            for (i, reference) in symmetry.references.iter_mut().enumerate() {
+                let component = match symmetry.occurrences.get(i).and_then(Option::as_ref) {
+                    Some(path) => ctx
+                        .end(ComponentUid::ROOT, path)
+                        .unwrap_or(ComponentUid::ROOT),
+                    None => ComponentUid::ROOT,
+                };
+                let turned = ctx.of(component).reference(reference);
+                changed |= turned != *reference;
+                *reference = turned;
+            }
+            changed
+        }
     }
 }
 

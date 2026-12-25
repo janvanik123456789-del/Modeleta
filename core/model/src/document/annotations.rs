@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use super::{Document, ModelError, invalid};
 use crate::datum::Vec3;
 use crate::features::OccurrencePath;
-use crate::ids::{BodyUid, FeatureUid};
+use crate::ids::{BodyUid, FeatureUid, OccurrenceUid};
 use crate::kernel::Kernel;
 use crate::topo::{EdgeName, FaceName, VertexName};
 
@@ -301,15 +301,18 @@ pub struct GeometricTolerance {
 
 impl GeometricTolerance {
     fn check(&self) -> Result<(), String> {
-        let name = self.characteristic.key().replace('_', " ");
+        // Whole messages (mitcad#3077): the characteristic is no word put
+        // in as a value.
         if !(self.value.is_finite() && self.value > 0.0) {
             return Err("a geometric tolerance is more than 0".to_owned());
         }
         if self.diameter && !self.characteristic.takes_diameter() {
-            return Err(format!("a {name} zone is no cylinder (Ø)"));
+            return Err(
+                "the zone of this kind of geometric tolerance is no cylinder (Ø)".to_owned(),
+            );
         }
         if self.modifier.is_some() && !self.characteristic.takes_modifier() {
-            return Err(format!("a {name} takes no material condition"));
+            return Err("this kind of geometric tolerance takes no material condition".to_owned());
         }
         if self.datums.len() > 3 {
             return Err("a frame refers to three datums at most".to_owned());
@@ -321,8 +324,12 @@ impl GeometricTolerance {
             }
         }
         match (self.characteristic.datums(), self.datums.is_empty()) {
-            (DatumNeed::None, false) => Err(format!("a {name} refers to no datum")),
-            (DatumNeed::Required, true) => Err(format!("a {name} refers to a datum")),
+            (DatumNeed::None, false) => {
+                Err("this kind of geometric tolerance refers to no datum".to_owned())
+            }
+            (DatumNeed::Required, true) => {
+                Err("this kind of geometric tolerance refers to a datum".to_owned())
+            }
             _ => Ok(()),
         }
     }
@@ -658,6 +665,22 @@ pub struct AnnotationFormat {
     pub after: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replace: Option<String>,
+    /// Length Display (mitcad#5022): a length's own over its sheet's (a
+    /// drawing's Length Display on an inch or foot sheet, decimals
+    /// elsewhere): one of the displays, or decimals of a unit (`mm`, `cm`,
+    /// `m`, `in`, `ft`). Left out, its sheet's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_display: Option<super::DimensionDisplay>,
+    /// Fraction Precision (mitcad#5022): the denominator its fractions are
+    /// rounded to (2, 4, 8, 16, 32 or 64); its drawing's when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fraction_precision: Option<u8>,
+    /// Display alternate units (mitcad#5022): its length written again
+    /// after its own, in a unit or a fractional display (`12 mm / .47 in`,
+    /// `12 mm / 1/2"`). Not the decimal display, which has no unit of its
+    /// own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alternate_units: Option<super::DimensionDisplay>,
 }
 
 impl AnnotationFormat {
@@ -666,6 +689,18 @@ impl AnnotationFormat {
     }
 
     fn check(&self) -> Result<(), String> {
+        if let Some(precision) = self.fraction_precision {
+            super::check_fraction_precision(precision)?;
+        }
+        if self.alternate_units
+            == Some(super::DimensionDisplay::Display(
+                super::LengthDisplay::Decimal,
+            ))
+        {
+            return Err(
+                "alternate units are a unit (mm, cm, m, in, ft) or a fractional display".to_owned(),
+            );
+        }
         match self.decimals {
             Some(d) if d > MAX_DECIMALS => {
                 Err(format!("a dimension shows at most {MAX_DECIMALS} decimals"))
@@ -809,14 +844,6 @@ pub fn automatic_text_height(size: Option<f64>) -> f64 {
         .unwrap_or(TEXT_HEIGHTS[0])
 }
 
-/// A material or process note in words, as refusals name it.
-pub fn body_note_words(kind: MeasureKind) -> &'static str {
-    match kind {
-        MeasureKind::ProcessNote => "process note",
-        _ => "material note",
-    }
-}
-
 /// A group's name trimmed, none when empty.
 pub(crate) fn normalized_group(group: Option<&str>) -> Option<String> {
     group
@@ -913,39 +940,39 @@ impl Annotation {
             return Err("a group has a name without spaces around it".to_owned());
         }
         self.a.check()?;
+        // Whole messages (mitcad#3077): the annotation's kind is no word
+        // put in as a value ("this kind of annotation", the panel shows
+        // which).
         if self.kind.is_body_note() && self.a.body.is_none() {
-            return Err(format!("a {} points at a body", body_note_words(self.kind)));
+            return Err(if self.kind == MeasureKind::ProcessNote {
+                "a process note points at a body".to_owned()
+            } else {
+                "a material note points at a body".to_owned()
+            });
         }
         match (&self.b, self.kind.single()) {
             (Some(b), false) => b.check()?,
             (None, true) => {}
             (Some(_), true) => {
                 return Err(if self.kind.is_leader() {
-                    format!("a {} points at one pick", self.kind.key())
+                    "this kind of annotation points at one pick".to_owned()
                 } else {
-                    format!("a {} is measured on one pick", self.kind.key())
+                    "this kind of annotation is measured on one pick".to_owned()
                 });
             }
             (None, false) => {
-                return Err(format!(
-                    "a {} is measured between two picks",
-                    self.kind.key().replace('_', " ")
-                ));
+                return Err("this kind of annotation is measured between two picks".to_owned());
             }
         }
         if let Some(plane) = &self.plane {
             // A diameter's plane is its leader's (mitcad#902: added in a
             // view, a leader from outside with its text level there).
             if matches!(self.kind, MeasureKind::Radius | MeasureKind::Angle) {
-                return Err(format!(
-                    "a {} lies in the plane of its {}",
-                    self.kind.key(),
-                    if self.kind.is_angle() {
-                        "sides"
-                    } else {
-                        "circle"
-                    }
-                ));
+                return Err(if self.kind.is_angle() {
+                    "an angle lies in the plane of its sides".to_owned()
+                } else {
+                    "a radius lies in the plane of its circle".to_owned()
+                });
             }
             plane.check()?;
         }
@@ -962,10 +989,7 @@ impl Annotation {
                 | MeasureKind::ProcessNote
                 | MeasureKind::Radius
                 | MeasureKind::Diameter => {
-                    return Err(format!(
-                        "a {} has no dimension line to move",
-                        self.kind.key()
-                    ));
+                    return Err("this kind of annotation has no dimension line to move".to_owned());
                 }
                 MeasureKind::Angle if offset <= 0.0 => {
                     return Err("an angle's arc has a radius more than 0".to_owned());
@@ -999,14 +1023,14 @@ impl Annotation {
                 return Err(if self.kind.is_note() {
                     "a note has a text, not a value's format or tolerance".to_owned()
                 } else {
-                    format!("a {} has no value's format or tolerance", self.kind.key())
+                    "this kind of annotation has no value's format or tolerance".to_owned()
                 });
             }
             if self.text.is_some() != self.kind.is_note() {
                 return Err(if self.kind.is_note() {
                     "a note needs a text".to_owned()
                 } else {
-                    format!("a {} has no text of its own", self.kind.key())
+                    "this kind of annotation has no text of its own".to_owned()
                 });
             }
             match self.kind {
@@ -1049,6 +1073,22 @@ impl Annotation {
             }
         }
         Ok(())
+    }
+}
+
+/// The bodies the model view shows, by occurrence path from the root
+/// ([`Document::shown_bodies`], mitcad#3248).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShownBodies(BTreeSet<(BodyUid, Vec<OccurrenceUid>)>);
+
+impl ShownBodies {
+    /// Whether `body` is shown at `occurrence` (from the root; empty for
+    /// the root's own bodies), or at any occurrence when none is given.
+    pub fn shows(&self, body: BodyUid, occurrence: Option<&OccurrencePath>) -> bool {
+        match occurrence {
+            Some(path) => self.0.contains(&(body, path.0.clone())),
+            None => self.0.iter().any(|(shown, _)| *shown == body),
+        }
     }
 }
 
@@ -1097,6 +1137,15 @@ impl<K: Kernel> Document<K> {
         if after.is_empty() {
             return false;
         }
+        !self.annotation_features(annotation).is_disjoint(&after)
+    }
+
+    /// The features an annotation's picks name (mitcad#1756, mitcad#3248):
+    /// those of its picks, its plane's pick and, for a frame under a
+    /// dimension, that dimension's picks ([`MeasurePick::features`]). Empty
+    /// for one on the origin's planes and axes alone. The application shows
+    /// the annotations naming the feature being edited while it is.
+    pub fn annotation_features(&self, annotation: &Annotation) -> BTreeSet<FeatureUid> {
         let mut picks: Vec<&MeasurePick> = vec![&annotation.a];
         picks.extend(annotation.b.as_ref());
         picks.extend(
@@ -1105,18 +1154,79 @@ impl<K: Kernel> Document<K> {
                 .as_ref()
                 .and_then(|plane| plane.pick.as_ref()),
         );
-        if annotation.kind == MeasureKind::Frame
-            && let Some(dimension) = annotation
-                .on
-                .as_deref()
-                .and_then(|on| self.annotation(on).ok())
-        {
+        if let Some(dimension) = self.dimension_stood_under(annotation) {
             picks.push(&dimension.a);
             picks.extend(dimension.b.as_ref());
         }
+        picks.iter().flat_map(|pick| pick.features()).collect()
+    }
+
+    /// The dimension a frame stands under, when it stands under one that
+    /// is there.
+    fn dimension_stood_under(&self, annotation: &Annotation) -> Option<&Annotation> {
+        if annotation.kind != MeasureKind::Frame {
+            return None;
+        }
+        annotation
+            .on
+            .as_deref()
+            .and_then(|on| self.annotation(on).ok())
+    }
+
+    /// The picks an annotation points at or measures (mitcad#3248): its own,
+    /// or a frame's under a dimension that dimension's (its own pick is
+    /// only an anchor then); not its plane's pick, which only turns it.
+    fn annotation_geometry_picks<'a>(&'a self, annotation: &'a Annotation) -> Vec<&'a MeasurePick> {
+        let shown = self.dimension_stood_under(annotation).unwrap_or(annotation);
+        let mut picks: Vec<&MeasurePick> = vec![&shown.a];
+        picks.extend(shown.b.as_ref());
         picks
-            .iter()
-            .any(|pick| !pick.features().is_disjoint(&after))
+    }
+
+    /// The bodies the model view shows (mitcad#3248), as the application
+    /// draws them: each visible body at each occurrence path that places it
+    /// (the root's at the empty path), less what an isolation leaves out;
+    /// a machined occurrence's piece counts as the body it stands for
+    /// (mitcad#2131).
+    pub fn shown_bodies(&self) -> ShownBodies {
+        let isolation = self.isolation();
+        let mut shown = BTreeSet::new();
+        for instance in self.instances() {
+            if !instance.visible
+                || !super::display::isolation_shows(&isolation, instance.body, &instance.path)
+            {
+                continue;
+            }
+            let body = self
+                .result
+                .machined
+                .replaced_by(instance.body)
+                .unwrap_or(instance.body);
+            shown.insert((body, instance.path));
+        }
+        ShownBodies(shown)
+    }
+
+    /// Whether the bodies an annotation's picks are on are shown
+    /// (mitcad#3248): every one of them, each at its pick's occurrence (at
+    /// any occurrence when the pick names none). A dimension between two
+    /// bodies needs both; an annotation on the origin's or a construction
+    /// feature's planes and axes alone names no body and is shown.
+    /// `shown` is [`Document::shown_bodies`], found when first needed.
+    pub fn annotation_geometry_shown(
+        &self,
+        annotation: &Annotation,
+        shown: &mut Option<ShownBodies>,
+    ) -> bool {
+        let picks = self.annotation_geometry_picks(annotation);
+        if picks.iter().all(|pick| pick.body.is_none()) {
+            return true;
+        }
+        let shown = shown.get_or_insert_with(|| self.shown_bodies());
+        picks.iter().all(|pick| {
+            pick.body
+                .is_none_or(|body| shown.shows(body, pick.occurrence.as_ref()))
+        })
     }
 
     pub fn measurement(&self, name: &str) -> Result<&Annotation, ModelError> {
@@ -1146,6 +1256,13 @@ impl<K: Kernel> Document<K> {
     /// helper for both). Why none, when every one is taken.
     pub fn next_datum_letter(&self) -> Result<String, String> {
         self.state.next_datum_letter(&[])
+    }
+
+    /// The first datum letter not in use, as [`Document::next_datum_letter`],
+    /// nor one of `also`: the letters a paste of drawing items gives one
+    /// after another (mitcad#3651).
+    pub fn next_datum_letter_besides(&self, also: &[String]) -> Result<String, String> {
+        self.state.next_datum_letter(also)
     }
 
     /// The height (mm) the design's annotations' texts are set to
@@ -1384,10 +1501,10 @@ impl<K: Kernel> Document<K> {
             &self.state.drawings[..]
         };
         for (i, original) in renames.iter().enumerate() {
-            let mut drawing = drawings
-                .iter()
-                .find(|(j, _)| *j == i)
-                .map_or_else(|| original.clone(), |(_, d)| d.clone());
+            let mut drawing = drawings.iter().find(|(j, _)| *j == i).map_or_else(
+                || crate::drawing::def::Drawing::clone(original),
+                |(_, d)| d.clone(),
+            );
             let mut followed = false;
             for view in drawing.sheets.iter_mut().flat_map(|s| s.views.iter_mut()) {
                 for kept in &mut view.annotations {
@@ -1414,7 +1531,7 @@ impl<K: Kernel> Document<K> {
         self.apply_with(|state| {
             state.annotations = changed;
             for (i, drawing) in drawings {
-                state.drawings[i] = drawing;
+                state.drawings[i] = drawing.into();
             }
             Ok((label, (), false))
         })?;
@@ -1498,10 +1615,23 @@ impl<K: Kernel> Document<K> {
     ) -> Result<(), ModelError> {
         self.edit_annotations(&[name.to_owned()], Some(format!("Kind of {name}")), |a| {
             if a.kind != kind && (a.kind.is_leader() || kind.is_leader()) {
-                return Err(format!(
-                    "a {0} stays a {0}, a dimension a dimension",
-                    a.kind.key()
-                ));
+                // One whole message for each kind (mitcad#3077).
+                return Err(match a.kind {
+                    MeasureKind::Note => "a note stays a note, a dimension a dimension",
+                    MeasureKind::Datum => "a datum stays a datum, a dimension a dimension",
+                    MeasureKind::Frame => "a frame stays a frame, a dimension a dimension",
+                    MeasureKind::HoleCallout => {
+                        "a hole callout stays a hole callout, a dimension a dimension"
+                    }
+                    MeasureKind::Material => {
+                        "a material note stays a material note, a dimension a dimension"
+                    }
+                    MeasureKind::ProcessNote => {
+                        "a process note stays a process note, a dimension a dimension"
+                    }
+                    _ => "a dimension stays a dimension, a note or symbol a note or symbol",
+                }
+                .to_owned());
             }
             if a.kind != kind {
                 // Drawn afresh: another kind lies elsewhere.

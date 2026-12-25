@@ -2,7 +2,8 @@
 #pragma once
 
 // C++ half of core/ffi/src/kernel/intersection_curve.rs (mitcad#1405; the
-// curve tools' helices and sections of shapes, mitcad#1777).
+// curve tools' helices and sections of shapes, mitcad#1777; isoparametric
+// curves, mitcad#2522; curves on faces and offset curves, mitcad#3532).
 
 #include <array>
 #include <cstddef>
@@ -38,5 +39,34 @@ rust::Vec<CrossingCurve> shape_section(const ShapeList& first, rust::Slice<const
                                        rust::Slice<const std::size_t> first_counts, const ShapeList& second,
                                        rust::Slice<const rust::String> second_faces,
                                        rust::Slice<const std::size_t> second_counts);
+
+// The isoparametric curves of a face (mitcad#2522, geometry::iso_curves):
+// holding u (`hold_u`) or v, at each of `fractions`, or through the face's
+// point nearest `through` (three values; none: the fractions). The pieces
+// of all curves in order; `curves` gets the index of each piece's curve.
+rust::Vec<CrossingCurve> iso_curves(const geometry::Shape& shape, rust::Str face, bool hold_u,
+                                    rust::Slice<const double> fractions, rust::Slice<const double> through,
+                                    rust::Vec<std::size_t>& curves);
+
+// The curve on a face through points (mitcad#3532, geometry::curve_on_face):
+// `points` x0, y0, z0, x1, ... in order.
+CrossingCurve curve_on_face(const geometry::Shape& shape, rust::Str face, rust::Slice<const double> points);
+
+// The curve `distance` mm from the chain `source` along a face, its pieces
+// in order (mitcad#3532, geometry::offset_curve_on_face).
+rust::Vec<CrossingCurve> offset_curve_on_face(const geometry::Shape& shape, rust::Str face,
+                                              rust::Slice<const SweepCurve> source, double distance);
+
+// The curve on a face through points with its ends held (mitcad#4145,
+// geometry::curve_on_face with its ends): `ends` the start's and the end's
+// seven values each (the hold, the direction, the curvature vector).
+CrossingCurve curve_on_face_with_ends(const geometry::Shape& shape, rust::Str face, rust::Slice<const double> points,
+                                      rust::Slice<const double> ends);
+
+// The curve on several faces meeting at edges through points with its ends
+// held (mitcad#4640, geometry::curve_on_faces): `points` and `ends` as
+// curve_on_face_with_ends's.
+CrossingCurve curve_on_faces(const geometry::Shape& shape, rust::Slice<const rust::String> faces,
+                             rust::Slice<const double> points, rust::Slice<const double> ends);
 
 } // namespace mitcad::bridge

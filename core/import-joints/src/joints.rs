@@ -70,6 +70,7 @@ use mitcad_model::{
 use serde_json::{Map, Value, json};
 
 use mitcad_import_base::geom::{self, mm, mm3};
+use mitcad_import_replay::captures::NO_LONGER;
 use mitcad_import_replay::frames::FrameEntity;
 use mitcad_import_replay::report::Outcome;
 use mitcad_import_replay::{Candidate, ImportKernel, Importer, InputProvenance, components};
@@ -224,6 +225,11 @@ pub(crate) fn same_sides(path: &[OccurrenceUid]) -> String {
     }
 }
 
+/// What an occurrence path's side or member is where it names an
+/// occurrence of this design whose GUID no occurrence object of the file
+/// holds: one the design no longer has (mitcad#3003).
+const GONE: &str = "is an occurrence no longer in the design";
+
 /// Reasons in the order they first come, those that repeat counted
 /// (`3 × a position inside …`).
 fn counted(reasons: &[String]) -> String {
@@ -252,6 +258,26 @@ pub(crate) fn path_text(path: &[OccurrenceUid]) -> String {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join("/")
+}
+
+/// An `occurrence` reference whose path goes inside a component of another
+/// document cut to its levels in this design (mitcad#3923): the path down
+/// to the occurrence of that component. None when the path has no level
+/// inside another document or none in this design.
+pub(crate) fn outer_levels(side: &Value) -> Option<Value> {
+    let path = side.pointer("/_f3d/path")?.as_array()?;
+    let k = path.iter().position(|l| l.as_u64().is_none())?;
+    if k == 0 {
+        return None;
+    }
+    let mut outer = side.clone();
+    let f3d = outer.get_mut("_f3d")?.as_object_mut()?;
+    f3d.insert("path".into(), json!(path[..k]));
+    if let Some(guids) = f3d.get_mut("path_guids").and_then(Value::as_array_mut) {
+        guids.truncate(k);
+    }
+    f3d.remove("unknown_levels");
+    Some(outer)
 }
 
 /// Mitcad's joint kind of a motion (`RevoluteJointMotion`,
@@ -613,7 +639,13 @@ impl<K: ImportKernel> Joints<K> for Importer<'_, K> {
             Some("AsBuiltJoint") => self.as_built_item(at, index, item),
             Some("JointOrigin") => self.joint_origin_item(at, index, item),
             Some("GroundOccurrence") => self.ground_item(at, item),
-            Some("Snapshot") => self.capture_item(at, index, item),
+            Some("Snapshot") => {
+                let result = self.capture_item(at, index, item);
+                // Its positions inside components of other documents, at
+                // its point of the timeline too (mitcad#4025).
+                self.place_inside_at(index, item.name());
+                result
+            }
             Some("RigidGroup") => self.rigid_group_item(at, index, item),
             // Assembly relationships (mitcad#155): their own counts.
             Some("GeometricRelationship") => {
@@ -678,6 +710,17 @@ impl<K: ImportKernel> Joints<K> for Importer<'_, K> {
                         at = o.component;
                         inside = true;
                         continue;
+                    }
+                    // An occurrence of this design whose GUID no occurrence
+                    // object of the file holds (mitcad#3003).
+                    None if !inside
+                        && !self.components.is_filled(at)
+                        && !self.components.is_inserted(at)
+                        && f3d["unknown_levels"]
+                            .as_array()
+                            .is_some_and(|u| u.iter().any(|x| x.as_u64() == Some(k as u64))) =>
+                    {
+                        return Err(format!("{label} {GONE}"));
                     }
                     None => {
                         return Err(format!("{label} is inside a component of another document"));
@@ -1690,11 +1733,22 @@ impl<K: ImportKernel> Joints<K> for Importer<'_, K> {
             .cloned()
             .ok_or("its positions were not decoded")?;
         let mut left_out = captured.left_out;
+        // Positions of occurrences the design no longer has: the file's own
+        // places nothing either, so they are told, not left out
+        // (mitcad#3003).
+        let gone = (captured.gone > 0).then(|| counted(&vec![NO_LONGER.to_owned(); captured.gone]));
         if captured.positions.is_empty() {
-            return Err(if left_out.is_empty() {
-                "it places no occurrence".to_owned()
-            } else {
-                counted(&left_out)
+            return Err(match (left_out.is_empty(), gone) {
+                (true, Some(_)) => {
+                    "no geometry: its positions are of occurrences no longer in the design"
+                        .to_owned()
+                }
+                (true, None) => "it places no occurrence".to_owned(),
+                (false, gone) => [Some(counted(&left_out)), gone]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join("; "),
             });
         }
         // The occurrences by the component they are placed in.
@@ -1724,11 +1778,14 @@ impl<K: ImportKernel> Joints<K> for Importer<'_, K> {
         if uids.is_empty() {
             return Err(last.unwrap_or_else(|| "it places no occurrence".to_owned()));
         }
-        let note = if left_out.is_empty() {
-            String::new()
-        } else {
-            format!("left out: {}", counted(&left_out))
-        };
+        let note = [
+            (!left_out.is_empty()).then(|| format!("left out: {}", counted(&left_out))),
+            gone,
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("; ");
         // The positions are the file's own: its captured matrices, else the
         // occurrences' placements it stores (both decoded).
         let mut candidate = Candidate::new(json!({"type": "capture_position"})).with_note(note);
@@ -1753,12 +1810,33 @@ impl<K: ImportKernel> Joints<K> for Importer<'_, K> {
             .ok_or("its occurrences were not decoded")?;
         let mut component = None;
         let mut tops: Vec<OccurrenceUid> = Vec::new();
-        let (mut own, mut below, mut inserted) = (false, 0, 0);
+        let (mut own, mut below, mut inserted, mut gone) = (false, 0, 0, 0);
         for (k, m) in members.iter().enumerate() {
             let (c, path) = match self.occurrence_path(item, m, &format!("member {}", k + 1)) {
                 Ok(found) => found,
                 Err(e) if e.contains("inside a component of another document") => {
                     inserted += 1;
+                    // It moves with the occurrence of this design it is
+                    // inside, which the group holds (mitcad#3923).
+                    let outer = outer_levels(m)
+                        .map(|o| self.occurrence_path(item, &o, &format!("member {}", k + 1)));
+                    if let Some(Ok((c, path))) = outer
+                        && let Some(top) = path.first()
+                    {
+                        if component.is_some_and(|x| x != c) {
+                            return Err("its members start in different components".to_owned());
+                        }
+                        component = Some(c);
+                        if !tops.contains(top) {
+                            tops.push(*top);
+                        }
+                    }
+                    continue;
+                }
+                // The file's group still lists it, but it holds nothing
+                // there either (mitcad#3003).
+                Err(e) if e.ends_with(GONE) => {
+                    gone += 1;
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -1777,8 +1855,22 @@ impl<K: ImportKernel> Joints<K> for Importer<'_, K> {
                 }
             }
         }
-        let component = component.ok_or("it has no members")?;
+        let Some(component) = component else {
+            return Err(if gone > 0 && inserted == 0 {
+                "no geometry: its members are occurrences no longer in the design".to_owned()
+            } else {
+                "it has no members".to_owned()
+            });
+        };
         let mut notes = Vec::new();
+        // One and several as whole messages (mitcad#1284).
+        match gone {
+            0 => {}
+            1 => notes.push("1 of its members is an occurrence no longer in the design".to_owned()),
+            n => notes.push(format!(
+                "{n} of its members are occurrences no longer in the design"
+            )),
+        }
         if below > 0 {
             notes.push(format!(
                 "{below} of its members below the top level move with the occurrences they \
@@ -1847,19 +1939,27 @@ impl<K: ImportKernel> Joints<K> for Importer<'_, K> {
         let d = detail(item);
         let (_, path) = self.occurrence_path(item, &d["occurrence"], "the grounded occurrence")?;
         let o = *path.last().ok_or("it grounds no occurrence")?;
+        // An unground item frees the occurrence again (mitcad#2706): the
+        // occurrence ends grounded where its last ground item grounds it.
+        let on = d["isGrounded"].as_bool().unwrap_or(true);
         let grounded = self
             .doc
             .assembly()
             .occurrence(o)
             .is_some_and(|x| x.grounded);
-        if !grounded {
+        if grounded != on {
             self.doc
-                .set_occurrence_grounded(o, true)
+                .set_occurrence_grounded(o, on)
                 .map_err(|e| e.to_string())?;
         }
         let name = self.doc.assembly().occurrence_name(o);
-        self.note(at, Outcome::Parametric, format!("grounds {name}"));
-        self.report.joints.grounded += 1;
+        if on {
+            self.note(at, Outcome::Parametric, format!("grounds {name}"));
+            self.report.joints.grounded += 1;
+        } else {
+            self.note(at, Outcome::Parametric, format!("frees {name} again"));
+            self.report.joints.ungrounded += 1;
+        }
         Ok(())
     }
 }

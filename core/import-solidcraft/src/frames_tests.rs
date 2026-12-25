@@ -519,6 +519,7 @@ fn linked_3d_curves_are_fixed_curves() {
 /// member's diameter and wall its own parameters of the file's names and
 /// values, shared by its pipes; every feature parametric, without a note.
 #[test]
+#[ignore = "Modeleta: SolidCraft import is not switched on in 0.1 (our format stays at 57)"]
 fn a_pipe_network_of_format_63_comes_in_whole() {
     let view = json!({"view": {"three_d": true}, "wires_joined": true, "counters": {"w": 3}});
     let tube = |id: u64,

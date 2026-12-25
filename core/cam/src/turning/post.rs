@@ -27,7 +27,22 @@
 //!
 //! Two dialects (mitcad#2425): Fanuc lathe controls ([`FanucTurning`]) and
 //! LinuxCNC on a lathe ([`LinuxCncTurning`]), which writes every operation
-//! longhand, its threads as G33 moves.
+//! longhand, its threads as G33 moves. For a LinuxCNC lathe whose T word
+//! is remapped to load the tool and apply its geometry and wear offsets
+//! (mitcad#2804), [`LinuxCncTurningRemappedT`] writes the same program
+//! with each tool change as the T word alone, `T<station><offset>` or
+//! `T<offset><station>` ([`TRemap`]), with no M6 and no G43.
+//!
+//! Manual G-code (mitcad#2506, [`super::ManualBlock`]) is written as it is
+//! between the operations, fenced by comments, with a defined state before
+//! it and everything stated again after it.
+//!
+//! A lathe whose tool change position is the controller's own
+//! (`Lathe::change_g30`, mitcad#2765) goes there by G30 in place of the
+//! rapid to the change position, before each tool change, before manual
+//! code and at the end: `G30 U0. W0.` on a Fanuc control, `G30` alone on
+//! LinuxCNC ([`TurningPost::change_by_g30`]). After it the next move writes
+//! its motion and both axes.
 
 use serde::Serialize;
 
@@ -67,6 +82,34 @@ pub struct TurnOutput {
     /// dialect's default) and how far the control may blend corners (mm).
     pub tool_length_offset: Option<bool>,
     pub arc_tolerance: f64,
+    /// The decimals of lengths and feeds per revolution
+    /// ([`TurningPost::digits`], mitcad#2838).
+    digits: TurnDigits,
+}
+
+/// How many decimals a turning program's lengths (and diameters) and its
+/// feeds per revolution (and leads) get, in millimetres and in inches
+/// (mitcad#2838). Every built-in dialect writes the default; a post of
+/// the user's own ([`crate::my_post`]) may choose. Numbers keep their
+/// decimal point always.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TurnDigits {
+    pub length_mm: usize,
+    pub length_inch: usize,
+    pub per_rev_mm: usize,
+    pub per_rev_inch: usize,
+}
+
+impl Default for TurnDigits {
+    fn default() -> Self {
+        TurnDigits {
+            length_mm: 3,
+            length_inch: 4,
+            per_rev_mm: 4,
+            per_rev_inch: 6,
+        }
+    }
 }
 
 impl TurnOutput {
@@ -87,7 +130,19 @@ impl TurnOutput {
             lead_word: 'F',
             tool_length_offset: settings.tool_length_offset,
             arc_tolerance: settings.arc_tolerance,
+            digits: TurnDigits::default(),
         }
+    }
+
+    /// The decimals of lengths and feeds per revolution (see
+    /// [`TurningPost::digits`]).
+    pub fn set_digits(&mut self, digits: TurnDigits) {
+        self.digits = digits;
+    }
+
+    /// Whether comments are written ([`TurnOutput::comment`]).
+    pub fn comments_on(&self) -> bool {
+        self.comments
     }
 
     /// Writes threading moves as `code` with their lead in `word`: `F`
@@ -141,9 +196,9 @@ impl TurnOutput {
     /// A length (mm) in the program's units.
     pub fn len(&self, mm: f64) -> String {
         if self.inches {
-            decimal(mm / 25.4, 4)
+            decimal(mm / 25.4, self.digits.length_inch)
         } else {
-            decimal(mm, 3)
+            decimal(mm, self.digits.length_mm)
         }
     }
 
@@ -155,9 +210,9 @@ impl TurnOutput {
     /// A feed per revolution (mm/rev) or a lead in the program's units.
     pub fn per_rev(&self, mm: f64) -> String {
         if self.inches {
-            decimal(mm / 25.4, 6)
+            decimal(mm / 25.4, self.digits.per_rev_inch)
         } else {
-            decimal(mm, 4)
+            decimal(mm, self.digits.per_rev_mm)
         }
     }
 
@@ -342,10 +397,24 @@ pub trait TurningPost {
     /// The tape mark, the program's number and its name.
     fn start(&self, out: &mut TurnOutput, program: &TurningProgram);
     /// The modes and the work offset.
-    fn header(&self, out: &mut TurnOutput, program: &TurningProgram);
+    fn header(&self, out: &mut TurnOutput, program: &TurningProgram) {
+        self.modes(out);
+        out.line(format!("G{}", 53 + u32::from(program.work_offset)));
+    }
+    /// The program's modes (units, plane, compensation off, feeds per
+    /// revolution and the rest of the dialect's), as the header writes
+    /// them and again after a manual block (mitcad#2506).
+    fn modes(&self, out: &mut TurnOutput);
     fn footer(&self, out: &mut TurnOutput, program: &TurningProgram);
     /// Indexes the turret to the tool with its offset.
     fn tool_change(&self, out: &mut TurnOutput, tool: &TurningTool);
+    /// The block to the tool change position by the controller's own G30
+    /// (`TurningProgram::change_g30`, mitcad#2765): on a Fanuc control G30
+    /// with zero moves in U and W, straight to the second reference point
+    /// in both axes (a G30 without them moves no axis there).
+    fn change_by_g30(&self) -> &'static str {
+        "G30 U0. W0."
+    }
     /// The spindle's speed limit (for a constant surface speed).
     fn spindle_limit(&self, out: &mut TurnOutput, rpm: f64);
     fn spindle_on(&self, out: &mut TurnOutput, spindle: &TurnSpindle, direction: SpindleDirection);
@@ -434,6 +503,143 @@ pub trait TurningPost {
     fn tool_words(&self, tool: &TurningTool) -> String {
         format!("T{:02}{:02}", tool.number, tool.offset_number())
     }
+    // Manual G-code blocks (mitcad#2506).
+    /// What a manual block's line holds that this control would not run
+    /// as part of the program, in words; none when the post writes it.
+    fn manual_refusal(&self, line: &str) -> Option<String> {
+        manual_refusal(line, self.control())
+    }
+    // Remapped T words (mitcad#2804).
+    /// Why a tool's numbers do not fit the dialect's tool change, in words
+    /// (the operation's name goes before it); none when they fit.
+    fn tool_refusal(&self, _tool: &TurningTool) -> Option<String> {
+        None
+    }
+    // Posts of the user's own (mitcad#2838, `crate::my_post`).
+    /// The block to the tool change position by the controller's own G30
+    /// as text ([`Self::change_by_g30`] for the built-in dialects).
+    fn change_block(&self) -> String {
+        self.change_by_g30().to_owned()
+    }
+    /// The decimals of lengths and feeds per revolution.
+    fn digits(&self) -> TurnDigits {
+        TurnDigits::default()
+    }
+}
+
+/// What a manual block's line holds that the control would not run as a
+/// part of the program (mitcad#2506), in words; none when the post may
+/// write it as it is. Refused: a character other than printable ASCII
+/// (a tab too), the fencing comments' text, a comment that is not closed,
+/// a tape mark (`%`), an N word (the post numbers the lines and the
+/// cycles refer to them), the program's end (M2, M30) and, on a Fanuc
+/// control, an O word (a program number), M99 (a return or a jump) and
+/// lower case letters outside comments; on LinuxCNC an O word other than a
+/// subroutine call (`o<name> call`). Runs of letters (a macro's `GOTO`,
+/// `SIN`, `EQ`) are words of their own, not addresses; `;` starts a
+/// comment on LinuxCNC.
+pub fn manual_refusal(line: &str, control: Control) -> Option<String> {
+    let lcnc = control == Control::LinuxCnc;
+    if line.chars().any(|c| !c.is_ascii() || c.is_ascii_control()) {
+        return Some(
+            "a character the control does not read here (only printable ASCII, no tabs)".to_owned(),
+        );
+    }
+    let upper = line.to_ascii_uppercase();
+    if upper.contains(super::MANUAL_BEGIN) || upper.contains(super::MANUAL_END) {
+        return Some("the text of the comments that fence the manual code".to_owned());
+    }
+    // The code outside comments.
+    let mut code = String::new();
+    let mut comment = false;
+    for c in line.chars() {
+        if comment {
+            if c == ')' {
+                comment = false;
+            }
+            continue;
+        }
+        match c {
+            '(' => comment = true,
+            ';' if lcnc => break,
+            c => code.push(c),
+        }
+    }
+    if comment {
+        return Some("a comment that is not closed".to_owned());
+    }
+    if code.contains('%') {
+        return Some("a tape mark (%), which ends the program there".to_owned());
+    }
+    if !lcnc && code.chars().any(|c| c.is_ascii_lowercase()) {
+        return Some("lower case letters: the control reads capitals".to_owned());
+    }
+    let chars: Vec<char> = code.to_ascii_uppercase().chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if !chars[i].is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len() && chars[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        if i - start > 1 {
+            continue;
+        }
+        let letter = chars[start];
+        let mut j = i;
+        while j < chars.len() && chars[j] == ' ' {
+            j += 1;
+        }
+        let mut value = String::new();
+        while j < chars.len() && (chars[j].is_ascii_digit() || matches!(chars[j], '.' | '-' | '+'))
+        {
+            value.push(chars[j]);
+            j += 1;
+        }
+        match letter {
+            'N' => {
+                return Some(
+                    "an N word: the post numbers the lines itself, and its cycles refer to them"
+                        .to_owned(),
+                );
+            }
+            'O' if !lcnc => {
+                return Some("an O word, a program number inside the program".to_owned());
+            }
+            'O' => {
+                let rest: String = chars[j..].iter().collect();
+                let call = rest
+                    .split(|c: char| !c.is_ascii_alphabetic())
+                    .any(|w| w == "CALL");
+                if !call {
+                    return Some(
+                        "an O word other than a subroutine call (o<name> call)".to_owned(),
+                    );
+                }
+                // The rest is the call's name and arguments.
+                return None;
+            }
+            'M' => match value.parse::<u32>() {
+                Ok(v @ (2 | 30)) => {
+                    return Some(format!(
+                        "M{v}, the program's end; the post writes the end after the operations"
+                    ));
+                }
+                Ok(99) if !lcnc => {
+                    return Some(
+                        "M99, a return or a jump that leaves the program's order".to_owned(),
+                    );
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        i = j.max(i);
+    }
+    None
 }
 
 /// Fanuc lathe controls (Series 0i-TF, 31i-B and their kin) in G-code
@@ -463,9 +669,8 @@ impl TurningPost for FanucTurning {
         }
     }
 
-    fn header(&self, out: &mut TurnOutput, program: &TurningProgram) {
+    fn modes(&self, out: &mut TurnOutput) {
         out.line(format!("{} G18 G40 G99", out.units_code()));
-        out.line(format!("G{}", 53 + u32::from(program.work_offset)));
     }
 
     fn footer(&self, out: &mut TurnOutput, _program: &TurningProgram) {
@@ -619,7 +824,8 @@ impl TurningPost for FanucTurning {
 ///   coordinates with incremental arc centres (G90 G91.1), no nose radius
 ///   compensation (G40, the toolpaths compensate it), no cycle (G80),
 ///   feeds per revolution (G95), corners blended within the arc tolerance
-///   (G64 P) and the work offset. It ends with M2.
+///   (G64 P) and the work offset. It ends with G97 (a constant speed, the
+///   spindle mode a later program starts from) and M2.
 /// - Facing, roughing, finishing, grooving and parting off are their
 ///   moves (G0 to G3): no stock removal or finishing cycle, even when the
 ///   settings ask for canned cycles (the program says so in a comment).
@@ -631,6 +837,8 @@ impl TurningPost for FanucTurning {
 ///   only `T<station> M6`, for a lathe whose M6 is remapped to apply the
 ///   offset itself. M6 stops the spindle there, so it is started again
 ///   after each change. The tool table holds a tool per turret station.
+///   With the lathe's tool change position by G30 (mitcad#2765) a bare
+///   `G30` before it: every axis to the G30 position.
 /// - The spindle: a constant surface speed with its limit in one block
 ///   (`G96 D<rpm> S<m/min> M3`, ft/min in inches) or a constant speed
 ///   (`G97 S<rpm> M3`); coolant flood M8, mist M7, off M9.
@@ -655,13 +863,17 @@ impl TurningPost for LinuxCncTurning {
         out.raw("%");
     }
 
-    fn header(&self, out: &mut TurnOutput, program: &TurningProgram) {
+    fn modes(&self, out: &mut TurnOutput) {
         out.line(format!("{} G18 G7 G90 G91.1 G40 G80 G95", out.units_code()));
         out.line(format!("G64 P{}", out.len(out.arc_tolerance)));
-        out.line(format!("G{}", 53 + u32::from(program.work_offset)));
     }
 
+    // G97 before the end (mitcad#2803): the program itself leaves the
+    // spindle at a constant speed after a constant surface speed, without
+    // relying on what M2 resets on a given control (the manual's list of
+    // M2's resets does not name the spindle mode).
     fn footer(&self, out: &mut TurnOutput, _program: &TurningProgram) {
+        out.line("G97");
         out.line("M2");
         out.raw("%");
     }
@@ -675,6 +887,13 @@ impl TurningPost for LinuxCncTurning {
         } else {
             out.line(format!("{change} G43"));
         }
+    }
+
+    // G30 alone: every axis to the G30 position (its parameters 5181 to
+    // 5189); axis words would be a point to pass through first, and U and W
+    // are axes there (mitcad#2765).
+    fn change_by_g30(&self) -> &'static str {
+        "G30"
     }
 
     // The limit goes with G96 in its block.
@@ -707,19 +926,7 @@ impl TurningPost for LinuxCncTurning {
     }
 
     fn coolant(&self, out: &mut TurnOutput, coolant: Coolant) -> Result<(), CamError> {
-        let code = match coolant {
-            Coolant::Off => "M9",
-            Coolant::Flood => "M8",
-            Coolant::Mist => "M7",
-            Coolant::Air => {
-                return Err(CamError::new(format!(
-                    "{} has flood and mist coolant here, no air blast.",
-                    self.label()
-                )));
-            }
-        };
-        out.line(code);
-        Ok(())
+        linuxcnc_coolant(self.label(), out, coolant)
     }
 
     fn feed_per_minute(&self, out: &mut TurnOutput) {
@@ -751,9 +958,208 @@ impl TurningPost for LinuxCncTurning {
     }
 }
 
+/// LinuxCNC's coolant codes: flood M8, mist M7, off M9; air blast refused
+/// in words naming the dialect.
+fn linuxcnc_coolant(label: &str, out: &mut TurnOutput, coolant: Coolant) -> Result<(), CamError> {
+    let code = match coolant {
+        Coolant::Off => "M9",
+        Coolant::Flood => "M8",
+        Coolant::Mist => "M7",
+        Coolant::Air => {
+            return Err(CamError::new(format!(
+                "{label} has flood and mist coolant here, no air blast."
+            )));
+        }
+    };
+    out.line(code);
+    Ok(())
+}
+
+/// The order of the two numbers in a remapped T word (mitcad#2804), two
+/// digits each: the turret station and the tool's offset number (its
+/// station's when it has none of its own), which names the wear row
+/// (tool table entry 10000 + the number) the remap adds to the station's
+/// geometry offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TRemap {
+    /// `T<station><offset>`: station 3 with offset 13 is `T0313`.
+    StationOffset,
+    /// `T<offset><station>`: station 3 with offset 13 is `T1303`, as
+    /// LinuxCNC's own `lathe-fanucy` sample configuration reads it (the
+    /// wear row from the T number divided by 100, the tool from what is
+    /// left over).
+    OffsetStation,
+}
+
+/// LinuxCNC on a lathe whose T word is remapped to load the tool and
+/// apply its geometry and wear offsets (mitcad#2804): every tool change is
+/// the T word alone, `T<two numbers>` in the remap's order ([`TRemap`]),
+/// with no M6 and no G43, whatever the settings' tool length offset says,
+/// and the program's list of tools names the tools by the same T word. As
+/// on a Fanuc lathe the T word is the whole change: the remap changes the
+/// tool and applies its offsets, and an M6 after it is a second change
+/// that such a lathe's tool change may refuse (GitHub mitcad/Mitcad#949).
+/// Everything else is [`LinuxCncTurning`]'s own code (motion, G33
+/// threads, G30, the spindle, coolant and what it refuses), so the two
+/// cannot drift apart. Stations and offset numbers
+/// outside 1 to 99 do not fit the T word and are refused before posting.
+pub struct LinuxCncTurningRemappedT(pub TRemap);
+
+impl LinuxCncTurningRemappedT {
+    /// The T word of a tool: `T0313` or `T1303`.
+    pub fn t_word(&self, tool: &TurningTool) -> String {
+        let (first, second) = match self.0 {
+            TRemap::StationOffset => (tool.number, tool.offset_number()),
+            TRemap::OffsetStation => (tool.offset_number(), tool.number),
+        };
+        format!("T{first:02}{second:02}")
+    }
+}
+
+impl TurningPost for LinuxCncTurningRemappedT {
+    fn id(&self) -> &'static str {
+        match self.0 {
+            TRemap::StationOffset => "linuxcnc_turning_t_station_offset",
+            TRemap::OffsetStation => "linuxcnc_turning_t_offset_station",
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        match self.0 {
+            TRemap::StationOffset => "LinuxCNC (turning, T remap: station, offset)",
+            TRemap::OffsetStation => "LinuxCNC (turning, T remap: offset, station)",
+        }
+    }
+
+    fn extension(&self) -> &'static str {
+        LinuxCncTurning.extension()
+    }
+
+    fn start(&self, out: &mut TurnOutput, program: &TurningProgram) {
+        LinuxCncTurning.start(out, program);
+    }
+
+    fn header(&self, out: &mut TurnOutput, program: &TurningProgram) {
+        LinuxCncTurning.header(out, program);
+    }
+
+    fn modes(&self, out: &mut TurnOutput) {
+        LinuxCncTurning.modes(out);
+    }
+
+    fn footer(&self, out: &mut TurnOutput, program: &TurningProgram) {
+        LinuxCncTurning.footer(out, program);
+    }
+
+    // The remap loads the tool and applies its geometry and wear offsets:
+    // the T word alone, no M6 (a second change) and no G43 after it, which
+    // would apply the geometry alone again.
+    fn tool_change(&self, out: &mut TurnOutput, tool: &TurningTool) {
+        out.line(self.t_word(tool));
+    }
+
+    fn change_by_g30(&self) -> &'static str {
+        LinuxCncTurning.change_by_g30()
+    }
+
+    fn spindle_limit(&self, out: &mut TurnOutput, rpm: f64) {
+        LinuxCncTurning.spindle_limit(out, rpm);
+    }
+
+    fn spindle_on(&self, out: &mut TurnOutput, spindle: &TurnSpindle, direction: SpindleDirection) {
+        LinuxCncTurning.spindle_on(out, spindle, direction);
+    }
+
+    fn spindle_off(&self, out: &mut TurnOutput) {
+        LinuxCncTurning.spindle_off(out);
+    }
+
+    fn spindle_on_with(&self, out: &mut TurnOutput, spindle: &TurnSpindle, code: &str) {
+        LinuxCncTurning.spindle_on_with(out, spindle, code);
+    }
+
+    fn coolant(&self, out: &mut TurnOutput, coolant: Coolant) -> Result<(), CamError> {
+        linuxcnc_coolant(self.label(), out, coolant)
+    }
+
+    fn has_cycles(&self) -> bool {
+        LinuxCncTurning.has_cycles()
+    }
+
+    fn rough_cycle(&self, out: &mut TurnOutput, cycle: &TurnCycle, blocks: (u32, u32)) {
+        LinuxCncTurning.rough_cycle(out, cycle, blocks);
+    }
+
+    fn finish_cycle(&self, out: &mut TurnOutput, blocks: (u32, u32)) {
+        LinuxCncTurning.finish_cycle(out, blocks);
+    }
+
+    fn thread_cycle(&self, out: &mut TurnOutput, cycle: &TurnCycle) -> bool {
+        LinuxCncTurning.thread_cycle(out, cycle)
+    }
+
+    fn mills(&self) -> bool {
+        LinuxCncTurning.mills()
+    }
+
+    fn feed_per_minute(&self, out: &mut TurnOutput) {
+        LinuxCncTurning.feed_per_minute(out);
+    }
+
+    fn feed_per_rev(&self, out: &mut TurnOutput) {
+        LinuxCncTurning.feed_per_rev(out);
+    }
+
+    fn polar(&self, out: &mut TurnOutput, on: bool) {
+        LinuxCncTurning.polar(out, on);
+    }
+
+    fn cylindrical(&self, out: &mut TurnOutput, radius: Option<f64>) {
+        LinuxCncTurning.cylindrical(out, radius);
+    }
+
+    fn drill_cycle_code(&self, diameter: bool) -> Option<&'static str> {
+        LinuxCncTurning.drill_cycle_code(diameter)
+    }
+
+    fn thread_words(&self) -> (&'static str, char) {
+        LinuxCncTurning.thread_words()
+    }
+
+    fn control(&self) -> Control {
+        LinuxCncTurning.control()
+    }
+
+    fn hands_over(&self) -> bool {
+        LinuxCncTurning.hands_over()
+    }
+
+    fn tool_words(&self, tool: &TurningTool) -> String {
+        self.t_word(tool)
+    }
+
+    fn manual_refusal(&self, line: &str) -> Option<String> {
+        LinuxCncTurning.manual_refusal(line)
+    }
+
+    fn tool_refusal(&self, tool: &TurningTool) -> Option<String> {
+        let fits = |n: u32| (1..=99).contains(&n);
+        (!(fits(tool.number) && fits(tool.offset_number()))).then(|| {
+            "the tool's turret station and offset number must each be from 1 to 99 to fit \
+             the remapped T word."
+                .to_owned()
+        })
+    }
+}
+
 /// Every turning dialect.
 pub fn turning_dialects() -> Vec<Box<dyn TurningPost>> {
-    vec![Box::new(FanucTurning), Box::new(LinuxCncTurning)]
+    vec![
+        Box::new(FanucTurning),
+        Box::new(LinuxCncTurning),
+        Box::new(LinuxCncTurningRemappedT(TRemap::StationOffset)),
+        Box::new(LinuxCncTurningRemappedT(TRemap::OffsetStation)),
+    ]
 }
 
 /// The turning dialect with the id.
@@ -890,6 +1296,104 @@ fn release(
     out.forget();
 }
 
+/// The post's state between operations that a manual block changes
+/// (mitcad#2506).
+struct Between<'a> {
+    coolant: Coolant,
+    running: Option<SpindleDirection>,
+    tool: Option<&'a TurningTool>,
+    limit: Option<f64>,
+    speed: Option<TurnSpindle>,
+    sub: bool,
+}
+
+/// Writes a manual block (mitcad#2506, [`super::ManualBlock`]): into it
+/// the coolant off, the live tool and the C axis off, the tool at the
+/// change position (by G30 with `change_g30`, mitcad#2765), the spindle
+/// that holds the part stopped; its lines between the fencing comments;
+/// out of it the modes and the work offset
+/// (the sub-spindle's after the hand-over), the coolant and the spindle
+/// off, and nothing known of the tool, the spindle's speed and limit or
+/// where the tool is, so that the next operation writes them all.
+fn manual_block(
+    out: &mut TurnOutput,
+    dialect: &dyn TurningPost,
+    program: &TurningProgram,
+    block: &super::ManualBlock,
+    state: &mut Between<'_>,
+    live_state: &mut super::live::LiveState,
+) -> Result<(), CamError> {
+    let lines: Vec<&str> = block
+        .lines
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    for (k, line) in lines.iter().enumerate() {
+        if let Some(why) = dialect.manual_refusal(line) {
+            return Err(CamError::new(format!(
+                "The manual G-code {} cannot be written for {}: its line {} has {why}.",
+                block.name,
+                dialect.label(),
+                k + 1
+            )));
+        }
+    }
+    if state.coolant != Coolant::Off {
+        dialect.coolant(out, Coolant::Off)?;
+        state.coolant = Coolant::Off;
+    }
+    super::live::stop(out, dialect, program, live_state);
+    // The controller's G30 with `change_g30` (mitcad#2765).
+    to_change(out, dialect, program);
+    if state.running.is_some() {
+        stop_spindle(out, dialect, program, state.sub);
+        state.running = None;
+    }
+    out.notice(&format!(
+        "{}: {}, not simulated or read back",
+        super::MANUAL_BEGIN,
+        block.name
+    ));
+    for line in lines {
+        out.line(line);
+    }
+    out.notice(super::MANUAL_END);
+    // Nothing the block did is known.
+    out.forget();
+    *live_state = super::live::LiveState::default();
+    dialect.modes(out);
+    let offset = match (&program.hand_over, state.sub) {
+        (Some(h), true) => h.work_offset,
+        _ => program.work_offset,
+    };
+    out.line(format!("G{}", 53 + u32::from(offset)));
+    dialect.coolant(out, Coolant::Off)?;
+    stop_spindle(out, dialect, program, state.sub);
+    state.coolant = Coolant::Off;
+    state.running = None;
+    state.tool = None;
+    state.limit = None;
+    state.speed = None;
+    Ok(())
+}
+
+/// To the tool change position (mitcad#2765): a rapid to the program's
+/// change position, or with [`TurningProgram::change_g30`] the controller's
+/// own G30 straight from where the tool is, after which nothing of where the
+/// tool is or of the motion is known to the output, so that the next move
+/// writes its motion and both axes.
+fn to_change(out: &mut TurnOutput, dialect: &dyn TurningPost, program: &TurningProgram) {
+    if program.change_g30 {
+        out.line(dialect.change_block());
+        out.forget();
+    } else {
+        out.motion(&TurnMove::Rapid {
+            to: program.change_position,
+        });
+    }
+}
+
 /// Writes a turning program in a dialect.
 pub fn turning_post(
     program: &TurningProgram,
@@ -912,6 +1416,13 @@ pub fn turning_post(
             program.operations[first].name,
             dialect.label()
         )));
+    }
+    // Tools whose numbers the dialect's tool change cannot hold
+    // (mitcad#2804).
+    for op in &program.operations {
+        if let Some(why) = dialect.tool_refusal(&op.tool) {
+            return Err(CamError::new(format!("{}: {why}", op.name)));
+        }
     }
     let cycles = settings.canned_cycles && dialect.has_cycles();
     // Which roughing cycle each finishing cycle runs again, and the feed
@@ -936,6 +1447,7 @@ pub fn turning_post(
         }
     }
     let mut out = TurnOutput::new(settings);
+    out.set_digits(dialect.digits());
     let (thread_code, lead_word) = dialect.thread_words();
     out.set_thread_words(thread_code, lead_word);
     dialect.start(&mut out, program);
@@ -960,9 +1472,6 @@ pub fn turning_post(
         }
     }
     dialect.header(&mut out, program);
-    let change = TurnMove::Rapid {
-        to: program.change_position,
-    };
     let mut tool: Option<&TurningTool> = None;
     let mut coolant = Coolant::Off;
     let mut running: Option<SpindleDirection> = None;
@@ -978,6 +1487,33 @@ pub fn turning_post(
     let first_sub = program.first_sub();
     let mut sub = false;
     for (index, op) in program.operations.iter().enumerate() {
+        // The manual blocks before it (mitcad#2506).
+        for block in program.manual.iter().filter(|b| b.at == index) {
+            let mut state = Between {
+                coolant,
+                running,
+                tool,
+                limit,
+                speed,
+                sub,
+            };
+            manual_block(
+                &mut out,
+                dialect,
+                program,
+                block,
+                &mut state,
+                &mut live_state,
+            )?;
+            Between {
+                coolant,
+                running,
+                tool,
+                limit,
+                speed,
+                ..
+            } = state;
+        }
         if let Some(hand_over) = &program.hand_over {
             if Some(index) == grip_at {
                 if coolant != Coolant::Off {
@@ -1010,7 +1546,7 @@ pub fn turning_post(
                 }
                 super::live::stop_tool(&mut out, program, &mut live_state);
                 out.forget();
-                out.motion(&change);
+                to_change(&mut out, dialect, program);
                 dialect.tool_change(&mut out, &op.tool);
                 out.forget();
                 tool = Some(&op.tool);
@@ -1065,7 +1601,7 @@ pub fn turning_post(
                 coolant = Coolant::Off;
             }
             out.forget();
-            out.motion(&change);
+            to_change(&mut out, dialect, program);
             dialect.tool_change(&mut out, &op.tool);
             out.forget();
             tool = Some(&op.tool);
@@ -1159,11 +1695,37 @@ pub fn turning_post(
             }
         }
     }
+    // The manual blocks after the last operation, before the end
+    // (mitcad#2506).
+    let last = program.operations.len();
+    for block in program.manual.iter().filter(|b| b.at == last) {
+        let mut state = Between {
+            coolant,
+            running,
+            tool,
+            limit,
+            speed,
+            sub,
+        };
+        manual_block(
+            &mut out,
+            dialect,
+            program,
+            block,
+            &mut state,
+            &mut live_state,
+        )?;
+        Between {
+            coolant,
+            running,
+            ..
+        } = state;
+    }
     if coolant != Coolant::Off {
         dialect.coolant(&mut out, Coolant::Off)?;
     }
     super::live::stop(&mut out, dialect, program, &mut live_state);
-    out.motion(&change);
+    to_change(&mut out, dialect, program);
     if running.is_some() {
         stop_spindle(&mut out, dialect, program, sub);
     }

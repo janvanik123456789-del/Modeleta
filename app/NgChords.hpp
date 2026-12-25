@@ -61,7 +61,8 @@ struct NgGesture {
 };
 
 // How the mouse navigates (Tools > Options > Mouse and Navigation). `classic` is the chord machine below;
-// every other scheme is three drag gestures (orbit, pan, zoom). The wheel always zooms.
+// every other scheme is three drag gestures (orbit, pan, zoom). The wheel zooms in all but classic,
+// where it scrolls the tree (Ctrl + wheel zooms).
 struct NgMouseScheme {
     QString id = QStringLiteral("classic");
     NgGesture orbit, pan, zoom;

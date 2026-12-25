@@ -83,6 +83,8 @@ impl LinkResolver for Shop {
             build: None,
             rows: Default::default(),
             non_printable: self.flagged.lock().unwrap().contains(&request.component),
+            not_sectioned: false,
+            parts: Vec::new(),
         })
     }
 }
@@ -95,6 +97,7 @@ fn part(component: &str) -> LibraryPart {
         component: component.to_owned(),
         config: None,
         standard: String::new(),
+        part: None,
     }
 }
 

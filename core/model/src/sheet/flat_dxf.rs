@@ -14,7 +14,7 @@ use std::f64::consts::TAU;
 
 use mitcad_vec3::vec2::distance as dist;
 
-use super::flat::FlatBend;
+use super::flat::{FlatBead, FlatBend, FlatForm, FlatLine};
 use super::process::{OutputPreset, SheetProcess};
 use super::{BoundedCurve2Ext, MaterialRegion};
 use crate::expr::LengthUnit;
@@ -30,6 +30,15 @@ pub const BEND_UP: &str = "BEND_UP";
 pub const BEND_DOWN: &str = "BEND_DOWN";
 /// Tangent lines at both ends of each bend allowance (optional).
 pub const BEND_TANGENT: &str = "BEND_TANGENT";
+/// A Lofted Flange's lines where its flat regions meet regions formed
+/// smooth (mitcad#2512).
+pub const FACET_LINE: &str = "FACET_LINE";
+/// Beads (mitcad#2645): the outline each leaves on its face and its centre
+/// lines, a form on the flat blank.
+pub const BEAD: &str = "BEAD";
+/// Punched forms (mitcad#3121): each form formed, its footprint or a mark
+/// at its point, as its punch says.
+pub const FORM: &str = "FORM";
 
 /// What a Flat Pattern drawing holds and how it is written.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -39,6 +48,9 @@ pub struct FlatDxfOptions {
     pub unit: LengthUnit,
     /// Also the tangent lines of the bends.
     pub tangents: bool,
+    /// Also the fold lines of a pattern laid flat by triangulation, as
+    /// bend lines (mitcad#2442).
+    pub folds: bool,
     /// The sheet's process profile, whose output preset names the layers
     /// (mitcad#1939): metal's as they always were.
     pub process: SheetProcess,
@@ -49,6 +61,7 @@ impl Default for FlatDxfOptions {
         Self {
             unit: LengthUnit::Millimetre,
             tangents: false,
+            folds: false,
             process: SheetProcess::Metal,
         }
     }
@@ -164,6 +177,44 @@ pub fn drawing(
     bends: &[FlatBend],
     options: &FlatDxfOptions,
 ) -> Result<mitcad_dxf::Drawing, String> {
+    drawing_with_facets(regions, bends, &[], options)
+}
+
+/// [`drawing`] with a Lofted Flange's facet lines (mitcad#2512) on the
+/// layer [`FACET_LINE`], which the drawing has when there are some.
+pub fn drawing_with_facets(
+    regions: &[MaterialRegion],
+    bends: &[FlatBend],
+    facets: &[FlatLine],
+    options: &FlatDxfOptions,
+) -> Result<mitcad_dxf::Drawing, String> {
+    drawing_with_forms(regions, bends, facets, &[], options)
+}
+
+/// [`drawing_with_facets`] with the sheet's beads (mitcad#2645) on the
+/// layer [`BEAD`], which the drawing has when there are some.
+pub fn drawing_with_forms(
+    regions: &[MaterialRegion],
+    bends: &[FlatBend],
+    facets: &[FlatLine],
+    beads: &[FlatBead],
+    options: &FlatDxfOptions,
+) -> Result<mitcad_dxf::Drawing, String> {
+    drawing_with_punches(regions, bends, facets, beads, &[], options)
+}
+
+/// [`drawing_with_forms`] with the sheet's punched forms (mitcad#3121) on
+/// the layer [`FORM`], as each punch says they are drawn (formed, their
+/// footprints or a mark at each point); the drawing has the layer when
+/// there are some.
+pub fn drawing_with_punches(
+    regions: &[MaterialRegion],
+    bends: &[FlatBend],
+    facets: &[FlatLine],
+    beads: &[FlatBead],
+    forms: &[FlatForm],
+    options: &FlatDxfOptions,
+) -> Result<mitcad_dxf::Drawing, String> {
     use mitcad_dxf::Layer;
 
     let preset = OutputPreset::of(options.process);
@@ -181,8 +232,21 @@ pub fn drawing(
             } else {
                 &preset.cut_inner
             };
-            for (i, piece) in joined(pieces).into_iter().enumerate() {
+            // A Tear's slit (mitcad#4052) is one cut line: the contour
+            // closed across its mouth, the line on the contour's layer.
+            let (pieces, tears) = super::flat_tears::collapsed(joined(pieces));
+            for (i, piece) in pieces.into_iter().enumerate() {
                 curves.push((layer.clone(), format!("contour {l} piece {i}"), piece));
+            }
+            for (i, tear) in tears.into_iter().enumerate() {
+                curves.push((
+                    layer.clone(),
+                    format!("contour {l} tear {i}"),
+                    SegmentGeometry::Line {
+                        start: tear.start,
+                        end: tear.end,
+                    },
+                ));
             }
         }
     }
@@ -220,6 +284,28 @@ pub fn drawing(
             ));
         }
     }
+    for (i, line) in facets.iter().enumerate() {
+        curves.push((
+            FACET_LINE.to_owned(),
+            format!("facet line {i}"),
+            SegmentGeometry::Line {
+                start: line.start,
+                end: line.end,
+            },
+        ));
+    }
+    for bead in beads {
+        let name = format!("bead {}", bead.feature);
+        for piece in bead.outline.iter().chain(&bead.centerlines) {
+            curves.push((BEAD.to_owned(), name.clone(), piece.clone()));
+        }
+    }
+    for form in forms {
+        let name = format!("punch {}", form.feature);
+        for piece in &form.curves {
+            curves.push((FORM.to_owned(), name.clone(), piece.clone()));
+        }
+    }
     let mut drawing = crate::exchange::sketch_drawing(
         curves
             .iter()
@@ -238,6 +324,15 @@ pub fn drawing(
     }
     if options.tangents {
         names.push(BEND_TANGENT);
+    }
+    if !facets.is_empty() {
+        names.push(FACET_LINE);
+    }
+    if !beads.is_empty() {
+        names.push(BEAD);
+    }
+    if forms.iter().any(|f| !f.curves.is_empty()) {
+        names.push(FORM);
     }
     drawing.layers = names
         .into_iter()
@@ -285,12 +380,16 @@ const MAX_SAMPLES: usize = 512;
 /// The outline of a valid Flat Pattern's `regions` as a cut sheet takes
 /// it (mitcad#1980): each region's exterior and holes, consecutive pieces
 /// of one line or circle joined as the DXF drawing joins them; a curve
-/// that is no line or circle as points along it.
+/// that is no line or circle as points along it. A Tear's slit
+/// (mitcad#4188) is closed across its mouth, as the DXF drawing closes it:
+/// the cut sheet cuts it as the Flat Pattern's `tears` line, once.
 pub fn outline_loops(regions: &[MaterialRegion]) -> Result<Vec<FlatLoop>, String> {
     let mut out = Vec::new();
     for (r, region) in regions.iter().enumerate() {
         for (l, contour) in region.loops.iter().enumerate() {
             let mut exact: Vec<SegmentGeometry> = Vec::new();
+            let mut every: Vec<SegmentGeometry> = Vec::new();
+            let mut sampled: Vec<(SegmentGeometry, FlatPiece)> = Vec::new();
             let mut curved = false;
             let mut pieces: Vec<FlatPiece> = Vec::new();
             for edge in &contour.edges {
@@ -298,6 +397,7 @@ pub fn outline_loops(regions: &[MaterialRegion]) -> Result<Vec<FlatLoop>, String
                     .curve
                     .geometry_piece()
                     .map_err(|e| format!("contour {l} of region {r}: {e}"))?;
+                every.push(piece.clone());
                 match piece {
                     SegmentGeometry::Line { .. }
                     | SegmentGeometry::Arc { .. }
@@ -318,14 +418,38 @@ pub fn outline_loops(regions: &[MaterialRegion]) -> Result<Vec<FlatLoop>, String
                             .map(|i| edge.curve.point(t0 + (t1 - t0) * i as f64 / n as f64))
                             .collect::<Result<Vec<_>, _>>()
                             .map_err(|e| format!("contour {l} of region {r}: {e}"))?;
-                        pieces.push(FlatPiece::Polyline(points));
+                        let points = FlatPiece::Polyline(points);
+                        sampled.push((piece, points.clone()));
+                        pieces.push(points);
                     }
                 }
             }
             // Lines and arcs split at chart seams joined again, as in the
-            // DXF drawing; a loop with other curves keeps its pieces.
+            // DXF drawing, each Tear's notch closed across its mouth; a
+            // loop with other curves keeps its pieces unless it has a
+            // Tear, whose notch is found as `tears` finds it.
             if !curved {
-                pieces = joined(exact).iter().filter_map(flat_piece).collect();
+                let (closed, _) = super::flat_tears::collapsed(joined(exact));
+                pieces = closed.iter().filter_map(flat_piece).collect();
+            } else {
+                let (closed, tears) = super::flat_tears::collapsed(joined(every));
+                // The curves come through as they were: each its points.
+                let closed = closed
+                    .iter()
+                    .map(|piece| {
+                        flat_piece(piece).or_else(|| {
+                            sampled
+                                .iter()
+                                .find(|(geometry, _)| geometry == piece)
+                                .map(|(_, points)| points.clone())
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>();
+                if !tears.is_empty()
+                    && let Some(closed) = closed
+                {
+                    pieces = closed;
+                }
             }
             out.push(FlatLoop {
                 outer: l == 0,
@@ -369,6 +493,92 @@ fn flat_piece(geometry: &SegmentGeometry) -> Option<FlatPiece> {
         }),
         _ => None,
     }
+}
+
+/// The lengths of a Flat Pattern's boundary (mitcad#5421, GitHub
+/// mitcad/Mitcad#1740: Measure's Flat Pattern group), in mm.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoundaryLengths {
+    /// Every region's exterior contour: the blank's outer cutting
+    /// perimeter.
+    pub outer: f64,
+    /// Its holes and cut-outs added together.
+    pub inner: f64,
+}
+
+/// How many chords a curve that is no line or circle is measured with
+/// first; the length then refined from twice as many (Richardson).
+const LENGTH_CHORDS: usize = 1024;
+
+/// A contour piece's length: exact for a line, an arc and a circle; along
+/// the curve for an ellipse or a spline.
+fn piece_length(piece: &SegmentGeometry) -> Result<f64, String> {
+    match piece {
+        SegmentGeometry::Line { start, end } => Ok(dist(*start, *end)),
+        SegmentGeometry::Arc {
+            radius,
+            start_angle,
+            end_angle,
+            ..
+        } => {
+            Ok(radius
+                * (crate::sketch::geometry::angle_after(*start_angle, *end_angle) - start_angle))
+        }
+        SegmentGeometry::Circle { radius, .. } => Ok(TAU * radius),
+        other => {
+            let curve = super::BoundedCurve2::from_geometry(other.clone())?;
+            let (t0, t1) = (curve.range.first, curve.range.last);
+            let polyline = |n: usize| -> Result<f64, String> {
+                let mut total = 0.0;
+                let mut previous = curve.point(t0)?;
+                for i in 1..=n {
+                    let next = curve.point(t0 + (t1 - t0) * i as f64 / n as f64)?;
+                    total += dist(previous, next);
+                    previous = next;
+                }
+                Ok(total)
+            };
+            let coarse = polyline(LENGTH_CHORDS)?;
+            let fine = polyline(2 * LENGTH_CHORDS)?;
+            // A chord's error falls with the square of its length.
+            Ok((4.0 * fine - coarse) / 3.0)
+        }
+    }
+}
+
+/// The lengths of a valid Flat Pattern's boundary as its DXF drawing cuts
+/// it (`drawing_with_punches`'s CUT_OUTER and CUT_INNER): each region's
+/// first contour is outer, the others inner; consecutive pieces of one
+/// line or circle joined, a Tear's slit (mitcad#4052) closed across its
+/// mouth and cut once as its line. Bend lines, tangent lines, facet lines,
+/// beads and forms are no boundary.
+pub fn boundary_lengths(regions: &[MaterialRegion]) -> Result<BoundaryLengths, String> {
+    let mut lengths = BoundaryLengths {
+        outer: 0.0,
+        inner: 0.0,
+    };
+    for (r, region) in regions.iter().enumerate() {
+        for (l, contour) in region.loops.iter().enumerate() {
+            let pieces = contour
+                .edges
+                .iter()
+                .map(|e| e.curve.geometry_piece())
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("contour {l} of region {r}: {e}"))?;
+            let (pieces, tears) = super::flat_tears::collapsed(joined(pieces));
+            let mut length = tears.iter().map(|t| dist(t.start, t.end)).sum::<f64>();
+            for piece in &pieces {
+                length +=
+                    piece_length(piece).map_err(|e| format!("contour {l} of region {r}: {e}"))?;
+            }
+            if l == 0 {
+                lengths.outer += length;
+            } else {
+                lengths.inner += length;
+            }
+        }
+    }
+    Ok(lengths)
 }
 
 #[cfg(test)]

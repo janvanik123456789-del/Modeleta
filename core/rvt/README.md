@@ -9,7 +9,7 @@ materials), the building elements' parameters (mitcad#275) and the
 geometry the file keeps of its elements (B-reps, mitcad#333). It builds no
 bodies: the `.rvt` import (mitcad#274, mitcad#275, mitcad#333,
 `mitcad_import_rvt` in `core/import-rvt`, `core/ffi/src/rvt_import.rs`, the `import_rvt`
-command in [commands.md](../model-api/src/commands.md#rvt-import),
+command in [reference/import-export.md](../model-api/src/reference/import-export.md#rvt-import),
 `mitcad-cli import-rvt`, File › Open) builds the bodies through the
 model's geometry kernel.
 
@@ -911,7 +911,7 @@ arc's axis, the pieces joined (mitcad#390); a corner rounded in plan along
 a helix swept, mitred to its lines, and a free end on a sloped line cut
 plumb (mitcad#391); a rail's copies up a multistory stair moved up with
 it (mitcad#391). The design the import makes has the default geometric
-tolerance (0.01 mm) as its join tolerance (mitcad#397, [commands.md](../model-api/src/commands.md#combines-joins-within-the-join-tolerance-the-rvt-imports-tolerance)):
+tolerance (0.01 mm) as its join tolerance (mitcad#397, [reference/solid-features.md](../model-api/src/reference/solid-features.md#join-tolerance-of-imported-designs)):
 its joins, cuts and unions fuse within it where they fail exactly (a
 rail's sloped elliptical piece and the level arc after it meet in faces
 1.2 µm apart).
@@ -958,7 +958,8 @@ bound. Each limit is far above what real files hold:
   million triangles, with a note.
 - **Links**: a link's file name is looked for only as a bare name, and
   the path the project stores only below the project's folder (see
-  `core/ffi/src/rvt_import.rs`, `find_link`).
+  `mitcad_import_rvt::links::find_link`, tested in `core.import-rvt`,
+  mitcad#4444).
 
 ## The test corpus
 
@@ -977,7 +978,7 @@ agrees on its category, class, box (where the reference keeps the stored
 box: it trims walls at joins, cuts columns by walls and draws some by
 their type's profile), transform, type, type name, family name and level,
 and every material on its name, colour and transparency, with these
-explained differences (`tests/corpus.rs`):
+explained differences (`tests/read/corpus.rs`):
 
 - **Levels the reference finds by its own rules** (the nearest level below
   the box, a host of the same class, a constraint read by position) where
@@ -1052,7 +1053,7 @@ cubic feet, radians, kilograms); its definition tells what they are
 
 `cargo test -p mitcad-rvt` (`core.rvt` in ctest): the written project and
 family (container, pages, members, metadata, schema, walks, chains,
-element views, saved meshes) and `tests/corpus.rs` on the corpus (skipped
+element views, saved meshes) and `tests/read/corpus.rs` on the corpus (skipped
 without `MITCAD_RVT_CORPUS`; its files several at once, each in a thread
 of its own, the largest first: `MITCAD_CORPUS_JOBS`, else a quarter of
 the cores, at most 4; mitcad#875). The import: `core/import-rvt/src` (mock
@@ -1070,4 +1071,9 @@ edges),
 `core.exchange`,
 `cli.import_rvt`, `cli.import_rfa`,
 `rvt.corpus` (its project and its link check in child processes at
-once, mitcad#875) and `tools/ui-rvt-import-test.sh`.
+once, mitcad#875), `tools/ui-rvt-import-test.sh` (the test projects) and
+`tools/ui-rvt-import-corpus-test.sh` (the MIT project, a test of its own
+since mitcad#4802 with a time limit of 896 s from its known-good time: it
+waits up to 800 s for the project's report and prints the time its import
+took; that import is CPU time and took 4.2 times its fastest under a
+check's load, mitcad#4524).

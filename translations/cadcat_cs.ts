@@ -926,6 +926,42 @@
         <source>Surfacing</source>
         <translation>Návar</translation>
     </message>
+    <message>
+        <source>Qty</source>
+        <translation>Kusů</translation>
+    </message>
+    <message>
+        <source>Name</source>
+        <translation>Název</translation>
+    </message>
+    <message>
+        <source>Size/Supplier</source>
+        <translation>Rozměr/Dodavatel</translation>
+    </message>
+    <message>
+        <source>Standard - material - catalogue number</source>
+        <translation>Norma - normálie-materiál - katalogové číslo</translation>
+    </message>
+    <message>
+        <source>Drawing no.</source>
+        <translation>Číslo výkresu</translation>
+    </message>
+    <message>
+        <source>Item</source>
+        <translation>Poz.</translation>
+    </message>
+    <message>
+        <source>Table</source>
+        <translation>Tabulka</translation>
+    </message>
+    <message>
+        <source>A table filled in by hand</source>
+        <translation>Tabulka vyplňovaná ručně</translation>
+    </message>
+    <message>
+        <source>Click where the table's upper left corner goes</source>
+        <translation>Klikněte, kde bude levý horní roh tabulky</translation>
+    </message>
 </context>
 <context>
     <name>QObject</name>
@@ -1118,6 +1154,94 @@
 </context>
 <context>
     <name>cadcat</name>
+    <message>
+        <source> (model changed)</source>
+        <translation> (model změněn)</translation>
+    </message>
+    <message>
+        <source>The model was read again.</source>
+        <translation>Model byl načten znovu.</translation>
+    </message>
+    <message>
+        <source>The model was changed: Update reads it again.</source>
+        <translation>Model se změnil: tlačítko Aktualizovat ho načte znovu.</translation>
+    </message>
+    <message>
+        <source>Save into the &amp;Model</source>
+        <translation>Uložit do &amp;modelu</translation>
+    </message>
+    <message>
+        <source>Drawing%1</source>
+        <translation>Výkres%1</translation>
+    </message>
+    <message>
+        <source>The drawing was saved into %1.</source>
+        <translation>Výkres je uložen do %1.</translation>
+    </message>
+    <message>
+        <source>The drawing was saved into %1. The file %2 stays on the disk.</source>
+        <translation>Výkres je uložen do %1. Soubor %2 na disku zůstává.</translation>
+    </message>
+    <message>
+        <source>This drawing has no model.</source>
+        <translation>Tento výkres nemá model.</translation>
+    </message>
+    <message>
+        <source>Model of the Drawing</source>
+        <translation>Model výkresu</translation>
+    </message>
+    <message>
+        <source>Draw which of the open files?</source>
+        <translation>Který z otevřených souborů kreslit?</translation>
+    </message>
+    <message>
+        <source>The drawing now draws %1.</source>
+        <translation>Výkres nyní kreslí %1.</translation>
+    </message>
+    <message>
+        <source>View from 3D: Picked Edge Upright</source>
+        <translation>Pohled z 3D: vybraná hrana svisle</translation>
+    </message>
+    <message>
+        <source>View from 3D: Picked Edge Level</source>
+        <translation>Pohled z 3D: vybraná hrana vodorovně</translation>
+    </message>
+    <message>
+        <source>View from 3D as Turned</source>
+        <translation>Pohled z 3D, jak je natočen</translation>
+    </message>
+    <message>
+        <source>. Right click: the view as the 3D window shows it</source>
+        <translation>. Pravé tlačítko: pohled, jak ho ukazuje 3D okno</translation>
+    </message>
+    <message>
+        <source>The edge points at you: turn the view so that it is seen as a line</source>
+        <translation>Hrana míří k vám: natočte pohled tak, aby byla vidět jako čára</translation>
+    </message>
+    <message>
+        <source>Collapse Branch</source>
+        <translation>Sbalit</translation>
+    </message>
+    <message>
+        <source>Expand Branch</source>
+        <translation>Rozbalit</translation>
+    </message>
+    <message>
+        <source>Collapse All Parts</source>
+        <translation>Sbalit všechny díly</translation>
+    </message>
+    <message>
+        <source>Expand Whole Tree</source>
+        <translation>Rozbalit celý strom</translation>
+    </message>
+    <message>
+        <source>the chosen parts (%1)</source>
+        <translation>vybrané díly (%1)</translation>
+    </message>
+    <message>
+        <source>The view shows everything (parts clicked in the tree now: only those, Ctrl adds more). </source>
+        <translation>Pohled ukáže vše (když teď ve stromu kliknete na díly, jen je; Ctrl přidá další). </translation>
+    </message>
     <message>
         <source>Continue with a line</source>
         <translation>Pokračovat čárou</translation>
@@ -2759,9 +2883,9 @@
     </message>
     <message>
         <source>The left button alone selects and the right button alone opens the menu: neither can be a view change.
-The wheel always zooms about the cursor.</source>
+In the classic scheme the wheel scrolls the tree (Ctrl + wheel zooms); in the others it zooms about the cursor.</source>
         <translation>Samotné levé tlačítko vybírá a samotné pravé otevírá menu: ani jedno nemůže měnit pohled.
-Kolečko vždy zoomuje kolem kurzoru.</translation>
+V klasickém ovládání kolečko roluje stromem (Ctrl + kolečko zoomuje); v ostatních zoomuje ke kurzoru.</translation>
     </message>
     <message>
         <source>The left or the right button alone cannot orbit, pan or zoom: they select and open the menu. Add a key.</source>
@@ -5333,7 +5457,7 @@ Zkus menší délky, nebo jiné šíření (Tečné nebo Minimální).</translat
     </message>
     <message>
         <source>Click the two elements to hold against each other</source>
-        <translation>Klikni na dva prvky, které se mají držet vůči sobě</translation>
+        <translation>Klikněte na dva prvky, které se mají držet vůči sobě</translation>
     </message>
     <message>
         <source>The two elements must be on different components: that one is on %1 too</source>
@@ -5373,7 +5497,7 @@ Zkus menší délky, nebo jiné šíření (Tečné nebo Minimální).</translat
     </message>
     <message>
         <source>: click an element of the first component, then one of the second</source>
-        <translation>: klikni na prvek první součásti a pak na prvek druhé</translation>
+        <translation>: klikněte na prvek první součásti a pak na prvek druhé</translation>
     </message>
     <message>
         <source>Fix: click a component in the view or select it in the tree first</source>
@@ -11408,6 +11532,418 @@ Nahradit je díly sestavy?</translation>
         <source>Parallel plane (points: %1)</source>
         <translation>Rovnoběžná rovina (bodů: %1)</translation>
     </message>
+    <message>
+        <source>Show / Hide</source>
+        <translation>Zobrazit / skrýt</translation>
+    </message>
+    <message>
+        <source>Origin Planes</source>
+        <translation>Základní roviny</translation>
+    </message>
+    <message>
+        <source>Planes</source>
+        <translation>Roviny</translation>
+    </message>
+    <message>
+        <source>Wireframe Geometry</source>
+        <translation>Drátová geometrie</translation>
+    </message>
+    <message>
+        <source>Surface Geometry</source>
+        <translation>Plošná geometrie</translation>
+    </message>
+    <message>
+        <source>These sub-assemblies place a part more than once and stay inside their assembly:
+%1</source>
+        <translation>Tyto podsestavy obsahují některý díl víckrát a zůstávají uvnitř nadřazené sestavy:
+%1</translation>
+    </message>
+    <message>
+        <source>Not saved as files of their own:
+%1</source>
+        <translation>Neuloženo do vlastních souborů:
+%1</translation>
+    </message>
+    <message>
+        <source>Insert Part</source>
+        <translation>Vložit díl</translation>
+    </message>
+    <message>
+        <source>Insert Part: open or make an assembly first</source>
+        <translation>Vložit díl: nejdřív otevřete nebo založte sestavu</translation>
+    </message>
+    <message>
+        <source>Click in the view: each click places one copy.</source>
+        <translation>Klikněte do pohledu: každé kliknutí umístí jeden kus.</translation>
+    </message>
+    <message>
+        <source>Placed: %1</source>
+        <translation>Umístěno: %1</translation>
+    </message>
+    <message>
+        <source>Another File...</source>
+        <translation>Jiný soubor…</translation>
+    </message>
+    <message>
+        <source>Done</source>
+        <translation>Hotovo</translation>
+    </message>
+    <message>
+        <source>%1 could not be read</source>
+        <translation>%1 se nepodařilo přečíst</translation>
+    </message>
+    <message>
+        <source>Ground: click a component in the view or select it in the tree first</source>
+        <translation>Ukotvit: nejdřív klikněte na díl v pohledu nebo ho vyberte ve stromu</translation>
+    </message>
+    <message>
+        <source>Rigid Group: select two or more components first (Ctrl adds)</source>
+        <translation>Pevná skupina: nejdřív vyberte dva nebo více dílů (Ctrl přidává)</translation>
+    </message>
+    <message>
+        <source>Rigid Group: the components move as one</source>
+        <translation>Pevná skupina: díly se pohybují jako jeden</translation>
+    </message>
+    <message>
+        <source>OK keeps the constraint</source>
+        <translation>OK vazbu ponechá</translation>
+    </message>
+    <message>
+        <source>Change the value or click another second element</source>
+        <translation>Změňte hodnotu nebo klikněte na jiný druhý prvek</translation>
+    </message>
+    <message>
+        <source>face</source>
+        <translation>plocha</translation>
+    </message>
+    <message>
+        <source>edge</source>
+        <translation>hrana</translation>
+    </message>
+    <message>
+        <source>plane</source>
+        <translation>rovina</translation>
+    </message>
+    <message>
+        <source>cylinder</source>
+        <translation>válec</translation>
+    </message>
+    <message>
+        <source>cone</source>
+        <translation>kužel</translation>
+    </message>
+    <message>
+        <source>sphere</source>
+        <translation>koule</translation>
+    </message>
+    <message>
+        <source>torus</source>
+        <translation>anuloid</translation>
+    </message>
+    <message>
+        <source>axis</source>
+        <translation>osa</translation>
+    </message>
+    <message>
+        <source>line</source>
+        <translation>přímka</translation>
+    </message>
+    <message>
+        <source>circle</source>
+        <translation>kružnice</translation>
+    </message>
+    <message>
+        <source>point</source>
+        <translation>bod</translation>
+    </message>
+    <message>
+        <source>Rigid Group: the chosen components move as one</source>
+        <translation>Pevná skupina: vybrané díly se pohybují jako jeden</translation>
+    </message>
+    <message>
+        <source>Ground / Release: the chosen component stays in place (again: free)</source>
+        <translation>Ukotvit / uvolnit: vybraný díl zůstane na místě (znovu: volný)</translation>
+    </message>
+    <message>
+        <source>Constraint Marks</source>
+        <translation>Značky vazeb</translation>
+    </message>
+    <message>
+        <source>The constraint cannot hold: %1</source>
+        <translation>Vazbu nelze splnit: %1</translation>
+    </message>
+    <message>
+        <source>Interference Check</source>
+        <translation>Kontrola kolizí</translation>
+    </message>
+    <message>
+        <source>Check Again</source>
+        <translation>Zkontrolovat znovu</translation>
+    </message>
+    <message>
+        <source>Checking...</source>
+        <translation>Kontroluji...</translation>
+    </message>
+    <message>
+        <source>No parts run into each other.</source>
+        <translation>Žádné díly se neprostupují.</translation>
+    </message>
+    <message>
+        <source>Pairs found: %1. Click a pair to see it.</source>
+        <translation>Nalezeno dvojic: %1. Kliknutím ji ukážete.</translation>
+    </message>
+    <message>
+        <source>Interference Check: find the parts that run into each other</source>
+        <translation>Kontrola kolizí: najde díly, které se prostupují</translation>
+    </message>
+    <message>
+        <source>Also list contacts</source>
+        <translation>Zobrazit i dotyky</translation>
+    </message>
+    <message>
+        <source>Contact: %1 × %2
+%3 mm²</source>
+        <translation>Dotyk: %1 × %2
+%3 mm²</translation>
+    </message>
+    <message>
+        <source>Interferences</source>
+        <translation>Kolize</translation>
+    </message>
+    <message>
+        <source>Contacts</source>
+        <translation>Dotyky</translation>
+    </message>
+    <message>
+        <source>No parts touch.</source>
+        <translation>Žádné díly se nedotýkají.</translation>
+    </message>
+    <message>
+        <source>Contacts found: %1. Click one to see it.</source>
+        <translation>Nalezeno dotyků: %1. Kliknutím ho ukážete.</translation>
+    </message>
+    <message>
+        <source>Degrees of Freedom</source>
+        <translation>Stupně volnosti</translation>
+    </message>
+    <message>
+        <source>free degrees: %1</source>
+        <translation>volných stupňů: %1</translation>
+    </message>
+    <message>
+        <source>Can still move: %1. Fully held: %2. Fixed: %3.</source>
+        <translation>Pohyblivé: %1. Plně zavazbené: %2. Ukotvené: %3.</translation>
+    </message>
+    <message>
+        <source>Degrees of Freedom: what moves</source>
+        <translation>Stupně volnosti: co se hýbe</translation>
+    </message>
+    <message>
+        <source>Puts a part from a file into the assembly</source>
+        <translation>Vloží do sestavy díl ze souboru</translation>
+    </message>
+    <message>
+        <source>assembly component add part</source>
+        <translation>sestava součást vložit díl</translation>
+    </message>
+    <message>
+        <source>Lists the parts that run into each other or touch</source>
+        <translation>Vypíše díly, které se prostupují nebo dotýkají</translation>
+    </message>
+    <message>
+        <source>clash collision contact overlap</source>
+        <translation>kolize průnik dotyk</translation>
+    </message>
+    <message>
+        <source>Lists what can still move, with handles for it</source>
+        <translation>Vypíše, co se ještě může hýbat, s manipulátorem</translation>
+    </message>
+    <message>
+        <source>degrees of freedom constrained check</source>
+        <translation>stupně volnosti zavazbení kontrola</translation>
+    </message>
+    <message>
+        <source>Shows or hides the marks of the constraints</source>
+        <translation>Zobrazí nebo skryje značky vazeb</translation>
+    </message>
+    <message>
+        <source>constraint symbols visibility</source>
+        <translation>značky vazeb viditelnost</translation>
+    </message>
+    <message>
+        <source>Table</source>
+        <translation>Tabulka</translation>
+    </message>
+    <message>
+        <source>The file is not a drawing.</source>
+        <translation>Soubor není výkres.</translation>
+    </message>
+    <message>
+        <source>Drawing (*.mldrw)</source>
+        <translation>Výkres (*.mldrw)</translation>
+    </message>
+    <message>
+        <source>Only the drawings were saved. The changes of the model are not saved from a drawing file: make them in the file of the model, %1.</source>
+        <translation>Uložil se jen výkres. Změny modelu se z výkresového souboru neukládají: udělejte je v souboru modelu %1.</translation>
+    </message>
+    <message>
+        <source>New Drawing in a &amp;Separate File...</source>
+        <translation>Nový výkres v &amp;samostatném souboru...</translation>
+    </message>
+    <message>
+        <source>&amp;Merge the Drawings into the Model</source>
+        <translation>&amp;Sloučit výkresy do modelu</translation>
+    </message>
+    <message>
+        <source>Mo&amp;ve the Drawings to a Separate File...</source>
+        <translation>Přesunout výkresy do samostatného so&amp;uboru...</translation>
+    </message>
+    <message>
+        <source>New Drawing</source>
+        <translation>Nový výkres</translation>
+    </message>
+    <message>
+        <source>Move the Drawings</source>
+        <translation>Přesunout výkresy</translation>
+    </message>
+    <message>
+        <source>The drawings are in %1. Save the model to take them out of its file.</source>
+        <translation>Výkresy jsou v %1. Uložte model, aby z jeho souboru zmizely.</translation>
+    </message>
+    <message>
+        <source>The drawings were added to %1. Save the model to keep them; the drawing file stays on the disk.</source>
+        <translation>Výkresy byly přidány do %1. Uložte model, aby v něm zůstaly; soubor výkresu na disku zůstává.</translation>
+    </message>
+    <message>
+        <source>Where is the model %1?</source>
+        <translation>Kde je model %1?</translation>
+    </message>
+    <message>
+        <source>Which part or assembly does the drawing show?</source>
+        <translation>Který díl nebo sestavu má výkres zobrazit?</translation>
+    </message>
+    <message>
+        <source>New &amp;Drawing</source>
+        <translation>Nový &amp;výkres</translation>
+    </message>
+    <message>
+        <source>New &amp;Empty Drawing</source>
+        <translation>Prázdný v&amp;ýkres</translation>
+    </message>
+    <message>
+        <source>New &amp;Empty Drawing...</source>
+        <translation>Prázdný v&amp;ýkres...</translation>
+    </message>
+    <message>
+        <source>drawing</source>
+        <translation>vykres</translation>
+    </message>
+    <message>
+        <source>Only the drawings were saved. A drawing file does not keep a 3D model: make it in a part and draw that.</source>
+        <translation>Uložil se jen výkres. Výkresový soubor 3D model neuchovává: vytvořte ho v dílu a ten potom vykreslete.</translation>
+    </message>
+    <message>
+        <source>Drawings of the &amp;Parts</source>
+        <translation>Výkresy &amp;dílů</translation>
+    </message>
+    <message>
+        <source>The assembly has no parts to draw.</source>
+        <translation>Sestava nemá díly ke kreslení.</translation>
+    </message>
+    <message>
+        <source>The drawing could not be made.</source>
+        <translation>Výkres se nepodařilo vytvořit.</translation>
+    </message>
+    <message>
+        <source>Assembly</source>
+        <translation>Sestava</translation>
+    </message>
+    <message>
+        <source>Quantity: %1</source>
+        <translation>Počet kusů: %1</translation>
+    </message>
+    <message>
+        <source>Save the assembly first.</source>
+        <translation>Nejprve uložte sestavu.</translation>
+    </message>
+    <message>
+        <source>Section Analysis</source>
+        <translation>Analýza řezu</translation>
+    </message>
+    <message>
+        <source>Section Analysis: cut the view at a plane and read the cross section</source>
+        <translation>Analýza řezu: ořízne pohled rovinou a změří průřez</translation>
+    </message>
+    <message>
+        <source>Section area: %1 mm²
+Outline length: %2 mm</source>
+        <translation>Obsah průřezu: %1 mm²
+Délka obrysu: %2 mm</translation>
+    </message>
+    <message>
+        <source>Picked face</source>
+        <translation>vybraná plocha</translation>
+    </message>
+    <message>
+        <source>Picked edge</source>
+        <translation>vybraná hrana</translation>
+    </message>
+    <message>
+        <source>in the plane (or pick an edge)</source>
+        <translation>v rovině (nebo vyberte hranu)</translation>
+    </message>
+    <message>
+        <source>Section Analysis: open a part or an assembly first</source>
+        <translation>Analýza řezu: nejprve otevřete díl nebo sestavu</translation>
+    </message>
+    <message>
+        <source>Section Analysis: the model has no body to cut</source>
+        <translation>Analýza řezu: model nemá žádné těleso k řezu</translation>
+    </message>
+    <message>
+        <source>Flip</source>
+        <translation>Převrátit</translation>
+    </message>
+    <message>
+        <source>Pick a flat face to cut along it, a straight edge to turn about it, or drag the arrow.</source>
+        <translation>Vyberte rovinnou plochu pro řez, přímou hranu jako osu natočení, nebo táhněte šipku.</translation>
+    </message>
+    <message>
+        <source>Cuts the view at a plane and reads the cross section</source>
+        <translation>Ořízne pohled rovinou a změří průřez</translation>
+    </message>
+    <message>
+        <source>cut clip area</source>
+        <translation>řez ořez obsah</translation>
+    </message>
+    <message>
+        <source>Through the hole&apos;s axis</source>
+        <translation>osou díry</translation>
+    </message>
+    <message>
+        <source>Pick a flat face to cut along it, a hole to cut through its axis, a straight edge to turn about it, or drag the arrow (it holds at hole axes).</source>
+        <translation>Vyberte rovinnou plochu pro řez, díru pro řez její osou, přímou hranu jako osu natočení, nebo táhněte šipku (u os děr se zachytí).</translation>
+    </message>
+    <message>
+        <source>Analysis</source>
+        <translation>Analýza</translation>
+    </message>
+    <message>
+        <source>Edit Section Analysis</source>
+        <translation>Upravit analýzu řezu</translation>
+    </message>
+    <message>
+        <source>Flip Section Analysis</source>
+        <translation>Obrátit analýzu řezu</translation>
+    </message>
+    <message>
+        <source>Keep in the tree</source>
+        <translation>Uložit do stromu</translation>
+    </message>
+    <message>
+        <source>That plane is not under a component of this product</source>
+        <translation>Ta rovina nepatří žádnému dílu této sestavy</translation>
+    </message>
 </context>
 <context>
     <name>cadcat::NgShell</name>
@@ -12463,6 +12999,42 @@ Nahradit je díly sestavy?</translation>
         <source>&amp;Import...</source>
         <translation>&amp;Importovat...</translation>
     </message>
+    <message>
+        <source>Insert &amp;Part...</source>
+        <translation>Vložit &amp;díl…</translation>
+    </message>
+    <message>
+        <source>&amp;Ground / Release</source>
+        <translation>U&amp;kotvit / uvolnit</translation>
+    </message>
+    <message>
+        <source>Rigid Grou&amp;p</source>
+        <translation>Pevná &amp;skupina</translation>
+    </message>
+    <message>
+        <source>&amp;Interference Check...</source>
+        <translation>&amp;Kontrola kolizí...</translation>
+    </message>
+    <message>
+        <source>&amp;Help</source>
+        <translation>&amp;Nápověda</translation>
+    </message>
+    <message>
+        <source>Open &amp;Log Folder</source>
+        <translation>Otevřít složku &amp;záznamů</translation>
+    </message>
+    <message>
+        <source>&amp;About Modeleta</source>
+        <translation>O &amp;programu Modeleta</translation>
+    </message>
+    <message>
+        <source>About &amp;Qt</source>
+        <translation>O &amp;Qt</translation>
+    </message>
+    <message>
+        <source>&lt;h3&gt;Modeleta %1&lt;/h3&gt;&lt;p&gt;A parametric 3D CAD: parts, assemblies and drawings.&lt;/p&gt;&lt;p&gt;Its kernel started as a changed copy of Mitcad (MIT License). It is built with Qt and Open CASCADE Technology.&lt;/p&gt;&lt;p&gt;MIT License.&lt;/p&gt;</source>
+        <translation>&lt;h3&gt;Modeleta %1&lt;/h3&gt;&lt;p&gt;Parametrický 3D CAD: díly, sestavy a výkresy.&lt;/p&gt;&lt;p&gt;Jeho jádro vzniklo jako upravená kopie programu Mitcad (licence MIT). Staví na Qt a Open CASCADE Technology.&lt;/p&gt;&lt;p&gt;Licence MIT.&lt;/p&gt;</translation>
+    </message>
 </context>
 <context>
     <name>mitcad::drawings::DrawingBookDialog</name>
@@ -12580,6 +13152,46 @@ Nahradit je díly sestavy?</translation>
 </context>
 <context>
     <name>mitcad::drawings::DrawingWorkspace</name>
+    <message>
+        <source>Sheet Width</source>
+        <translation>Šířka listu</translation>
+    </message>
+    <message>
+        <source>Sheet Height</source>
+        <translation>Výška listu</translation>
+    </message>
+    <message>
+        <source>OK</source>
+        <translation>OK</translation>
+    </message>
+    <message>
+        <source>Properties</source>
+        <translation>Vlastnosti</translation>
+    </message>
+    <message>
+        <source>Cancel Dimension</source>
+        <translation>Zrušit kótu</translation>
+    </message>
+    <message>
+        <source>Shortest Distance</source>
+        <translation>Nejkratší vzdálenost</translation>
+    </message>
+    <message>
+        <source>Vertical Dimension</source>
+        <translation>Svislá kóta</translation>
+    </message>
+    <message>
+        <source>Horizontal Dimension</source>
+        <translation>Vodorovná kóta</translation>
+    </message>
+    <message>
+        <source>Automatic by the Pointer</source>
+        <translation>Automaticky podle myši</translation>
+    </message>
+    <message>
+        <source>Custom…</source>
+        <translation>Vlastní…</translation>
+    </message>
     <message>
         <source>a body</source>
         <translation>těleso</translation>
@@ -13792,6 +14404,18 @@ Nahradit je díly sestavy?</translation>
         <source>The label under the view</source>
         <translation>Popis pod pohledem</translation>
     </message>
+    <message>
+        <source>Position number</source>
+        <translation>Číslo pozice</translation>
+    </message>
+    <message>
+        <source>Position number…</source>
+        <translation>Číslo pozice…</translation>
+    </message>
+    <message>
+        <source>Balloon</source>
+        <translation>Praporek</translation>
+    </message>
 </context>
 <context>
     <name>mitcad::drawings::DrawingsPanel</name>
@@ -13814,6 +14438,168 @@ Nahradit je díly sestavy?</translation>
     <message numerus="yes">
         <source>%1: %n sheet(s)</source>
         <translation><numerusform>%1: počet listů: %n</numerusform><numerusform>%1: počet listů: %n</numerusform><numerusform>%1: počet listů: %n</numerusform></translation>
+    </message>
+</context>
+<context>
+    <name>PartsTable</name>
+    <message>
+        <source>Qty</source>
+        <translation>Kusů</translation>
+    </message>
+    <message>
+        <source>Name</source>
+        <translation>Název</translation>
+    </message>
+    <message>
+        <source>Size/Supplier</source>
+        <translation>Rozměr/Dodavatel</translation>
+    </message>
+    <message>
+        <source>Standard - material - catalogue number</source>
+        <translation>Norma - normálie-materiál - katalogové číslo</translation>
+    </message>
+    <message>
+        <source>Drawing no.</source>
+        <translation>Číslo výkresu</translation>
+    </message>
+    <message>
+        <source>Item</source>
+        <translation>Poz.</translation>
+    </message>
+    <message>
+        <source>Parts List</source>
+        <translation>Kusovník</translation>
+    </message>
+    <message>
+        <source>Add Row</source>
+        <translation>Přidat řádek</translation>
+    </message>
+    <message>
+        <source>Delete Rows</source>
+        <translation>Smazat řádky</translation>
+    </message>
+    <message>
+        <source>Table</source>
+        <translation>Tabulka</translation>
+    </message>
+    <message>
+        <source>Add Column</source>
+        <translation>Přidat sloupec</translation>
+    </message>
+    <message>
+        <source>Delete Columns</source>
+        <translation>Smazat sloupce</translation>
+    </message>
+    <message>
+        <source>Columns</source>
+        <translation>Sloupce</translation>
+    </message>
+    <message>
+        <source>Rows</source>
+        <translation>Řádky</translation>
+    </message>
+    <message>
+        <source>Black</source>
+        <translation>Černá</translation>
+    </message>
+    <message>
+        <source>White</source>
+        <translation>Bílá</translation>
+    </message>
+    <message>
+        <source>Red</source>
+        <translation>Červená</translation>
+    </message>
+    <message>
+        <source>Green</source>
+        <translation>Zelená</translation>
+    </message>
+    <message>
+        <source>Blue</source>
+        <translation>Modrá</translation>
+    </message>
+    <message>
+        <source>Yellow</source>
+        <translation>Žlutá</translation>
+    </message>
+    <message>
+        <source>Cyan</source>
+        <translation>Azurová</translation>
+    </message>
+    <message>
+        <source>Magenta</source>
+        <translation>Purpurová</translation>
+    </message>
+    <message>
+        <source>Orange</source>
+        <translation>Oranžová</translation>
+    </message>
+    <message>
+        <source>Gray</source>
+        <translation>Šedá</translation>
+    </message>
+    <message>
+        <source>Other…</source>
+        <translation>Jiná…</translation>
+    </message>
+    <message>
+        <source>None</source>
+        <translation>Žádná</translation>
+    </message>
+    <message>
+        <source>Default size</source>
+        <translation>Výchozí velikost</translation>
+    </message>
+    <message>
+        <source>Bold</source>
+        <translation>Tučné</translation>
+    </message>
+    <message>
+        <source>Italic</source>
+        <translation>Kurzíva</translation>
+    </message>
+    <message>
+        <source>Underline</source>
+        <translation>Podtržené</translation>
+    </message>
+    <message>
+        <source>Left</source>
+        <translation>Vlevo</translation>
+    </message>
+    <message>
+        <source>Center</source>
+        <translation>Na střed</translation>
+    </message>
+    <message>
+        <source>Right</source>
+        <translation>Vpravo</translation>
+    </message>
+    <message>
+        <source>Text Colour</source>
+        <translation>Barva textu</translation>
+    </message>
+    <message>
+        <source>Cell Colour</source>
+        <translation>Barva buňky</translation>
+    </message>
+    <message>
+        <source>B</source>
+        <comment>bold</comment>
+        <translation>T</translation>
+    </message>
+    <message>
+        <source>I</source>
+        <comment>italic</comment>
+        <translation>K</translation>
+    </message>
+    <message>
+        <source>U</source>
+        <comment>underline</comment>
+        <translation>P</translation>
+    </message>
+    <message>
+        <source>Insert a sign</source>
+        <translation>Vložit značku</translation>
     </message>
 </context>
 </TS>

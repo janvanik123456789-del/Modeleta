@@ -546,10 +546,65 @@ fn process(path: &str, verbose: bool, t: &mut Totals, print: bool) {
                         for i in b.issues.iter().chain(&c.messages).take(12) {
                             println!("    {i}");
                         }
+                        print_free_edges(&b.body);
                     }
                 }
             }
         }
+    }
+}
+
+/// The free edges of a body (used by one face only) with -v: each edge's
+/// curve, its parameter range, its ends and middle, the face's surface, and
+/// the nearest other free edge (by its middle) with the distances of the
+/// ends, so that a gap of two coincident edges the file never joined shows
+/// as such (mitcad#2731: a connector's 474-face body read as a sheet with
+/// four free edges).
+fn print_free_edges(body: &mitcad_f3d::brep::Body) {
+    let free = body.free_edges();
+    if free.is_empty() {
+        return;
+    }
+    let ends = |e: usize| {
+        let edge = &body.edges[e];
+        let a = body.vertices[edge.vertices[0]].point;
+        let b = body.vertices[edge.vertices[1]].point;
+        let m = body.curves[edge.curve].eval((edge.t[0] + edge.t[1]) / 2.0);
+        (a, b, m)
+    };
+    let dist = |p: [f64; 3], q: [f64; 3]| {
+        ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt()
+    };
+    let round = |p: [f64; 3]| p.map(|v| (v * 1e4).round() / 1e4);
+    for &(e, f) in free.iter().take(16) {
+        let edge = &body.edges[e];
+        let (a, b, m) = ends(e);
+        let nearest = free
+            .iter()
+            .filter(|(o, _)| *o != e)
+            .map(|&(o, of)| {
+                let (oa, ob, om) = ends(o);
+                let same = dist(a, oa).max(dist(b, ob));
+                let swapped = dist(a, ob).max(dist(b, oa));
+                (dist(m, om), o, of, same.min(swapped))
+            })
+            .min_by(|x, y| x.0.total_cmp(&y.0));
+        println!(
+            "    free edge {e} ({}, t {:.6}..{:.6}, tolerance {:.2e}) of face {f} ({}): {:?} -> {:?}, middle {:?}{}",
+            body.curves[edge.curve].kind(),
+            edge.t[0],
+            edge.t[1],
+            edge.tolerance,
+            body.surfaces[body.faces[f].surface].kind(),
+            round(a),
+            round(b),
+            round(m),
+            nearest
+                .map(|(d, o, of, ends)| format!(
+                    "; nearest free edge {o} of face {of}: middles {d:.2e} apart, ends {ends:.2e}"
+                ))
+                .unwrap_or_default()
+        );
     }
 }
 
@@ -764,7 +819,7 @@ fn cmd_off_timeline(files: &[String]) -> Result<(), String> {
             let Some(s) = design::find_design_streams(&doc).map_err(|e| e.to_string())? else {
                 continue;
             };
-            let seg = design::Segment::parse(&s.meta, s.bulk).map_err(|e| e.to_string())?;
+            let seg = s.into_segment().map_err(|e| e.to_string())?;
             let dec = decode::decode(&seg);
             let timeline: HashMap<u64, usize> =
                 dec.timeline.iter().map(|t| (t.id, t.pos)).collect();
@@ -980,7 +1035,7 @@ fn cmd_presentations(path: &str) -> Result<(), String> {
         let Some(s) = design::find_design_streams(&doc).map_err(|e| e.to_string())? else {
             continue;
         };
-        let seg = design::Segment::parse(&s.meta, s.bulk).map_err(|e| e.to_string())?;
+        let seg = s.into_segment().map_err(|e| e.to_string())?;
         for o in &seg.objects {
             let d = seg.data(o);
             let mut items: Vec<(usize, String)> = Vec::new();
@@ -1037,7 +1092,7 @@ fn cmd_edge_curves(path: &str) -> Result<(), String> {
         let Some(s) = design::find_design_streams(&doc).map_err(|e| e.to_string())? else {
             continue;
         };
-        let seg = design::Segment::parse(&s.meta, s.bulk).map_err(|e| e.to_string())?;
+        let seg = s.into_segment().map_err(|e| e.to_string())?;
         let mut classes_seen: BTreeMap<String, (usize, usize)> = BTreeMap::new();
         let mut without = 0;
         for o in seg.objects_of(classes::FACE_REF) {
@@ -1159,7 +1214,7 @@ fn cmd_attrs(path: &str, key: &str, value: Option<&str>) -> Result<(), String> {
         let Some(s) = design::find_design_streams(&doc).map_err(|e| e.to_string())? else {
             continue;
         };
-        let seg = design::Segment::parse(&s.meta, s.bulk).map_err(|e| e.to_string())?;
+        let seg = s.into_segment().map_err(|e| e.to_string())?;
         for o in &seg.objects {
             let Some(root) = seg.root_part(seg.data(o)) else {
                 continue;
@@ -1210,7 +1265,7 @@ fn cmd_objects(path: &str, class: &str, max: Option<usize>) -> Result<(), String
         let Some(s) = design::find_design_streams(&doc).map_err(|e| e.to_string())? else {
             continue;
         };
-        let seg = design::Segment::parse(&s.meta, s.bulk).map_err(|e| e.to_string())?;
+        let seg = s.into_segment().map_err(|e| e.to_string())?;
         let mut shown = 0;
         let id = prefix
             .strip_prefix("ID:")

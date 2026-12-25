@@ -19,6 +19,8 @@ mod relief;
 pub(crate) use relief::corner_relief;
 // The rules' corner relief at a flange's corners (mitcad#2342).
 pub(crate) use relief::corner_reliefs_key;
+// The reliefs a Join's material fills, cut again (mitcad#5177).
+pub(crate) use relief::{bend_relief_tools, corner_relief_tools};
 // A face joined coplanar to a sheet's panel (mitcad#242).
 mod join;
 pub(crate) use join::join_face;
@@ -29,6 +31,8 @@ mod perforate;
 pub(crate) use perforate::perforate;
 mod convert;
 pub(crate) use convert::convert;
+// Panelize's panels as sheet parts (mitcad#3337).
+pub(crate) use convert::{PanelPlate, panel_plate};
 // The plane of a flange's profile sketch on the flange's wall (mitcad#1776).
 mod profile_plane;
 pub(crate) use profile_plane::{flange_wall_plane, wall_flange_key};
@@ -37,6 +41,48 @@ pub(crate) mod flange_edges;
 // Convert to Sheet Metal of cylindrical and conical faces and their Flat
 // Pattern (mitcad#2435).
 pub(crate) mod curved;
+// Approximate flat patterns of curved faces by triangulation (mitcad#2442).
+pub(crate) mod triangulated;
+// Lofted Flange: a transition made as sheet between two profiles
+// (mitcad#2512).
+pub(crate) mod lofted;
+pub(crate) use lofted::lofted_flange;
+// Bead: ribs pressed into a panel along sketch lines (mitcad#2645).
+pub(crate) mod bead;
+pub(crate) use bead::bead;
+// Sheet Cut to a plane: free ends of flat faces trimmed at right angles to
+// their material (mitcad#2675).
+pub(crate) mod plane_trim;
+// Contour Roll: an open profile turned about an axis into a rolled sheet
+// (mitcad#3126).
+pub(crate) mod roll;
+pub(crate) use roll::contour_roll;
+// Extend: a free edge of a flat panel moved outward in its plane
+// (mitcad#3117).
+pub(crate) mod extend;
+pub(crate) use extend::extend;
+// Punch: library forms placed at points of a panel (mitcad#3121).
+pub(crate) mod punch;
+pub(crate) use punch::punch;
+// A flange's height, angle and width from picked geometry (mitcad#3125).
+mod flange_refs;
+// Contour Flange on an edge: a cross-section's bends and walls added to a
+// sheet (mitcad#3127).
+mod contour_flange;
+pub(crate) use contour_flange::contour_flange;
+// Corner Seam and Rip on an existing sheet (mitcad#3123).
+mod seam;
+pub(crate) use seam::{corner_seam, rip};
+// Extend of a double bend between faces of different spans (mitcad#3266).
+mod double_extend;
+// Where a flange's sizes are drawn while its panel is open (mitcad#3717).
+mod flange_sizes;
+// One side where a flange's trim continues the outline in a line
+// (mitcad#3877).
+mod sides;
+// How a Fold's bend meets the material past an end of its line
+// (mitcad#4595).
+mod fold_ends;
 
 use super::*;
 use crate::features::sheet::SheetRulesDef;
@@ -50,8 +96,110 @@ pub(super) fn read<K: Kernel>(
     ctx: &mut EvalContext<'_, K>,
     body: BodyUid,
 ) -> Result<(SheetState, SheetRulesDef<f64>), String> {
+    let (state, rules) = read_any(ctx, body)?;
+    refuse_lofted(&state)?;
+    Ok((state, rules))
+}
+
+/// A Lofted Flange's transition (mitcad#2512) is made by its feature;
+/// Sheet Cut, Flange and Hem take it on their own (mitcad#2575).
+fn refuse_lofted(state: &SheetState) -> Result<(), String> {
+    if lofted::lofted_panel(state).is_some() {
+        return Err(
+            "a lofted flange's sheet takes Sheet Cut, and Flange and Hem on a straight edge of a \
+             flat facet; other sheet metal features (bends, folds, unfolds, corners) not yet: \
+             edit the lofted flange itself, or cut it with Hole or a cutting Extrude"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// [`read`] of a sheet of any component, its body read where it is
+/// (mitcad#3176): a cut across the components of an assembly re-derives
+/// the sheets it cuts there, a piece an earlier assembly cut machined among
+/// them. A body of the feature's own component is read as [`read`] reads it.
+pub(super) fn read_owned<K: Kernel>(
+    ctx: &mut EvalContext<'_, K>,
+    body: BodyUid,
+) -> Result<(SheetState, SheetRulesDef<f64>), String> {
+    match ctx.env.owners.get(&body).copied() {
+        Some(owner) if owner != ctx.component() => {
+            ctx.body_in(owner, body)?;
+            let (state, rules) = sheet_of(ctx, body)?;
+            refuse_lofted(&state)?;
+            Ok((state, rules))
+        }
+        _ => read(ctx, body),
+    }
+}
+
+/// [`read`] of any valid sheet, a Lofted Flange's among them
+/// (mitcad#2575).
+pub(super) fn read_any<K: Kernel>(
+    ctx: &mut EvalContext<'_, K>,
+    body: BodyUid,
+) -> Result<(SheetState, SheetRulesDef<f64>), String> {
+    ctx.body(body)?;
+    sheet_of(ctx, body)
+}
+
+/// The valid sheet of `body` and its rules, its shape read already.
+fn sheet_of<K: Kernel>(
+    ctx: &mut EvalContext<'_, K>,
+    body: BodyUid,
+) -> Result<(SheetState, SheetRulesDef<f64>), String> {
+    let state = ctx.require_sheet(body)?;
+    // A sheet laid flat by triangulation is not changed (mitcad#2442).
+    triangulated::refuse(&state)?;
+    // A Contour Roll's sheet is made by its feature (mitcad#3126); Sheet
+    // Cut takes it on its own ([`read_rolled`], mitcad#5356).
+    if roll::rolled_panel(&state).is_some() {
+        return Err(if state.charts.len() == 1 {
+            ROLL_REFUSAL
+        } else {
+            JOINED_ROLL_REFUSAL
+        }
+        .into());
+    }
+    checked(ctx, state)
+}
+
+/// Why sheet metal features other than Sheet Cut refuse a Contour Roll's
+/// sheet (mitcad#3126, mitcad#5356).
+const ROLL_REFUSAL: &str = "a contour roll's sheet takes Sheet Cut, and holes and cuts through \
+     its thickness made by other features; other sheet metal features do not take it yet: edit \
+     the contour roll itself";
+
+/// Why every feature refuses the sheet of a Contour Roll joined to a
+/// sheet's edge (mitcad#3216).
+const JOINED_ROLL_REFUSAL: &str = "a contour roll joined to a sheet's edge is changed by editing \
+     the contour roll: other features do not take it as sheet metal yet";
+
+/// [`read_any`] of a Contour Roll's sheet (mitcad#5356: Sheet Cut takes it,
+/// as it takes a Lofted Flange's): a roll of its own, not one joined to a
+/// sheet's edge, whose sheet the roll's chart alone is.
+pub(super) fn read_rolled<K: Kernel>(
+    ctx: &mut EvalContext<'_, K>,
+    body: BodyUid,
+) -> Result<(SheetState, SheetRulesDef<f64>), String> {
     ctx.body(body)?;
     let state = ctx.require_sheet(body)?;
+    triangulated::refuse(&state)?;
+    if roll::rolled_panel(&state).is_none() {
+        return sheet_of(ctx, body);
+    }
+    if state.charts.len() != 1 {
+        return Err(JOINED_ROLL_REFUSAL.into());
+    }
+    checked(ctx, state)
+}
+
+/// The sheet `state` with its rules, when its charts are current.
+fn checked<K: Kernel>(
+    ctx: &mut EvalContext<'_, K>,
+    state: SheetState,
+) -> Result<(SheetState, SheetRulesDef<f64>), String> {
     let rules = ctx.sheet_rules(state.rules)?;
     if state.algorithm != ALGORITHM_VERSION || state.charts.is_empty() {
         return Err("sheet material charts require recomputation".into());
@@ -95,6 +243,7 @@ pub(crate) fn overlay_refusal<K: Kernel>(
                     .feature(feature)
                     .map_or(super::EdgeChange::Other, |f| super::EdgeChange::of(&f.def))
             },
+            noted: &|_| None,
         },
     )
 }
@@ -367,6 +516,9 @@ pub(crate) fn partition(
         .opened
         .retain(|o| domains.contains(&SheetDomainRef::Bend(o.bend)));
     piece
+        .opened_panels
+        .retain(|o| domains.contains(&SheetDomainRef::Panel(o.panel)));
+    piece
         .lineage
         .retain(|l| domains.contains(&l.boundary.domain));
     Ok(piece)
@@ -468,6 +620,15 @@ pub(super) fn boundary<'a>(
             (direct || alias).then_some((e, direct))
         })
         .collect();
+    if candidates.is_empty() {
+        return Err("sheet boundary reference is unavailable".into());
+    }
+    // A point of the picked piece (mitcad#3726) chooses among fragments of
+    // one piece, and refuses when the piece it lay on is gone rather than
+    // taking a neighbouring stretch of the edge.
+    if let Some(at) = reference.at {
+        return held(&candidates, at);
+    }
     // The piece itself before a piece that inherited its alias when it was
     // split off (mitcad#280).
     let direct: Vec<&MaterialEdge> = candidates
@@ -484,12 +645,88 @@ pub(super) fn boundary<'a>(
         .next()
         .ok_or("sheet boundary reference is unavailable")?;
     if edges.next().is_some() {
-        return Err(
-            "sheet boundary reference is ambiguous; select an explicit piece and parameter range"
-                .into(),
-        );
+        return Err(AMBIGUOUS.into());
     }
     Ok(found)
+}
+
+/// The refusal of a boundary reference that several pieces of the sheet's
+/// edge answer (mitcad#3726: the stretches on both sides of a partial
+/// flange, picked without a point).
+const AMBIGUOUS: &str = "the selected edge of the sheet runs in several separate pieces: select \
+                         the piece you mean in the view again";
+
+/// The candidate of [`boundary`] that holds the reference's chart point
+/// `at` ([`holds`]): a piece itself before a piece that inherited its
+/// alias, then the one nearest across.
+fn held<'a>(
+    candidates: &[(&'a MaterialEdge, bool)],
+    at: [f64; 2],
+) -> Result<&'a MaterialEdge, String> {
+    let holding: Vec<(&MaterialEdge, bool, f64)> = candidates
+        .iter()
+        .filter_map(|&(e, direct)| holds(e, at).map(|off| (e, direct, off)))
+        .collect();
+    let direct: Vec<_> = holding.iter().filter(|(_, d, _)| *d).collect();
+    let pool: Vec<_> = if direct.len() == 1 {
+        direct
+    } else {
+        holding.iter().collect()
+    };
+    let Some(nearest) = pool.iter().map(|(_, _, off)| *off).reduce(f64::min) else {
+        return Err(
+            "the selected piece of the sheet's edge is no longer there: select the edge again"
+                .into(),
+        );
+    };
+    let mut found = pool
+        .iter()
+        .filter(|(_, _, off)| *off <= nearest + ON_PIECE)
+        .map(|(e, _, _)| *e);
+    let edge = found.next().expect("the nearest holds the point");
+    if found.next().is_some() {
+        return Err(AMBIGUOUS.into());
+    }
+    Ok(edge)
+}
+
+/// How far (mm) a curved piece may pass from a reference's chart point
+/// and still hold it ([`holds`]).
+const ON_PIECE: f64 = 1e4 * TOLERANCE;
+
+/// Whether a boundary piece holds a reference's chart point (mitcad#3726),
+/// and how far across from it the point lies: a straight piece when the
+/// point's foot on its line falls between its ends (an edit of the panel
+/// that moves the line sideways keeps the piece), a curved one when it
+/// passes through the point within its range.
+fn holds(edge: &MaterialEdge, at: [f64; 2]) -> Option<f64> {
+    let range = edge.curve.range;
+    let (lo, hi) = (range.first.min(range.last), range.first.max(range.last));
+    if matches!(edge.curve.geometry, SegmentGeometry::Line { .. }) {
+        let (p, q) = edge.curve.ends().ok()?;
+        let length = crate::sketch::geometry::dist(p, q);
+        if length <= TOLERANCE {
+            return None;
+        }
+        let d = [q[0] - p[0], q[1] - p[1]];
+        let w = [at[0] - p[0], at[1] - p[1]];
+        let along = (w[0] * d[0] + w[1] * d[1]) / length;
+        let across = (w[0] * d[1] - w[1] * d[0]).abs() / length;
+        return (along >= -TOLERANCE && along <= length + TOLERANCE).then_some(across);
+    }
+    let support = edge.curve.support().ok()?;
+    let hint = (0..=64)
+        .map(|i| lo + (hi - lo) * f64::from(i) / 64.0)
+        .min_by(|a, b| {
+            let p = support.point(*a);
+            let q = support.point(*b);
+            (p[0] - at[0])
+                .hypot(p[1] - at[1])
+                .total_cmp(&(q[0] - at[0]).hypot(q[1] - at[1]))
+        })?;
+    let (t, off) = support.closest_near(at, hint);
+    let slack = 1e-9 * (hi - lo).max(1.0);
+    (off <= ON_PIECE && t >= lo - slack && t <= hi + slack).then_some(off)
 }
 
 pub(super) fn line(edge: &MaterialEdge) -> Result<([f64; 2], [f64; 2]), String> {
@@ -989,9 +1226,18 @@ pub(super) fn mapped_regions(regions: &[MaterialRegion], map: Isometry2) -> Vec<
                                     ..
                                 } => {
                                     let axis = vector([old.cos(), old.sin()]);
+                                    // Its parameters a whole number of turns
+                                    // on, from 0 (mitcad#3088): an arc mirrored
+                                    // to negative ones around the ellipse's
+                                    // vertex was not found again by the
+                                    // kernel's projection there, and the trim
+                                    // refused its history as ambiguous.
+                                    let (first, last) = (sign * range.first, sign * range.last);
+                                    let turns = (first.min(last) / std::f64::consts::TAU).floor()
+                                        * std::f64::consts::TAU;
                                     range = ParamSpan {
-                                        first: sign * range.first,
-                                        last: sign * range.last,
+                                        first: first - turns,
+                                        last: last - turns,
                                     };
                                     SegmentGeometry::Ellipse {
                                         center: map.point(*center),

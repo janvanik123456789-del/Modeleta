@@ -44,8 +44,11 @@ mitcad#1956) and cannot reach OCCT's own hover and selection styles.
   vertices). It clips the segment by the near plane and draws a quad
   `occLineWidth` pixels wide around it in window coordinates, extended by
   half the width at each end so that the segments of a polyline join
-  without gaps, counter-clockwise. The quad's z and w are the segment's,
-  so its depth is the line's. Each corner passes on the vertex outputs of
+  without gaps, counter-clockwise. The quad's w is the segment's, and its
+  depth is the line's at every pixel, whatever its width: the window depth
+  of its ends goes on along the segment by the half width (window depth is
+  affine in window coordinates along a segment, in a perspective
+  projection too; mitcad#3035). Each corner passes on the vertex outputs of
   its end of the segment; the fragment stage is the line program's own:
   the colour, the stipple pattern (from `gl_FragCoord` along the line's
   major axis, so a dashed or dash-dot line stays so), the clipping planes.
@@ -75,6 +78,24 @@ are now their logical widths times the device pixel ratio, as the
 highlights already were (`OcctViewer::lineRatio`), so that a sketch curve
 is 2 logical pixels on every display.
 
+## The quad's depth along the segment (mitcad#3035)
+
+GitHub mitcad/Mitcad#1043: on macOS, the edges of fully constrained
+sketch curves looked dashed along parts of them, in sketch mode and in the
+3D view alike, while unconstrained ones looked solid. The quads first kept
+the depth of the segment's ends at their corners, which lie half the width
+beyond those ends: a quad's depth along the segment then depended on its
+width. A fully constrained curve on a dark background (or a dark face) is
+drawn over its halo, a line 3 logical pixels wider at the same depth, and
+passes the less-or-equal depth test only where it is not behind it; with
+the stretched depths the narrower curve lay behind its halo along half of
+each segment (in a view square to the sketch the sign of a rounding
+difference chose which half). There the halo showed, with the faint dashed
+copy of the curve through the bodies over it: a dashed curve. The same held
+against a profile's outline (2 pixels, under a curve of 2 logical pixels
+times the device pixel ratio). The quad's ends now take the line's own
+depth there, so lines of any width over one segment are at one depth.
+
 ## Reports and tests
 
 - `app.ui-macos-selection-look` (`tools/ui-macos-selection-look-test.sh`,
@@ -96,3 +117,105 @@ is 2 logical pixels on every display.
   without the patch; width 1 unchanged; a dashed line of width 4 dashed; a
   line on a shaded face at the face's depth drawn over it and one under
   the face hidden; in a compatibility profile the same as before.
+- `app.ui-macos-sketch-solid-edges` (`tools/ui-macos-sketch-solid-edges-test.sh`,
+  the shared `tools/ui-scripts/sketch-solid-edges.mitcad-ui` and its
+  `expect-view-line-solid` steps, mitcad#3035): two fully constrained
+  rectangles, one centred on the other's upper edge, on a dark background;
+  every edge read from the view's pixels in the curves' colour all along
+  (not the halo's) in the 3D view, while the sketch is edited and after
+  Finish Sketch. A lone pixel where the curve and its halo, drawn at one
+  depth, round apart passes (a run of at most one logical pixel, at most
+  2 % of the edge; seen once in sketch mode on Linux's software renderer);
+  the defect lost the curve along half of each segment. The same steps run in `tools/ui-sketch-solid-edges-test.sh`
+  on Linux, whose compatibility profile the patch does not change.
+
+## Lines tested against the faces' depth at their centre (mitcad#5450)
+
+MitCad draws a body's edges where another body's face is the nearest in a
+second pass, against the faces' depth with only the smallest depth offset
+(mitcad#5232, `app/view/BodyStencil.hpp`), so that a stiffener's edges
+behind a thin plate stay hidden zoomed far out. An edge lying on another
+body's face (a stiffener standing on a plate) was then drawn only over its
+own side: the depth test compares each fragment of a line with the face
+at the fragment, while a line has its centre's depth across its width,
+and the face comes nearer across that width by up to half a pixel's slope
+on one side. With multisampling the edge was thinner and fainter there,
+without it a pixel of a line one pixel wide whose centre fell on that side
+was dropped. A fixed tolerance cannot show that half without showing
+edges behind the plate too: at 10 mm per pixel half the slope of a plate
+turned 55 degrees to the view is about 7 mm, and the stiffener's edges 5
+mm behind the plate lie 6.9 mm behind its front face along the line of
+sight.
+
+- `Graphic3d_ShaderFlags_LineFacesDepth` (0x8000; `Graphic3d_ShaderFlags_NB`
+  is now 0x10000, and `Graphic3d_ShaderFlags_NeedsGeomShader` includes
+  it): a line program whose geometry stage passes on the segment's ends in
+  window coordinates, as the wide line program's does, as the quad with
+  `Graphic3d_ShaderFlags_WideLine` and as the segment itself
+  (`layout (line_strip, max_vertices = 2) out`) without it, so that the
+  rasterizer draws the line as before. A geometry stage with 2 input
+  vertices now declares its output layout itself.
+- Its fragment stage (GLSL 4.00) runs for each sample (it reads
+  `gl_SamplePosition`): it takes the line's depth at the projection of the
+  sample's position on the segment and discards the sample where that lies
+  behind the faces' depth at the same point by more than the rounding of
+  the depths compared: 1.5 `occLineFacesDepthStep` (the depth buffer's
+  step) and 0.5 more for each pixel the faces' depth is carried. The
+  faces' depth is a copy of the depth buffer
+  (`sampler2D occLineFacesDepth`, or `sampler2DMS occLineFacesDepthMS` at
+  the same sample when `occLineFacesSamples` is above 0) holding it at the
+  sample's own position; it is carried to the line's centre along the
+  face's slope, measured on each axis over the next two pixels away from
+  the line where the depth changes evenly there (a plane, within three
+  steps), as half the change over both. Where it does
+  not (a face's edge within two pixels), that axis adds nothing and the
+  sample meets the face as the depth test would.
+- `OpenGl_ShaderManager::CanTestLineFacesDepth()` (desktop OpenGL 4.0 with a
+  geometry stage, without the fixed-function pipeline),
+  `SetLineFacesDepth(samples, depth step)` (samples -1 stops the test) and
+  `ToTestLineFacesDepth()`: while it is set, `BindLineProgram` adds the
+  flag and sets the two uniforms. `LineFacesDepthTexUnit(multisample)` is
+  the unit the caller binds the copy to, one of Depth Peeling's lookup
+  units (`OpenGl_ShaderProgram` sets the new samplers to them at link;
+  Depth Peeling binds its own textures there in its passes). Nothing
+  changes until an application sets it.
+
+MitCad's second pass (`BodyStencilFrame::finish`) draws the faces into the
+depth with no slope offset (`kCentreFactor`; without the test they come
+0.3 of a pixel's slope nearer, which would hide the edges lying on them
+here), copies that depth into a texture of the same format and
+samples, puts back the depth it copied aside before the faces, and draws
+the edges with the stencil test, the depth test against that depth and
+the test at their centre (given the depth buffer's step). Where OpenGL 4.0
+or the texture is not there, or OCCT cannot make the line program with
+the test (checked once by binding it), the edges meet the faces' depth as
+before.
+
+The rounding allowed is a few steps of the depth buffer, not more: in
+perspective OCCT's z fit (`Graphic3d_Camera::ZFitAll`) may put the near
+plane as close as 0.06 percent of the distance to the model's centre,
+where a step is about 0.1 mm per metre of distance. The first version
+allowed 8 steps; seen in perspective from 9.7 m at 10 mm per pixel, the
+stiffener's edges 5 mm behind the plate of `ui-edges-behind-plate` (8.7
+mm along the line of sight, 9 steps, 8 behind the faces' depth with its
+smallest offset) then showed in one sample of four (mitcad#5450's first
+bundle check). The slope is now taken over two pixels (half the rounding
+of one) and the allowance grows with the distance it is carried, so that
+a line on a face keeps a step of room and a line behind it by four or
+more steps is hidden.
+
+Test: `tools/ui-edges-on-plate-test.sh` (Linux, with four samples and
+without; `tools/ui-scripts/edges-on-plate.mitcad-ui` on
+`edges-on-plate.json`, the plate of `ui-edges-behind-plate` with its
+stiffener standing on the side in sight): in the isometric view the pixels
+beside the stiffener's foot edge on the plate's side, 0.15 to 0.35 of a
+pixel from its centre, are on average at least 0.35 of the way from the
+plate's colour to the Edge colour (`expect-view-line-beside`), at 1 and
+at 10 mm per device pixel. A line drawn over its own side only leaves
+them about 0 without multisampling and about 0.1 to 0.25 with four
+samples. `tools/ui-edges-behind-plate-test.sh` and
+`tools/ui-edges-behind-plate-reported-test.sh` keep their checks: no
+edge behind the plate shows through it. The patch's own drawing of wide
+lines in a core profile was checked with OCCT alone in the OCCT lab
+(a line of width 4 in a core profile 4 pixels wide, in a compatibility
+profile too).

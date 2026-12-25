@@ -126,6 +126,7 @@ NgTreeAnswers gather_tree_answers(const NgDocument &document, const NgPartState 
                                                 {QStringLiteral("type"), record.value(QStringLiteral("type"))},
                                                 {QStringLiteral("visible"), record.value(QStringLiteral("visible"))}});
         }
+        answers.analyses = QJsonDocument::fromJson(QByteArray::fromStdString(document.query(R"({"query":"analyses"})"))).array();
         answers.timeline = ask(document, QStringLiteral(R"({"query":"timeline"})")).object();
         if (document.is_product()) {
             answers.components = ask(document, QStringLiteral(R"({"query":"components"})")).object();

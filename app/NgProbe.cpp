@@ -5,6 +5,7 @@
 // out what a command returns before the shell relies on it; not part of the program.
 
 #include "NgDocument.hpp"
+#include "NgPartDrawings.hpp"
 
 #include <QFile>
 #include <QJsonDocument>
@@ -13,6 +14,7 @@
 #include <cstdio>
 
 int main(int argc, char **argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);   // what was said stays said when the kernel fails
     if (argc < 2) {
         return 2;
     }
@@ -52,6 +54,18 @@ int main(int argc, char **argv) {
             if (parts.size() == 2) {
                 std::printf("%s\n", QJsonDocument(document->round_hint(QString::fromUtf8(parts[0]), QString::fromUtf8(parts[1]))).toJson(QJsonDocument::Compact).constData());
             }
+            continue;
+        }
+        if (line == "part_drawings") {   // the set of drawings of the assembly in the open drawing file
+            QString error;
+            int sheets = 0;
+            try {
+                sheets = cadcat::make_part_drawings(*document, QJsonObject{{"projection", "first_angle"}, {"template", "iso"}}, &error);
+            } catch (const std::exception &failure) {
+                error = QString::fromUtf8(failure.what());
+            }
+            std::printf("sheets %d %s\n", sheets, error.toUtf8().constData());
+            std::fflush(stdout);
             continue;
         }
         if (line.startsWith("save ")) {

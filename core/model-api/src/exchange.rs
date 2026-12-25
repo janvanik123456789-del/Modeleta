@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Commands for data exchange: `import_file`, `export` and `export_sketch`
-//! (see `commands.md`).
+//! (see `reference/import-export.md`).
 
 use std::collections::BTreeMap;
 
@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::ApiError;
+use super::import_to_origin::{ImportedHere, move_to_origin};
 use mitcad_model::Document;
 use mitcad_model::exchange::{
     BedChoice, Coordinates, ExportFormat, ExportOptions, ExportPlacement, Imported, LengthUnit,
@@ -43,6 +44,11 @@ pub(super) struct ImportFileCommand {
     /// design that has content (mitcad#1629).
     #[serde(default)]
     wrap: Option<bool>,
+    /// Move to origin (mitcad#5435): what the file brought moved by one
+    /// translation, its box's middle to the origin in X and Y and its
+    /// lowest point to Z = 0, in the import's undo step.
+    #[serde(default)]
+    to_origin: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -184,9 +190,10 @@ pub(super) struct ExportCommand {
     /// centred on the plate (mitcad#731).
     #[serde(default)]
     on_bed: bool,
-    /// 3MF (mitcad#856): per body (uid or name), the occurrences whose
-    /// placements are written (`O1/O4` or `Arm:1/Pin:2`, `""` the design
-    /// itself; an empty list all of them).
+    /// Per body (uid or name), the occurrences whose placements are
+    /// written (`O1/O4` or `Arm:1/Pin:2`, `""` the design itself; an empty
+    /// list all of them): 3MF since mitcad#856, every format since
+    /// mitcad#4107 (Export… of the occurrences picked).
     #[serde(default)]
     occurrences: BTreeMap<String, Vec<String>>,
     /// 3MF on the print bed (mitcad#856): occurrences sent whole, each
@@ -252,9 +259,20 @@ pub(super) struct ExportCommand {
     effort: Option<f64>,
     #[serde(default)]
     velocity: Option<f64>,
+    /// URDF: return existing package outputs before writing.
+    #[serde(default)]
+    check_existing: bool,
+    /// With no `bodies` (mitcad#3191): only the bodies the design shows,
+    /// as File › Export's Visible bodies writes them.
+    #[serde(default)]
+    visible: bool,
+    /// The visible bodies as this Display State shows them (mitcad#5538),
+    /// without applying it; implies `visible`.
+    #[serde(default)]
+    display_state: Option<String>,
 }
 
-/// `export`'s `animation` (mitcad#1597; commands.md, *Animated USDZ*).
+/// `export`'s `animation` (mitcad#1597; reference/import-export.md, *Animated USDZ*).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AnimationInput {
@@ -646,31 +664,72 @@ pub(super) fn dxf_unit<K: Kernel>(
     mitcad_model::exchange::dxf_export_unit(units, design).map_err(ApiError)
 }
 
+/// The length unit an IGES file of a sketch is written in (mitcad#3540):
+/// a unit IGES files have (millimetres, centimetres, metres, inches or
+/// feet). Another unit is refused when the export names it (`named`) and
+/// gives millimetres when it is only the design's.
+pub(super) fn iges_unit(
+    unit: mitcad_model::expr::LengthUnit,
+    named: bool,
+) -> Result<LengthUnit, ApiError> {
+    use mitcad_model::expr::LengthUnit as Unit;
+    Ok(match unit {
+        Unit::Millimetre => LengthUnit::Millimeter,
+        Unit::Centimetre => LengthUnit::Centimeter,
+        Unit::Metre => LengthUnit::Meter,
+        Unit::Inch => LengthUnit::Inch,
+        Unit::Foot => LengthUnit::Foot,
+        _ if !named => LengthUnit::Millimeter,
+        _ => {
+            return Err(ApiError(
+                "IGES files are written in mm, cm, m, in or ft".to_owned(),
+            ));
+        }
+    })
+}
+
 /// An export's warnings as a person reads them (mitcad#1727,
 /// `docs/ui-conventions.md` "What a message says"): where a warning of
 /// `warnings` is written for agents (the missing printer profile, naming
-/// `import_print_profile`), `warning_messages` beside it gives every
-/// warning in plain words, which the application shows; `warnings` keeps
-/// the agents' texts.
-fn with_shown_warnings(result: &mut Value) {
+/// `import_print_profile`; a warning about a slicer's keys, naming them,
+/// mitcad#4397), `warning_messages` beside it gives every warning in plain
+/// words, which the application shows, and `warning_keys` beside that,
+/// when any warning is about keys, the keys of each (an empty list for one
+/// about none), which the application shows by their plain names and
+/// counts where they have none; `warnings` keeps the agents' texts.
+fn with_shown_warnings(result: &mut Value, keyed: &[mitcad_model::print_files::KeyedWarning]) {
     use mitcad_model::print_files::{NO_PRINTER_PROFILE, NO_PRINTER_PROFILE_MESSAGE};
     let Some(warnings) = result.get("warnings").and_then(Value::as_array) else {
         return;
     };
-    if !warnings
-        .iter()
-        .any(|w| w.as_str() == Some(NO_PRINTER_PROFILE))
+    let keyed_of = |w: &Value| {
+        w.as_str()
+            .and_then(|text| keyed.iter().find(|k| k.text == text))
+    };
+    let any_keyed = warnings.iter().any(|w| keyed_of(w).is_some());
+    if !any_keyed
+        && !warnings
+            .iter()
+            .any(|w| w.as_str() == Some(NO_PRINTER_PROFILE))
     {
         return;
     }
     let shown: Vec<Value> = warnings
         .iter()
-        .map(|w| match w.as_str() {
-            Some(NO_PRINTER_PROFILE) => json!(NO_PRINTER_PROFILE_MESSAGE),
+        .map(|w| match (w.as_str(), keyed_of(w)) {
+            (Some(NO_PRINTER_PROFILE), _) => json!(NO_PRINTER_PROFILE_MESSAGE),
+            (_, Some(k)) => json!(k.message),
             _ => w.clone(),
         })
         .collect();
+    let keys: Vec<Value> = warnings
+        .iter()
+        .map(|w| json!(keyed_of(w).map(|k| k.keys.as_slice()).unwrap_or_default()))
+        .collect();
     result["warning_messages"] = Value::Array(shown);
+    if any_keyed {
+        result["warning_keys"] = Value::Array(keys);
+    }
 }
 
 pub(super) fn imported_json(imported: &Imported) -> Value {
@@ -763,7 +822,16 @@ impl<K: Kernel> ExchangeOps<K> for Document<K> {
         let options = ReadOptions {
             unit_mm: command.unit_mm.unwrap_or(1.0),
         };
+        // Move to origin moves the bodies the import made; Find Repeated
+        // Parts makes some of them occurrences (mitcad#5435).
+        if command.to_origin && command.repeated_parts {
+            return Err(ApiError(
+                "Move to origin and Find Repeated Parts cannot both be part of one import"
+                    .to_owned(),
+            ));
+        }
         let depth = self.undo_depth();
+        let active = self.active_component();
         // A file into a design with content: in a component of its own
         // named after the file (mitcad#1629).
         let wrap = command
@@ -814,6 +882,21 @@ impl<K: Kernel> ExchangeOps<K> for Document<K> {
                 "occurrence": wrapper.occurrence.to_string(),
             });
         }
+        // Move to origin (mitcad#5435): the moves in the import's undo
+        // step; a failure takes the import back.
+        if command.to_origin {
+            let label = self.undo_label().unwrap_or("Import").to_owned();
+            let here = ImportedHere::of(self, &imported, wrapper.as_ref(), active);
+            let moved = move_to_origin(self, &here);
+            self.merge_undo(depth, &label);
+            match moved {
+                Ok(moved) => out["to_origin"] = moved,
+                Err(error) => {
+                    self.undo();
+                    return Err(error);
+                }
+            }
+        }
         // Repeated parts (mitcad#1277): the copies among the imported
         // bodies made occurrences of one component, in the import's undo
         // step; a failure takes the import back.
@@ -857,6 +940,11 @@ impl<K: Kernel> ExchangeOps<K> for Document<K> {
         // A URDF package of the whole design (mitcad#2100).
         if format == ExportFormat::Urdf {
             return self.export_urdf_command(command);
+        }
+        if command.check_existing {
+            return Err(ApiError(
+                "check_existing is for URDF export (format urdf)".to_owned(),
+            ));
         }
         if command.package.is_some() || command.effort.is_some() || command.velocity.is_some() {
             return Err(ApiError(
@@ -1074,6 +1162,8 @@ impl<K: Kernel> ExchangeOps<K> for Document<K> {
             animation,
             print_colors: command.print_colors,
             print_materials,
+            visible: command.visible,
+            display_state: command.display_state,
         };
         let mut exported =
             self.export_bodies(&command.path, &bodies, &options, &colors, &placement)?;
@@ -1121,13 +1211,21 @@ impl<K: Kernel> ExchangeOps<K> for Document<K> {
                 if let Some(delivery) = exported.delivery {
                     result["delivery"] = json!(delivery.as_str());
                 }
-                result["filaments"] = json!(
-                    exported
-                        .slots
-                        .iter()
-                        .map(|slot| slot + 1)
-                        .collect::<Vec<_>>()
-                );
+                // Each part's slot, then the slots of faces coloured on
+                // their own that no part has (mitcad#4348).
+                let mut filaments: Vec<usize> =
+                    exported.slots.iter().map(|slot| slot + 1).collect();
+                let mut painted: Vec<usize> = exported
+                    .paint_slots
+                    .iter()
+                    .flatten()
+                    .map(|slot| slot + 1)
+                    .filter(|slot| !filaments.contains(slot))
+                    .collect();
+                painted.sort_unstable();
+                painted.dedup();
+                filaments.extend(painted);
+                result["filaments"] = json!(filaments);
                 result["warnings"] = json!(exported.warnings);
                 // Each part's body, name, material and own values written
                 // (mitcad#1052, mitcad#1061).
@@ -1135,9 +1233,17 @@ impl<K: Kernel> ExchangeOps<K> for Document<K> {
                     .parts
                     .iter()
                     .zip(&exported.printed)
-                    .map(|((uid, name), (material, own))| {
-                        json!({"body": uid, "name": name,
-                               "material": material, "own_values": own})
+                    .enumerate()
+                    .map(|(i, ((uid, name), (material, own)))| {
+                        let mut part = json!({"body": uid, "name": name,
+                               "material": material, "own_values": own});
+                        // The slots its faces coloured on their own are
+                        // painted with (mitcad#4348).
+                        if let Some(slots) = exported.paint_slots.get(i).filter(|s| !s.is_empty()) {
+                            part["painted"] =
+                                json!(slots.iter().map(|s| s + 1).collect::<Vec<_>>());
+                        }
+                        part
                     })
                     .collect();
                 // The filament changes and pauses at print heights written
@@ -1225,7 +1331,7 @@ impl<K: Kernel> ExchangeOps<K> for Document<K> {
             result["files"] = json!(files);
             result["warnings"] = json!(exported.warnings);
         }
-        with_shown_warnings(&mut result);
+        with_shown_warnings(&mut result, &exported.keyed_warnings);
         Ok(result)
     }
 
@@ -1267,8 +1373,21 @@ impl<K: Kernel> ExchangeOps<K> for Document<K> {
             velocity: command.velocity,
             colors,
         };
-        let exported = self.export_urdf(&command.path, &options)?;
         let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let exported = if command.check_existing {
+            let plan = self.prepare_urdf(&command.path, &options)?;
+            let existing = plan.existing_files()?;
+            if !existing.is_empty() {
+                return Ok(json!({
+                    "path": command.path,
+                    "format": "urdf",
+                    "existing_files": existing.into_iter().map(text).collect::<Vec<_>>(),
+                }));
+            }
+            plan.write()?
+        } else {
+            self.export_urdf(&command.path, &options)?
+        };
         Ok(json!({
             "path": command.path,
             "format": "urdf",
@@ -1298,11 +1417,16 @@ impl<K: Kernel> ExchangeOps<K> for Document<K> {
             .extension()
             .and_then(|e| e.to_str())
             .map(str::to_ascii_lowercase);
-        if extension.as_deref() != Some("dxf") {
-            return Err(ApiError(format!(
-                "{}: sketches are exported to .dxf files",
-                command.path
-            )));
+        match extension.as_deref() {
+            Some("dxf") => {}
+            // The sketch's curves as wire geometry (mitcad#3540).
+            Some("igs" | "iges") => return self.export_sketch_iges_command(&command),
+            _ => {
+                return Err(ApiError(format!(
+                    "{}: sketches are exported to .iges or .dxf files",
+                    command.path
+                )));
+            }
         }
         let version = match command.version.as_deref() {
             None | Some("r2000") => mitcad_dxf::DxfVersion::R2000,
@@ -1319,15 +1443,7 @@ impl<K: Kernel> ExchangeOps<K> for Document<K> {
         };
         // The sketch of a name it shares with other features (its extrude,
         // mitcad#1107); an unknown uid is reported by the export.
-        let is_sketch = |def: &FeatureDef| matches!(def, FeatureDef::Sketch(_));
-        let sketch = match self.feature_by_text(&command.sketch, Some(&is_sketch))? {
-            Some(entry) => entry.uid,
-            None => command
-                .sketch
-                .trim()
-                .parse::<FeatureUid>()
-                .map_err(|_| ApiError(format!("no feature is named {}", command.sketch)))?,
-        };
+        let sketch = self.exported_sketch(&command.sketch)?;
         let unit = dxf_unit(self, command.units.as_deref())?;
         let entities = self.export_sketch_dxf(
             sketch,
@@ -1390,6 +1506,7 @@ impl<K: Kernel> ExchangeOps<K> for Document<K> {
         let options = FlatDxfOptions {
             unit,
             tangents: command.tangents,
+            folds: command.folds,
             ..FlatDxfOptions::default()
         };
         let (def, drawing) = self.export_flat_pattern_dxf(
@@ -1464,9 +1581,47 @@ trait ExchangeLocal<K: Kernel> {
     /// move last), the plate's centre, the bodies kept as assembled and
     /// the bed faces that cannot be used.
     fn on_bed_json(&self, on_bed: &OnBed) -> Value;
+
+    /// The sketch `export_sketch` names: by its name (of a name it shares
+    /// with other features, the sketch's, mitcad#1107) or its uid; an
+    /// unknown uid is reported by the export.
+    fn exported_sketch(&self, sketch: &str) -> Result<FeatureUid, ApiError>;
+
+    /// `export_sketch` to an `.igs`/`.iges` file (mitcad#3540): the
+    /// sketch's curves as wire geometry, in `units` (`mm`, `cm`, `m`, `in`
+    /// or `ft`; the design's unit when it is one of those, else
+    /// millimetres).
+    fn export_sketch_iges_command(&self, command: &ExportSketchCommand) -> Result<Value, ApiError>;
 }
 
 impl<K: Kernel> ExchangeLocal<K> for Document<K> {
+    fn exported_sketch(&self, sketch: &str) -> Result<FeatureUid, ApiError> {
+        let is_sketch = |def: &FeatureDef| matches!(def, FeatureDef::Sketch(_));
+        match self.feature_by_text(sketch, Some(&is_sketch))? {
+            Some(entry) => Ok(entry.uid),
+            None => sketch
+                .trim()
+                .parse::<FeatureUid>()
+                .map_err(|_| ApiError(format!("no feature is named {sketch}"))),
+        }
+    }
+
+    fn export_sketch_iges_command(&self, command: &ExportSketchCommand) -> Result<Value, ApiError> {
+        let sketch = self.exported_sketch(&command.sketch)?;
+        let named = command.units.is_some();
+        let unit = iges_unit(dxf_unit(self, command.units.as_deref())?, named)?;
+        let curves = self.export_sketch_iges(sketch, &command.path, unit, command.construction)?;
+        Ok(json!({
+            "path": command.path,
+            "format": "iges",
+            "curves": curves,
+            "units": unit,
+            "construction": command.construction,
+            // IGES files of a sketch hold its curves only.
+            "points": false,
+        }))
+    }
+
     fn on_bed_json(&self, on_bed: &OnBed) -> Value {
         let rows_of = |transform: Option<Transform>| {
             transform.map(|t| {
@@ -1490,7 +1645,7 @@ impl<K: Kernel> ExchangeLocal<K> for Document<K> {
                     json!({
                         "body": choice.body,
                         "name": self.body_name(choice.body),
-                        "face": choice.face,
+                        "face": (!choice.face.is_empty()).then_some(&choice.face),
                         "occurrence": uids.join("/"),
                         "occurrence_name": self.assembly().path_name(path),
                     })
@@ -1515,7 +1670,7 @@ impl<K: Kernel> ExchangeLocal<K> for Document<K> {
                 json!({
                     "name": object.name,
                     "body": object.face.as_ref().map(|(uid, _)| *uid),
-                    "face": object.face.as_ref().map(|(_, face)| face),
+                    "face": object.face.as_ref().map(|(_, face)| face).filter(|face| !face.is_empty()),
                     "auto": object.auto,
                     "occurrence": at.as_ref().map(|(uids, _)| uids),
                     "occurrence_name": at.as_ref().map(|(_, name)| name),
@@ -1531,10 +1686,12 @@ impl<K: Kernel> ExchangeLocal<K> for Document<K> {
             .iter()
             .map(|(uid, why)| json!({"body": uid, "name": self.body_name(*uid), "reason": why}))
             .collect();
+        // A body laid down by its print orientation's direction
+        // (mitcad#2910) is named with a null `face`.
         json!({
             "body": on_bed.face.as_ref().map(|(uid, _)| *uid),
             "name": on_bed.face.as_ref().map(|(uid, _)| self.body_name(*uid)),
-            "face": on_bed.face.as_ref().map(|(_, face)| face),
+            "face": on_bed.face.as_ref().map(|(_, face)| face).filter(|face| !face.is_empty()),
             "auto": on_bed.auto,
             "occurrence": at.as_ref().map(|(uids, _)| uids),
             "occurrence_name": at.as_ref().map(|(_, name)| name),
@@ -1569,6 +1726,10 @@ pub(super) struct ExportFlatPatternCommand {
     /// Also the bends' tangent lines, on `BEND_TANGENT`.
     #[serde(default)]
     tangents: bool,
+    /// Also the fold lines of a pattern laid flat by triangulation, on the
+    /// bend layers (mitcad#2442).
+    #[serde(default)]
+    folds: bool,
     /// The side the drawing looks at; the Flat Pattern's when left out.
     #[serde(default)]
     reference_side: Option<mitcad_model::sheet::SheetReferenceSide>,

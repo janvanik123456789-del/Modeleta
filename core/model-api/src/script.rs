@@ -2,16 +2,21 @@
 //! Command scripts with expectations, for `mitcad-cli run` and its tests.
 //!
 //! A script is a JSON array of steps: commands (`{"cmd": ...}`, see
-//! `commands.md`), expectations (`{"expect": {...}}`) and comments
-//! (`{"comment": "..."}`). An expectation checks the document after the
-//! steps before it:
+//! `reference/core.md`), previews (`{"preview": {"cmd": "add_feature", ...}}`,
+//! mitcad#2444: the command evaluated as a command panel previews it,
+//! nothing committed, its status required to be ok; with
+//! `"error_contains"` beside `"preview"`, mitcad#2697, required to be an
+//! error containing that text), expectations
+//! (`{"expect": {...}}`) and comments (`{"comment": "..."}`). An
+//! expectation checks the document after the steps before it:
 //!
 //! - `"bodies": n`: the number of bodies at the timeline marker;
 //! - `"body": "Body1"` (a name or uid) with any of `"volume"`, `"area"`
 //!   (relative `"tolerance"`, default 1e-6), `"faces"`, `"edges"` (counts),
 //!   `"has_face"`, `"no_face"` (mitcad#1588), `"has_edge"` and `"no_edge"`
 //!   (topological names),
-//!   `"min"`, `"max"` (bounding box corners, the same tolerance) and
+//!   `"min"`, `"max"` (bounding box corners, the same tolerance; a
+//!   coordinate given as null is not checked, mitcad#5260) and
 //!   `"max_triangles"` (the most triangles its mesh at 0.1 mm may have);
 //! - `"feature": "Fillet1"` (a name or uid) with `"status"` (`ok`,
 //!   `warning`, `error`, `suppressed`, `rolled_back`) and `"error_contains"`
@@ -25,11 +30,17 @@
 //!   result (objects: the keys given; arrays: element by element; numbers
 //!   within the relative `"tolerance"`, default 1e-6); with `"none"` or
 //!   `"some"` (mitcad#1702), no element or at least one element of the
-//!   answer (an array) contains the given value the same way; a spline in the
+//!   answer (an array, or the array at the key path `"at"` of the answer,
+//!   mitcad#5614) contains the given value the same way; a spline in the
 //!   answer is compared by where it runs with `"runs": {"ends", "through",
 //!   "length", "tolerance"}` in its expected geometry (mitcad#1669: in
 //!   millimetres, default 1e-6), not by its control points, which the
 //!   kernel's approximation makes differ by platform;
+//! - `"query": {...}` with `"error_contains"` and no `"feature"`
+//!   (mitcad#3345): the query is refused, its error containing the text;
+//! - `"command": {...}` with `"error_contains"` (mitcad#3345): the command
+//!   is refused, its error containing the text, and leaves the design as
+//!   it was (no undo step, every occurrence where it was);
 //! - `"sketch": "Sketch1"` (a name or uid) with `"regions"` (its profile
 //!   region keys, in any order) and `"dof"` (its degrees of freedom);
 //! - components (F6): `"occurrence"` (a path from the root like
@@ -38,6 +49,24 @@
 //!   `area`, `bbox`, `center`, `min`, `max`); `"instances": n` counts the
 //!   visible bodies in the design (every occurrence's) and
 //!   `"world_volume"` adds up their volumes.
+//! - with `"body"`, `"keep": "<name>"` keeps the body's volume under that
+//!   name for later steps of the same script, and `"volume_kept":
+//!   "<name>"` expects the volume kept under it (relative `"tolerance"`)
+//!   (mitcad#2568: a rigid move of faces on a reported design keeps the
+//!   design's own volume, whatever it is); `keep` keeps the body's
+//!   bounding box too, and `"scaled": [x, y, z]` beside `volume_kept`
+//!   expects the kept body scaled about the origin by those factors
+//!   (mitcad#2963): its volume times their product, its box's corners
+//!   times them, within the relative `"tolerance"`; `"added": x` beside
+//!   `volume_kept` expects the kept volume (scaled) plus x (mitcad#3518);
+//! - with `"query"` and `"at": "<key path>"` (object keys and array
+//!   indices joined by dots, `"area"`, `"bounds.min.0"`), `"keep"` keeps
+//!   the number there under a name and `"value_kept": "<name>"` expects
+//!   the number kept under it plus `"added"` (default 0, relative
+//!   `"tolerance"`) (mitcad#3518: two rounds added to a reported sheet's
+//!   Flat Pattern, whatever its area).
+
+use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -67,8 +96,9 @@ struct Expectation {
     no_face: Option<FaceName>,
     has_edge: Option<EdgeName>,
     no_edge: Option<EdgeName>,
-    min: Option<[f64; 3]>,
-    max: Option<[f64; 3]>,
+    // A coordinate given as null is not checked (mitcad#5260).
+    min: Option<[Option<f64>; 3]>,
+    max: Option<[Option<f64>; 3]>,
     feature: Option<String>,
     status: Option<String>,
     error_contains: Option<String>,
@@ -92,11 +122,36 @@ struct Expectation {
     min_face_area: Option<f64>,
     // Envelopes (mitcad#1271): light bodies.
     max_triangles: Option<usize>,
-    // A query's answer, an array (mitcad#1702): no element / some element
-    // contains this.
+    // A query's answer, an array (mitcad#1702), or the array at `at`
+    // (mitcad#5614): no element / some element contains this.
     none: Option<Value>,
     some: Option<Value>,
+    // A body's volume kept for later steps, and compared with (mitcad#2568).
+    keep: Option<String>,
+    volume_kept: Option<String>,
+    // The kept body scaled about the origin by these factors (mitcad#2963).
+    scaled: Option<[f64; 3]>,
+    // A command that is refused and changes nothing (mitcad#3345).
+    command: Option<Value>,
+    // A number of a query's answer kept and compared with (mitcad#3518):
+    // its key path, the name it was kept under, and what is expected to
+    // have been added to it (also beside `volume_kept`).
+    at: Option<String>,
+    value_kept: Option<String>,
+    added: Option<f64>,
 }
+
+/// A body's volume and bounding box `"keep"` kept (mitcad#2568,
+/// mitcad#2963), or a number of a query's answer (mitcad#3518: in
+/// `volume`, without a box).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct KeptBody {
+    volume: f64,
+    bbox: Option<([f64; 3], [f64; 3])>,
+}
+
+/// The bodies `"keep"` kept by name in one run of a script (mitcad#2568).
+pub(crate) type Kept = BTreeMap<String, KeptBody>;
 
 /// A body's bounding box.
 #[derive(Debug, Deserialize)]
@@ -108,6 +163,16 @@ struct BoxExpectation {
 
 fn close(actual: f64, expected: f64, tolerance: f64) -> bool {
     (actual - expected).abs() <= tolerance * expected.abs().max(1.0)
+}
+
+/// An expected box corner as a script writes it, a coordinate left
+/// unchecked as `any` (mitcad#5260): `[any, -5.0, 0.0]`.
+fn corner_text(corner: &[Option<f64>; 3]) -> String {
+    let parts: Vec<String> = corner
+        .iter()
+        .map(|c| c.map_or_else(|| "any".to_owned(), |v| format!("{v:?}")))
+        .collect();
+    format!("[{}]", parts.join(", "))
 }
 
 /// What a script's commands report beside the design (`mitcad-cli run`
@@ -143,12 +208,31 @@ pub trait ScriptApi<K: Kernel> {
     /// line per command or expectation, `Timing steps[3] sketch.drag:
     /// 1.25 ms` (an expectation's name is `expect`, with its query's name
     /// when it has one), in the format of the application's
-    /// MITCAD_LOG_TIMING lines.
+    /// MITCAD_LOG_TIMING lines. With MITCAD_LOG_TIMING on (not `0`) the
+    /// script writes `Timing script steps: started` on standard error as
+    /// it starts and each step a line as it ends (mitcad#5512), after the
+    /// `Timing evaluate` lines of the features it evaluated:
+    /// `Timing script steps[3] set_parameter: 2340.87 ms, processor
+    /// 2290.11 ms`, the processor time of every thread of the process
+    /// during the step (`processor none` on a system without that clock),
+    /// so that a timing test sees what each step evaluated and tells its
+    /// own work from its waits for a processor.
     fn run_script_timed(
         &mut self,
         json: &str,
         times: Option<&mut String>,
     ) -> Result<String, ApiError>;
+
+    /// Runs a script as `run_script_timed` does and returns each step's
+    /// answer in the order of the steps (`mitcad-cli run --answers`,
+    /// mitcad#4331): a command's or a preview's result, None for a comment
+    /// or an expectation that holds. `run_script`'s array is these answers
+    /// without the Nones.
+    fn run_script_steps(
+        &mut self,
+        json: &str,
+        times: Option<&mut String>,
+    ) -> Result<Vec<Option<Value>>, ApiError>;
 }
 
 impl<K: Kernel> ScriptApi<K> for Document<K> {
@@ -159,19 +243,44 @@ impl<K: Kernel> ScriptApi<K> for Document<K> {
     fn run_script_timed(
         &mut self,
         json: &str,
-        mut times: Option<&mut String>,
+        times: Option<&mut String>,
     ) -> Result<String, ApiError> {
+        let answers = self.run_script_steps(json, times)?;
+        Ok(Value::Array(answers.into_iter().flatten().collect()).to_string())
+    }
+
+    fn run_script_steps(
+        &mut self,
+        json: &str,
+        mut times: Option<&mut String>,
+    ) -> Result<Vec<Option<Value>>, ApiError> {
         let Value::Array(steps) = read_json(json)? else {
             return Err(ApiError("a script is a JSON array of steps".to_owned()));
         };
+        // The 2D drafting's dimensions drawn as the sheets' (mitcad#4745),
+        // as `command` installs it: the steps run their commands directly,
+        // and without it a script's DXF export wrote dimensions without
+        // their blocks (mitcad#5033).
+        mitcad_model_drawing::annotate::drafting::install();
         let mut results = Vec::new();
+        let mut kept = Kept::new();
+        if log_steps() {
+            // The evaluations logged before it were the design's opening.
+            eprintln!("Timing script steps: started");
+        }
         for (i, step) in steps.into_iter().enumerate() {
             let fail = |e: ApiError| ApiError(format!("steps[{i}]: {e}"));
             let started = std::time::Instant::now();
+            let processor = log_steps()
+                .then(mitcad_test_time::process_cpu_time)
+                .flatten();
             let name = if let Some(expect) = step.get("expect") {
                 let expectation: Expectation = serde_json::from_value(expect.clone())
                     .map_err(|e| fail(ApiError(format!("invalid expectation: {e}"))))?;
+                check_refused(self, &expectation).map_err(fail)?;
                 self.check(&expectation).map_err(fail)?;
+                self.check_kept(&expectation, &mut kept).map_err(fail)?;
+                results.push(None);
                 match expect.pointer("/query/query").and_then(Value::as_str) {
                     Some(query) => format!("expect {query}"),
                     None => "expect".to_owned(),
@@ -179,42 +288,149 @@ impl<K: Kernel> ScriptApi<K> for Document<K> {
             } else if step.get("comment").is_some()
                 && step.as_object().is_some_and(|o| o.len() == 1)
             {
+                results.push(None);
                 continue;
+            } else if let Some(command) = step
+                .get("preview")
+                .filter(|c| c.is_object() && step.get("cmd").is_none())
+            {
+                // A command panel's preview (mitcad#2444): the add_feature
+                // or edit_feature command evaluated as the panel previews
+                // it, nothing committed; a preview whose status is not ok
+                // fails the script. (A command's own `"preview": true`, as
+                // sketch3d.drag takes it, stays the command's.)
+                let name = command
+                    .get("def")
+                    .and_then(|d| d.get("type"))
+                    .and_then(Value::as_str)
+                    .map_or_else(|| "preview".to_owned(), |t| format!("preview {t}"));
+                let answer = DocumentApi::preview(self, &command.to_string()).map_err(fail)?;
+                let report = read_json(&answer).map_err(fail)?;
+                // A preview that is to fail (mitcad#2697): `"error_contains"`
+                // beside it, its status an error containing the text.
+                if let Some(part) = step.get("error_contains").and_then(Value::as_str) {
+                    let error = report["error"].as_str().unwrap_or_default();
+                    if report["status"] != "error" || !error.contains(part) {
+                        return Err(fail(ApiError(format!(
+                            "expected the preview to fail with “{part}”, its status is {}: {}",
+                            report["status"], report["error"]
+                        ))));
+                    }
+                } else if report["status"] != "ok" {
+                    return Err(fail(ApiError(format!(
+                        "the preview's status is {}: {}",
+                        report["status"], report["error"]
+                    ))));
+                }
+                results.push(Some(report));
+                name
             } else {
                 let name = step
                     .get("cmd")
                     .and_then(Value::as_str)
                     .unwrap_or("command")
                     .to_owned();
-                results.push(self.run_command(step).map_err(fail)?);
+                results.push(Some(self.run_command(step).map_err(fail)?));
                 name
             };
+            let ms = started.elapsed().as_secs_f64() * 1e3;
+            if log_steps() {
+                log_step(i, &name, ms, processor);
+            }
             if let Some(times) = times.as_deref_mut() {
-                let ms = started.elapsed().as_secs_f64() * 1e3;
                 times.push_str(&format!("Timing steps[{i}] {name}: {ms:.2} ms\n"));
             }
         }
-        Ok(Value::Array(results).to_string())
+        Ok(results)
+    }
+}
+
+/// Whether `MITCAD_LOG_TIMING` (not `0`) asks for a line on standard error
+/// per script step (mitcad#5512), as the recompute writes one per
+/// evaluated feature.
+fn log_steps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("MITCAD_LOG_TIMING").is_some_and(|v| v != "0" && !v.is_empty())
+    })
+}
+
+/// A script step's line on standard error: its wall time `ms` and the
+/// process's processor time since `processor`, read as the step started.
+/// (A log: the translations' message scan passes `eprintln!` texts by.)
+fn log_step(i: usize, name: &str, ms: f64, processor: Option<std::time::Duration>) {
+    let used = processor.and_then(|start| {
+        let now = mitcad_test_time::process_cpu_time()?;
+        Some(now.saturating_sub(start).as_secs_f64() * 1e3)
+    });
+    match used {
+        Some(used) => {
+            eprintln!("Timing script steps[{i}] {name}: {ms:.2} ms, processor {used:.2} ms")
+        }
+        None => eprintln!("Timing script steps[{i}] {name}: {ms:.2} ms, processor none"),
     }
 }
 
 /// Runs one step of a script as [`ScriptApi::run_script`] does: a
 /// command's result, None for a comment or an expectation that holds
-/// (the `run_script` command, mitcad#2245).
+/// (the `run_script` command, mitcad#2245). `kept`: the volumes the
+/// script's earlier steps kept.
 pub(crate) fn run_step<K: Kernel>(
     doc: &mut Document<K>,
     step: Value,
+    kept: &mut Kept,
 ) -> Result<Option<Value>, ApiError> {
     if let Some(expect) = step.get("expect") {
         let expectation: Expectation = serde_json::from_value(expect.clone())
             .map_err(|e| ApiError(format!("invalid expectation: {e}")))?;
+        check_refused(doc, &expectation)?;
         doc.check(&expectation)?;
+        doc.check_kept(&expectation, kept)?;
         return Ok(None);
     }
     if step.get("comment").is_some() && step.as_object().is_some_and(|o| o.len() == 1) {
         return Ok(None);
     }
     doc.run_command(step).map(Some)
+}
+
+/// An expectation's `"command"` (mitcad#3345): the command is refused, its
+/// error containing `"error_contains"`, and the design stays as it was (no
+/// undo step, every occurrence's placement the same). Nothing without one.
+fn check_refused<K: Kernel>(doc: &mut Document<K>, expect: &Expectation) -> Result<(), ApiError> {
+    let Some(command) = &expect.command else {
+        return Ok(());
+    };
+    let fail = |message: String| Err(ApiError(format!("expected {message}")));
+    let placements = |doc: &Document<K>| -> Vec<_> {
+        doc.assembly()
+            .occurrences
+            .iter()
+            .map(|o| (o.uid, doc.placement(o.uid)))
+            .collect()
+    };
+    let depth = doc.undo_depth();
+    let before = placements(doc);
+    let error = match doc.run_command(command.clone()) {
+        Ok(answer) => return fail(format!("{command} to be refused, got {answer}")),
+        Err(e) => e.0,
+    };
+    if let Some(part) = &expect.error_contains
+        && !error.contains(part.as_str())
+    {
+        return fail(format!(
+            "the refusal of {command} to contain “{part}”, got “{error}”"
+        ));
+    }
+    if doc.undo_depth() != depth {
+        return fail(format!("no undo step from the refused {command}"));
+    }
+    if placements(doc) != before {
+        return fail(format!(
+            "every occurrence where it was after the refused {command}"
+        ));
+    }
+    Ok(())
 }
 
 /// The document's methods used only in this module, as an
@@ -233,6 +449,15 @@ trait ScriptLocal<K: Kernel> {
 
     /// The profile regions and degrees of freedom of a sketch.
     fn check_sketch(&self, wanted: &str, expect: &Expectation) -> Result<(), ApiError>;
+
+    /// `keep` and `volume_kept` (mitcad#2568): a body's volume compared
+    /// with the one kept under a name, then kept under a name.
+    fn check_kept(&self, expect: &Expectation, kept: &mut Kept) -> Result<(), ApiError>;
+
+    /// `at` with `keep` and `value_kept` (mitcad#3518): the number at a key
+    /// path of a query's answer compared with the one kept under a name
+    /// plus `added`, then kept under a name.
+    fn check_kept_value(&self, expect: &Expectation, kept: &mut Kept) -> Result<(), ApiError>;
 }
 
 impl<K: Kernel> ScriptLocal<K> for Document<K> {
@@ -403,10 +628,12 @@ impl<K: Kernel> ScriptLocal<K> for Document<K> {
                     ("max", expect.max, bounds.max),
                 ] {
                     if let Some(expected) = expected
-                        && (0..3).any(|i| !close(actual[i], expected[i], tolerance))
+                        && (0..3)
+                            .any(|i| expected[i].is_some_and(|e| !close(actual[i], e, tolerance)))
                     {
                         return fail(format!(
-                            "{wanted} to have bounding box {corner} {expected:?}, got {actual:?}"
+                            "{wanted} to have bounding box {corner} {}, got {actual:?}",
+                            corner_text(&expected)
                         ));
                     }
                 }
@@ -434,7 +661,24 @@ impl<K: Kernel> ScriptLocal<K> for Document<K> {
                 ));
             }
         }
-        if let Some(query) = &expect.query {
+        // A query that is refused (mitcad#3345): `error_contains` without a
+        // feature or a command is its error's.
+        let refused = expect
+            .error_contains
+            .as_ref()
+            .filter(|_| expect.feature.is_none() && expect.command.is_none());
+        if let (Some(query), Some(part)) = (&expect.query, refused) {
+            match self.query(&query.to_string()) {
+                Ok(answer) => return fail(format!("{query} to be refused, got {answer}")),
+                Err(e) if !e.0.contains(part.as_str()) => {
+                    return fail(format!(
+                        "the refusal of {query} to contain “{part}”, got “{}”",
+                        e.0
+                    ));
+                }
+                Err(_) => {}
+            }
+        } else if let Some(query) = &expect.query {
             let answer: Value = serde_json::from_str(&self.query(&query.to_string())?)
                 .expect("queries answer JSON");
             if let Some(expected) = &expect.result {
@@ -442,7 +686,19 @@ impl<K: Kernel> ScriptLocal<K> for Document<K> {
                     .map_err(|e| ApiError(format!("expected {e} in the answer to {query}")))?;
             }
             let tolerance = expect.tolerance.unwrap_or(1e-6);
-            let elements = answer.as_array().map(Vec::as_slice).unwrap_or_default();
+            // The array at `at` when given beside `none` or `some`
+            // (mitcad#5614: the `timeline` query's `features`), else the
+            // answer itself.
+            let listed = match &expect.at {
+                Some(at) if expect.none.is_some() || expect.some.is_some() => {
+                    match value_at(&answer, at).filter(|value| value.is_array()) {
+                        Some(list) => list,
+                        None => return fail(format!("an array at {at} in the answer to {query}")),
+                    }
+                }
+                _ => &answer,
+            };
+            let elements = listed.as_array().map(Vec::as_slice).unwrap_or_default();
             let holds = |wanted: &Value| {
                 elements
                     .iter()
@@ -578,6 +834,140 @@ impl<K: Kernel> ScriptLocal<K> for Document<K> {
         }
         Ok(())
     }
+
+    fn check_kept(&self, expect: &Expectation, kept: &mut Kept) -> Result<(), ApiError> {
+        let fail = |message: String| Err(ApiError(format!("expected {message}")));
+        // `at` beside `none` or `some` alone picks the array they look in
+        // (mitcad#5614); otherwise it keeps or compares a number.
+        let lists = expect.none.is_some() || expect.some.is_some();
+        if expect.value_kept.is_some() || (expect.at.is_some() && (expect.keep.is_some() || !lists))
+        {
+            return self.check_kept_value(expect, kept);
+        }
+        if expect.added.is_some() && expect.volume_kept.is_none() {
+            return fail("\"added\" beside \"volume_kept\" or \"value_kept\"".to_owned());
+        }
+        if expect.keep.is_none() && expect.volume_kept.is_none() {
+            return Ok(());
+        }
+        let Some(wanted) = &expect.body else {
+            return fail("a body to keep or compare the volume of".to_owned());
+        };
+        let bodies = self.bodies();
+        let Some(body) = bodies
+            .iter()
+            .find(|b| &b.name == wanted || &b.uid.to_string() == wanted)
+        else {
+            return fail(format!("a body {wanted}"));
+        };
+        let before = match &expect.volume_kept {
+            Some(name) => match kept.get(name) {
+                Some(&body) => Some((name, body)),
+                None => return fail(format!("a volume kept as {name} by an earlier step")),
+            },
+            None => None,
+        };
+        if expect.scaled.is_some() && before.is_none() {
+            return fail("\"scaled\" beside \"volume_kept\"".to_owned());
+        }
+        let error = |e: mitcad_model::kernel::KernelError| ApiError(format!("{wanted}: {e}"));
+        let volume = self
+            .kernel()
+            .mass_properties(body.shape)
+            .map_err(error)?
+            .volume;
+        let bbox = self
+            .kernel()
+            .bounding_box(body.shape)
+            .map_err(error)?
+            .map(|b| (b.min, b.max));
+        let tolerance = expect.tolerance.unwrap_or(1e-6);
+        if let Some((name, before)) = before {
+            let factors = expect.scaled.unwrap_or([1.0; 3]);
+            let added = expect.added.unwrap_or(0.0);
+            let expected = before.volume * factors.iter().product::<f64>() + added;
+            if !close(volume, expected, tolerance) {
+                let plus = expect
+                    .added
+                    .map_or_else(String::new, |a| format!(" plus {a}"));
+                return fail(format!(
+                    "{wanted} to have the volume kept as {name} times {}{plus}, {expected}, \
+                     got {volume}",
+                    factors.iter().product::<f64>()
+                ));
+            }
+            if expect.scaled.is_some() {
+                let Some((min, max)) = before.bbox else {
+                    return fail(format!("a box kept as {name}"));
+                };
+                let scale = |p: [f64; 3]| std::array::from_fn::<f64, 3, _>(|i| p[i] * factors[i]);
+                let (min, max) = (scale(min), scale(max));
+                let near = |a: [f64; 3], b: [f64; 3]| (0..3).all(|i| close(a[i], b[i], tolerance));
+                if !bbox.is_some_and(|(a, b)| near(a, min) && near(b, max)) {
+                    return fail(format!(
+                        "{wanted} to have the box kept as {name} scaled by {factors:?}, \
+                         {min:?} .. {max:?}, got {bbox:?}"
+                    ));
+                }
+            }
+        }
+        if let Some(name) = &expect.keep {
+            kept.insert(name.clone(), KeptBody { volume, bbox });
+        }
+        Ok(())
+    }
+
+    fn check_kept_value(&self, expect: &Expectation, kept: &mut Kept) -> Result<(), ApiError> {
+        let fail = |message: String| Err(ApiError(format!("expected {message}")));
+        let (Some(query), Some(at)) = (&expect.query, &expect.at) else {
+            return fail("\"query\" and \"at\" to keep or compare a number of".to_owned());
+        };
+        if expect.volume_kept.is_some() || expect.scaled.is_some() {
+            return fail(
+                "\"value_kept\" beside \"at\", not \"volume_kept\" or \"scaled\"".to_owned(),
+            );
+        }
+        if expect.keep.is_none() && expect.value_kept.is_none() {
+            return fail("\"keep\" or \"value_kept\" beside \"at\"".to_owned());
+        }
+        let answer: Value =
+            serde_json::from_str(&self.query(&query.to_string())?).expect("queries answer JSON");
+        let Some(number) = value_at(&answer, at).and_then(Value::as_f64) else {
+            return fail(format!("a number at {at} in the answer to {query}"));
+        };
+        if let Some(name) = &expect.value_kept {
+            let Some(before) = kept.get(name) else {
+                return fail(format!("a value kept as {name} by an earlier step"));
+            };
+            let added = expect.added.unwrap_or(0.0);
+            let expected = before.volume + added;
+            if !close(number, expected, expect.tolerance.unwrap_or(1e-6)) {
+                return fail(format!(
+                    "{at} of {query} to be the value kept as {name} plus {added}, {expected}, \
+                     got {number}"
+                ));
+            }
+        }
+        if let Some(name) = &expect.keep {
+            kept.insert(
+                name.clone(),
+                KeptBody {
+                    volume: number,
+                    bbox: None,
+                },
+            );
+        }
+        Ok(())
+    }
+}
+
+/// The value at a key path of a query's answer: object keys and array
+/// indices, joined by dots (`bounds.min.0`).
+fn value_at<'a>(answer: &'a Value, at: &str) -> Option<&'a Value> {
+    at.split('.').try_fold(answer, |value, key| match value {
+        Value::Array(items) => key.parse::<usize>().ok().and_then(|i| items.get(i)),
+        _ => value.get(key),
+    })
 }
 
 /// Checks that `actual` contains `expected`; the error names the first
@@ -618,7 +1008,18 @@ fn contains(actual: &Value, expected: &Value, tolerance: f64, path: &str) -> Res
         }
         (Value::Array(a), Value::Array(e)) => {
             if a.len() != e.len() {
-                return Err(format!("{here} with {} items, got {}", e.len(), a.len()));
+                // What it holds, so that a failing run says why (an
+                // answer's diagnostics, mitcad#2883), its start only.
+                let mut got = actual.to_string();
+                if let Some((cut, _)) = got.char_indices().nth(600) {
+                    got.truncate(cut);
+                    got.push('…');
+                }
+                return Err(format!(
+                    "{here} with {} items, got {}: {got}",
+                    e.len(),
+                    a.len()
+                ));
             }
             for (i, (found, value)) in a.iter().zip(e).enumerate() {
                 contains(found, value, tolerance, &format!("{path}[{i}]"))?;

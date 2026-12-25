@@ -16,6 +16,9 @@ const PATH_CHARS: u64 = 4096;
 // application's mcp/ScreenshotBudget.hpp has the same numbers.
 pub(crate) const SCREENSHOT_MIN_BYTES: u64 = 4096;
 pub(crate) const SCREENSHOT_INLINE_BYTES: u64 = 5 * 1024 * 1024;
+// ui_pick's points in one call (mitcad#3224); the application's
+// MainWindowMcpNavigation.cpp has the same number.
+const PICK_POINTS: u64 = 64;
 /// The longest tool description, in characters (mitcad#1506): the rules
 /// of one tool are in its description, which clients keep whole.
 #[cfg(test)]
@@ -46,10 +49,11 @@ fn command_description(server: &str) -> String {
 }
 
 /// The headless server's own line of `model_command`'s description.
-const COMMAND_HEADLESS: &str = "Headless: import_print_profile and import_slicer_presets read only workspace sources into the design (into omitted or design; no project); inherited JSON needs a confined slicer folder. Other file imports and external links are refused.";
+const COMMAND_HEADLESS: &str = "Headless: import_print_profile and import_slicer_presets read only workspace sources into the design (into omitted or design; no project); inherited JSON needs a confined slicer folder. A mesh or CAD file comes in with model_import; other file imports and external links are refused.";
 
 /// The live server's own line of `model_command`'s description.
-const COMMAND_LIVE: &str = "Live: one undo step labeled (agent) in the undo text, which the user undoes with Ctrl+Z. While a sketch is open, sketch.* commands on it, edit_feature of it, undo and redo go through the sketch session; others wait until the sketch or command panel is finished. Editing is refused when the document is read-only; file, remote and internal commands are refused; undo and redo run alone.";
+/// Print imports read from the folders for designs (mitcad#4404).
+const COMMAND_LIVE: &str = "Live: one undo step labeled (agent) in the undo text; the user undoes with Ctrl+Z. With a sketch open, sketch.* commands on it, edit_feature of it, undo and redo go through the sketch session; others wait until the sketch or command panel is finished. Editing is refused when the document is read-only; file (but print imports from folders for designs), remote and internal ones are refused; undo and redo run alone.";
 
 /// How the application's command ids are found (mitcad#1269), in
 /// `ui_command`'s description (mitcad#1506).
@@ -137,11 +141,11 @@ pub(crate) fn tools() -> Vec<Value> {
             &format!(
                 "Export geometry to a new file inside the workspace. Defaults are metric.\n\
                  {EXPORT_FILES}\n\
-                 Bodies and mesh: optionally select bodies; {EXPORT_MESH}\n\
+                 Bodies and mesh: {EXPORT_BODIES}; {EXPORT_MESH}\n\
                  {EXPORT_DXF}\n\
-                 Drawings: {EXPORT_DRAWING} (sheet, orientation, scale, projection, views, section, hidden_lines, ...; model_reference {{\"section\": \"Drawings\"}}).\n\
+                 Drawings: {EXPORT_DRAWING} (sheet, orientation, scale, projection, views, section, hidden_lines, ...; model_reference {{\"section\": \"Exporting drawings\"}}).\n\
                  {EXPORT_3MF}\n\
-                 USDZ: animation writes a mechanism's motion as time-sampled placements (poses per occurrence or body, or a motion study; model_reference {{\"section\": \"Animated USDZ\"}}).\n\
+                 USDZ: animation writes a mechanism's motion as time-sampled placements (poses per occurrence or body, a motion study or an explode view; model_reference {{\"section\": \"Animated USDZ\"}}).\n\
                  URDF: a ROS 2 package folder beside path (links, joints, an STL per body; package, effort, velocity; model_reference {{\"section\": \"URDF\"}}).\n\
                  {EXPORT_RESULT}"
             ),
@@ -149,17 +153,26 @@ pub(crate) fn tools() -> Vec<Value> {
                 "document": document,
                 "path": path,
                 "format": {"type": "string", "enum": ["step", "iges", "brep", "stl", "obj", "3mf", "usdz", "urdf", "dxf", "pdf", "svg"]},
-                "bodies": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": NAME_CHARS}, "description": "Optional body identities, for example F7.b0"},
-                "sketch": {"type": "string", "minLength": 1, "maxLength": NAME_CHARS, "description": "Sketch feature identity for DXF, for example F2"},
+                "bodies": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": NAME_CHARS}, "description": "Optional body identities, for example F7.b0; a hidden body listed is written, [] lists every body, hidden ones too. Left out: an STL or 3MF (with dialect or on_bed too) writes the bodies the design shows, as File > Export's Visible bodies (hidden bodies, those of hidden occurrences and, while something is isolated, what the isolation hides left out; each body at its shown placements), and is refused, writing nothing, when nothing is shown; plates, plate, occurrence, occurrences and whole choose for themselves; the other formats write every body"},
+                "sketch": {"type": "string", "minLength": 1, "maxLength": NAME_CHARS, "description": "Sketch feature identity for DXF, or for IGES (its curves as wire geometry, in sketch coordinates), for example F2"},
                 "construction": {"type": "boolean", "default": false, "description": "With sketch: also write its construction curves and center lines, on the layer construction (left out by default)"},
                 "points": {"type": "boolean", "default": true, "description": "With sketch: also write its free-standing points (not curve ends or centres) as POINT entities on the layer POINTS, for example hole marks; false leaves them out"},
                 "flat_pattern": {"type": "string", "minLength": 1, "maxLength": NAME_CHARS, "description": "Sheet-metal body identity for a Flat Pattern DXF, for example F3.b0"},
                 "drawing": {"type": "object", "description": "Drawing options (export_drawing without cmd, path and bodies), for example {\"views\": [\"front\", \"top\", \"right\"], \"author\": \"Novak\", \"number\": \"V-001\"}. Defaults: the Czech title block (template iso-cs) and first_angle projection; give template iso-cs to add_drawing too. Material and mass in the title block come from the design: before exporting, set_body_material gives the mass its density and set_property {owner: C0, set: Identity, key: Material, value} the text shown (no need to save the design). Leave sheet, orientation and scale out unless the user names them: the sheet (A4 upright for small parts) and the largest fitting scale are then picked from the part's size. In a drawing built by hand (add_drawing) start from A4 portrait and take a larger sheet only when the views do not fit"},
                 "cut_sheet": {"type": "string", "minLength": 1, "maxLength": NAME_CHARS, "description": "A cut sheet kept in the design (its id like D2, or its name) written as DXF or SVG: its parts' outlines at 1:1 on the layers CUT_OUTER and CUT_INNER"},
                 "labels": {"type": "boolean", "default": false, "description": "With cut_sheet: each part's name as text on the layer LABEL"},
+                // A drawing's 2D drafting as DXF (mitcad#5131).
+                "drafting": {"type": "string", "minLength": 1, "maxLength": NAME_CHARS, "description": "DXF: a drawing's 2D drafting (its id like D1, or its name) written as drafting_export_dxf writes it: its model space, each sheet as a layout"},
+                "block": {"type": "string", "minLength": 1, "maxLength": NAME_CHARS, "description": "With drafting: one of the drawing's blocks alone, by name"},
+                // Write Block's objects and the model space alone (mitcad#5223).
+                "handles": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 16}, "minItems": 1, "description": "With drafting: these entities of a space alone (their hex handles), with only what they use"},
+                "sheet": {"type": "integer", "minimum": 0, "description": "With drafting and handles: the sheet (from 0) whose paper space holds them; the model space when left out"},
+                "base": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": "With drafting and handles: the point that becomes the file's origin ([0, 0] by default)"},
+                "space": {"type": "string", "enum": ["model"], "description": "With drafting: model writes the model space alone, with only what it uses"},
+                "version": {"type": "string", "enum": ["r2000", "r2004", "r2007", "r2010", "r2013", "r2018"], "description": "With drafting: the DXF version written (the drawing's own by default); what the version has no form for is written in one it has or left out, the result's notes say which"},
                 "plates": {"type": "string", "enum": ["one_file", "file_per_plate"], "description": "3MF: the design's print plates instead of bodies, on the print bed: one_file every plate in path (Bambu Studio, OrcaSlicer, QIDI Studio, PrusaSlicer 2.9+), file_per_plate a file per plate beside path, '<name> - <plate name>.3mf' (Cura, older PrusaSlicer); no bodies, occurrence, occurrences, whole or bed_face with it (model_reference {\"section\": \"Print plates\"})"},
                 "plate": {"type": "string", "minLength": 1, "maxLength": NAME_CHARS, "description": "3MF: one print plate (its id like plate2, or its name) alone, in path, on the print bed"},
-                "dialect": {"type": "string", "enum": ["bambu_studio", "orcaslicer", "qidi_studio", "prusaslicer", "cura"], "description": "3MF: the slicer whose print settings go with the bodies (model_reference {\"section\": \"Print profiles\"})"},
+                "dialect": {"type": "string", "enum": ["bambu_studio", "orcaslicer", "qidi_studio", "prusaslicer", "cura"], "description": "3MF: the slicer whose print settings go with the bodies (model_reference {\"section\": \"Export to a slicer\"})"},
                 "on_bed": {"type": "boolean", "default": false, "description": "3MF, STL, OBJ: the bodies on the print bed by their print bed faces, centred on the plate (implied by plates and plate)"},
                 "center": {"type": "boolean", "default": true, "description": "On the print bed: each piece's middle over the plate's centre; a 3MF with a dialect without on_bed: the whole build's middle over it (false keeps the design's X and Y)"},
                 "drop": {"type": "boolean", "default": true, "description": "On the print bed: each piece's lowest point on the bed"},
@@ -181,6 +194,33 @@ pub(crate) fn tools() -> Vec<Value> {
             false,
             false,
         ),
+        // A circuit board linked from its .kicad_pcb file (mitcad#2648).
+        tool(
+            "model_insert_board",
+            INSERT_BOARD,
+            json!({
+                "document": document,
+                "path": {"type": "string", "minLength": 1, "maxLength": PATH_CHARS, "description": "The board's .kicad_pcb file within the configured workspace"},
+                "holes": {"type": "string", "enum": ["all", "mounting", "none"], "default": "all", "description": "Which holes are drilled: all (pads and vias), mounting (holes without copper and those of mounting hole footprints) or none"},
+                "copper": {"type": "boolean", "default": false, "description": "The outer copper (pads, tracks, vias, zone fills, texts) as thin bodies on the board's faces"},
+                "silkscreen": {"type": "boolean", "default": false, "description": "The silkscreen's drawn items and texts as thin bodies"},
+                "stand_ins": {"type": "boolean", "default": true, "description": "A 1 mm high stand-in for each footprint without a 3D model that can be read, of its courtyard, fabrication outline, silkscreen outline or pads; false leaves such footprints out"},
+                "bom_excluded": {"type": "boolean", "default": false, "description": "Also the footprints left out of the bill of materials that have a 3D model that can be read, not counted in its quantities"},
+                "name": {"type": "string", "minLength": 1, "maxLength": NAME_CHARS, "description": "The board component's name; the file's name by default"}
+            }),
+            &["document", "path"],
+            false,
+            false,
+        ),
+        // A mesh or CAD file read into the design (mitcad#4405).
+        tool(
+            "model_import",
+            IMPORT,
+            import_properties(&document),
+            &["document"],
+            false,
+            false,
+        ),
         {
             // The headless server draws pictures (mitcad#1486).
             let mut reference = reference_tool();
@@ -194,17 +234,47 @@ pub(crate) fn tools() -> Vec<Value> {
     ]
 }
 
+// model_insert_board's description (mitcad#2648), both servers'.
+const INSERT_BOARD: &str = "Insert a printed circuit board from its .kicad_pcb file into the document, linked: the board's outline extruded by its thickness with the holes chosen, and each footprint of its parts list a read-only component where the file places it (on the bottom turned over), made of its 3D model's STEP file when that is in an allowed folder, else a 1 mm stand-in of its courtyard, fabrication or silkscreen outline or pads unless stand_ins is false (the answer's messages say which and why); with bom_excluded the footprints left out of the parts list come in too when their models can be read, not counted. Its reference, value and part number are the component's properties (sets Board and Identity). One undo step. update_link reads the file again keeping the placement and the options; set_board_options (model_command) changes the options. model_reference {\"section\": \"Circuit boards\"}. Answer: document, path and result (component, occurrence, name, bodies, components with name, component and occurrence, boxes, holes, options, messages).";
+
+// model_import's description (mitcad#4405), both servers'; each adds where
+// a path may be.
+const IMPORT: &str = "Import a mesh or CAD file into the document, as File > Import does (the model's import_file): for example a user's STL of an existing part, to design a mating part around it. One base feature with a body per STEP part or solid, IGES solid or OBJ object, one mesh body for an STL file; glTF and 3MF files as their meshes; a STEP assembly as components. Give the file by path, or its bytes in data (base64, at most 4 MiB of file; a larger file by path) with filename, whose extension says the format (.step, .stp, .iges, .igs, .brep, .brp, .stl, .obj, .glb, .gltf, .3mf, .serp). name, unit_mm and wrap as import_file takes them. One undo step; undo takes the import out. Result: import_file's (uid, name, bodies with uid, name and kind; component when wrapped). Designs with their history (.f3d, .ipt and the like) are not read here.";
+
+/// model_import's input (mitcad#4405): the file by path, or its bytes
+/// inline with its name, and import_file's own fields.
+fn import_properties(document: &Value) -> Value {
+    // The base64 of IMPORT_DATA_BYTES with room for line breaks.
+    let data_chars = 6 * 1024 * 1024;
+    json!({
+        "document": document,
+        "path": {"type": "string", "minLength": 1, "maxLength": PATH_CHARS, "description": "The file within the configured workspace; instead of data. '..' is refused"},
+        "data": {"type": "string", "minLength": 1, "maxLength": data_chars, "description": "Instead of path: the file's bytes in base64, at most 4 MiB of file (a larger file by path); needs filename"},
+        "filename": {"type": "string", "minLength": 1, "maxLength": 255, "description": "With data: the file's name with its extension, which says its format, for example part.stl; the base feature's source and the undo step name it"},
+        "name": {"type": "string", "minLength": 1, "maxLength": NAME_CHARS, "description": "The base feature's name; the file's name by default"},
+        "unit_mm": {"type": "number", "exclusiveMinimum": 0, "default": 1, "description": "STL and OBJ: millimeters per file unit (25.4 for a file in inches)"},
+        "wrap": {"type": "boolean", "description": "true: into a new component named after the file, placed in the active component; false: straight into the active component. Left out: true for STEP, IGES and BRep into a design with content, else false"}
+    })
+}
+
 // model_export's description in labelled lines (mitcad#1897), the lines
 // both servers share.
-const EXPORT_FILES: &str = "Files: an existing file is replaced only with overwrite: true (each file the export writes, checked before any is written).";
+const EXPORT_FILES: &str = "Files: existing files are replaced only with overwrite: true (each checked before any is written).";
+// The bodies written when none are listed (mitcad#5702, GitHub #1788), as
+// File › Export's Visible bodies.
+const EXPORT_BODIES: &str =
+    "STL and 3MF write the visible bodies unless bodies lists some ([] all)";
 const EXPORT_MESH: &str = "refinement sets the mesh of STL, OBJ, 3MF, USDZ and URDF (low, medium by default, high, or {\"deviation\": mm, \"angle\": radians}; model_reference {\"section\": \"Mesh refinement\"}).";
-const EXPORT_DXF: &str = "DXF: a sketch handle, or a sheet-metal body whose Flat Pattern is written, instead of bodies, unless drawing or cut_sheet is given; cut_sheet writes a cut sheet kept in the design (DXF or SVG at 1:1; model_reference {\"section\": \"Cut sheets\"}).";
+const EXPORT_DXF: &str = "DXF: a sketch handle, or a sheet-metal body whose Flat Pattern is written, instead of bodies, unless drawing, cut_sheet or drafting is given; cut_sheet writes a saved cut sheet (DXF or SVG at 1:1; model_reference {\"section\": \"Cut sheets\"}).";
 const EXPORT_DRAWING: &str = "PDF and SVG (and DXF with drawing) draw the bodies: views with hidden lines removed, overall dimensions, hole diameters, a hole table and a title block; drawing holds the export_drawing options";
 const EXPORT_3MF: &str = "3MF for a slicer: plates writes the design's print plates (one_file: every plate in one file, for Bambu Studio, OrcaSlicer, QIDI Studio and PrusaSlicer 2.9+; file_per_plate: a file per plate beside path, for Cura and older PrusaSlicer; model_reference {\"section\": \"Print plates\"}), plate one of them, dialect the slicer whose settings go with the bodies (bambu_studio, orcaslicer, qidi_studio, prusaslicer, cura); on_bed, center, drop, auto_orient, bed_face and spacing lay the pieces on the print bed (also STL and OBJ; model_reference {\"section\": \"Print bed faces\"}), occurrences and whole pick placements.";
 const EXPORT_RESULT: &str = "Result: the export command's (plates with each plate's path, origin, bed and warnings, and files).";
 
 /// model_render's overlay in its description (mitcad#1488).
-const RENDER_OVERLAY: &str = "overlay draws what Print Analysis' functions find over the bodies, with a summary per body in the result's overlay: overhang (angle, up), thickness (walls under minimum), draft (angle, pull) or failed (the bodies failed features read); a name or {type, ...}; fast quality only.";
+/// Each type's settings are in the overlay field's schema, a thickness
+/// analysis' in reference/construction-measure.md "Thickness analysis" (mitcad#2639): the
+/// description stays within `DESCRIPTION_CHARS`.
+const RENDER_OVERLAY: &str = "overlay draws what Print Analysis' functions find over the bodies, summarized per body in the result's overlay: overhang, thickness (thin walls), draft, failed (what failed features read) or thickness_analysis (walls on a color scale); a name or {type, ...}; fast quality only.";
 
 /// model_render's overlay (mitcad#1488): what Print Analysis' functions
 /// find, drawn over the bodies, with its summary in the result.
@@ -220,13 +290,14 @@ fn with_overlay(mut tool: Value) -> Value {
             json!({
                 "type": ["string", "object"],
                 "minLength": 1,
-                "maxLength": 16,
-                "description": "overhang, thickness, draft or failed, or {\"type\": one of them, with its settings and color \"#rrggbb\"}",
+                "maxLength": 18,
+                "description": "overhang, thickness, draft, failed or thickness_analysis, or {\"type\": one of them, with its settings and color \"#rrggbb\"}",
                 "properties": {
-                    "type": {"type": "string", "enum": ["overhang", "thickness", "draft", "failed"]},
+                    "type": {"type": "string", "enum": ["overhang", "thickness", "draft", "failed", "thickness_analysis"]},
                     "angle": {"type": "number", "minimum": 0, "maximum": 90, "description": "overhang: degrees from the vertical (default 45); draft: the least draft in degrees (default 1)"},
                     "up": direction("overhang: printed with this direction up (default: the body's print bed face, else +Z)"),
-                    "minimum": {"type": "number", "minimum": 0, "description": "thickness: the thinnest wall in mm (default 0.8)"},
+                    "minimum": {"type": "number", "minimum": 0, "description": "thickness, thickness_analysis: the thinnest wall in mm (default 0.8; thickness_analysis: the Plastic Rules' min_thickness first)"},
+                    "maximum": {"type": "number", "minimum": 0, "description": "thickness_analysis: the thickest wall in mm (default: the Plastic Rules' max_thickness, else none)"},
                     "pull": direction("draft: the mold's pull direction (default +Z)"),
                     "color": {"type": "string", "minLength": 7, "maxLength": 7, "description": "#rrggbb"}
                 },
@@ -353,7 +424,7 @@ fn command_schema() -> Value {
 }
 
 /// `model_export`'s `refinement` (mitcad#1569): the `export` command's,
-/// which checks its values (commands.md, "Mesh refinement").
+/// which checks its values (reference/import-export.md, "Mesh refinement").
 fn refinement_schema() -> Value {
     json!({
         "type": ["string", "object"],
@@ -371,7 +442,7 @@ fn refinement_schema() -> Value {
 }
 
 /// `model_export`'s `animation` (mitcad#1597): the `export` command's,
-/// which checks its values (commands.md, "Animated USDZ").
+/// which checks its values (reference/import-export.md, "Animated USDZ").
 fn animation_schema() -> Value {
     let pose = json!({
         "type": "array",
@@ -382,7 +453,7 @@ fn animation_schema() -> Value {
     });
     json!({
         "type": "object",
-        "description": "USDZ: a mechanism's motion as time-sampled placements of the occurrences and bodies; the meshes and materials are written once and the design does not change. Either tracks (poses given, one per frame) or study (a saved motion study's placements). model_reference {\"section\": \"Animated USDZ\"}",
+        "description": "USDZ: a mechanism's motion as time-sampled placements of the occurrences and bodies; the meshes and materials are written once and the design does not change. One of tracks (poses given, one per frame), study (a saved motion study's placements) or explode (an explode view's steps played); space is for tracks. model_reference {\"section\": \"Animated USDZ\"}",
         "properties": {
             "fps": {"type": "number", "minimum": 0, "description": "Frames per second (> 0): the file's timeCodesPerSecond"},
             "start": {"type": "number", "description": "The first frame's time code (default 0); the others follow one apart"},
@@ -405,9 +476,11 @@ fn animation_schema() -> Value {
                 "description": "Poses given: each an occurrence or a body and its transforms"
             },
             "study": {"type": "string", "minLength": 1, "maxLength": NAME_CHARS, "description": "A saved motion study's name: its keyed joints solved at each frame's step, as play_study solves them"},
-            "from": {"type": "number", "description": "study: the first frame's step (default 0)"},
-            "to": {"type": "number", "description": "study: the last frame's step (default the study's steps)"},
-            "frames": {"type": "integer", "minimum": 1, "maximum": 100000, "description": "study: the number of frames from from to to (default one per step)"}
+            // An explode view played (mitcad#2113, mitcad#2328; MCP: mitcad#4338).
+            "explode": {"type": "string", "minLength": 1, "maxLength": NAME_CHARS, "description": "An explode view's name, of the design or of any assembly component: its steps played as the export command plays them, each placement of the view's component moving (model_reference {\"section\": \"Exploded views\"})"},
+            "from": {"type": "number", "description": "study: the first frame's step (default 0); explode: the first frame's time in seconds (default 0, assembled)"},
+            "to": {"type": "number", "description": "study: the last frame's step (default the study's steps); explode: the last frame's time in seconds (default the view's end, exploded)"},
+            "frames": {"type": "integer", "minimum": 1, "maximum": 100000, "description": "study or explode: the number of frames from from to to, both ends included (default: study one per step, explode fps per second)"}
         },
         "required": ["fps"],
         "additionalProperties": false
@@ -443,6 +516,8 @@ pub(crate) fn live_tools() -> Vec<Value> {
                         | "model_query"
                         | "model_command"
                         | "model_export"
+                        | "model_insert_board"
+                        | "model_import"
                         | "model_reference"
                         | "model_render"
                 )
@@ -453,7 +528,7 @@ pub(crate) fn live_tools() -> Vec<Value> {
         match tool["name"].as_str() {
             Some("document_list") => {
                 tool["description"] = json!(
-                    "List every open document (its handle, path, name, active flag and state) and the folders the user allows agents to save to and open from (folders; empty: none allowed). Handles become invalid when their document is closed or replaced. File imports and closing are not available through this connection. Disconnecting leaves the application's document open, including unsaved changes."
+                    "List every open document (its handle, path, name, active flag and state) and the folders the user allows agents to save to and open from (folders; empty: none allowed). Handles become invalid when their document is closed or replaced. Files are imported with model_import (a mesh or CAD file, from these folders or inline) and model_insert_board (a circuit board); a slicer's print settings with import_print_profile and import_slicer_presets (from these folders, into the design); other file imports and closing are not available through this connection. Disconnecting leaves the application's document open, including unsaved changes."
                 );
             }
             Some("model_reference") => {
@@ -473,15 +548,35 @@ pub(crate) fn live_tools() -> Vec<Value> {
                 tool["description"] = json!(format!(
                     "Export the open document's geometry to a new file in a folder the user allows agents to use (document_list lists them); the document does not change. Defaults are metric.\n\
                      {EXPORT_FILES}\n\
-                     Bodies and mesh: bodies selects what is written; {EXPORT_MESH}\n\
+                     Bodies and mesh: {EXPORT_BODIES}; {EXPORT_MESH}\n\
                      {EXPORT_DXF}\n\
-                     Drawings: {EXPORT_DRAWING} (model_reference {{\"section\": \"Drawings\"}}).\n\
+                     Drawings: {EXPORT_DRAWING} (model_reference {{\"section\": \"Exporting drawings\"}}).\n\
                      {EXPORT_3MF}\n\
                      {EXPORT_RESULT}\n\
                      Live: refused while a command panel is open, while a sketch in the middle of the timeline is edited (its later features are rolled back until it is finished), or when the document has failed features."
                 ));
                 tool["inputSchema"]["properties"]["path"]["description"] = json!(
                     "A new file (an existing one only with overwrite: true) in a folder the user allows agents to use (Preferences > AI Assistants, or the application's --mcp-folder), with the format's extension; a relative path is relative to the first allowed folder; '..' is refused"
+                );
+            }
+            // From a folder the user allows agents to use (mitcad#2648), as
+            // document_open's path.
+            Some("model_insert_board") => {
+                tool["description"] = json!(format!(
+                    "{INSERT_BOARD}\nLive: refused while a command panel is open or a sketch is edited."
+                ));
+                tool["inputSchema"]["properties"]["path"]["description"] = json!(
+                    "The board's .kicad_pcb file in a folder the user allows agents to use (document_list lists them); a relative path is relative to the first allowed folder; '..' is refused"
+                );
+            }
+            // From a folder the user allows agents to use, or inline
+            // (mitcad#4405), as model_insert_board's path.
+            Some("model_import") => {
+                tool["description"] = json!(format!(
+                    "{IMPORT}\nLive: one undo step labeled (agent); refused while a command panel is open, a sketch is edited or the design is busy."
+                ));
+                tool["inputSchema"]["properties"]["path"]["description"] = json!(
+                    "The file in a folder the user allows agents to use (document_list lists them); instead of data. A relative path is relative to the first allowed folder; '..' is refused"
                 );
             }
             // The headless server's fast picture (mitcad#1487).
@@ -524,6 +619,33 @@ pub(crate) fn live_tools() -> Vec<Value> {
 }
 
 const LIVE_DOCUMENT: &str = "Optional live document handle from document_list; omitted uses the active document (chat agents remain bound to their own document, or to the last one they made with document_new)";
+
+/// ui_guide's description (mitcad#2012). The step's fields and the forms
+/// of its target and done are in `guide_step_schema` (mitcad#3406), so the
+/// description stays within `DESCRIPTION_CHARS` as new targets and ways of
+/// being done are added: a new form goes into the step's schema, not here.
+const UI_GUIDE: &str = "Show the user a guide step in the application, as a MitCad tutorial does: the step's target is outlined with the step's text beside it, the commands the step does not allow are refused and the window's other input is held back until the user does what it asks (the step's done), leaves it with Escape (no command open) or Leave Tutorial, or the step is ended. A step names its target as the UI names it, never by pixels: a command's button, an input of the open panel, a Browser row, the view with a pick filter, the toolbar's workspace selector, a workspace or a tab, the timeline, the plane to sketch on, a drawing tool's value box or an exact entity of the design; the step's fields in the input schema give each form. action start shows step (replacing a shown one), end ends it, state (the default) reads it. With hold: true the input stays held after the step is done (no command but Leave Tutorial and the camera's, no picks in the view) until the next start or end. The result and the resource mitcad://ui-guide (subscribe instead of polling) carry active, holding, tool (the interactive tool on by its command id, selection when none is), the step, sequence and last_event (step_done with what was done, step_left with the reason, refused with the command, mismatch with the input held back or another entity picked, target_missing and target_found when a step's entity leaves the design and comes back).";
+
+/// ui_guide's step (mitcad#3406): its fields with the forms of its target
+/// and done, as `GuideStep::parse` (app/tutorials/GuideStep.cpp) reads them
+/// and docs/tutorials.md "Guide steps" describes them. The application
+/// checks the forms and says what is wrong; the schema gives the types.
+fn guide_step_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "The step for action start (docs/tutorials.md, Guide steps): {id, text, target, done, allow, navigation, hold, holdCommit}; each field's description gives its forms",
+        "properties": {
+            "id": {"type": "string", "description": "The step's name, echoed in its events (default step)"},
+            "text": {"type": "string", "description": "Required: the callout's text shown beside the target, at most 400 characters"},
+            "target": {"type": "object", "description": "What the step outlines, one key: command: id (its button) | input: key (an input of the open panel, as ui_state lists it) | browser: name (a Browser row) | view: true or kinds (the view, picks of those kinds) | workspace_selector: true (the toolbar's workspace selector) | workspace: name | tab: name | timeline: true | plane: XY, XZ, YZ, face, a construction plane's name or a face reference (the view where the plane to sketch on is picked; only that plane takes a sketch) | field: key (a drawing tool's value box, e.g. width, while the tool shows it) | entity: {sketch: uid or name, curve | point: id | region: key} or {body: uid or name[, face | edge | vertex: name]}, with occurrence: \"O1/O4\" for a component's place (an exact entity, outlined where the view shows it) | panel_button: ok (the open panel's OK, where the layout has it)"},
+            "done": {"type": "object", "description": "What completes the step, one key: command: id (finished with OK, or an action run) | started: id (its panel opened) | input: key, value: text (typed into the open panel's input) | pick: true or kinds (a new pick; with an entity target a fresh pick of that entity), or an entity reference as target's (a fresh pick of it; another entity picked is a mismatch) | mode: idle, pick_plane, sketch or command | navigate: orbit, pan or zoom (the view navigated so by the active navigation scheme: a mouse drag, the wheel, a trackpad scroll or an arrow key) | opened: workspace_selector (its list opened) | chosen: workspace (shown with the list closed; at once when it is shown already) | activated: tab (shown) | plane: plane (a sketch made on it; a sketch on another is held back) | point: a snap place or a list of them (origin, x_axis, y_axis, point, center, midpoint, quadrant, intersection, curve, extension, body_vertex, body_midpoint, body_edge, body_center, body_section, grid, free) or [x, y] (the next point of a 2D sketch's drawing tool placed there; a click elsewhere is held back) | field: key, value: text (typed into the drawing tool's value box; a click or Enter with another value is held back) | tool_entered: command id or selection (that interactive tool on: a panel, a sketch's or a drawing's tool, Create Sketch waiting for its plane; selection: none on) | tool_left: command id, outcome: commit, cancel or ended, in: mode (that tool off, ended so and the window then in that mode; outcome and in optional, another one is a mismatch). Without done the step stays until it is ended"},
+            "allow": {"type": "array", "items": {"type": "string"}, "description": "More command ids the step allows"},
+            "navigation": {"type": "boolean", "default": true, "description": "View navigation stays free: the wheel, the buttons and keys the navigation scheme binds, the orientation cube and the camera commands; a navigate step needs it"},
+            "hold": {"type": "boolean", "default": false, "description": "true: once the step is done the input stays held (no command but Leave Tutorial and the camera's, no picks in the view) until the next start or end"},
+            "holdCommit": {"type": "boolean", "default": false, "description": "true: while the step is shown the open panel's OK and Enter are held back (each attempt a commit_held event; inputs and Cancel stay free) until action release"}
+        }
+    })
+}
 
 /// The application's own state and actions on the open document
 /// (mitcad#265); the application executes them.
@@ -588,7 +710,7 @@ fn ui_tools() -> Vec<Value> {
         ),
         tool(
             "ui_state",
-            "The application's state: mode (idle, sketch, command, pick_plane), the active component, the sketch being edited with its Sketch Palette status and warnings (each with the entities it is about), the running command with its inputs and panel messages, the selection, the hint or error line, read-only state, unsaved changes, undo and redo labels, connected agents, the number of open comments (comments.open: notes the user pinned for an agent; read them first, from the resource mitcad://comments or model_query {\"query\": \"comments\", \"status\": \"open\"}), the application's version and build, and the dialog open in the application (dialog.title; null without one), which only the user can answer: edits wait until it is answered (blocked_reason says why). An agent that starts MitCad itself passes --no-recovery, so that the question about an earlier session's unsaved work does not wait at start-up.",
+            "The application's state: mode (idle, sketch, command, pick_plane), the active component, the sketch being edited with its Sketch Palette status and warnings (each with the entities it is about), the running command with its inputs and panel messages, the selection, the hint or error line (hint, hint_level: the status line, which a later message replaces), what the message band shows (message_band: null, or shown full or stub, text, level, time and an error's subject; an error stays there after another command's success until the same command succeeds on the same target or it is closed, ui_close_message), read-only state, unsaved changes, undo and redo labels, connected agents, the number of open comments (comments.open: notes the user pinned for an agent; read them first, from the resource mitcad://comments or model_query {\"query\": \"comments\", \"status\": \"open\"}), the application's version and build, and the dialog open in the application (dialog.title; null without one), which only the user can answer: edits wait until it is answered (blocked_reason says why). In a 2D sketch, sketch.plane gives its origin, normal, x_axis and y_axis in the design's coordinates (mm) and sketch.rotation_locked whether Lock Rotation holds; view_locked is \"rotation\" while it holds (reported only: ui_camera does not keep to it), else null. An agent that starts MitCad itself passes --no-recovery, so that the question about an earlier session's unsaved work does not wait at start-up.",
             json!({}),
             &[],
             true,
@@ -657,14 +779,15 @@ fn ui_tools() -> Vec<Value> {
         ),
         tool(
             "ui_camera",
-            "Read or set the 3D view's camera, for inspection screenshots; the view changes at once (no animation) and the result is the camera as it then is. Without arguments it only reads. Given values replace the current camera's: eye and target (points), up, height (mm of the model the view shows at the target, top to bottom), fov (the perspective's vertical field of view in degrees), projection. Then box frames that box, or frame frames the shown bodies (only the isolated ones when the design isolates some) or the selection, seen along the resulting view direction with a small margin, in the part of the view no panel covers; or comment selects that comment's target and frames it (a free point or an orphaned comment's place is centred at the current zoom; one on a parameter or the whole design has no place and is refused).",
+            "Read or set the 3D view's camera, for inspection screenshots; the view changes at once (no animation) and the result is the camera as it then is. Without arguments it only reads. Given values replace the current camera's: eye and target (points), up, height (mm of the model the view shows at the target, top to bottom), fov (the perspective's vertical field of view in degrees), projection. Then box frames that box, or frame frames the shown bodies (only the isolated ones when the design isolates some) or the selection, seen along the resulting view direction with a small margin, in the part of the view no panel covers; or comment selects that comment's target and frames it (a free point or an orphaned comment's place is centred at the current zoom; one on a parameter or the whole design has no place and is refused). Every reply carries viewport: aspect, view_size, cursor (the pointer in the view's normalized coordinates: middle [0, 0], lower left [-1, -1], upper right [1, 1]; null outside the view) and focused. A read leaves an animation running. motion streams poses (eye, target, up, height only): move queues the pose for the next drawn frame, which applies only the latest (a pose replaced before it is never drawn) and answers at once with pose, applied_pose, coalesced, revision and the camera as now drawn; end applies a final pose at once and settles the projection and the grid. The stream also ends when the connection closes or calls in another design.",
             json!({
+                "motion": {"type": "string", "enum": ["move", "end"], "description": "A stream of poses: move queues this pose for the next drawn frame (the latest wins); end applies the last pose and settles the view"},
                 "eye": point,
                 "target": point,
                 "up": point,
                 "height": {"type": "number", "minimum": 0.000001, "description": "Millimeters of the model the view shows at the target, top to bottom"},
                 "fov": {"type": "number", "minimum": 1, "maximum": 170, "description": "Vertical field of view of the perspective camera, degrees"},
-                "projection": {"type": "string", "enum": ["orthographic", "perspective"]},
+                "projection": {"type": "string", "enum": ["orthographic", "perspective", "perspective_orthographic_faces"], "description": "perspective_orthographic_faces: perspective, orthographic while the view looks along one of the six face directions"},
                 "box": {
                     "type": "object",
                     "description": "A box in model coordinates to frame",
@@ -680,16 +803,56 @@ fn ui_tools() -> Vec<Value> {
             false,
             false,
         ),
+        // Scene-aware navigation (mitcad#3224): what lies under a point of
+        // the view and the box of what is shown, read-only.
+        tool(
+            "ui_pick",
+            &format!(
+                "What lies under points of the 3D view, read-only: the line of sight through each point cast exactly against the shown bodies as placed (only the isolated ones while some are isolated; not previews, ghosts, datums or sketches). Works in a sketch or a command too; the selection, the hover and the model stay as they are. Each point is \"cursor\" (the pointer; null when it is outside the view), \"center\" or [x, y] in the view's normalized coordinates (middle [0, 0], lower left [-1, -1], upper right [1, 1]); at most {PICK_POINTS}. picks has one entry per point: null for a miss, else point, normal (the face's, out of the material), uid (the body), occurrence (empty in the root), bbox (the body's box as placed: min, max, size, center) and distance (from the eye along the view direction), in the design's coordinates and mm; with first false the hits ordered near to far. selection: true takes only the selected bodies (or those whose faces, edges or vertices are selected): the others neither hit nor hide."
+            ),
+            json!({
+                "document": document,
+                "at": {"type": "array", "minItems": 1, "maxItems": PICK_POINTS, "items": {"type": ["string", "array"], "description": "\"cursor\", \"center\" or [x, y], each from -1 to 1"}, "description": "The points; default [\"cursor\"]"},
+                "first": {"type": "boolean", "default": true, "description": "Only the nearest hit of each point; false: every hit, near to far"},
+                "selection": {"type": "boolean", "default": false, "description": "Only the selected bodies hit; the others do not hide them"}
+            }),
+            &[],
+            true,
+            false,
+        ),
+        tool(
+            "ui_bounds",
+            "The box of what the 3D view shows, read-only, in the design's coordinates and mm: of shown (the default) the shown bodies as placed (only the isolated ones while some are isolated), of selection the selected entities. bounds holds min, max, size and center, or is null when there is nothing; count says how many bodies or entities it took. Works in a sketch or a command too; nothing changes.",
+            json!({
+                "document": document,
+                "of": {"type": "string", "enum": ["shown", "selection"], "default": "shown", "description": "shown: the shown bodies; selection: the selected entities"}
+            }),
+            &[],
+            true,
+            false,
+        ),
+        // Six axes for the 3D mouse's navigation (mitcad#3226).
+        tool(
+            "ui_navigate",
+            "Move the 3D view as a 3D mouse's cap would: axes are six numbers from -1 to 1 (a full deflection), translation x, y, z and rotation x, y, z in the view's frame (x right, y up, z toward the user), given to the 3D mouse's navigation with its settings in Preferences: speed, Navigation mode, Lock horizon, the axes switched off or reversed, the cross-talk filter or Dominant axis only, the dead zone, and Lock rotation (in a 2D sketch the rotation is locked until Lock Rotation frees it). In Object mode the model follows: x moves it right, y up, z zooms in, rotation x tilts its top toward the user. The view moves smoothly, a step per drawn frame, while calls come: send the axes again at least every 100 ms (e.g. at 30 to 60 calls a second) to keep it moving; all axes zero stops it at once, and no call for 100 ms stops it, as the cap let go. It moves while Preferences has the 3D mouse off. The result: navigating, moving (false when the settings hold every axis given), rotation_locked, timeout_ms, revision and the camera as now drawn. Nothing but the view changes; the camera resource names the motion's frames as this connection's.",
+            json!({
+                "document": document,
+                "axes": {"type": "array", "items": {"type": "number", "minimum": -1, "maximum": 1}, "minItems": 6, "maxItems": 6, "description": "Translation x, y, z and rotation x, y, z, each from -1 to 1; all zero stops the motion"}
+            }),
+            &["axes"],
+            false,
+            false,
+        ),
         // A guide step shown to the user (mitcad#2012), as a tutorial
         // page's bridge shows one; its completion is the resource
         // mitcad://ui-guide.
         tool(
             "ui_guide",
-            "Show the user a guide step in the application, as a MitCad tutorial does: the step's target (a command id at its button, an input of the open panel by its key, a Browser row by its name, the view with a pick filter, the toolbar's workspace selector, a workspace or a tab by its name, or the timeline) is outlined with the step's text beside it, the commands the step does not allow are refused and the window's other input is held back until the user does what it asks, leaves it with Escape (no command open) or Leave Tutorial, or the step is ended. action start shows step (replacing a shown one), end ends it, state (the default) reads it. The step: {id, text, target: {command | input | browser | view: true or kinds | workspace_selector: true | workspace: name | tab: name | timeline: true | plane: XY, XZ, YZ, face, a plane name or face reference | field: value box key}, done: {command: id (finished with OK, or an action run) | started: id (its panel opened) | input: key, value: text | pick: true or kinds | mode: idle, pick_plane, sketch or command | navigate: orbit, pan or zoom (the view navigated so by the active navigation scheme: a mouse drag, the wheel, a trackpad scroll or an arrow key) | opened: workspace_selector (its list opened) | chosen: workspace (shown with the list closed; at once when it is shown already) | activated: tab (shown) | plane: plane (sketched on) | point: snap place(s) (origin, x_axis, grid, ...) or [x, y] (a drawing tool's click) | field: key, value: text} (without done the step stays until it is ended), allow: [command ids], navigation: true, hold: false}; never pixels. With hold: true the input stays held after the step is done (no command but Leave Tutorial and the camera's, no picks in the view) until the next start or end. The result and the resource mitcad://ui-guide (subscribe instead of polling) carry active, holding, the step, sequence and last_event (step_done with what was done, step_left with the reason, refused with the command, mismatch with the input held back).",
+            UI_GUIDE,
             json!({
                 "document": document,
-                "action": {"type": "string", "enum": ["start", "end", "state"], "default": "state", "description": "start shows step; end ends the shown step or releases its hold; state reads it"},
-                "step": {"type": "object", "description": "The step for action start (docs/tutorials.md, Guide steps)"}
+                "action": {"type": "string", "enum": ["start", "end", "release", "state"], "default": "state", "description": "start shows step; end ends the shown step or releases its hold; release lets the open panel's next OK through during a step with holdCommit, or releases the hold after a step with hold; state reads it"},
+                "step": guide_step_schema()
             }),
             &[],
             false,
@@ -709,8 +872,90 @@ fn ui_tools() -> Vec<Value> {
             false,
             false,
         ),
+        // Suggest with AI in MitCad Cloud's publish forms (mitcad#2609): the
+        // agent fills the open form; the user checks it and publishes.
+        tool(
+            "cloud_publish_suggest",
+            &format!(
+                "Fill MitCad Cloud's open publish form on the Start page (Publish Design to MitCad Cloud's form, else a project's Publish… form) with a suggestion, after the user pressed Suggest with AI there. Steps: look at the part (ui_screenshot, model_render, sizes with model_query; change nothing); ask the user in one short message what it is and what it is used for, unless the name and the look already say it; after the answer call this once. It fills only the fields given: title (in Publish Design's form also the new project's name: no slash), description (a few sentences), tags (up to {MAX_TAGS}, kept as typed ones are: lower case, spaces as hyphens), category (one of the gallery's categories the message lists, by its id; another is refused with the list) and extra_categories (up to {MAX_EXTRA_CATEGORIES} that would fit better but are not in the list), written as the description's last line \"Extra categories: A, B\" (replacing an earlier one). It never publishes, saves or changes the design: the user checks the form and presses Publish. Refused, with nothing changed, when no publish form is open. The result names the fields filled and their values."
+            ),
+            json!({
+                "document": document,
+                "title": {"type": "string", "maxLength": 200, "description": "The publication's title"},
+                "description": {"type": "string", "maxLength": 4000, "description": "What it is and what it is for, a few sentences"},
+                "tags": {"type": "array", "items": {"type": "string", "maxLength": 64}, "maxItems": MAX_TAGS, "description": "Words others find it by"},
+                "category": {"type": "string", "maxLength": NAME_CHARS, "description": "The best of the gallery's categories, by its id"},
+                "extra_categories": {"type": "array", "items": {"type": "string", "maxLength": 64}, "maxItems": MAX_EXTRA_CATEGORIES, "description": "Categories that would fit better but are not in the gallery's list"}
+            }),
+            &[],
+            false,
+            false,
+        ),
+        // Refine with AI in Send Feedback (mitcad#2626): the agent fills the
+        // open form with a refined wish; the user checks it and sends it.
+        tool(
+            "feedback_refine",
+            &format!(
+                "Fill Help › Send Feedback's open form with a refined wish (a feature request), after the user pressed Refine with AI there. First read model_reference {{\"guide\": \"feature-request\"}} and follow it: a wish says what is wanted, why and how it would be used; ask only what is missing, one or two short questions at a time; look for what MitCad already has (ui_command search, model_reference) and ask whether the user tried it and whether it is enough. Then call this with summary (a short title), what, why, how and existing (each related feature: name, where it is in the UI, tried, enough, missing). The form's description becomes \"What: …\", \"Why: …\", \"How it would be used: …\" and \"Existing features: <name> (<where>) — tried: yes/no; enough: no, because …\" (or \"none found\"); the user's own earlier text stays below it unless replaces_user_text is true (your fields hold all of it, with the user's answers). It fills the form only and never sends: the user checks it and sends it, or cancels. Refused, with nothing changed, when no feedback form is open, its kind is not Tweak or Feature, or a text is empty or longer than the form takes (summary {FEEDBACK_SUMMARY_CHARS} characters, the description {FEEDBACK_DESCRIPTION_CHARS})."
+            ),
+            json!({
+                "document": document,
+                "summary": {"type": "string", "minLength": 1, "maxLength": FEEDBACK_SUMMARY_CHARS, "description": "The wish's short title, in the user's terms"},
+                "what": {"type": "string", "minLength": 1, "maxLength": FEEDBACK_FIELD_CHARS, "description": "What is wanted: the feature, in the user's terms"},
+                "why": {"type": "string", "minLength": 1, "maxLength": FEEDBACK_FIELD_CHARS, "description": "Why: the problem it solves, the work it is for"},
+                "how": {"type": "string", "minLength": 1, "maxLength": FEEDBACK_FIELD_CHARS, "description": "How and where in the work it would be used, with an example"},
+                "existing": {
+                    "type": "array",
+                    "maxItems": FEEDBACK_EXISTING,
+                    "description": "Related features MitCad already has; none or empty: \"none found\"",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string", "minLength": 1, "maxLength": 100, "description": "The feature's name as the UI shows it"},
+                            "where": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Where it is in the UI, e.g. a menu path or a toolbar group"},
+                            "tried": {"type": "boolean", "description": "Whether the user has tried it"},
+                            "enough": {"type": "boolean", "description": "Whether it is enough for the wish; leave out when not known"},
+                            "missing": {"type": "string", "maxLength": FEEDBACK_FIELD_CHARS, "description": "What is missing from it, when it is not enough"}
+                        },
+                        "required": ["name", "where", "tried"],
+                        "additionalProperties": false
+                    }
+                },
+                "replaces_user_text": {"type": "boolean", "default": false, "description": "True when what, why and how hold everything the user's own text said, with their answers: it is not kept below them"}
+            }),
+            &["summary", "what", "why", "how"],
+            false,
+            false,
+        ),
+        // The message band's close button, for an agent (mitcad#4286).
+        tool(
+            "ui_close_message",
+            "Close the message the band above the timeline shows in full, as the user's close button does: the band then shows the dimmed one-line stub of the latest message, or nothing when that is a routine notice; View › Message History keeps it. An error stays in the band until the same command succeeds on the same target, the user closes it or the next command starts, while a later message replaces the status line (ui_state's hint): ui_state's message_band says what the band shows. Close an error only once the user has seen it or it no longer applies. The result: closed (false when no message was shown in full) and message_band after it.",
+            json!({"document": document}),
+            &[],
+            false,
+            false,
+        ),
     ]
 }
+
+/// The limits of `feedback_refine` (mitcad#2626; app/report/FeedbackRefine.hpp
+/// keeps the same): the form's summary and description, each of what, why
+/// and how, and the related features.
+pub(crate) const FEEDBACK_SUMMARY_CHARS: u64 = 200;
+pub(crate) const FEEDBACK_DESCRIPTION_CHARS: u64 = 8000;
+pub(crate) const FEEDBACK_FIELD_CHARS: u64 = 2000;
+pub(crate) const FEEDBACK_EXISTING: u64 = 5;
+
+/// The live tools that exist only for MitCad Cloud (mitcad#3221): while
+/// the application has MitCad Cloud hidden (mitcad#2988) the live session
+/// neither lists nor accepts them, as for an unknown tool.
+pub(crate) const CLOUD_TOOLS: &[&str] = &["cloud_publish_suggest"];
+
+/// The most tags and extra categories `cloud_publish_suggest` fills
+/// (mitcad#2609; app/cloud/PublishSuggest.hpp keeps the same limits).
+pub(crate) const MAX_TAGS: u64 = 8;
+pub(crate) const MAX_EXTRA_CATEGORIES: u64 = 3;
 
 /// Clicks, keys and dialogs for viewing (mitcad#1735): the live catalogue
 /// lists them only when the application allows them (a run started with
@@ -801,6 +1046,24 @@ pub(crate) fn check(name: &str, arguments: &Value) -> Result<(), String> {
         {
             Err("ui_camera's comment frames that comment: give no box or frame with it".to_owned())
         }
+        // A stream's pose is only where the camera is (mitcad#3224).
+        "ui_camera"
+            if has("motion")
+                && ["fov", "projection", "box", "frame", "comment", "aspect"]
+                    .iter()
+                    .any(|key| has(key)) =>
+        {
+            Err("ui_camera's motion takes only eye, target, up and height: give fov, projection, box, frame, comment or aspect in a call without motion".to_owned())
+        }
+        "ui_camera"
+            if arguments.get("motion").and_then(Value::as_str) == Some("move")
+                && !["eye", "target", "up", "height"].iter().any(|key| has(key)) =>
+        {
+            Err("ui_camera's move takes eye, target, up or height".to_owned())
+        }
+        "ui_pick" if arguments.get("at").and_then(Value::as_array).is_some_and(|at| !at.iter().all(pick_point)) => Err(
+            "ui_pick's at lists \"cursor\", \"center\" or [x, y] with x and y from -1 to 1".to_owned(),
+        ),
         // A listing runs nothing (mitcad#1269).
         "ui_command" if has("search") && (has("id") || has("edit") || has("inputs")) => Err(
             "ui_command's search lists the commands: give no id, edit or inputs with it".to_owned(),
@@ -834,6 +1097,23 @@ pub(crate) fn check(name: &str, arguments: &Value) -> Result<(), String> {
             Err("ui_dialog takes one of open, read: true and press".to_owned())
         }
         _ => Ok(()),
+    }
+}
+
+/// A point of ui_pick's `at` (mitcad#3224): the pointer, the middle, or a
+/// point of the view in its normalized coordinates.
+fn pick_point(point: &Value) -> bool {
+    match point {
+        Value::String(name) => name == "cursor" || name == "center",
+        Value::Array(pair) => {
+            pair.len() == 2
+                && pair.iter().all(|value| {
+                    value
+                        .as_f64()
+                        .is_some_and(|number| number.is_finite() && (-1.0..=1.0).contains(&number))
+                })
+        }
+        _ => false,
     }
 }
 

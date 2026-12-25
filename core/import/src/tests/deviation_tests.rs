@@ -49,6 +49,7 @@ fn deviating_roundings(
             tangent_chain: true,
             curvature: false,
             weight: 0.0,
+            two_span: false,
         }
     }
     let (a, b) = block[0].edges[0].clone();
@@ -230,6 +231,55 @@ fn a_later_item_that_does_not_give_its_change_there_brings_the_files_bodies_back
 }
 
 #[test]
+fn the_note_of_text_in_a_font_not_installed_names_the_font() {
+    // An extrusion of text in a font not installed here: the note names
+    // the font first, then what the substitute's letters gave, a guess's
+    // result too, before a later guess's symptom (mitcad#4196: the note
+    // said only "the extrusion does not cut into any participant body").
+    let fonts = vec!["Example Sans Black".to_owned()];
+    let deviated = "its result comes close to the file's, but the volume it adds or removes is \
+                    21.5 % off the file's (-201.8481 mm³ against -257.1928)";
+    let symptom = "the extrusion does not cut into any participant body";
+    assert_eq!(
+        crate::missing_font_cause(&fonts, Some(deviated.to_owned()), symptom.to_owned()),
+        format!(
+            "the font Example Sans Black its text asks for is not installed, and a \
+             substitute font's letters stand in for its own: {deviated}; the other \
+             definitions: {symptom}"
+        )
+    );
+    // Said once where the decoded definition's deviation leads already.
+    let led = crate::decoded_cause(symptom.to_owned(), None, Some(deviated.to_owned()));
+    assert_eq!(
+        crate::missing_font_cause(&fonts, Some(deviated.to_owned()), led.clone()),
+        format!(
+            "the font Example Sans Black its text asks for is not installed, and a \
+             substitute font's letters stand in for its own: {led}"
+        )
+    );
+    // Without a result: the font and what the definitions said.
+    assert_eq!(
+        crate::missing_font_cause(&fonts, None, symptom.to_owned()),
+        format!(
+            "the font Example Sans Black its text asks for is not installed, and a \
+             substitute font's letters stand in for its own; {symptom}"
+        )
+    );
+    // Several fonts, each by its name.
+    let two = vec!["Example Sans Black".to_owned(), "Example Serif".to_owned()];
+    assert!(
+        crate::missing_font_cause(&two, None, symptom.to_owned()).starts_with(
+            "the fonts Example Sans Black and Example Serif its texts ask for are not installed"
+        )
+    );
+    // Every font installed: the note as it was.
+    assert_eq!(
+        crate::missing_font_cause(&[], Some(deviated.to_owned()), symptom.to_owned()),
+        symptom
+    );
+}
+
+#[test]
 fn the_note_of_a_deviating_result_says_why_it_was_not_taken() {
     // The decoded definition built a result whose own change is off the
     // file's: that is the item's cause in its note, before whatever the
@@ -259,6 +309,26 @@ fn the_note_of_a_deviating_result_says_why_it_was_not_taken() {
         format!("fillet failed; the other definitions: {missed}")
     );
     assert_eq!(crate::decoded_cause(missed.clone(), None, None), missed);
+    // The kernel's failure on the decoded definition comes first, too,
+    // where a guess after it failed otherwise (mitcad#4090: a rounding
+    // whose corners meet, noted only by the guess that split its edges);
+    // said once where the last definition was that one.
+    let meet = "fillet failed; the roundings of the corners at both ends of an edge meet";
+    let split = "fillet: There are no suitable edges for chamfer or fillet";
+    assert_eq!(
+        crate::decoded_cause(split.to_owned(), Some(meet.to_owned()), None),
+        format!("{meet}; the other definitions: {split}")
+    );
+    assert_eq!(
+        crate::decoded_cause(meet.to_owned(), Some(meet.to_owned()), None),
+        meet
+    );
+    // Not where the decoded definition's failure is not the kernel's.
+    let unread = "its edges were not decoded";
+    assert_eq!(
+        crate::decoded_cause(split.to_owned(), Some(unread.to_owned()), None),
+        split
+    );
     // The mock's rounding, 20 % off: its note and its deviation say so.
     let (report, _) = deviating_rounding(0.2, AcceptDeviations::None);
     let text = report.text();
@@ -323,4 +393,125 @@ fn which_items_to_keep_reads_from_text() {
     assert!(AcceptDeviations::All.accepts(5));
     assert!(!AcceptDeviations::None.accepts(5));
     assert!(AcceptDeviations::Items(BTreeSet::from([5])).accepts(5));
+}
+
+/// A block, Fillet1 taking a third of it and Fillet2 another third in the
+/// replay, Fillet2 taking `second` thirds in the file; the replay's Fillet1
+/// leaves about 1/2000 of the block more than the file's (mitcad#2879): 7.5e-4
+/// of its result, within the bodies' tolerance, but 1.5e-3 of Fillet2's,
+/// where the same difference is carried on. Returns the report, the
+/// document and that difference (mm³).
+fn carried_rounding(second: f64) -> (DesignReport, Document<TestKernel>, f64) {
+    let mut items = vec![
+        rectangle_sketch(0),
+        extrude(1, 0, "NewBodyFeatureOperation", "d2"),
+    ];
+    let plain = || TestKernel {
+        edge_points: true,
+        ..TestKernel::default()
+    };
+    let mut reference = Document::new(plain());
+    import_design(
+        &mut reference,
+        &timeline_dump(items.clone()),
+        &mut NoGeometry,
+        &Options::default(),
+    );
+    let block = shapes(&reference);
+    let whole = plain().mass_properties(&block[0]).unwrap().volume;
+    // Whole numbers and a difference of 1/1024 steps, so that a body that
+    // carries the difference measures it exactly.
+    let first_left = (2.0 * whole / 3.0).round();
+    let takes = whole - first_left;
+    let off = (whole / 2000.0 * 1024.0).round() / 1024.0;
+    let exact = |takes: f64| TestKernel {
+        edge_points: true,
+        fillet_takes: Some(takes),
+        ..TestKernel::default()
+    };
+    fn set_of(edge: &EdgeName) -> FilletSet<'_> {
+        FilletSet {
+            edges: std::slice::from_ref(edge),
+            faces: &[],
+            size: FilletSize::Constant { radius: 2.0 },
+            tangent_chain: true,
+            curvature: false,
+            weight: 0.0,
+            two_span: false,
+        }
+    }
+    let (a, b) = block[0].edges[0].clone();
+    let (c, d) = block[0].edges[1].clone();
+    let first = EdgeName::new(a.clone(), b.clone());
+    let second_edge = EdgeName::new(c.clone(), d.clone());
+    let stored1 = exact(takes)
+        .fillet(FeatureUid(3), &block[0], &[set_of(&first)], true)
+        .unwrap();
+    let stored2 = exact(takes * second)
+        .fillet(FeatureUid(4), &stored1, &[set_of(&second_edge)], true)
+        .unwrap();
+    items.push(fillet_on(2, "Fillet1", &a, &b));
+    items.push(fillet_on(3, "Fillet2", &c, &d));
+    let mut geometry = TestGeometry {
+        states: vec![Vec::new(), block, vec![stored1], vec![stored2]],
+        items: HashMap::from([(1, 1), (2, 2), (3, 3)]),
+        ..TestGeometry::default()
+    };
+    let mut doc = Document::new(TestKernel {
+        lists_new_faces: true,
+        face_listing: true,
+        fillet_off: off,
+        ..exact(takes)
+    });
+    let report = import_design(
+        &mut doc,
+        &timeline_dump(items),
+        &mut geometry,
+        &Options::default(),
+    );
+    (report, doc, off)
+}
+
+#[test]
+fn an_item_after_a_difference_within_the_tolerance_is_checked_by_its_own_change() {
+    // Fillet1's result is within the tolerance of its state; Fillet2 takes
+    // the file's volume and its faces are the file's, but the body it
+    // leaves is smaller, so that Fillet1's difference is 1.5e-3 of it. Its
+    // body lies on the file's within the geometric tolerance (the mock's
+    // faces are the stored ones): parametric, and the body carries the
+    // difference on to the end, where no base feature brings the file's
+    // bodies back (mitcad#2879).
+    let (report, doc, off) = carried_rounding(1.0);
+    let text = report.text();
+    assert_eq!(report.items[2].outcome, Outcome::Parametric, "{text}");
+    assert_eq!(report.items[2].verified, Some(true), "{text}");
+    assert_eq!(report.items[3].outcome, Outcome::Parametric, "{text}");
+    assert_eq!(report.items[3].verified, Some(true), "{text}");
+    assert!(report.items[3].deviation.is_none(), "{text}");
+    assert!(report.items[3].accepted_deviation.is_none(), "{text}");
+    assert!(
+        !doc.features().any(|f| f.def.type_name() == "base"),
+        "{text}"
+    );
+    let volume: f64 = doc
+        .bodies()
+        .iter()
+        .map(|b| doc.kernel().mass_properties(b.shape).unwrap().volume)
+        .sum();
+    let stored: f64 = report.bodies.iter().map(|b| b.file_volume).sum();
+    assert!(
+        (volume - stored - off).abs() < 1e-6,
+        "{volume} {stored} {off}: {text}"
+    );
+}
+
+#[test]
+fn a_difference_carried_on_does_not_let_another_change_pass() {
+    // The file's Fillet2 takes half as much again as the replay's: its
+    // own change is not the file's, whatever its faces, and it takes the
+    // file's bodies.
+    let (report, _, _) = carried_rounding(1.5);
+    let text = report.text();
+    assert_eq!(report.items[2].outcome, Outcome::Parametric, "{text}");
+    assert_eq!(report.items[3].outcome, Outcome::Fallback, "{text}");
 }

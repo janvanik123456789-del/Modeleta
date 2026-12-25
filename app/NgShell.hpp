@@ -32,12 +32,18 @@ class QTimer;
 #include <QModelIndex>
 #include <QPointer>
 #include <QSet>
+#include <TopoDS_Shape.hxx>
+#include <gp_Ax1.hxx>
+#include <gp_Dir.hxx>
+#include <gp_Pnt.hxx>
 #include <gp_Trsf.hxx>
 #include <QStringList>
 
 class QAction;
 class QComboBox;
 class QDockWidget;
+class QCheckBox;
+class QDoubleSpinBox;
 class QToolButton;
 class QLabel;
 class QLineEdit;
@@ -83,7 +89,8 @@ class NgShell : public QMainWindow {
     Q_OBJECT
 
 public:
-    explicit NgShell(QWidget *parent = nullptr);
+    explicit NgShell(QWidget *parent = nullptr);
+    ~NgShell() override;
 
     // Opens `path` in a new subwindow. False with the error shown when
     // the kernel refuses the file.
@@ -110,6 +117,9 @@ public:
 
     // Automated runs (main's CADCAT_SAVE_INTO): Save Management without the dialog, every row to `folder`.
     void save_into(const QString &folder) { save_management(folder); }
+    void debug_insert(const QString &file);   // a check of Insert Part with real clicks
+    void debug_section(const QString &file);   // a check of Section Analysis: pictures of the cut
+    void debug_drawing_file(const QString &file);   // a check of a drawing file: opened, saved, merged into its model
 
 private:
     // One open document: the kernel's side and the window showing it -
@@ -119,6 +129,7 @@ private:
     // on the viewport's gradient (P1).
     struct Doc {
         bool swapped = false;   // Swap visible space: the hidden space is shown instead of the visible one
+        QSet<QString> hidden_grounds;   // fixed components whose mark is hidden (this window only, not saved)
         std::unique_ptr<NgDocument> document;
         NgViewer *viewer = nullptr;
         QMdiSubWindow *window = nullptr;
@@ -357,12 +368,41 @@ private:
     void debug_boolean();
     void debug_assembly();
     void insert_constraint(const QString &mode);   // Assembly Design: "coincidence", "contact", "offset" or "angle"
-    void constraint_dialog(Doc &doc, const QString &mode);
+    void constraint_dialog(Doc &doc, const QString &mode, const QString &edit_set = QString(), int edit_row = 1);
+    void edit_constraint(Doc &doc, const QString &set_uid, int row, const QString &label);
+    void close_constraint();
     void fix_component();
+    QStringList chosen_constraints(Doc &doc) const;   // the selected rows of Constraints, by their item ids
+    void delete_constraints(Doc &doc, const QStringList &ids);
+    QStringList chosen_components(Doc &doc) const;   // of an assembly: rows of the tree, else picks
     void fix_together();
     // A constraint row of the product's tree: its elements lit in the view, and the window that says what is held against what.
     void light_constraint(Doc &doc, const QString &set_uid, int row);
-    void show_assembly_wireframe(Doc &doc);   // the planes, axes and points of the parts, and the axes of the round faces a constraint is made with
+    void show_assembly_wireframe(Doc &doc);
+    void show_constraint_marks(Doc &doc);
+    void open_clash();    // Interference Check of the assembly: a panel on the right
+    void close_clash();
+    void open_section(const QString &analysis = QString());   // Section Analysis: the panel; with a name, that analysis edited
+    void sync_section(Doc &doc);   // the view cut as the document's shown analysis says
+    void commit_section();         // the panel's cut kept in the document
+    void analysis_menu(Doc &doc, const QString &name, const QPoint &at);
+    Doc *section_doc() const;
+    void close_section(bool keep);
+    void apply_section();
+    void section_pick();
+    bool section_take(const TopoDS_Shape &shape);
+    void section_along(const gp_Ax1 &axis);
+    double snap_to_hole(double offset) const;
+    void section_figures();
+    void show_section_state();
+    void drag_section(double delta);
+    void start_section_drag();
+    void start_section_turn();
+    void turn_section(double degrees);
+    void open_dof();    // constraint check: what can still move, and its handles
+    void close_dof();
+    // Hide/Show of constraint rows (item ids of the tree): their marks in the view. {} = every constraint and fixed component.
+    void toggle_constraints(Doc &doc, QStringList ids);   // the planes, axes and points of the parts, and the axes of the round faces a constraint is made with
     void light_fixed(Doc &doc, const QString &occurrence_uid);   // a Fix row: the component it holds in place
     void constraint_info(Doc &doc, const QString &set_uid, int row, const QString &label);
     void remove_face_dialog(Doc &doc, const QString &edit_uid);   // the classic Remove Face: faces deleted, neighbours extended
@@ -449,8 +489,25 @@ private:
     };
     std::vector<DrawingWindow> drawings_;
     QMenu *drawing_menu_ = nullptr;
-    void new_drawing();                                           // File > Drawing > New Drawing
+    void add_drawing();                                           // Drawing: a new sheet, or one more drawing in a drawing file
+    void add_part_drawings();   // of the assembly worked on: one drawing file with a sheet of every part (NgPartDrawings)
+    void new_drawing();                                           // one more drawing of the document
+    void new_drawing_in(Doc &doc);
+    void update_drawing_from_model();   // the Update button: a drawing file reads a changed model again
+    void new_sheet();   // a drawing of its own, not on the disk until saved; of the saved 3D file worked on, else empty
+    int sheet_count_ = 0;
+    // A drawing file stands apart from the 3D documents: no 3D window, view or tree, and it is not among docs_.
+    std::vector<Doc *> drawing_docs_;
+    bool open_drawing_file(const QString &path);
+    bool save_drawing(Doc &doc, bool as);
+    Doc *model_window(const QString &model);                      // the 3D window of a model, opened when needed
+    bool give_drawing_a_model(Doc &drawing);                      // a drawing without one: an open 3D file, or a chosen one
     void open_drawing(Doc &doc, const QString &uid);              // a drawing's window (the one open comes forward)
+    // Drawings in files of their own (*.mldrw): a new one of the model of `doc`, the drawings of `doc` moved into one,
+    // and those of a drawing file added to its model. open_first_drawing shows what a drawing file was opened for.
+    void merge_drawings_back();
+    void open_first_drawing(Doc &doc);
+    bool find_drawing_model(const QString &path);
     void rebuild_drawing_menu();
     DrawingWindow *active_drawing();                              // the drawing window in focus, or null
     Doc *working_doc();                                           // the document in focus, or the one a drawing in focus belongs to
@@ -477,10 +534,11 @@ private:
         QMetaObject::Connection tree_connection;
         QJsonObject subject;       // what the view will show; empty: the whole design
         QString subject_label;
+        std::function<void(const QPoint &)> menu;   // the right click in the 3D window while it waits
         bool active = false;
     };
     OrientationWait orientation_;
-    void choose_view_subject(const QString &kind, const QString &uid, const QString &label);   // a row of the tree, while a view is asked for
+    void choose_view_subject(const QModelIndexList &rows, const QModelIndex &clicked, bool waiting);   // what of the tree the view shows
     void pick_view_orientation(DrawingWindow &drawing);
     void cancel_orientation();
     bool synchronize_link(Doc &doc, int at);                      // brings one external copy up to date
@@ -513,6 +571,9 @@ private:
     bool visibility_by_key_ = false;        // the tree menu is being built for Space, not shown
     void hold_pictures();   // a panel on the right is about to come or go: the models stay put
     void close_move();
+    void open_insert(const QString &given = QString());   // Insert Part (NgShellInsert.cpp); given: a check, no file window
+    void place_part(double x, double y, double z);
+    void close_insert();
     void move_retarget();
     void move_take_pick(Doc &doc);
     void move_preview();
@@ -539,7 +600,10 @@ private:
     // `base` moves them (the frame of the part being edited in it, or nothing); `skip_file` is the part that is drawn from its own document.
     void append_assembly_wireframe(NgDocument &assembly, const std::array<double, 16> &base, const QString &skip_file,
                                    std::vector<NgViewer::ConstructionItem> &items, int depth = 0,
-                                   const std::function<bool(const QString &)> *file_hidden = nullptr, bool hidden_space = false, bool inherited = false);
+                                   const std::function<bool(const QString &)> *file_hidden = nullptr, bool hidden_space = false, bool inherited = false,
+                                   const QString &skip_only = QString(), const QString &above = QString());   // of skip_file only this placement at the top
+    // The placement at the top of the assembly the edited part was opened from; "" when it stands deeper (then its file is all there is to go by).
+    QString clicked_instance(Doc &part);
     NgDocument *read_part(const QString &absolute_file);          // an open part, else the file read once (read again when it changed)
     void select_assembly_row_of(Doc &doc, const QString &file);   // the tree row of the part a clicked wireframe element belongs to
     void wire_sketcher(Doc *doc, NgSketcher *sketcher);           // the signals of a part's sketcher
@@ -650,6 +714,38 @@ private:
     QToolBar *measure_bar_ = nullptr;   // Modeleta's own bottom bar: the first icon that came back
     QDockWidget *measure_dock_ = nullptr;
     QDockWidget *move_dock_ = nullptr;
+    QDockWidget *insert_dock_ = nullptr;
+    QDockWidget *constraint_dock_ = nullptr;
+    QPointer<class QDialog> constraint_panel_;
+    QDockWidget *clash_dock_ = nullptr;
+    QPointer<NgViewer> clash_viewer_;
+    struct SectionState {
+        QPointer<NgViewer> viewer;   // whose model is cut
+        gp_Pnt middle, origin;
+        gp_Dir normal{0, 0, 1};
+        gp_Ax1 axis;
+        bool has_axis = false, flipped = false;
+        double offset = 0, angle = 0, drag_from = 0, turn_from = 0;
+        std::vector<gp_Ax1> holes;   // while the arrow is dragged
+        QString plane_name;
+        QString editing;   // the analysis the panel edits, "" for a new one
+        bool loose = false;   // cut kept in the view only, not in the document
+    } section_;
+    QDockWidget *section_dock_ = nullptr;
+    QLabel *section_plane_label_ = nullptr, *section_axis_label_ = nullptr, *section_result_ = nullptr;
+    QDoubleSpinBox *section_distance_ = nullptr, *section_angle_ = nullptr;
+    QCheckBox *section_save_ = nullptr;
+    QTimer *section_timer_ = nullptr;
+    QMetaObject::Connection section_picked_;
+    QDockWidget *dof_dock_ = nullptr;
+    QPointer<NgViewer> dof_viewer_;
+    QPointer<NgViewer> constraint_viewer_;
+    QPointer<NgViewer> insert_viewer_;
+    class QLabel *insert_count_ = nullptr;
+    QString insert_path_, insert_folder_;
+    double insert_middle_[3] = {0, 0, 0};
+    bool insert_has_middle_ = false;
+    int insert_placed_ = 0;
     NgMovePanel *move_panel_ = nullptr;
     QPointer<NgViewer> move_viewer_;
     QStringList move_bodies_;       // what moves: bodies of a part ...
@@ -780,6 +876,9 @@ private:
     // Design and shows only there.
     QMenu *insert_menu_ = nullptr;
     QMenu *tools_menu_ = nullptr;
+    QMenu *app_tools_menu_ = nullptr;   // the menu bar's Tools
+    QMenu *help_menu_ = nullptr;
+    void add_help_menu();
     QMenu *analyze_menu_ = nullptr;
     QList<QAction *> assembly_edit_actions_;  // Edit's Move / Components,
                                               // assembly-only entries
@@ -807,6 +906,7 @@ private:
     QStringList recent_;                  // the files the settings remember
     int part_counter_ = 0;                // Part1, Part2... of File > New
     int product_counter_ = 0;
+    int hidden_kinds_ = 0;                // View > Show / Hide (NgViewer::HiddenKind), for every window
     std::vector<Doc *> docs_;             // the open documents, one per view
 };
 

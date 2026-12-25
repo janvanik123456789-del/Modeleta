@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Translation-only patterns driven by persistent point references (mitcad#197).
 
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -9,15 +11,15 @@ use serde::{Deserialize, Serialize};
 use super::FeatureEntry;
 use super::geom_ref::{GeomRef, Resolver, Want, resolve_axis, resolve_point};
 use super::mapping::map_params;
-use super::pattern::{Combine, ComputeOption, Element, PatternObjects, repeat};
+use super::pattern::{Combine, ComputeOption, Element, PatternObjects, check_join, repeat};
 use super::{
     CheckContext, Datum, EvalContext, Evaluate, FeatureDef, FeatureInfo, FeatureOutput,
-    OccurrencePath, PlacementChange, References, SketchOutput,
+    OccurrencePath, PlacementChange, References, SketchOutput, is_false,
 };
 use mitcad_vec3::sub;
 
 use crate::assembly::{Assembly, inverse};
-use crate::ids::{BodyUid, ComponentUid, FeatureUid};
+use crate::ids::{BodyUid, ComponentUid, FeatureUid, OccurrenceUid};
 use crate::kernel::Kernel;
 use crate::parameters::ParamId;
 use crate::transform::Transform;
@@ -44,8 +46,173 @@ pub struct PointPatternDef<P = ParamId> {
     pub context: Option<OccurrencePath>,
     #[serde(default)]
     pub compute: ComputeOption,
+    /// Joins each copy of a body to its original where they touch, as a
+    /// rectangular pattern's `combine` (mitcad#5483); bodies and patterns
+    /// of bodies only.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub combine: bool,
+    /// With `combine`: a copy joins every body of the pattern it touches,
+    /// as a rectangular pattern's `combine_any` (mitcad#5483).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub combine_any: bool,
+    /// Of components (mitcad#3657): the copies released from it, ordinary
+    /// occurrences now, which it no longer makes, by their sources and
+    /// targets ([`super::component_pattern::ReleasedCopy`]). An edit that
+    /// leaves it out keeps it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub released: Vec<super::component_pattern::ReleasedCopy>,
     #[serde(skip)]
     pub marker: PhantomData<P>,
+}
+
+/// A key of a [`PointMap`] with its value.
+type PointEntry<'a, V> = (&'a [OccurrenceUid], &'a PointReference, V);
+
+/// Values by a source occurrence path and a target point (mitcad#3760):
+/// the copies a Pattern at Points placed, or the targets and copies an
+/// edit has seen, found in one step each instead of a search of the
+/// whole list per target. A point reference has no hash of its own (it
+/// may hold coordinates), so the map hashes [`hash_point`], which equal
+/// references share, and tells apart the references of one hash by their
+/// equality. The first value of a key is kept, as a search of a list in
+/// its order finds.
+pub(crate) struct PointMap<'a, V> {
+    by_hash: HashMap<u64, Vec<PointEntry<'a, V>>>,
+}
+
+impl<V> Default for PointMap<'_, V> {
+    fn default() -> Self {
+        Self {
+            by_hash: HashMap::new(),
+        }
+    }
+}
+
+impl<'a, V> PointMap<'a, V> {
+    /// Keeps `value` for `source` and `target` unless the key has one
+    /// already; whether it was new.
+    pub(crate) fn insert(
+        &mut self,
+        source: &'a [OccurrenceUid],
+        target: &'a PointReference,
+        value: V,
+    ) -> bool {
+        let bucket = self
+            .by_hash
+            .entry(point_key_hash(source, target))
+            .or_default();
+        if bucket.iter().any(|(s, t, _)| *s == source && *t == target) {
+            return false;
+        }
+        bucket.push((source, target, value));
+        true
+    }
+
+    /// The value kept for `source` and `target`, if any.
+    pub(crate) fn get(&self, source: &[OccurrenceUid], target: &PointReference) -> Option<&V> {
+        self.by_hash
+            .get(&point_key_hash(source, target))?
+            .iter()
+            .find(|(s, t, _)| *s == source && *t == target)
+            .map(|(_, _, value)| value)
+    }
+}
+
+fn point_key_hash(source: &[OccurrenceUid], target: &PointReference) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    source.hash(&mut hasher);
+    hash_point(target, &mut hasher);
+    hasher.finish()
+}
+
+/// Feeds a point reference to `hasher` so that equal references hash
+/// alike (mitcad#3760): every field the equality compares, a coordinate
+/// by its bits with -0 as 0 (equal to it).
+fn hash_point<H: Hasher>(reference: &PointReference, hasher: &mut H) {
+    fn numbers<H: Hasher>(values: &[f64], hasher: &mut H) {
+        for v in values {
+            (if *v == 0.0 { 0 } else { v.to_bits() }).hash(hasher);
+        }
+    }
+    match &reference.point {
+        GeomRef::Origin(origin) => {
+            0u8.hash(hasher);
+            origin.hash(hasher);
+        }
+        GeomRef::Datum(uid) => {
+            1u8.hash(hasher);
+            uid.hash(hasher);
+        }
+        GeomRef::Face { body, face } => {
+            2u8.hash(hasher);
+            body.hash(hasher);
+            face.hash(hasher);
+        }
+        GeomRef::Edge { body, edge, .. } => {
+            3u8.hash(hasher);
+            body.hash(hasher);
+            edge.hash(hasher);
+        }
+        GeomRef::Vertex { body, vertex } => {
+            4u8.hash(hasher);
+            body.hash(hasher);
+            vertex.hash(hasher);
+        }
+        GeomRef::CurveEnd { .. } | GeomRef::FrameAxis { .. } => {
+            200u8.hash(hasher);
+            format!("{:?}", reference.point).hash(hasher);
+        }
+        GeomRef::Body(body) => {
+            5u8.hash(hasher);
+            body.hash(hasher);
+        }
+        GeomRef::SketchCurves { sketch, curves } => {
+            6u8.hash(hasher);
+            sketch.hash(hasher);
+            curves.hash(hasher);
+        }
+        GeomRef::SketchPoint { sketch, point } => {
+            7u8.hash(hasher);
+            sketch.hash(hasher);
+            point.hash(hasher);
+        }
+        GeomRef::FixedPlane {
+            origin,
+            normal,
+            x_axis,
+        } => {
+            8u8.hash(hasher);
+            numbers(origin, hasher);
+            numbers(normal, hasher);
+            x_axis.is_some().hash(hasher);
+            if let Some(x_axis) = x_axis {
+                numbers(x_axis, hasher);
+            }
+        }
+        GeomRef::FixedAxis { origin, direction } => {
+            9u8.hash(hasher);
+            numbers(origin, hasher);
+            numbers(direction, hasher);
+        }
+        GeomRef::FixedPoint(p) => {
+            10u8.hash(hasher);
+            numbers(p, hasher);
+        }
+        GeomRef::Mount { feature, name } => {
+            11u8.hash(hasher);
+            feature.hash(hasher);
+            name.hash(hasher);
+        }
+        GeomRef::FeatureCurve(feature) => {
+            12u8.hash(hasher);
+            feature.hash(hasher);
+        }
+    }
+    reference
+        .occurrence
+        .as_ref()
+        .map(|path| path.0.as_slice())
+        .hash(hasher);
 }
 
 /// Preview metadata. The point is in feature coordinates; world is in
@@ -64,7 +231,14 @@ pub struct PatternAnchor {
 pub struct PatternInstance {
     pub feature: FeatureUid,
     pub source: OccurrencePath,
-    pub target: PointReference,
+    /// A Pattern at Points' copy: the target point it stands at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<PointReference>,
+    /// A Rectangular, Circular or Path Pattern's or a Mirror's copy
+    /// (mitcad#3111): its steps along the directions, or along those of
+    /// the pattern it follows ([`super::component_pattern::Step`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<super::component_pattern::Step>,
 }
 
 impl<P> PointPatternDef<P> {
@@ -78,6 +252,9 @@ impl<P> PointPatternDef<P> {
             anchor: clone,
             context: clone,
             compute: copy,
+            combine: copy,
+            combine_any: copy,
+            released: clone,
             marker: phantom,
         }
     }
@@ -108,6 +285,17 @@ impl<P> PointPatternDef<P> {
         paths.extend(self.context.iter_mut());
         if let PatternObjects::Components { occurrences } = &mut self.objects {
             paths.extend(occurrences.iter_mut());
+        }
+        // The keys of the copies it released follow the sources and targets
+        // (mitcad#3657).
+        for released in &mut self.released {
+            paths.push(&mut released.source);
+            paths.extend(
+                released
+                    .target
+                    .iter_mut()
+                    .filter_map(|t| t.occurrence.as_mut()),
+            );
         }
         paths
     }
@@ -196,8 +384,15 @@ impl<P> PointPatternDef<P> {
                 else {
                     continue;
                 };
+                // The same refusal and message as the other patterns of
+                // components (component_pattern.rs, mitcad#5528).
                 if component.is_root() || assembly.contains(component, entry.component) {
-                    return Err("the repeated component would contain itself".to_owned());
+                    return Err(
+                        "the picked component is the active component or contains it, so \
+                         it cannot be copied into itself: choose Activate Component on its \
+                         parent component (or the root), then run the command again"
+                            .to_owned(),
+                    );
                 }
             }
         }
@@ -228,11 +423,22 @@ impl FeatureInfo for PointPatternDef {
                         );
                     }
                 }
+                // Copies of components are not joined (mitcad#5483), as
+                // the other patterns' are not.
+                super::component_pattern::check_options(
+                    false,
+                    self.combine || self.combine_any,
+                    false,
+                )?;
             }
             PatternObjects::Faces { .. } => {
                 return Err("select bodies, features or components".to_owned());
             }
-            _ => self.objects.check(ctx)?,
+            _ => {
+                self.objects.check(ctx)?;
+                // Join (mitcad#5483), as a rectangular pattern's.
+                check_join(ctx, &self.objects, self.combine, self.combine_any)?;
+            }
         }
         if self.targets.is_empty() || self.targets.len() > 10_000 {
             return Err("select between 1 and 10000 target points".to_owned());
@@ -305,6 +511,19 @@ impl<K: Kernel> Resolver for PointResolver<'_, '_, K> {
     fn renamed(&mut self, what: &str, stored: &str, found: &str, maker: FeatureUid) {
         self.ctx.found_renamed(what, &stored, &found, maker);
     }
+    // A derived part's mount frame in the component (a Move/Copy frame
+    // picked on it, mitcad#3432), in that component's coordinates.
+    fn mount(&mut self, feature: FeatureUid, name: &str) -> Result<Transform, String> {
+        self.ctx.mount(feature, name)
+    }
+    // A curve feature's curve as a frame's axis (mitcad#5478), in its
+    // component's coordinates.
+    fn feature_curve(
+        &mut self,
+        feature: FeatureUid,
+    ) -> Result<Arc<Vec<crate::sweeps::PathCurve>>, String> {
+        self.ctx.feature_curve_in(feature, self.component)
+    }
     // A 3D sketch's points and curves (mitcad#1832), in its component's
     // coordinates as its planar sketches are.
     fn spatial_path(
@@ -348,6 +567,22 @@ pub(crate) fn point_in<K: Kernel>(
     Ok(transform.apply_point(p))
 }
 
+/// A move's point of the component the occurrence path (absolute) ends in
+/// (mitcad#5474: a planar face its middle,
+/// [`super::geom_ref::resolve_move_point`]), placed as [`point_in`] places
+/// a point.
+pub(crate) fn move_point_in<K: Kernel>(
+    ctx: &mut EvalContext<'_, K>,
+    point: &GeomRef,
+    path: &OccurrencePath,
+    from_world: &Transform,
+) -> Result<[f64; 3], String> {
+    let component = crate::joints::path_component(ctx.env.assembly, ComponentUid::ROOT, &path.0)?;
+    let transform = from_world.after(&placement(ctx, path)?);
+    let p = super::geom_ref::resolve_move_point(&mut PointResolver { ctx, component }, point)?;
+    Ok(transform.apply_point(p))
+}
+
 /// An axis of the component the occurrence path (absolute) ends in, as
 /// [`point_in`] places a point.
 pub(crate) fn axis_in<K: Kernel>(
@@ -363,6 +598,51 @@ pub(crate) fn axis_in<K: Kernel>(
         origin: transform.apply_point(a.origin),
         direction: transform.apply_vector(a.direction),
     })
+}
+
+/// A plane with its frame (a coordinate system, a joint origin, a
+/// construction or origin plane) of the component the occurrence path
+/// (absolute) ends in, as [`point_in`] places a point (a Move/Copy frame,
+/// mitcad#3432; a mirror of components' plane, mitcad#3111).
+pub(crate) fn plane_in<K: Kernel>(
+    ctx: &mut EvalContext<'_, K>,
+    plane: &GeomRef,
+    path: &OccurrencePath,
+    from_world: &Transform,
+) -> Result<crate::datum::DatumPlane, String> {
+    let component = crate::joints::path_component(ctx.env.assembly, ComponentUid::ROOT, &path.0)?;
+    let transform = from_world.after(&placement(ctx, path)?);
+    let p = super::geom_ref::resolve_plane(&mut PointResolver { ctx, component }, plane)?;
+    Ok(crate::datum::DatumPlane {
+        origin: transform.apply_point(p.origin),
+        x_axis: transform.apply_vector(p.x_axis),
+        y_axis: transform.apply_vector(p.y_axis),
+    })
+}
+
+/// The direction a reference of the component the occurrence path
+/// (absolute) ends in gives a frame's axis (a Move/Copy frame,
+/// mitcad#3432; [`super::coordinate_system::direction`]): `origin`, the
+/// frame's origin, and the direction in the coordinates `from_world` takes
+/// the design into, as [`point_in`] places a point.
+pub(crate) fn direction_in<K: Kernel>(
+    ctx: &mut EvalContext<'_, K>,
+    reference: &GeomRef,
+    path: &OccurrencePath,
+    from_world: &Transform,
+    origin: [f64; 3],
+) -> Result<[f64; 3], String> {
+    let component = crate::joints::path_component(ctx.env.assembly, ComponentUid::ROOT, &path.0)?;
+    let transform = from_world.after(&placement(ctx, path)?);
+    // The origin where the component has it: a straight edge points away
+    // from it.
+    let near = inverse(&transform).apply_point(origin);
+    let d = super::coordinate_system::direction(
+        &mut PointResolver { ctx, component },
+        reference,
+        near,
+    )?;
+    Ok(transform.apply_vector(d))
 }
 
 fn centre(points: &[[f64; 3]]) -> Result<[f64; 3], String> {
@@ -416,7 +696,14 @@ impl PointPatternDef {
             }
             PatternObjects::Features { features } => {
                 for uid in features {
-                    if !super::dressup_copies::is_dressup(&ctx.feature_entry(*uid)?.def) {
+                    let entry = ctx.feature_entry(*uid)?;
+                    let def = &entry.def;
+                    if super::pattern::makes_surfaces(def) {
+                        // A Patch's or Boundary Surface's bodies as it made
+                        // them: it leaves no tool (mitcad#4557).
+                        let made = super::pattern::made_surfaces(ctx, *uid)?;
+                        shapes.extend(made.into_iter().map(|(_, shape)| shape));
+                    } else if !super::dressup_copies::is_dressup(def) {
                         shapes.push(ctx.feature_tool(*uid)?);
                     }
                 }
@@ -487,6 +774,7 @@ impl<K: Kernel> Evaluate<K> for PointPatternDef {
         let mut elements = vec![Element {
             index: 0,
             transform: Transform::IDENTITY,
+            cell: None,
         }];
         for (i, reference) in self.targets.iter().enumerate() {
             let p = point(ctx, reference, &local)?;
@@ -506,6 +794,7 @@ impl<K: Kernel> Evaluate<K> for PointPatternDef {
             elements.push(Element {
                 index: (i + 1) as u32,
                 transform: Transform::translation(sub(p, anchor)),
+                cell: None,
             });
         }
         ctx.elements = elements.iter().map(|e| e.transform).collect();
@@ -521,23 +810,32 @@ impl<K: Kernel> Evaluate<K> for PointPatternDef {
             policy: policy.to_owned(),
         });
         if let PatternObjects::Components { occurrences } = &self.objects {
+            // The copies by their sources and targets: a search of every
+            // occurrence per copy grew with the square of the copies
+            // (mitcad#3760).
+            let assembly = ctx.env.assembly;
+            let copies = assembly.point_copies(ctx.uid);
             let mut placements = Vec::new();
             for source in occurrences {
                 let original = local.after(&placement(ctx, source)?);
                 for (target, element) in self.targets.iter().zip(&elements[1..]) {
-                    let instance = ctx
-                        .env
-                        .assembly
-                        .occurrences
-                        .iter()
-                        .find(|o| {
-                            o.pattern.as_ref().is_some_and(|p| {
-                                p.feature == ctx.uid && &p.source == source && &p.target == target
-                            })
-                        })
+                    // A copy released from it is an ordinary occurrence
+                    // (mitcad#3657).
+                    let key = PatternInstance {
+                        feature: ctx.uid,
+                        source: source.clone(),
+                        target: Some(target.clone()),
+                        step: None,
+                    };
+                    if super::component_pattern::is_released(&self.released, &key) {
+                        continue;
+                    }
+                    let instance = copies
+                        .get(&source.0, target)
+                        .copied()
                         .ok_or_else(|| "pattern occurrence definition is missing".to_owned())?;
                     placements.push(PlacementChange::Set(
-                        instance.uid,
+                        instance,
                         element.transform.after(&original),
                     ));
                 }
@@ -553,7 +851,7 @@ impl<K: Kernel> Evaluate<K> for PointPatternDef {
             self.compute,
             false,
             &elements[1..],
-            Combine::No,
+            Combine::of(self.combine, self.combine_any),
             None,
             &[],
         )

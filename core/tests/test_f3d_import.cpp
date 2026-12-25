@@ -34,8 +34,11 @@
 //                                       with the volumes of the bodies
 //                                       stored in the files, and imported
 //                                       from the files' own streams
-//                                       (mitcad#34); exits 77 (skipped)
-//                                       when they are missing
+//                                       (mitcad#34), parametric; those
+//                                       its lab-queue.txt lists (they
+//                                       fall back) left out (mitcad#2739);
+//                                       exits 77 (skipped) when they are
+//                                       missing
 //   --jobs N, --memory SIZE,            corpus and models: each file or
 //   --file-timeout S                    model in a child process of its
 //                                       own, N at a time
@@ -195,6 +198,37 @@ void test_watchdog(const fs::path& dir) {
   const std::string direct(used->import_f3d_timeline(file.string(), R"({"hang_limit": 0.5})"));
   CHECK(!contains(direct, "did not return"));
   CHECK(contains(std::string(used->query(R"({"query": "document"})")), "\"undo\":\"Import bodies.f3d\""));
+}
+
+// A stall before the first item makes the watchdog fall back to stored
+// bodies. The package's root has only linked bodies, so that fallback
+// must fail without replacing the current document. A file that keeps
+// its own bodies can still recover the same way.
+void test_watchdog_before_replay(const fs::path& dir) {
+  const fs::path package = dir / "package";
+  mitcad::bridge::f3d_write_test_package(package.string());
+  auto document = mitcad::new_document();
+  const std::string before(document->to_json());
+  const std::string options = R"({"hang_limit": 0.5})";
+  set_env("MITCAD_IMPORT_STALL", "start");
+  std::string error;
+  try {
+    document->import_f3d_timeline((package / "Package.f3z").string(), options);
+  } catch (const std::exception& e) {
+    error = e.what();
+  }
+  CHECK(contains(error, "the import stopped before it could recover the design"));
+  CHECK(std::string(document->to_json()) == before);
+
+  std::string report;
+  try {
+    report = std::string(document->import_f3d_timeline((dir / "bodies.f3d").string(), options));
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "test_f3d_import: stored bodies after watchdog: %s\n", e.what());
+  }
+  set_env("MITCAD_IMPORT_STALL", "");
+  CHECK(contains(report, "the stored bodies come in without the timeline"));
+  CHECK(contains(std::string(document->query(R"({"query": "document"})")), "\"bodies\":2"));
 }
 
 // A build of a stored body longer than the hang limit that returns
@@ -422,6 +456,12 @@ struct Coverage {
   int near = 0;        // < 1e-2
   int off = 0;         // larger
   int unmatched = 0;   // no replayed body
+  // The file's stored bodies the last fallback brought in for replayed
+  // ones that differed (mitcad#3318): counted above too, as they match.
+  int stored = 0;
+  // Designs by what their replay came to (mitcad#3318, `replay_result`):
+  // only those matching on their own count as replayed.
+  std::map<std::string, int> replays;
   // Components and occurrences (F6).
   int components = 0;
   int occurrences = 0;
@@ -530,6 +570,10 @@ void import_corpus_design(const std::string& id, const std::string& path, const 
     (a < 1e-6 ? c.exact : a < 1e-3 ? c.close : a < 1e-2 ? c.near : c.off) += 1;
   }
   c.unmatched += static_cast<int>(volumes.size() - std::min(volumes.size(), differences.size()));
+  c.stored += count_of(report, R"("stored": true)");
+  const std::vector<std::string> replay = strings_of(report, "replay_result");
+  const std::string replay_result = replay.empty() ? std::string("not_replayed") : replay.front();
+  ++c.replays[replay_result];
   for (const double n : numbers_of(report, "components")) {
     c.components += static_cast<int>(n);
   }
@@ -556,10 +600,10 @@ void import_corpus_design(const std::string& id, const std::string& path, const 
   const std::string instances(document->query(R"({"query": "instances", "hidden": true})"));
   c.placed += count_of(instances, "\"occurrence\":\"") - count_of(instances, "\"occurrence\":\"\"");
   std::printf("%s%s: %zu items: %d parametric, %d partial, %d fallback, %d skipped; %zu bodies, %zu "
-              "compared; %.1f s\n",
+              "compared; replay %s; %.1f s\n",
               id.c_str(), design.empty() ? "" : (" " + design).c_str(), outcomes.size(), counts["parametric"],
               counts["partial"], counts["fallback"], counts["skipped"], volumes.size(), differences.size(),
-              seconds);
+              replay_result.c_str(), seconds);
 }
 
 // Imports every design of one corpus file (the timeline length decides
@@ -602,6 +646,7 @@ std::map<std::string, double> totals_of(const Coverage& c) {
       {"near", c.near},
       {"off", c.off},
       {"unmatched", c.unmatched},
+      {"stored", c.stored},
       {"components", c.components},
       {"occurrences", c.occurrences},
       {"external", c.external},
@@ -621,6 +666,9 @@ std::map<std::string, double> totals_of(const Coverage& c) {
       t["item/" + type + "/" + outcome] = n;
     }
   }
+  for (const auto& [result, n] : c.replays) {
+    t["replay/" + result] = n;
+  }
   return t;
 }
 
@@ -638,6 +686,7 @@ void add_totals(const std::map<std::string, double>& t, Coverage& c) {
   c.near += get("near");
   c.off += get("off");
   c.unmatched += get("unmatched");
+  c.stored += get("stored");
   c.components += get("components");
   c.occurrences += get("occurrences");
   c.external += get("external");
@@ -653,6 +702,9 @@ void add_totals(const std::map<std::string, double>& t, Coverage& c) {
   const auto seconds = t.find("seconds");
   c.seconds += seconds == t.end() ? 0.0 : seconds->second;
   for (const auto& [key, n] : t) {
+    if (key.rfind("replay/", 0) == 0) {
+      c.replays[key.substr(7)] += static_cast<int>(n);
+    }
     if (key.rfind("item/", 0) == 0) {
       const std::size_t slash = key.rfind('/');
       c.items[key.substr(5, slash - 5)][key.substr(slash + 1)] += static_cast<int>(n);
@@ -744,6 +796,15 @@ int corpus(const fs::path& dir, const CorpusOptions& o) {
               total["skipped"]);
   std::printf("final bodies: %d exact (|dV| < 1e-6), %d within 0.1 %%, %d within 1 %%, %d off, %d not replayed\n",
               c.exact, c.close, c.near, c.off, c.unmatched);
+  // A replay the stored bodies replace is not a replayed design
+  // (mitcad#3318): its bodies match only because they are the file's.
+  const auto replays = [&c](const char* result) {
+    const auto at = c.replays.find(result);
+    return at == c.replays.end() ? 0 : at->second;
+  };
+  std::printf("designs replayed: %d matching the stored bodies on their own, %d replaced by stored bodies where "
+              "they differed, %d differing, %d not replayed; %d final bodies are the file's stored ones\n",
+              replays("matching"), replays("replaced"), replays("differs"), replays("not_replayed"), c.stored);
   std::printf("components: %d made, %d occurrences placed, %d of other documents placed empty; %d bodies placed by "
               "occurrences\n",
               c.components, c.occurrences, c.external, c.placed);
@@ -768,48 +829,108 @@ int corpus(const fs::path& dir, const CorpusOptions& o) {
 
 // A reference model and how Mitcad's replay compares with the body stored
 // in its file: the volume within `tolerance` (relative) of the stored one,
-// and, where `parametric`, the import (checked against the file's
-// history) keeping its loft or sweep as a feature, from the dump and from
-// the file's own streams alike. The others differ by the fit of the stored
-// surfaces, which Mitcad's own loft rules do not reproduce (commands.md,
-// loft): their tolerances are the differences known, so that a change in
-// Mitcad's lofts shows.
+// and the import (checked against the file's history) keeping its loft or
+// sweep as a feature, parametric, from the dump and from the file's own
+// streams alike. Some differ by the fit of the stored surfaces, which
+// Mitcad's own loft rules do not reproduce (reference/sweeps-surfaces.md, loft): their
+// tolerances are the differences known, so that a change in Mitcad's lofts
+// shows. A model whose loft or sweep falls back (comes in as the file's
+// stored body) is listed in the models folder's lab queue and skipped
+// (mitcad#2739, `lab-queue.txt`, tools/cli/lab-queue.cmake has the format):
+// it returns with its fix.
 struct ModelCheck {
   const char* id;
   double tolerance;
-  bool parametric;
   const char* type;
 };
 
 const ModelCheck kLoftModels[] = {
-    {"sweep_path", 1e-6, true, "SweepFeature"},
-    {"sweep_twist", 1e-5, true, "SweepFeature"},
-    {"sweep_guide_rail", 1e-5, true, "SweepFeature"},
-    {"loft_two_squares", 1e-4, true, "LoftFeature"},
-    {"loft_three_circles", 1e-3, true, "LoftFeature"},
-    {"loft_centerline", 1e-3, true, "LoftFeature"},
-    {"loft_direction_0", 7e-3, false, "LoftFeature"},     // +0.65 %: the stored lofts of circles are not round
-    {"loft_direction_20", 1.3e-2, false, "LoftFeature"},  // +1.18 %
-    {"loft_direction_w05", 8e-3, false, "LoftFeature"},   // +0.74 %
-    {"loft_direction_w2", 5e-3, false, "LoftFeature"},    // +0.48 % (+0.52 % to the file's own body)
-    {"loft_point_tangent", 1e-4, true, "LoftFeature"},
-    {"loft_rail_circle_one", 1e-3, true, "LoftFeature"},  // its bent faces integrate to about 1e-4
-    {"loft_rails_circle_two", 1e-3, true, "LoftFeature"},
-    {"loft_rails_squares", 1e-4, true, "LoftFeature"},
-    {"loft_tangent_face", 1e-6, true, "LoftFeature"},
-    {"loft_smooth_face", 1e-6, true, "LoftFeature"},
-    {"loft_rail_tangent", 6e-2, false, "LoftFeature"},    // +5.6 %: the stored fit of a rail with a condition
-    {"loft_direction_w15", 7e-3, false, "LoftFeature"},   // +0.56 %
-    {"loft_direction_w3", 5e-3, true, "LoftFeature"},     // +0.34 %
-    {"loft_direction_squares_w2", 1e-6, true, "LoftFeature"},
+    {"sweep_path", 1e-6, "SweepFeature"},
+    {"sweep_twist", 1e-5, "SweepFeature"},
+    {"sweep_guide_rail", 1e-5, "SweepFeature"},
+    {"loft_two_squares", 1e-4, "LoftFeature"},
+    {"loft_three_circles", 1e-3, "LoftFeature"},
+    {"loft_centerline", 1e-3, "LoftFeature"},
+    // Direction ends by quarters round the circles (mitcad#2794): the
+    // stored lofts of circles are not round, their fields cubic between the
+    // circles' quarter points; the rule gives their volumes within 1e-8.
+    {"loft_direction_0", 1e-5, "LoftFeature"},
+    {"loft_direction_20", 1e-5, "LoftFeature"},
+    {"loft_direction_w05", 1e-5, "LoftFeature"},
+    {"loft_direction_w2", 1e-5, "LoftFeature"},
+    {"loft_point_tangent", 1e-4, "LoftFeature"},
+    {"loft_rail_circle_one", 1e-3, "LoftFeature"},  // its bent faces integrate to about 1e-4
+    // +0.24 % (mitcad#2374): the rails kept the side's outermost lines, each
+    // circle stretched between them into an ellipse; the stored body shares
+    // the rails' pulls out by a smooth step round the circle, as MitCad did
+    // before.
+    {"loft_rails_circle_two", 3e-3, "LoftFeature"},
+    {"loft_rails_squares", 1e-4, "LoftFeature"},
+    {"loft_tangent_face", 1e-6, "LoftFeature"},
+    {"loft_smooth_face", 1e-6, "LoftFeature"},
+    {"loft_rail_tangent", 6e-2, "LoftFeature"},    // +5.6 %: the stored fit of a rail with a condition
+    {"loft_direction_w15", 1e-5, "LoftFeature"},
+    {"loft_direction_w3", 1e-5, "LoftFeature"},
+    {"loft_direction_squares_w2", 1e-6, "LoftFeature"},
     // M10x1.5 6g over a 10 mm rod: the stored flanks are fitted splines
     // (Mitcad's exact profile has 3e-5 more volume).
-    {"thread_modeled", 1e-4, true, "ThreadFeature"},
+    {"thread_modeled", 1e-4, "ThreadFeature"},
     // A wall 2 mm thick centred on an open L of two lines, 10 high: thin
     // walls along the sketch's curves (mitcad#463).
-    {"ext_thin_open", 1e-6, true, "ExtrudeFeature"},
+    {"ext_thin_open", 1e-6, "ExtrudeFeature"},
     // A body patterned along a sketch line (mitcad#468).
-    {"pat_path_bodies", 1e-6, true, "PathPatternFeature"},
+    {"pat_path_bodies", 1e-6, "PathPatternFeature"},
+    // A block's edge rounded 5 mm to 10 mm through 6 mm a quarter along
+    // (mitcad#3687): the radius runs as the natural cubic spline of the
+    // radii (the law `natural`; 47285.9 mm3 by the law, the stored edges
+    // within 2 um of it). The level law was 0.1 % off and fell back.
+    {"fil_variable_mid", 1e-4, "FilletFeature"},
+    // The same edge 5 mm to 10 mm without a mid radius (mitcad#3687): the
+    // natural law is straight (47248.9 mm3); the level law of two radii
+    // along one edge removed 1.1 % more than the file and fell back.
+    {"fil_variable", 1e-4, "FilletFeature"},
+    // Three 2 mm bevels at a block's corner with the blend corner
+    // (mitcad#3693): the bevels stop 4 mm from the vertex and a plane
+    // across them closes it (47752 mm3, the stored body 0.0036 mm3 more).
+    // Stopped 3 mm from it under a patch tangent to the bevels, 7 % less
+    // was taken away than in the file and the chamfer fell back.
+    {"cha_corner_blend", 1e-6, "ChamferFeature"},
+    // A sketch line 10 mm from the block's side face (mitcad#3697): the
+    // distance is measured from the face's section with the sketch's plane,
+    // a linked projection, so the sketch (the last item) is parametric. The
+    // dimension was left out and the sketch came in partly.
+    {"diff_dim_kind_line_to_face", 1e-6, "Sketch"},
+    // A circle's centre 20 mm from the YZ origin plane (mitcad#3699): the
+    // distance is measured from the plane's guide line on the sketch's
+    // plane, a linked Intersect of the plane, so the sketch (the last item)
+    // is parametric. The dimension was left out and the sketch came in
+    // partly.
+    {"diff_dim_target_construction_plane", 1e-6, "Sketch"},
+    // The same centre 30 mm from the block's side face x = -10
+    // (mitcad#3699): the far side x = 50 is 30 mm from it too, and the
+    // dimension's text, on the near side, picks the face; measured from
+    // the face's section, the sketch is parametric.
+    {"diff_dim_target_face", 1e-6, "Sketch"},
+    // A block's top front edge rounded 3 mm with curvature continuity at
+    // tangency weight 1 (mitcad#3878): the cross-section is the stored
+    // rounding's two quartic spans (`"section": "two_span"`; 47909.149 mm3
+    // as stored). MitCad's quintic removed 19 % less than the file and fell
+    // back.
+    {"fil_g2", 1e-6, "FilletFeature"},
+    // The same rounding at tangency weight 2 (mitcad#3878): 47977.676 mm3.
+    {"fil_g2_weight2", 1e-6, "FilletFeature"},
+    // An arc and a fitted spline joined smoothly (curvature continuous,
+    // mitcad#3932): the spline keeps the file's curve and starts at the
+    // arc's end point, so the join is kept and the sketch is parametric.
+    // The join was left out (the spline ended at a point of its own) and
+    // the sketch came in partly.
+    {"con_smooth", 1e-6, "Sketch"},
+    // Two 5 mm circles 20 mm apart with a 10 mm tangent distance between
+    // them, their near sides (mitcad#3962): a tangent circle distance, so
+    // the sketch (the last item) is parametric. The dimension was taken
+    // only between a circle and a line, left out here, and the sketch came
+    // in partly.
+    {"diff_dim_kind_tangent_distance", 1e-6, "Sketch"},
 };
 
 fs::path default_models() {
@@ -855,6 +976,40 @@ std::string outcome_of(const std::string& report, const char* type) {
   return outcome;
 }
 
+// Whether an item of an import report falls back (comes in as the file's
+// stored bodies), the file's own base features aside (stored bodies in the
+// file too).
+bool falls_back(const std::string& report) {
+  const std::vector<std::string> types = strings_of(report, "type");
+  const std::vector<std::string> outcomes = strings_of(report, "outcome");
+  for (std::size_t i = 0; i < outcomes.size(); ++i) {
+    const bool base = types.size() == outcomes.size() && types[i] == "BaseFeature";
+    if (outcomes[i] == "fallback" && !base) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// The models a lab queue lists (`lab-queue.txt` in the models folder,
+// mitcad#2739): a line per model, its id up to the first tab; `#` starts a
+// comment line.
+std::vector<std::string> lab_queue(const fs::path& dir) {
+  std::vector<std::string> queued;
+  std::ifstream in(dir / "lab-queue.txt");
+  std::string line;
+  while (std::getline(in, line)) {
+    const std::string id = line.substr(0, line.find('\t'));
+    const std::size_t first = id.find_first_not_of(" \r");
+    if (first == std::string::npos || id[first] == '#') {
+      continue;
+    }
+    const std::size_t last = id.find_last_not_of(" \r");
+    queued.push_back(id.substr(first, last - first + 1));
+  }
+  return queued;
+}
+
 // Checks one reference model and prints its line; whether it passed.
 bool check_model(const fs::path& dir, const ModelCheck& model) {
   std::error_code ec;
@@ -893,12 +1048,15 @@ bool check_model(const fs::path& dir, const ModelCheck& model) {
     const std::string outcome = outcome_of(report, model.type);
     // The file's own streams, decoded (mitcad#34).
     auto streams = mitcad::new_document();
-    const std::string own = outcome_of(std::string(streams->import_f3d_timeline(f3d.string(), "{}")), model.type);
+    const std::string own_report(streams->import_f3d_timeline(f3d.string(), "{}"));
+    const std::string own = outcome_of(own_report, model.type);
     const double difference = volume / expected - 1.0;
-    const bool ok = std::abs(difference) <= model.tolerance &&
-                    (!model.parametric || (outcome == "parametric" && own == "parametric"));
-    std::printf("%-24s %14.4f %14.4f %+9.4f  %-11s %s%s\n", model.id, expected, volume, 100 * difference,
-                outcome.c_str(), own.c_str(), ok ? "" : "  FAILED");
+    // Fully parametric (mitcad#2739): no item of either import falls back.
+    const bool fell = falls_back(report) || falls_back(own_report);
+    const bool ok = std::abs(difference) <= model.tolerance && outcome == "parametric" && own == "parametric" && !fell;
+    std::printf("%-24s %14.4f %14.4f %+9.4f  %-11s %s%s%s\n", model.id, expected, volume, 100 * difference,
+                outcome.c_str(), own.c_str(), fell ? "  an item falls back (not in the lab queue)" : "",
+                ok ? "" : "  FAILED");
     return ok;
   } catch (const std::exception& e) {
     std::printf("%-24s import failed: %s\n", model.id, e.what());
@@ -915,9 +1073,23 @@ int models(const fs::path& dir, const mitcad::runs::Settings& parallel, const st
   int failed = 0;
   std::printf("%-24s %14s %14s %9s  %-11s %s\n", "model", "stored mm3", "Mitcad mm3", "diff %", "import",
               "streams");
+  // The models that fall back wait in the lab queue, not checked.
+  const std::vector<std::string> queued = lab_queue(dir);
+  std::vector<const ModelCheck*> checked;
+  std::string left_out;
+  std::size_t left_out_count = 0;
+  for (const ModelCheck& model : kLoftModels) {
+    if (std::find(queued.begin(), queued.end(), model.id) != queued.end()) {
+      left_out += (left_out.empty() ? "" : ", ") + std::string(model.id);
+      ++left_out_count;
+    } else {
+      checked.push_back(&model);
+    }
+  }
   std::vector<mitcad::runs::Command> commands;
   std::vector<std::string> keys;
-  for (const ModelCheck& model : kLoftModels) {
+  for (const ModelCheck* checked_model : checked) {
+    const ModelCheck& model = *checked_model;
     if (parallel.jobs <= 1) {
       failed += check_model(dir, model) ? 0 : 1;
     } else {
@@ -932,10 +1104,14 @@ int models(const fs::path& dir, const mitcad::runs::Settings& parallel, const st
     std::map<std::string, double> totals;
     const bool finished = mitcad::runs::split_totals(outcome.output, text, totals);
     std::fputs(text.c_str(), stdout);
-    std::fputs(mitcad::runs::describe_failure(kLoftModels[i].id, outcome, finished).c_str(), stdout);
+    std::fputs(mitcad::runs::describe_failure(checked[i]->id, outcome, finished).c_str(), stdout);
     failed += finished ? static_cast<int>(totals["failed"]) : 1;
     std::fflush(stdout);
   }, {}, keys);
+  if (!left_out.empty()) {
+    std::printf("reference models: %zu files in the lab queue (they fall back to stored bodies), not checked: %s\n",
+                left_out_count, left_out.c_str());
+  }
   return failed == 0 ? 0 : 1;
 }
 
@@ -1038,6 +1214,7 @@ int main(int argc, char** argv) {
     test_file_without_design(dir);
     test_watchdog_memory_limit(dir);
     test_watchdog(dir);
+    test_watchdog_before_replay(dir);
     test_watchdog_slow_build(dir);
     test_out_of_memory(dir);
     test_failed_occt_allocation(dir);

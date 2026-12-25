@@ -287,6 +287,8 @@ fn discovery_contains_typed_tools_without_unimplemented_capabilities() {
             "model_command",
             "document_save",
             "model_export",
+            "model_insert_board",
+            "model_import",
             "model_reference",
             "model_render"
         ]
@@ -652,6 +654,8 @@ fn live_catalog_has_only_supported_tools_and_live_handles() {
             "model_query",
             "model_command",
             "model_export",
+            "model_insert_board",
+            "model_import",
             "model_reference",
             "model_render",
             "document_save",
@@ -662,8 +666,14 @@ fn live_catalog_has_only_supported_tools_and_live_handles() {
             "ui_select",
             "ui_command",
             "ui_camera",
+            "ui_pick",
+            "ui_bounds",
+            "ui_navigate",
             "ui_guide",
-            "document_new"
+            "document_new",
+            "cloud_publish_suggest",
+            "feedback_refine",
+            "ui_close_message"
         ]
     );
     for tool in tools
@@ -818,6 +828,9 @@ fn model_export_takes_a_usdz_animation() {
                    "tracks": [{"body": "F2.b0", "transforms": [[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]]}]}),
             json!({"fps": 30, "study": "Study1", "from": 0, "to": 40, "frames": 41}),
             json!({"fps": 30, "times": [0, 2, 4], "study": "Study1", "frames": 3}),
+            // An explode view played (mitcad#4338).
+            json!({"fps": 24, "explode": "Explode1"}),
+            json!({"fps": 1, "explode": "Explode1", "from": 0, "to": 4, "frames": 5}),
         ] {
             if let Err(error) = check(animation.clone()) {
                 panic!("{animation}: {error}");
@@ -842,9 +855,33 @@ fn model_export_takes_a_usdz_animation() {
                 json!({"fps": 24, "loop": true}),
                 "Unknown argument arguments.animation.loop",
             ),
+            (
+                json!({"fps": 24, "explode": ""}),
+                "arguments.animation.explode",
+            ),
+            (
+                json!({"fps": 24, "explode": 3}),
+                "arguments.animation.explode",
+            ),
         ] {
             let refused = check(animation.clone()).unwrap_err();
             assert!(refused.contains(error), "{animation}: {refused}");
+        }
+        // The schema says how explode plays (mitcad#4338).
+        let animation = &schema["properties"]["animation"];
+        let description = animation["description"].as_str().unwrap();
+        for text in ["explode", "space is for tracks", "Animated USDZ"] {
+            assert!(description.contains(text), "{text}: {description}");
+        }
+        let explode = animation["properties"]["explode"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(explode.contains("explode view"), "{explode}");
+        for field in ["from", "to", "frames"] {
+            let text = animation["properties"][field]["description"]
+                .as_str()
+                .unwrap();
+            assert!(text.contains("explode"), "{field}: {text}");
         }
     }
 }
@@ -965,6 +1002,40 @@ fn live_ui_tools_validate_their_arguments_before_the_application_runs_them() {
         ("ui_camera", json!({"projection": "fisheye"})),
         ("ui_camera", json!({"box": {"min": [0, 0, 0]}})),
         ("ui_camera", json!({"frame": "all"})),
+        // Scene-aware navigation (mitcad#3224).
+        ("ui_camera", json!({"motion": "glide", "height": 10})),
+        ("ui_camera", json!({"motion": "move"})),
+        (
+            "ui_camera",
+            json!({"motion": "move", "height": 10, "fov": 30}),
+        ),
+        ("ui_camera", json!({"motion": "end", "frame": "shown"})),
+        (
+            "ui_camera",
+            json!({"motion": "move", "eye": [0, 0, 1], "projection": "perspective"}),
+        ),
+        ("ui_pick", json!({"at": []})),
+        ("ui_pick", json!({"at": ["pointer"]})),
+        ("ui_pick", json!({"at": [[0.5]]})),
+        ("ui_pick", json!({"at": [[1.5, 0]]})),
+        ("ui_pick", json!({"at": [[0, "a"]]})),
+        ("ui_pick", json!({"at": [{"x": 0, "y": 0}]})),
+        ("ui_pick", json!({"first": "yes"})),
+        ("ui_pick", json!({"selection": 1})),
+        ("ui_pick", json!({"at": vec![json!("center"); 65]})),
+        ("ui_bounds", json!({"of": "all"})),
+        ("ui_bounds", json!({"of": "shown", "x": 1})),
+        // ui_navigate's six axes (mitcad#3226).
+        ("ui_navigate", json!({})),
+        ("ui_navigate", json!({"axes": [0, 0, 0, 0, 0]})),
+        ("ui_navigate", json!({"axes": [0, 0, 0, 0, 0, 0, 0]})),
+        ("ui_navigate", json!({"axes": [1.5, 0, 0, 0, 0, 0]})),
+        ("ui_navigate", json!({"axes": [0, 0, 0, 0, 0, -1.01]})),
+        ("ui_navigate", json!({"axes": [0, "a", 0, 0, 0, 0]})),
+        (
+            "ui_navigate",
+            json!({"axes": [0, 0, 0, 0, 0, 0], "speed": 2}),
+        ),
     ] {
         let response =
             live_response(session.prepare(call(name, arguments.clone())).unwrap()).unwrap();
@@ -1027,6 +1098,30 @@ fn live_ui_tools_validate_their_arguments_before_the_application_runs_them() {
             json!({"box": {"min": [0, 0, 0], "max": [10, 10, 10]}, "frame": "none"}),
         ),
         ("ui_camera", json!({"frame": "selection"})),
+        // Scene-aware navigation (mitcad#3224).
+        (
+            "ui_camera",
+            json!({"motion": "move", "eye": [100, -100, 80], "target": [0, 0, 0], "up": [0, 0, 1], "height": 90}),
+        ),
+        ("ui_camera", json!({"motion": "move", "height": 40})),
+        ("ui_camera", json!({"motion": "end"})),
+        ("ui_camera", json!({"motion": "end", "target": [1, 2, 3]})),
+        ("ui_pick", json!({})),
+        (
+            "ui_pick",
+            json!({"at": ["cursor", "center", [-1, 1], [0.25, -0.5]], "first": false, "selection": true}),
+        ),
+        ("ui_bounds", json!({})),
+        (
+            "ui_bounds",
+            json!({"of": "selection", "document": "live-1"}),
+        ),
+        ("ui_navigate", json!({"axes": [0.5, 0, -0.25, 0, 1, 0]})),
+        ("ui_navigate", json!({"axes": [-1, -1, -1, -1, -1, -1]})),
+        (
+            "ui_navigate",
+            json!({"axes": [0, 0, 0, 0, 0, 0], "document": "live-1"}),
+        ),
     ] {
         assert!(matches!(
             session.prepare(call(name, arguments.clone())).unwrap(),
@@ -1099,6 +1194,210 @@ fn live_document_new_takes_an_optional_name_and_folder() {
             session.prepare(call("document_new", arguments.clone())).unwrap(),
             PreparedMessage::Tool { name, arguments: given }
                 if name == "document_new" && given == arguments
+        ));
+        session.finish(json!({}), false).unwrap();
+    }
+}
+
+#[test]
+fn live_cloud_publish_suggest_fills_a_form_within_its_limits() {
+    // Suggest with AI in MitCad Cloud's publish forms (mitcad#2609): the
+    // application fills the open form; the schema keeps the limits.
+    let mut session = ready_live();
+    let response = live_response(
+        session
+            .prepare(request(json!(3), "tools/list", json!({})))
+            .unwrap(),
+    )
+    .unwrap();
+    let tools = response["result"]["tools"].as_array().unwrap();
+    let suggest = tools
+        .iter()
+        .find(|tool| tool["name"] == "cloud_publish_suggest")
+        .unwrap();
+    let properties = &suggest["inputSchema"]["properties"];
+    assert_eq!(
+        properties.as_object().unwrap().keys().collect::<Vec<_>>(),
+        [
+            "category",
+            "description",
+            "document",
+            "extra_categories",
+            "tags",
+            "title"
+        ]
+    );
+    assert_eq!(suggest["inputSchema"]["required"], json!([]));
+    assert_eq!(properties["tags"]["maxItems"], 8);
+    assert_eq!(properties["extra_categories"]["maxItems"], 3);
+    assert_eq!(suggest["annotations"]["destructiveHint"], false);
+    let description = suggest["description"].as_str().unwrap();
+    assert!(description.chars().count() <= catalog::DESCRIPTION_CHARS);
+    for words in [
+        "one short message",
+        "up to 8",
+        "up to 3",
+        "Extra categories: A, B",
+        "never publishes",
+        "no publish form is open",
+    ] {
+        assert!(description.contains(words), "{words}");
+    }
+    // Not in the headless catalog: there is no form there.
+    assert!(
+        catalog::tools()
+            .iter()
+            .all(|tool| tool["name"] != "cloud_publish_suggest")
+    );
+    for arguments in [
+        json!({"tags": ["a", "b", "c", "d", "e", "f", "g", "h", "i"]}),
+        json!({"extra_categories": ["a", "b", "c", "d"]}),
+        json!({"tags": "outdoor"}),
+        json!({"category": 3}),
+        json!({"publish": true}),
+    ] {
+        let response = live_response(
+            session
+                .prepare(call("cloud_publish_suggest", arguments.clone()))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(response["error"]["code"], -32602, "{arguments}");
+    }
+    for arguments in [
+        json!({}),
+        json!({"title": "Garden Bench", "description": "A slatted bench.", "tags": ["outdoor"],
+               "category": "Household", "extra_categories": ["Furniture", "Garden"]}),
+        json!({"extra_categories": ["Furniture"], "document": "live-1"}),
+    ] {
+        assert!(matches!(
+            session.prepare(call("cloud_publish_suggest", arguments.clone())).unwrap(),
+            PreparedMessage::Tool { name, arguments: given }
+                if name == "cloud_publish_suggest" && given == arguments
+        ));
+        session.finish(json!({}), false).unwrap();
+    }
+}
+
+#[test]
+fn live_feedback_refine_fills_a_wish_within_the_form_s_limits() {
+    // Refine with AI in Send Feedback (mitcad#2626): the application fills
+    // the open form's summary and description; the schema keeps the form's
+    // limits and refuses an empty text before the application runs it.
+    let mut session = ready_live();
+    let response = live_response(
+        session
+            .prepare(request(json!(3), "tools/list", json!({})))
+            .unwrap(),
+    )
+    .unwrap();
+    let tools = response["result"]["tools"].as_array().unwrap();
+    let refine = tools
+        .iter()
+        .find(|tool| tool["name"] == "feedback_refine")
+        .unwrap();
+    let properties = &refine["inputSchema"]["properties"];
+    assert_eq!(
+        properties.as_object().unwrap().keys().collect::<Vec<_>>(),
+        [
+            "document",
+            "existing",
+            "how",
+            "replaces_user_text",
+            "summary",
+            "what",
+            "why"
+        ]
+    );
+    assert_eq!(
+        refine["inputSchema"]["required"],
+        json!(["summary", "what", "why", "how"])
+    );
+    assert_eq!(properties["summary"]["maxLength"], 200);
+    assert_eq!(properties["what"]["maxLength"], 2000);
+    assert_eq!(properties["existing"]["maxItems"], 5);
+    assert_eq!(
+        properties["existing"]["items"]["required"],
+        json!(["name", "where", "tried"])
+    );
+    assert_eq!(refine["annotations"]["destructiveHint"], false);
+    let description = refine["description"].as_str().unwrap();
+    assert!(description.chars().count() <= catalog::DESCRIPTION_CHARS);
+    for words in [
+        "{\"guide\": \"feature-request\"}",
+        "What: …",
+        "Why: …",
+        "How it would be used: …",
+        "Existing features: <name> (<where>) — tried: yes/no; enough: no, because …",
+        "none found",
+        "never sends",
+        "no feedback form is open",
+        "kind is not Tweak or Feature",
+        "summary 200 characters, the description 8000",
+    ] {
+        assert!(description.contains(words), "{words}");
+    }
+    // Not in the headless catalog: there is no form there.
+    assert!(
+        catalog::tools()
+            .iter()
+            .all(|tool| tool["name"] != "feedback_refine")
+    );
+    let wish = json!({"summary": "Hole positions from a table", "what": "Holes placed from a table",
+                      "why": "Drilling tables from customers", "how": "On a plate face"});
+    let with = |key: &str, value: Value| {
+        let mut arguments = wish.clone();
+        arguments[key] = value;
+        arguments
+    };
+    let without = |key: &str| {
+        let mut arguments = wish.clone();
+        arguments.as_object_mut().unwrap().remove(key);
+        arguments
+    };
+    let existing = |entry: Value| with("existing", json!([entry]));
+    for arguments in [
+        // Empty, missing or too long: refused before the application.
+        with("summary", json!("")),
+        with("what", json!("")),
+        without("why"),
+        without("how"),
+        with("summary", json!("x".repeat(201))),
+        with("how", json!("x".repeat(2001))),
+        with(
+            "existing",
+            Value::Array(vec![
+                json!({"name": "Hole", "where": "Solid", "tried": true});
+                6
+            ]),
+        ),
+        existing(json!({"name": "", "where": "Solid", "tried": true})),
+        existing(json!({"name": "Hole", "tried": true})),
+        existing(json!({"name": "Hole", "where": "Solid", "tried": "yes"})),
+        existing(json!({"name": "Hole", "where": "Solid", "tried": true, "id": "solid.hole"})),
+        with("send", json!(true)),
+    ] {
+        let response = live_response(
+            session
+                .prepare(call("feedback_refine", arguments.clone()))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(response["error"]["code"], -32602, "{arguments}");
+    }
+    for arguments in [
+        wish.clone(),
+        existing(
+            json!({"name": "Hole", "where": "Design › Solid", "tried": true,
+                        "enough": false, "missing": "each hole is placed by hand"}),
+        ),
+        with("replaces_user_text", json!(true)),
+        with("existing", json!([])),
+    ] {
+        assert!(matches!(
+            session.prepare(call("feedback_refine", arguments.clone())).unwrap(),
+            PreparedMessage::Tool { name, arguments: given }
+                if name == "feedback_refine" && given == arguments
         ));
         session.finish(json!({}), false).unwrap();
     }
@@ -1982,10 +2281,20 @@ fn live_comments_resource_is_listed_and_read_from_the_application() {
         .iter()
         .map(|resource| resource["uri"].as_str().unwrap())
         .collect();
-    // The guide step (mitcad#2012), then the guides (mitcad#1508).
-    assert_eq!(uris[..3], [COMMANDS_URI, COMMENTS_URI, UI_GUIDE_URI]);
+    // The guide step (mitcad#2012), the camera (mitcad#3224), the working
+    // context (mitcad#4989), then the guides (mitcad#1508).
+    assert_eq!(
+        uris[..5],
+        [
+            COMMANDS_URI,
+            COMMENTS_URI,
+            UI_GUIDE_URI,
+            CAMERA_URI,
+            UI_CONTEXT_URI
+        ]
+    );
     assert!(
-        uris[3..]
+        uris[5..]
             .iter()
             .all(|uri| uri.starts_with("mitcad://guide/"))
     );
@@ -2195,6 +2504,173 @@ fn live_ui_guide_resource_is_listed_read_and_notified() {
         }))
     );
     assert_eq!(read(&mut session, 6), done);
+}
+
+#[test]
+fn live_camera_resource_is_listed_read_and_notified_once_per_given_frame() {
+    // Scene-aware navigation (mitcad#3224): the application gives the
+    // camera at most once per drawn frame; a subscribed client hears of
+    // each change, never of the same camera again.
+    let mut session = ready_live();
+    let response = live_response(
+        session
+            .prepare(request(json!(3), "resources/list", json!({})))
+            .unwrap(),
+    )
+    .unwrap();
+    let row = response["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|resource| resource["uri"] == CAMERA_URI)
+        .unwrap()
+        .clone();
+    assert_eq!(row["mimeType"], "application/json");
+    assert!(
+        row["description"]
+            .as_str()
+            .unwrap()
+            .contains("at most one notification per drawn frame")
+    );
+    let read = |session: &mut LiveSession, id: i64| {
+        let response = live_response(
+            session
+                .prepare(request(
+                    json!(id),
+                    "resources/read",
+                    json!({"uri": CAMERA_URI}),
+                ))
+                .unwrap(),
+        )
+        .unwrap();
+        serde_json::from_str::<Value>(response["result"]["contents"][0]["text"].as_str().unwrap())
+            .unwrap()
+    };
+    // Before the application gives one: no camera.
+    assert_eq!(
+        read(&mut session, 4),
+        json!({"revision": 0, "camera": null})
+    );
+    // Not subscribed: a change sends nothing, but it is read.
+    let first = json!({"revision": 1, "cause": "command", "own": false, "motion": false,
+                       "camera": {"target": [0, 0, 0], "height": 100}, "document": "live-1"});
+    assert!(session.set_camera(first.clone()).is_none());
+    assert_eq!(read(&mut session, 5), first);
+    let response = live_response(
+        session
+            .prepare(request(
+                json!(6),
+                "resources/subscribe",
+                json!({"uri": CAMERA_URI}),
+            ))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(response, json!({"jsonrpc": "2.0", "id": 6, "result": {}}));
+    // The same camera again: nothing; the next frame's: one notification.
+    assert!(session.set_camera(first).is_none());
+    let moved = json!({"revision": 2, "cause": "mcp", "own": true, "client": "trackball", "motion": true,
+                       "camera": {"target": [5, 0, 0], "height": 100}, "document": "live-1"});
+    assert_eq!(
+        session.set_camera(moved.clone()),
+        Some(json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/resources/updated",
+            "params": {"uri": CAMERA_URI}
+        }))
+    );
+    assert_eq!(read(&mut session, 7), moved);
+    // Unsubscribed: quiet again.
+    live_response(
+        session
+            .prepare(request(
+                json!(8),
+                "resources/unsubscribe",
+                json!({"uri": CAMERA_URI}),
+            ))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        session
+            .set_camera(json!({"revision": 3, "cause": "mouse", "own": false}))
+            .is_none()
+    );
+}
+
+#[test]
+fn live_navigation_tools_are_read_only_and_described() {
+    // ui_pick and ui_bounds (mitcad#3224) only read; ui_camera describes
+    // its viewport and stream, ui_state the sketch plane and the lock.
+    let mut session = ready_live();
+    let response = live_response(
+        session
+            .prepare(request(json!(3), "tools/list", json!({})))
+            .unwrap(),
+    )
+    .unwrap();
+    let tools = response["result"]["tools"].as_array().unwrap();
+    let find = |name: &str| tools.iter().find(|tool| tool["name"] == name).unwrap();
+    for name in ["ui_pick", "ui_bounds"] {
+        assert_eq!(find(name)["annotations"]["readOnlyHint"], true, "{name}");
+        assert_eq!(
+            find(name)["annotations"]["destructiveHint"],
+            false,
+            "{name}"
+        );
+    }
+    let camera = find("ui_camera")["description"].as_str().unwrap();
+    assert!(
+        camera.contains("viewport") && camera.contains("motion") && camera.contains("applied_pose")
+    );
+    let state = find("ui_state")["description"].as_str().unwrap();
+    assert!(state.contains("sketch.plane") && state.contains("view_locked"));
+    assert_eq!(
+        find("ui_camera")["inputSchema"]["properties"]["motion"]["enum"],
+        json!(["move", "end"])
+    );
+}
+
+#[test]
+fn live_navigate_takes_six_axes_and_describes_its_stop() {
+    // ui_navigate (mitcad#3226): six axes from -1 to 1, the view only, a
+    // read for a chat agent's policy; its description names the stop at
+    // zero axes and after 100 ms without a call.
+    let mut session = ready_live();
+    let response = live_response(
+        session
+            .prepare(request(json!(3), "tools/list", json!({})))
+            .unwrap(),
+    )
+    .unwrap();
+    let tools = response["result"]["tools"].as_array().unwrap();
+    let navigate = tools
+        .iter()
+        .find(|tool| tool["name"] == "ui_navigate")
+        .unwrap();
+    let axes = &navigate["inputSchema"]["properties"]["axes"];
+    assert_eq!(axes["minItems"], 6);
+    assert_eq!(axes["maxItems"], 6);
+    assert_eq!(axes["items"]["minimum"], -1);
+    assert_eq!(axes["items"]["maximum"], 1);
+    assert_eq!(navigate["inputSchema"]["required"], json!(["axes"]));
+    assert_eq!(navigate["annotations"]["destructiveHint"], false);
+    let description = navigate["description"].as_str().unwrap();
+    assert!(
+        description.contains("100 ms")
+            && description.contains("all axes zero")
+            && description.contains("Lock rotation")
+            && description.contains("speed")
+    );
+}
+
+#[test]
+fn headless_lists_no_ui_navigate() {
+    let names: Vec<String> = crate::catalog::tools()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(!names.iter().any(|name| name == "ui_navigate"));
 }
 
 #[test]
@@ -2639,6 +3115,8 @@ fn the_instructions_arrive_whole_and_the_moved_rules_are_in_their_tools() {
         "model_command: go through the sketch session",
         "model_command: wait until the sketch or command panel is finished",
         "model_command: Editing is refused when the document is read-only",
+        // A slicer's settings from the folders for designs (mitcad#4404).
+        "model_command: but print imports from folders for designs",
         // What each ui_* tool shows or does.
         "ui_state: mode (idle, sketch, command, pick_plane)",
         "ui_state: Sketch Palette status and warnings",
@@ -2667,7 +3145,9 @@ fn the_instructions_arrive_whole_and_the_moved_rules_are_in_their_tools() {
         "model_command: undoes with Ctrl+Z",
         // Handles, closing and disconnecting.
         "document_list: Handles become invalid when their document is closed or replaced",
-        "document_list: File imports and closing are not available through this connection",
+        "document_list: Files are imported with model_import (a mesh or CAD file, from these folders or inline) and model_insert_board (a circuit board)",
+        "document_list: a slicer's print settings with import_print_profile and import_slicer_presets (from these folders, into the design)",
+        "document_list: other file imports and closing are not available through this connection",
         "document_list: Disconnecting leaves the application's document open, including unsaved",
         // A failed feature stays in the timeline (mitcad#1481).
         "model_command: stays in the timeline",
@@ -2896,6 +3376,9 @@ fn model_render_takes_an_overlay() {
         json!({"type": "thickness", "minimum": 1.2}),
         json!({"type": "draft", "pull": [0, 0, 1], "angle": 2, "color": "#00ff00"}),
         json!({"type": "failed"}),
+        // Thickness Analysis' colours (mitcad#2639).
+        json!("thickness_analysis"),
+        json!({"type": "thickness_analysis", "minimum": 1.5, "maximum": 4}),
     ] {
         let response = session
             .handle(call(
@@ -3448,4 +3931,327 @@ fn live_comments_subscribers_hear_of_a_new_image() {
     assert_eq!(text["comments"][0]["attachments"][0]["name"], "capture.png");
     assert!(text["comments"][0]["attachments"][0].get("data").is_none());
     assert_eq!(text["revision"], 2);
+}
+
+/// MitCad Cloud hidden (mitcad#3221, mitcad#2988): the live tool list
+/// leaves out the tools that exist only for the Cloud, and a call to one
+/// is refused as an unknown tool; with the Cloud available (the default,
+/// mitcad#3094) they are listed and accepted as before.
+#[test]
+fn live_cloud_tools_only_while_mitcad_cloud_is_available() {
+    let names = |session: &mut LiveSession| -> Vec<String> {
+        let response = live_response(
+            session
+                .prepare(request(json!(8), "tools/list", json!({})))
+                .unwrap(),
+        )
+        .unwrap();
+        response["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    // Every live tool that names MitCad Cloud is one of the Cloud's own.
+    for tool in catalog::live_tools() {
+        let name = tool["name"].as_str().unwrap();
+        if name.contains("cloud")
+            || tool["description"]
+                .as_str()
+                .unwrap()
+                .contains("MitCad Cloud")
+        {
+            assert!(catalog::CLOUD_TOOLS.contains(&name), "{name}");
+        }
+    }
+    assert_eq!(catalog::CLOUD_TOOLS, ["cloud_publish_suggest"]);
+    let arguments = json!({"title": "Garden Bench"});
+
+    // Available by default: listed and accepted.
+    let mut session = ready_live();
+    assert!(
+        names(&mut session)
+            .iter()
+            .any(|name| name == "cloud_publish_suggest")
+    );
+    assert!(matches!(
+        session
+            .prepare(call("cloud_publish_suggest", arguments.clone()))
+            .unwrap(),
+        PreparedMessage::Tool { name, .. } if name == "cloud_publish_suggest"
+    ));
+    session.finish(json!({}), false).unwrap();
+
+    // Hidden: left out, and refused as an unknown tool.
+    session.set_cloud_tools(false);
+    let listed = names(&mut session);
+    assert!(listed.iter().all(|name| name != "cloud_publish_suggest"));
+    assert!(listed.iter().any(|name| name == "feedback_refine"));
+    let response = live_response(
+        session
+            .prepare(call("cloud_publish_suggest", arguments.clone()))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(response["error"]["code"], -32602);
+    assert_eq!(response["error"]["message"], "Unknown tool name");
+    // The input tools stay as the application allows them.
+    session.set_input_tools(true);
+    let listed = names(&mut session);
+    assert!(listed.iter().all(|name| name != "cloud_publish_suggest"));
+    assert!(listed.iter().any(|name| name == "ui_click"));
+
+    // Available again: listed and accepted as before.
+    session.set_cloud_tools(true);
+    assert!(
+        names(&mut session)
+            .iter()
+            .any(|name| name == "cloud_publish_suggest")
+    );
+    assert!(matches!(
+        session
+            .prepare(call("cloud_publish_suggest", arguments.clone()))
+            .unwrap(),
+        PreparedMessage::Tool { name, .. } if name == "cloud_publish_suggest"
+    ));
+    session.finish(json!({}), false).unwrap();
+}
+
+#[test]
+fn an_answer_over_the_frame_says_to_read_the_faces_or_edges_in_pages() {
+    // Every edge of a modelled thread's body with its geometry passes the
+    // 8 MiB frame (mitcad#3167): the compact error says how to read them.
+    let mut session = ready();
+    let edge = json!({"name": "E{F4:thread(t1)|F4:thread(t2)}", "curve": "bspline",
+                      "length": 0.25, "start": [0.5, 0.0, 1.0], "end": [0.5, 0.0, 1.25],
+                      "bbox": {"min": [0.4, -0.1, 1.0], "max": [0.5, 0.1, 1.25]}});
+    let edges = vec![edge; MAX_FRAME_BYTES / 200];
+    session.backend.result = Some(json!({"result": edges}));
+    let response = session
+        .handle(call(
+            "model_query",
+            json!({"document": "doc1",
+                   "query": {"query": "edges", "body": "F1.b0", "geometry": true}}),
+        ))
+        .unwrap();
+    assert!(response.to_string().len() <= MAX_FRAME_BYTES);
+    let result = &response["result"]["structuredContent"];
+    assert_eq!(response["result"]["isError"], true);
+    assert_eq!(result["error_code"], "response_too_large");
+    assert_eq!(result["result_omitted"], true);
+    let error = result["error"].as_str().unwrap();
+    assert!(error.contains("offset and limit"), "{error}");
+}
+
+#[test]
+fn ui_guide_keeps_the_step_forms_in_its_schema_and_room_in_its_description() {
+    // The step's target and done forms live in the step's schema
+    // (mitcad#3406): the description stays short enough for more targets
+    // and ways of being done to come in the schema (a quarter of the limit
+    // kept free for the few words a new form adds here).
+    let tools = catalog::live_tools();
+    let guide = tools
+        .iter()
+        .find(|tool| tool["name"] == "ui_guide")
+        .unwrap();
+    let description = guide["description"].as_str().unwrap();
+    assert!(
+        description.chars().count() <= catalog::DESCRIPTION_CHARS - 512,
+        "ui_guide's description is {} characters",
+        description.chars().count()
+    );
+    for phrase in [
+        "never by pixels",
+        "action start shows step",
+        "hold: true",
+        "mitcad://ui-guide (subscribe instead of polling)",
+        "last_event",
+        "an exact entity of the design",
+        "target_missing",
+    ] {
+        assert!(description.contains(phrase), "no {phrase:?}");
+    }
+    let step = &guide["inputSchema"]["properties"]["step"];
+    assert_eq!(step["type"], "object");
+    let fields = step["properties"].as_object().unwrap();
+    for field in [
+        "id",
+        "text",
+        "target",
+        "done",
+        "allow",
+        "navigation",
+        "hold",
+        // mitcad#3862
+        "holdCommit",
+    ] {
+        let described = fields[field]["description"].as_str().unwrap_or_default();
+        assert!(!described.is_empty(), "step.{field} has no description");
+    }
+    let target = fields["target"]["description"].as_str().unwrap();
+    for key in [
+        "command:",
+        "input:",
+        "browser:",
+        "view:",
+        "workspace_selector:",
+        "workspace:",
+        "tab:",
+        "timeline:",
+        "plane:",
+        "field:",
+        "entity:",
+        // mitcad#3862
+        "panel_button:",
+    ] {
+        assert!(target.contains(key), "target: no {key}");
+    }
+    // The panel's OK held by a step and released by action release
+    // (mitcad#3862).
+    let actions = guide["inputSchema"]["properties"]["action"]["enum"]
+        .as_array()
+        .unwrap();
+    assert!(actions.iter().any(|action| action == "release"));
+    let done = fields["done"]["description"].as_str().unwrap();
+    for key in [
+        "command:",
+        "started:",
+        "input:",
+        "pick:",
+        "mode:",
+        "navigate:",
+        "opened:",
+        "chosen:",
+        "activated:",
+        "plane:",
+        "point:",
+        "field:",
+        // mitcad#3253
+        "tool_entered:",
+        "tool_left:",
+        "Without done",
+    ] {
+        assert!(done.contains(key), "done: no {key}");
+    }
+    // The application reads the forms and says what is wrong; the schema
+    // refuses only a step of the wrong type.
+    assert!(catalog::validate(&json!({"text": "x", "allow": "view.fit"}), step, "step").is_err());
+    assert!(
+        catalog::validate(
+            &json!({"text": "x", "target": {"command": "solid.extrude"},
+                    "done": {"started": "solid.extrude"}, "allow": ["view.fit"],
+                    "navigation": true, "hold": false}),
+            step,
+            "step"
+        )
+        .is_ok()
+    );
+    assert!(
+        catalog::validate(
+            &json!({"text": "x", "target": {"panel_button": "ok"},
+                    "done": {"command": "solid.extrude"}, "holdCommit": true}),
+            step,
+            "step"
+        )
+        .is_ok()
+    );
+    assert!(catalog::validate(&json!({"text": "x", "holdCommit": "yes"}), step, "step").is_err());
+}
+
+#[test]
+fn live_ui_close_message_closes_the_band_s_message_and_says_where_ui_state_tells_it() {
+    // An agent closes the message band's message as its close button does
+    // (mitcad#4286); ui_state's message_band says what the band shows,
+    // which a later status line no longer says.
+    let mut session = ready_live();
+    let response = live_response(
+        session
+            .prepare(request(json!(3), "tools/list", json!({})))
+            .unwrap(),
+    )
+    .unwrap();
+    let tools = response["result"]["tools"].as_array().unwrap();
+    let close = tools
+        .iter()
+        .find(|tool| tool["name"] == "ui_close_message")
+        .unwrap();
+    assert_eq!(
+        close["inputSchema"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        ["document"]
+    );
+    assert_eq!(close["inputSchema"]["required"], json!([]));
+    assert_eq!(close["annotations"]["readOnlyHint"], false);
+    assert_eq!(close["annotations"]["destructiveHint"], false);
+    let description = close["description"].as_str().unwrap();
+    assert!(description.contains("message_band"));
+    assert!(description.contains("View › Message History keeps it"));
+    let state = tools
+        .iter()
+        .find(|tool| tool["name"] == "ui_state")
+        .unwrap()["description"]
+        .as_str()
+        .unwrap();
+    assert!(state.contains("message_band"));
+    assert!(state.contains("ui_close_message"));
+    // An unknown argument is refused before the application runs it.
+    let response = live_response(
+        session
+            .prepare(call("ui_close_message", json!({"all": true})))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(response["error"]["code"], -32602);
+    for arguments in [json!({}), json!({"document": "live-1"})] {
+        assert!(matches!(
+            session.prepare(call("ui_close_message", arguments.clone())).unwrap(),
+            PreparedMessage::Tool { name, arguments: given }
+                if name == "ui_close_message" && given == arguments
+        ));
+        session.finish(json!({}), false).unwrap();
+    }
+}
+
+// 2D drafting for agents (mitcad#4751): a drafting space read by a window
+// in pages.
+
+#[test]
+fn a_drafting_window_gives_agents_a_page_unless_a_limit_is_asked() {
+    let mut session = ready();
+    let window = json!({"query": "drafting_query", "drawing": "D1",
+                        "window": [[0, 0], [100, 100]]});
+    session
+        .handle(call(
+            "model_query",
+            json!({"document": "doc1", "query": window.clone()}),
+        ))
+        .unwrap();
+    let mut paged = window.clone();
+    paged["limit"] = json!(DRAFTING_QUERY_LIMIT);
+    assert_eq!(session.backend.calls.last().unwrap().1["query"], paged);
+    // A limit or a page asked for is the agent's.
+    for query in [
+        json!({"query": "drafting_query", "drawing": "D1", "window": [[0, 0], [1, 1]],
+               "limit": 5000}),
+        json!({"query": "drafting_pick", "drawing": "D1", "at": [0, 0], "tolerance": 1}),
+    ] {
+        session
+            .handle(call(
+                "model_query",
+                json!({"document": "doc1", "query": query.clone()}),
+            ))
+            .unwrap();
+        assert_eq!(session.backend.calls.last().unwrap().1["query"], query);
+    }
+    // The live server's query gets the same default.
+    let mut live = ready_live();
+    assert!(matches!(
+        live.prepare(call("model_query", json!({"document": "live-1", "query": window}))).unwrap(),
+        PreparedMessage::Tool { arguments, .. }
+            if arguments["query"]["limit"] == DRAFTING_QUERY_LIMIT
+    ));
 }

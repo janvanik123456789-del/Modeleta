@@ -6,7 +6,10 @@
 //! toolpaths generated and marked out of date by a change of the model
 //! (and up to date again by its undo), the G-code in millimetres and
 //! inches, a pocket on a round face whose arcs stay arcs, refusals in
-//! words, the design file's `cam` section read back (and read tolerantly)
+//! words, the design file's `cam` section read back (and read tolerantly;
+//! one that cannot be read opens the design without its CAM, mitcad#2581,
+//! and a design recovered from autosave takes it over from its file,
+//! mitcad#2587)
 //! and the machine library's files; a setup's eye kept in the design and
 //! undone; inputs picked in each placement of a component placed twice
 //! outlined where that placement puts them; values that name a parameter
@@ -15,11 +18,40 @@
 use serde_json::{Value, json};
 
 use mitcad_model::cam::library::set_user_cam_library;
+use mitcad_model::file::{FileError, FileFormat};
 use mitcad_model::kernel::Curve3;
 use mitcad_model::testing::MockKernel;
 use mitcad_model::testing::temp::{remove_temp, unique_temp_dir};
 use mitcad_model::{Document, EdgeName, FaceName};
 use mitcad_model_api::DocumentApi;
+
+#[path = "auto_bottom_tests.rs"]
+mod auto_bottom_tests;
+// Machines and Tools…' libraries and tool tables (mitcad#2839).
+#[path = "tool_library_2839_tests.rs"]
+mod tool_library_2839_tests;
+// Standard tool libraries and tool cribs.
+#[path = "standard_tool_library_tests.rs"]
+mod standard_tool_library_tests;
+// Open outlines cut beside the line, away from the part or on its side,
+// with their tangential extension.
+#[path = "heights_from_model_tests.rs"]
+mod heights_from_model_tests;
+#[path = "open_contour_tests.rs"]
+mod open_contour_tests;
+#[path = "work_zero_box_points_tests.rs"]
+mod work_zero_box_points_tests;
+// H2a drilling cycles.
+#[path = "drill_cycle_h2a_tests.rs"]
+mod drill_cycle_h2a_tests;
+// Toolpath patterns (PT1).
+#[path = "pattern_pt1_tests.rs"]
+mod pattern_pt1_tests;
+#[path = "sort_pt3_tests.rs"]
+mod sort_pt3_tests;
+// Hole selection: the holes of a setup's bodies (H1a).
+#[path = "holes_h1a_tests.rs"]
+mod holes_h1a_tests;
 
 /// The region of a sketch's first rectangle.
 const R: &str = "r{c1[c4,c2],c2[c1,c3],c3[c2,c4],c4[c3,c1]}";
@@ -110,9 +142,11 @@ fn machined() -> Document<MockKernel> {
                "inputs": [{"kind": "region", "sketch": "F3", "region": R}],
                "depths": {"bottom": "-0.125 in"}}),
         json!({"kind": {"type": "contour", "side": "outside"}, "tool": 1,
-               "inputs": [{"kind": "region", "sketch": "F1", "region": R}]}),
+               "inputs": [{"kind": "region", "sketch": "F1", "region": R}],
+               "depths": {"bottom": -11}}),
         json!({"kind": {"type": "drill"}, "tool": 2,
-               "inputs": [{"kind": "point", "at": {"point": [20, 15, 10]}}]}),
+               "inputs": [{"kind": "point", "at": {"point": [20, 15, 10]}}],
+               "depths": {"bottom": -11}}),
     ] {
         command(
             &mut doc,
@@ -369,6 +403,106 @@ fn toolpaths_are_generated_and_a_model_change_marks_them_out_of_date() {
 }
 
 #[test]
+fn milling_checks_speeds_and_feeds_without_a_placement() {
+    let mut doc = block();
+    let mut machine = router();
+    machine["machine"]["max_feed"] = json!(3000.0);
+    machine["machine"]["travel"]["max"][0] = json!(120.0);
+    machine["machine"]["zones"] = json!([{
+        "name": "the front clamp",
+        "bounds": {"min": [90, 90, -110], "max": [150, 150, 20]},
+    }]);
+    command(
+        &mut doc,
+        json!({"cmd": "cam_machine_put", "machine": machine}),
+    );
+    command(
+        &mut doc,
+        json!({"cmd": "cam_setup_add", "setup": {"machine": "router"}}),
+    );
+    command(
+        &mut doc,
+        json!({"cmd": "cam_operation_add", "setup": 1, "operation": {
+            "kind": {"type": "contour", "side": "outside"}, "tool": 1,
+            "inputs": [{"kind": "region", "sketch": "F1", "region": R}],
+            // A sketch region has no floor to take an automatic Bottom from.
+            "depths": {"bottom": -10},
+            "cutting": {"spindle_rpm": 30000, "feed": 4000},
+        }}),
+    );
+
+    let check = |doc: &mut Document<MockKernel>, skipped, expected: &[(&str, bool)]| {
+        let generated = command(doc, json!({"cmd": "cam_generate", "setup": 1}));
+        let generated = &generated["setups"][0];
+        let paths = query(doc, json!({"query": "cam_toolpaths", "setup": 1}));
+        assert_eq!(generated["operations"][0]["state"], "up_to_date");
+        assert_eq!(generated["spatial_checks_skipped"], json!(skipped));
+        assert_eq!(paths["spatial_checks_skipped"], json!(skipped));
+        assert_eq!(generated["findings"], paths["findings"]);
+        let findings = paths["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), expected.len(), "{findings:?}");
+        for &(text, spatial) in expected {
+            let finding = findings
+                .iter()
+                .find(|finding| finding["message"].as_str().unwrap().contains(text))
+                .unwrap_or_else(|| panic!("{text}: {findings:?}"));
+            assert_eq!(finding["operation"], 0);
+            assert_eq!(finding["at"].is_array(), spatial);
+        }
+    };
+    let limits = [
+        (
+            "the spindle speed is outside what the spindle can do",
+            false,
+        ),
+        ("a feed is faster than the machine can cut", false),
+    ];
+    let mut placed = limits.to_vec();
+    placed.extend([
+        ("the tool goes beyond the machine's travel", true),
+        ("runs into the front clamp", true),
+    ]);
+
+    // A design made before placement was set still generates after reopening.
+    let saved: Value = serde_json::from_str(&doc.to_json()).unwrap();
+    assert!(saved["cam"]["setups"][0].get("placement").is_none());
+    let mut doc = Document::from_json(&saved.to_string(), MockKernel::default()).unwrap();
+    doc.recompute();
+    check(&mut doc, true, &limits);
+
+    let placement = json!([100.0, 100.0, -70.0]);
+    command(
+        &mut doc,
+        json!({"cmd": "cam_setup_edit", "setup": 1, "changes": {"placement": placement}}),
+    );
+    command(
+        &mut doc,
+        json!({"cmd": "cam_setup_edit", "setup": 1, "changes": {"name": "Contour setup"}}),
+    );
+    let mut doc = Document::from_json(&doc.to_json(), MockKernel::default()).unwrap();
+    doc.recompute();
+    let setups = query(&doc, json!({"query": "cam_setups"}));
+    assert_eq!(setups["setups"][0]["placement"], placement);
+    assert_eq!(
+        setups["setups"][0]["work"]["origin"],
+        json!([0.0, 0.0, 10.0])
+    );
+    check(&mut doc, false, &placed);
+
+    command(
+        &mut doc,
+        json!({"cmd": "cam_setup_edit", "setup": 1, "changes": {"placement": null}}),
+    );
+    check(&mut doc, true, &limits);
+    command(
+        &mut doc,
+        json!({"cmd": "cam_operation_edit", "operation": 2,
+               "changes": {"cutting": {"spindle_rpm": 24000, "feed": 3000}}}),
+    );
+    check(&mut doc, true, &[]);
+}
+
+#[test]
 fn a_setup_is_written_in_millimetres_or_inches() {
     let mut doc = machined();
     let post = query(&doc, json!({"query": "cam_post", "setup": 1}));
@@ -559,20 +693,319 @@ fn the_cam_section_is_saved_and_read_back() {
 
     // Fields a newer MitCad adds inside the section are ignored.
     let mut newer = file.clone();
-    newer["cam"]["setups"][0]["fixtures"] = json!([{"name": "vise"}]);
+    newer["cam"]["setups"][0]["clamping_plan"] = json!([{"name": "vise"}]);
     newer["cam"]["setups"][0]["operations"][1]["engagement"] = json!(0.3);
     newer["cam"]["machines"][0]["probe"] = json!({"kind": "touch"});
     let read = Document::from_json(&newer.to_string(), MockKernel::default()).unwrap();
     assert_eq!(read.to_json(), saved);
 
-    // Two setups with one id are refused.
+    // Two operations with one id: the section cannot be read, and the
+    // design opens without it (mitcad#2581, the next test).
     let mut twice = file.clone();
     twice["cam"]["setups"][0]["operations"][1]["id"] = json!(2);
-    assert!(Document::from_json(&twice.to_string(), MockKernel::default()).is_err());
+    let read = Document::from_json(&twice.to_string(), MockKernel::default()).unwrap();
+    assert_eq!(
+        read.unknown_fields().unreadable_cam.as_deref(),
+        Some("two setups or operations have the same id")
+    );
+    assert!(!read.to_json().contains("\"cam\""));
+}
+
+/// The open warning of a design whose CAM section could not be read
+/// (mitcad#2581), before what is wrong with it.
+const UNREADABLE: &str = "the design's CAM could not be read, so it opened without its machines, \
+                          setups and operations: ";
+
+fn file_value(path: &std::path::Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// A design whose CAM section this build cannot read (mitcad#2581: a
+/// value of another build, two operations with one id) opens with its
+/// model and drawings as the file has them and without its CAM, with a
+/// warning that says what is wrong; Save As leaves the file as it is,
+/// saving over it drops the CAM (the save path's flag the application
+/// asks by). A section that reads, and a controller of another build
+/// (mitcad#2531), open with their CAM; a file broken elsewhere, invalid
+/// JSON and an unsupported version are still refused.
+#[test]
+fn a_cam_section_that_cannot_be_read_opens_the_design_without_it() {
+    let mut doc = machined();
+    command(&mut doc, json!({"cmd": "add_drawing", "size": "A3"}));
+    command(&mut doc, json!({"cmd": "cam_generate"}));
+    let file: Value = serde_json::from_str(&doc.to_json()).unwrap();
+    assert_eq!(file["drawings"].as_array().unwrap().len(), 1);
+    // What the design opens as: the file without its CAM.
+    let mut without = file.clone();
+    without.as_object_mut().unwrap().remove("cam");
+    let model_only = Document::from_json(&without.to_string(), MockKernel::default())
+        .unwrap()
+        .to_json();
+    assert!(model_only.contains("\"drawings\""));
+
+    let mut twice = file.clone();
+    twice["cam"]["setups"][0]["operations"][1]["id"] = json!(2);
+    let mut malformed = file.clone();
+    malformed["cam"]["setups"] = json!("none");
+    let mut not_a_section = file.clone();
+    not_a_section["cam"] = json!(5);
+    let cases = [
+        (
+            "two operations with one id",
+            &twice,
+            Some("two setups or operations have the same id"),
+        ),
+        ("a malformed value", &malformed, None),
+        ("not a section", &not_a_section, None),
+    ];
+    for (what, case, reason) in cases {
+        let mut opened = Document::from_json(&case.to_string(), MockKernel::default())
+            .unwrap_or_else(|e| panic!("{what}: the design does not open: {e}"));
+        assert_eq!(
+            opened.to_json(),
+            model_only,
+            "{what}: the model and drawings as written"
+        );
+        let warnings = opened.load_warnings().to_vec();
+        assert_eq!(warnings.len(), 1, "{what}: {warnings:?}");
+        let said = warnings[0]
+            .strip_prefix(UNREADABLE)
+            .unwrap_or_else(|| panic!("{what}: {}", warnings[0]));
+        assert!(!said.is_empty(), "{what}: the warning says what is wrong");
+        if let Some(reason) = reason {
+            assert_eq!(said, reason, "{what}");
+        }
+        let unknown = opened.unknown_fields();
+        assert_eq!(unknown.unreadable_cam.as_deref(), Some(said), "{what}");
+        assert!(unknown.fields.is_empty(), "{what}");
+        assert_eq!(unknown.not_read(), ["cam"], "{what}");
+        opened.recompute();
+        let cam = query(&opened, json!({"query": "cam_setups"}));
+        assert_eq!(cam["machines"], json!([]), "{what}");
+        assert_eq!(cam["setups"], json!([]), "{what}");
+        let answer = query(&opened, json!({"query": "unknown_fields"}));
+        assert_eq!(answer["fields"], json!(["cam"]), "{what}");
+        assert_eq!(
+            answer["unreadable"],
+            json!([{"field": "cam", "reason": said}]),
+            "{what}"
+        );
+        assert_eq!(answer["message"], json!(warnings[0]), "{what}");
+    }
+
+    // With a field a newer MitCad wrote too: both warnings, each worded
+    // for its own case, and the save's warning names both.
+    let mut both = twice.clone();
+    both["future_notes"] = json!([]);
+    let opened = Document::from_json(&both.to_string(), MockKernel::default()).unwrap();
+    assert_eq!(
+        opened.load_warnings(),
+        [
+            "this design was written by a newer MitCad: the field `future_notes` was not read"
+                .to_owned(),
+            format!("{UNREADABLE}two setups or operations have the same id"),
+        ]
+    );
+    let unknown = opened.unknown_fields();
+    assert_eq!(unknown.not_read(), ["cam", "future_notes"]);
+    assert_eq!(
+        unknown.dropping_warning().as_deref(),
+        Some(
+            "saving over this design drops its CAM (machines, setups and operations), which this \
+             MitCad could not read, and the field `future_notes` that a newer MitCad wrote"
+        )
+    );
+
+    // Read from a file: Save As keeps that file as it is, saving over it
+    // drops the CAM, and the save path's flag says so first.
+    let dir = unique_temp_dir("unreadable-cam");
+    let path = dir.join("design.mitcad");
+    let other = dir.join("copy.mitcad");
+    let text = twice.to_string();
+    std::fs::write(&path, &text).unwrap();
+    let opened = Document::load_design(&path, MockKernel::default()).unwrap();
+    assert_eq!(opened.fields_dropped_by_saving(&path), ["cam"]);
+    assert!(opened.fields_dropped_by_saving(&other).is_empty());
+    let answer = query(
+        &opened,
+        json!({"query": "unknown_fields", "path": path.display().to_string()}),
+    );
+    assert_eq!(answer["fields"], json!(["cam"]));
+    assert_eq!(
+        answer["unreadable"],
+        json!([{"field": "cam", "reason": "two setups or operations have the same id"}])
+    );
+    assert_eq!(
+        answer["message"],
+        "saving over this design drops its CAM (machines, setups and operations), which this \
+         MitCad could not read"
+    );
+    let answer = query(
+        &opened,
+        json!({"query": "unknown_fields", "path": other.display().to_string()}),
+    );
+    assert_eq!(answer, json!({"fields": [], "file": answer["file"]}));
+    opened.save_file(&other, FileFormat::Single).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "Save As");
+    assert!(file_value(&other).get("cam").is_none());
+    assert_eq!(opened.fields_dropped_by_saving(&path), ["cam"]);
+    opened.save_file(&path, FileFormat::Single).unwrap();
+    let written = file_value(&path);
+    assert!(written.get("cam").is_none());
+    assert_eq!(written["drawings"], file["drawings"]);
+    assert_eq!(written["features"], file["features"]);
+    assert!(opened.fields_dropped_by_saving(&path).is_empty());
+    let reopened = Document::load_design(&path, MockKernel::default()).unwrap();
+    assert!(
+        reopened.load_warnings().is_empty(),
+        "{:?}",
+        reopened.load_warnings()
+    );
+    remove_temp(&dir);
+
+    // A section that reads opens with it, and so does a controller of
+    // another build (mitcad#2531): nothing to warn about.
+    let mut controller = file.clone();
+    controller["cam"]["machines"][0]["machine"]["controller"] = json!("another_build_router");
+    for case in [&file, &controller] {
+        let mut opened = Document::from_json(&case.to_string(), MockKernel::default()).unwrap();
+        assert!(
+            opened.load_warnings().is_empty(),
+            "{:?}",
+            opened.load_warnings()
+        );
+        assert_eq!(opened.unknown_fields().unreadable_cam, None);
+        let saved: Value = serde_json::from_str(&opened.to_json()).unwrap();
+        assert_eq!(saved["cam"]["setups"], case["cam"]["setups"]);
+        opened.recompute();
+        let cam = query(&opened, json!({"query": "cam_setups"}));
+        assert_eq!(
+            cam["machines"][0]["controller"],
+            case["cam"]["machines"][0]["machine"]["controller"]
+        );
+        assert_eq!(cam["setups"].as_array().unwrap().len(), 1);
+    }
+
+    // Broken elsewhere: refused as before, a broken CAM or not.
+    let mut elsewhere = twice.clone();
+    elsewhere["features"][1]["radus"] = json!("d1");
+    match Document::from_json(&elsewhere.to_string(), MockKernel::default()) {
+        Err(FileError::Schema(message)) => assert!(message.contains("radus"), "{message}"),
+        other => panic!("a broken feature must be refused: {:?}", other.err()),
+    }
+    let mut newer_version = twice.clone();
+    newer_version["version"] = json!(99);
+    assert!(matches!(
+        Document::from_json(&newer_version.to_string(), MockKernel::default()),
+        Err(FileError::Version(_))
+    ));
+    assert!(matches!(
+        Document::from_json("{\"format\": ", MockKernel::default()),
+        Err(FileError::Syntax(_))
+    ));
+}
+
+/// A design recovered from autosave (mitcad#2587) is read from text that
+/// has neither the CAM section that could not be read nor the fields of a
+/// newer MitCad: it takes them over from the file it will be saved over, so
+/// that saving over that file is flagged as the design opened from it is.
+#[test]
+fn a_recovered_design_takes_what_its_file_has_not_read_from_the_file() {
+    let mut doc = machined();
+    command(&mut doc, json!({"cmd": "cam_generate"}));
+    let mut file: Value = serde_json::from_str(&doc.to_json()).unwrap();
+    file["cam"]["setups"][0]["operations"][1]["id"] = json!(2);
+    file["future_notes"] = json!([]);
+    let dir = unique_temp_dir("recovered-unreadable-cam");
+    let path = dir.join("design.mitcad");
+    let other = dir.join("copy.mitcad");
+    let text = file.to_string();
+    std::fs::write(&path, &text).unwrap();
+
+    // Only the top level and the CAM section are read.
+    let found = mitcad_model::file::fields_not_read(&text).unwrap();
+    assert_eq!(found.file, None);
+    assert_eq!(found.fields, ["future_notes"]);
+    assert_eq!(
+        found.unreadable_cam.as_deref(),
+        Some("two setups or operations have the same id")
+    );
+    let readable = mitcad_model::file::fields_not_read(&doc.to_json()).unwrap();
+    assert_eq!(readable.not_read(), Vec::<String>::new());
+    assert!(matches!(
+        mitcad_model::file::fields_not_read("{\"format\": \"mitcad\", \"version\": 99}"),
+        Err(FileError::Version(_))
+    ));
+    assert!(matches!(
+        mitcad_model::file::fields_not_read("{\"format\": "),
+        Err(FileError::Syntax(_))
+    ));
+
+    // The autosaved text of the design opened from the file has neither.
+    let opened = Document::load_design(&path, MockKernel::default()).unwrap();
+    assert_eq!(
+        opened.fields_dropped_by_saving(&path),
+        ["cam", "future_notes"]
+    );
+    let recovered = Document::from_json(&opened.to_json(), MockKernel::default()).unwrap();
+    assert!(recovered.fields_dropped_by_saving(&path).is_empty());
+
+    // Taken over from the file: a save over it drops them, flagged first;
+    // another file's save drops nothing.
+    let kept = recovered.keep_fields_not_read(&path).unwrap();
+    assert_eq!(kept.not_read(), ["cam", "future_notes"]);
+    assert_eq!(recovered.unknown_fields(), kept);
+    assert_eq!(
+        recovered.fields_dropped_by_saving(&path),
+        ["cam", "future_notes"]
+    );
+    assert!(recovered.fields_dropped_by_saving(&other).is_empty());
+    let answer = query(
+        &recovered,
+        json!({"query": "unknown_fields", "path": path.display().to_string()}),
+    );
+    assert_eq!(answer["fields"], json!(["cam", "future_notes"]));
+    assert_eq!(
+        answer["unreadable"],
+        json!([{"field": "cam", "reason": "two setups or operations have the same id"}])
+    );
+    assert_eq!(
+        answer["message"],
+        "saving over this design drops its CAM (machines, setups and operations), which this \
+         MitCad could not read, and the field `future_notes` that a newer MitCad wrote"
+    );
+    recovered.save_file(&other, FileFormat::Single).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "Save As");
+    recovered.save_file(&path, FileFormat::Single).unwrap();
+    let written = file_value(&path);
+    assert!(written.get("cam").is_none());
+    assert!(written.get("future_notes").is_none());
+    assert_eq!(written["features"], file["features"]);
+    assert!(recovered.fields_dropped_by_saving(&path).is_empty());
+
+    // A path without a file keeps nothing; a file that is no design is an
+    // error, and what was kept stays.
+    let again = Document::from_json(&text, MockKernel::default()).unwrap();
+    assert_eq!(again.unknown_fields().not_read(), ["cam", "future_notes"]);
+    let missing = dir.join("missing.mitcad");
+    assert_eq!(
+        again.keep_fields_not_read(&missing).unwrap().not_read(),
+        Vec::<String>::new()
+    );
+    assert!(again.fields_dropped_by_saving(&missing).is_empty());
+    let broken = dir.join("broken.mitcad");
+    std::fs::write(&broken, "{\"format\": ").unwrap();
+    let before = recovered.keep_fields_not_read(&other).unwrap();
+    assert!(recovered.keep_fields_not_read(&broken).is_err());
+    assert_eq!(recovered.unknown_fields(), before);
+    remove_temp(&dir);
 }
 
 #[test]
 fn machines_go_to_and_come_from_the_libraries() {
+    let _library = crate::USER_LIBRARY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let user = unique_temp_dir("cam-user-library");
     let project = unique_temp_dir("cam-project");
     set_user_cam_library(Some(user.clone()));
@@ -620,7 +1053,14 @@ fn machines_go_to_and_come_from_the_libraries() {
         found,
         [
             ("user".to_owned(), "router".to_owned(), 2),
-            ("project".to_owned(), "shop-router".to_owned(), 1)
+            ("project".to_owned(), "shop-router".to_owned(), 1),
+            // MitCad's example machine after them (mitcad#2901).
+            (
+                "examples".to_owned(),
+                "haas-mini-mill-pre-ngc".to_owned(),
+                1
+            ),
+            ("examples".to_owned(), "tormach-1100m".to_owned(), 1)
         ]
     );
     assert_eq!(library["machines"][1]["in_design"], json!("router"));
@@ -674,7 +1114,7 @@ fn rest_machining_follows_the_bigger_tool_and_drilling_writes_canned_cycles() {
                "depths": {"bottom": -3, "step_down": 3}}),
         json!({"kind": {"type": "drill", "peck": true, "chip_break": true}, "tool": 2,
                "inputs": [{"kind": "point", "at": {"point": [20, 15, 10]}}],
-               "depths": {"step_down": 2}}),
+               "depths": {"bottom": -11, "step_down": 2}}),
         json!({"kind": {"type": "rest"}, "tool": 3, "inputs": region,
                "depths": {"bottom": -3, "step_down": 3}}),
     ] {
@@ -1299,4 +1739,249 @@ fn a_parameter_that_a_cam_value_uses_is_not_deleted() {
         json!({"cmd": "delete_parameter", "name": "depth"}),
     );
     assert_eq!(operations(&doc)[1]["depths"]["bottom"], json!(-3.0));
+}
+
+/// An operation's eye (S4b): kept in the design (written only when off),
+/// one undo step named as a body's eye, no toolpath out of date, and the
+/// program unchanged: a hidden operation still posts.
+#[test]
+fn an_operation_s_eye_is_kept_in_the_design_and_changes_no_program() {
+    let mut doc = machined();
+    command(&mut doc, json!({"cmd": "cam_generate"}));
+    let op = query(&doc, json!({"query": "cam_setups"}))["setups"][0]["operations"][0].clone();
+    let id = op["id"].as_u64().unwrap();
+    let name = op["name"].as_str().unwrap().to_owned();
+    assert!(op.get("visible").is_none_or(|v| v == &json!(true)), "{op}");
+    let posted = query(&doc, json!({"query": "cam_post", "setup": 1}))["text"].clone();
+    assert!(posted.is_string());
+
+    command(
+        &mut doc,
+        json!({"cmd": "cam_operation_edit", "operation": id, "changes": {"visible": false}}),
+    );
+    assert_eq!(undo_label(&doc), json!(format!("Hide {name}")));
+    assert!(states(&doc).iter().all(|s| s == "up_to_date"));
+    let shown = &query(&doc, json!({"query": "cam_setups"}))["setups"][0]["operations"][0];
+    assert_eq!(shown["visible"], json!(false));
+    assert_eq!(
+        query(&doc, json!({"query": "cam_post", "setup": 1}))["text"],
+        posted
+    );
+
+    // Saved and opened again: still hidden, still up to date.
+    let saved = doc.to_json();
+    let file: Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(
+        file["cam"]["setups"][0]["operations"][0]["visible"],
+        json!(false)
+    );
+    let mut reopened = Document::from_json(&saved, MockKernel::default()).unwrap();
+    reopened.recompute();
+    assert!(states(&reopened).iter().all(|s| s == "up_to_date"));
+
+    // Shown again: the file no longer says so; undone, hidden again.
+    command(
+        &mut doc,
+        json!({"cmd": "cam_operation_edit", "operation": id, "changes": {"visible": true}}),
+    );
+    assert_eq!(undo_label(&doc), json!(format!("Show {name}")));
+    let file: Value = serde_json::from_str(&doc.to_json()).unwrap();
+    assert!(
+        file["cam"]["setups"][0]["operations"][0]
+            .get("visible")
+            .is_none()
+    );
+    command(&mut doc, json!({"cmd": "undo"}));
+    let shown = &query(&doc, json!({"query": "cam_setups"}))["setups"][0]["operations"][0];
+    assert_eq!(shown["visible"], json!(false));
+}
+
+/// Generate computes only what changed (S4b, the owner's wish of
+/// 8.12.2026: an edited 2D operation must not compute a big 3D toolpath
+/// again): the others' toolpaths stay kept by their fingerprints across
+/// the edit; an undo brings back one kept before; the program is the
+/// same as computed from nothing.
+#[test]
+fn generate_computes_only_the_operations_that_changed() {
+    use mitcad_model::cam::operations_computed_on_this_thread as computed;
+    let mut doc = machined();
+    let before = computed();
+    command(&mut doc, json!({"cmd": "cam_generate"}));
+    assert_eq!(computed() - before, 4, "the four operations");
+    let posted = query(&doc, json!({"query": "cam_post", "setup": 1}))["text"].clone();
+    let drawn = query(&doc, json!({"query": "cam_toolpaths", "setup": 1}));
+    assert_eq!(
+        computed() - before,
+        4,
+        "Post and drawing after Generate compute nothing"
+    );
+    assert!(drawn.is_object());
+
+    // The pocket's stepover made finer: Generate computes the pocket alone.
+    let pocket =
+        query(&doc, json!({"query": "cam_setups"}))["setups"][0]["operations"][1]["id"].clone();
+    command(
+        &mut doc,
+        json!({"cmd": "cam_operation_edit", "operation": pocket, "changes": {"stepover": 0.5}}),
+    );
+    assert_eq!(
+        states(&doc),
+        ["up_to_date", "out_of_date", "up_to_date", "up_to_date"]
+    );
+    let at = computed();
+    command(&mut doc, json!({"cmd": "cam_generate"}));
+    assert_eq!(computed() - at, 1, "only the edited pocket");
+    assert!(states(&doc).iter().all(|s| s == "up_to_date"));
+    let edited = query(&doc, json!({"query": "cam_post", "setup": 1}))["text"].clone();
+    assert_ne!(edited, posted);
+
+    // The same program as a document computing everything from nothing.
+    let fresh = Document::from_json(&doc.to_json(), MockKernel::default()).unwrap();
+    let mut fresh = fresh;
+    fresh.recompute();
+    assert_eq!(
+        query(&fresh, json!({"query": "cam_post", "setup": 1}))["text"],
+        edited
+    );
+
+    // Undone twice (the Generate and the edit): the pocket as it was, its
+    // toolpath kept, nothing computed; the first program again.
+    command(&mut doc, json!({"cmd": "undo"}));
+    command(&mut doc, json!({"cmd": "undo"}));
+    assert!(states(&doc).iter().all(|s| s == "up_to_date"));
+    let at = computed();
+    assert_eq!(
+        query(&doc, json!({"query": "cam_post", "setup": 1}))["text"],
+        posted
+    );
+    assert_eq!(computed() - at, 0, "undo brings back what was kept");
+}
+
+#[test]
+fn generate_of_one_operation_computes_it_and_the_earlier_ones_only() {
+    // Idea C3: Generate on an operation (its panel's Generate, its row).
+    use mitcad_model::cam::operations_computed_on_this_thread as computed;
+    let mut doc = machined();
+    let ids: Vec<Value> = query(&doc, json!({"query": "cam_setups"}))["setups"][0]["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["id"].clone())
+        .collect();
+    let before = computed();
+    let result = command(
+        &mut doc,
+        json!({"cmd": "cam_generate", "setup": 1, "operations": [ids[1]]}),
+    );
+    // The first two (the second may follow the first), not the last two.
+    assert_eq!(computed() - before, 2, "{result}");
+    assert_eq!(
+        states(&doc),
+        ["up_to_date", "up_to_date", "not_generated", "not_generated"]
+    );
+    assert_eq!(
+        result["setups"][0]["checks_partial"],
+        json!(true),
+        "{result}"
+    );
+    // The last one next: the earlier ones are kept, only it computes.
+    let at = computed();
+    command(
+        &mut doc,
+        json!({"cmd": "cam_generate", "setup": 1, "operations": [ids[3]]}),
+    );
+    assert_eq!(computed() - at, 2, "the third and the fourth");
+    assert!(states(&doc).iter().all(|s| s == "up_to_date"));
+    // Without the setup: the one the operation is in.
+    let alone = command(
+        &mut doc,
+        json!({"cmd": "cam_generate", "operations": [ids[0]]}),
+    );
+    assert_eq!(alone["setups"][0]["id"], json!(1), "{alone}");
+    // A whole Generate has no partial checks.
+    let whole = command(&mut doc, json!({"cmd": "cam_generate", "setup": 1}));
+    assert!(
+        whole["setups"][0].get("checks_partial").is_none(),
+        "{whole}"
+    );
+    // Refused in words.
+    for (asked, words) in [
+        (
+            json!({"cmd": "cam_generate", "operations": [999]}),
+            "There is no operation 999.",
+        ),
+        (
+            json!({"cmd": "cam_generate", "setup": 1, "operations": []}),
+            "Name the operations",
+        ),
+        (
+            json!({"cmd": "cam_generate", "setup": 1, "operations": [999]}),
+            "has no operation 999",
+        ),
+    ] {
+        let r = refused(&mut doc, asked);
+        assert!(r.contains(words), "{words}: {r}");
+    }
+}
+
+#[test]
+fn generate_in_background_is_kept_and_leaves_the_toolpath_up_to_date() {
+    // Idea C3: the box is the user's choice only, never the toolpath's.
+    let mut doc = machined();
+    command(&mut doc, json!({"cmd": "cam_generate"}));
+    let id =
+        query(&doc, json!({"query": "cam_setups"}))["setups"][0]["operations"][0]["id"].clone();
+    command(
+        &mut doc,
+        json!({"cmd": "cam_operation_edit", "operation": id, "changes": {"background": true}}),
+    );
+    assert!(states(&doc).iter().all(|s| s == "up_to_date"));
+    let op = &query(&doc, json!({"query": "cam_setups"}))["setups"][0]["operations"][0];
+    assert_eq!(op["background"], json!(true), "{op}");
+    // Null: the kind's default again, left out of the file.
+    command(
+        &mut doc,
+        json!({"cmd": "cam_operation_edit", "operation": id, "changes": {"background": null}}),
+    );
+    let op = &query(&doc, json!({"query": "cam_setups"}))["setups"][0]["operations"][0];
+    assert!(op.get("background").is_none(), "{op}");
+    assert!(!doc.to_json().contains("\"background\""));
+}
+
+#[test]
+fn facing_rows_and_one_way_change_the_program_only_when_chosen() {
+    // Idea I2. The block is wider in X than deep in Y: the long side is X.
+    let mut doc = machined();
+    let post = |doc: &Document<MockKernel>| {
+        query(doc, json!({"query": "cam_post", "setup": 1}))["text"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let facing = query(&doc, json!({"query": "cam_setups"}))["setups"][0]["operations"][0].clone();
+    assert_eq!(
+        facing["kind"],
+        json!({"type": "facing"}),
+        "no new keys by default"
+    );
+    let id = facing["id"].clone();
+    let before = post(&doc);
+    let edit = |doc: &mut Document<MockKernel>, kind: Value| {
+        command(
+            doc,
+            json!({"cmd": "cam_operation_edit", "operation": id, "changes": {"kind": kind}}),
+        );
+    };
+    edit(&mut doc, json!({"type": "facing", "rows": "long_side"}));
+    assert_eq!(post(&doc), before, "the long side here is X: as before");
+    edit(&mut doc, json!({"type": "facing", "rows": "along_y"}));
+    assert_ne!(post(&doc), before);
+    edit(&mut doc, json!({"type": "facing", "one_way": true}));
+    let one_way = post(&doc);
+    assert_ne!(one_way, before);
+    let kind =
+        query(&doc, json!({"query": "cam_setups"}))["setups"][0]["operations"][0]["kind"].clone();
+    assert_eq!(kind, json!({"type": "facing", "one_way": true}));
+    edit(&mut doc, json!({"type": "facing"}));
+    assert_eq!(post(&doc), before);
 }

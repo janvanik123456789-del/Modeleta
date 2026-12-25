@@ -187,6 +187,7 @@ fn sample() -> Drawing {
         },
         place: [100.0, 120.0],
         scale: Some(0.5),
+        scale_notation: None,
         style: None,
         label: None,
         label_offset: None,
@@ -194,6 +195,8 @@ fn sample() -> Drawing {
         label_height: None,
         label_rich: Vec::new(),
         label_width: None,
+        letter_offsets: [[0.0; 2]; 2],
+        arrow_offsets: [0.0; 2],
         subject: Some(Subject::Bodies {
             bodies: vec![mitcad_model_drawing::def::SubjectBody {
                 body: "F2.b0".parse().unwrap(),
@@ -206,6 +209,7 @@ fn sample() -> Drawing {
             to: 30.0,
             gap: 6.0,
         }],
+        local_sections: Vec::new(),
         aligned: true,
         center_marks: false,
         retrieved_dimensions: false,
@@ -216,6 +220,13 @@ fn sample() -> Drawing {
         sketches: Vec::new(),
         lines: Vec::new(),
         explode: None,
+        hidden: false,
+        scope: None,
+        frame: Default::default(),
+        isometric_hidden_lines: false,
+        inherit_breaks: false,
+        thread_symbols: true,
+        body_edges: Vec::new(),
     };
     let projected = DrawingView {
         follow_visibility: Default::default(),
@@ -226,6 +237,7 @@ fn sample() -> Drawing {
         },
         place: [100.0, 180.0],
         scale: None,
+        scale_notation: None,
         style: None,
         label: None,
         label_offset: None,
@@ -233,8 +245,11 @@ fn sample() -> Drawing {
         label_height: None,
         label_rich: Vec::new(),
         label_width: None,
+        letter_offsets: [[0.0; 2]; 2],
+        arrow_offsets: [0.0; 2],
         subject: None,
         breaks: Vec::new(),
+        local_sections: Vec::new(),
         aligned: true,
         center_marks: false,
         retrieved_dimensions: false,
@@ -245,6 +260,13 @@ fn sample() -> Drawing {
         sketches: Vec::new(),
         lines: Vec::new(),
         explode: None,
+        hidden: false,
+        scope: None,
+        frame: Default::default(),
+        isometric_hidden_lines: false,
+        inherit_breaks: false,
+        thread_symbols: true,
+        body_edges: Vec::new(),
     };
     let section = DrawingView {
         follow_visibility: Default::default(),
@@ -257,9 +279,14 @@ fn sample() -> Drawing {
             letter: "A".to_owned(),
             hatch: true,
             hatching: Default::default(),
+            bounded: false,
+            path: None,
+            section_type: Default::default(),
+            placement: Default::default(),
         },
         place: [40.0, 120.0],
         scale: None,
+        scale_notation: None,
         style: None,
         label: None,
         label_offset: None,
@@ -267,8 +294,11 @@ fn sample() -> Drawing {
         label_height: None,
         label_rich: Vec::new(),
         label_width: None,
+        letter_offsets: [[0.0; 2]; 2],
+        arrow_offsets: [0.0; 2],
         subject: None,
         breaks: Vec::new(),
+        local_sections: Vec::new(),
         aligned: true,
         center_marks: false,
         retrieved_dimensions: false,
@@ -279,6 +309,13 @@ fn sample() -> Drawing {
         sketches: Vec::new(),
         lines: Vec::new(),
         explode: None,
+        hidden: false,
+        scope: None,
+        frame: Default::default(),
+        isometric_hidden_lines: false,
+        inherit_breaks: false,
+        thread_symbols: true,
+        body_edges: Vec::new(),
     };
     let detail = DrawingView {
         follow_visibility: Default::default(),
@@ -291,6 +328,7 @@ fn sample() -> Drawing {
         },
         place: [200.0, 60.0],
         scale: None,
+        scale_notation: None,
         style: None,
         label: None,
         label_offset: None,
@@ -298,8 +336,11 @@ fn sample() -> Drawing {
         label_height: None,
         label_rich: Vec::new(),
         label_width: None,
+        letter_offsets: [[0.0; 2]; 2],
+        arrow_offsets: [0.0; 2],
         subject: None,
         breaks: Vec::new(),
+        local_sections: Vec::new(),
         aligned: true,
         center_marks: false,
         retrieved_dimensions: false,
@@ -310,6 +351,13 @@ fn sample() -> Drawing {
         sketches: Vec::new(),
         lines: Vec::new(),
         explode: None,
+        hidden: false,
+        scope: None,
+        frame: Default::default(),
+        isometric_hidden_lines: false,
+        inherit_breaks: false,
+        thread_symbols: true,
+        body_edges: Vec::new(),
     };
     let mut sheet = DrawingSheet::new("Sheet1");
     sheet.views = vec![base, projected, section, detail];
@@ -317,12 +365,13 @@ fn sample() -> Drawing {
         uid: DrawingUid(1),
         name: "Drawing1".to_owned(),
         component: ComponentUid::ROOT,
-        sheets: vec![sheet],
+        sheets: vec![sheet.into()],
         revisions: Vec::new(),
         exported: 0,
         defaults: Default::default(),
         hatch_materials: Default::default(),
         cut_sheet: None,
+        drafting: Default::default(),
     }
 }
 
@@ -1234,7 +1283,7 @@ fn a_kept_drawing_is_exported_as_it_is() {
     let svg = dir.join("kept.svg").to_string_lossy().into_owned();
     let result = command(
         &mut doc,
-        json!({"cmd": "export_drawing", "path": svg, "drawing": "D1", "title": "Blocks"}),
+        json!({"cmd": "export_drawing", "text_as_lines": false, "path": svg, "drawing": "D1", "title": "Blocks"}),
     );
     assert_eq!(result["drawing"], "D1");
     assert_eq!(result["sheets"], 2);
@@ -1254,7 +1303,7 @@ fn a_kept_drawing_is_exported_as_it_is() {
     let one = dir.join("one.svg").to_string_lossy().into_owned();
     let result = command(
         &mut doc,
-        json!({"cmd": "export_drawing", "path": one, "drawing": "D1", "sheet": 1}),
+        json!({"cmd": "export_drawing", "text_as_lines": false, "path": one, "drawing": "D1", "sheet": 1}),
     );
     assert_eq!(result["files"], json!([one]));
     assert!(
@@ -1265,13 +1314,13 @@ fn a_kept_drawing_is_exported_as_it_is() {
     let pdf = dir.join("kept.pdf").to_string_lossy().into_owned();
     let result = command(
         &mut doc,
-        json!({"cmd": "export_drawing", "path": pdf, "drawing": "D1"}),
+        json!({"cmd": "export_drawing", "text_as_lines": false, "path": pdf, "drawing": "D1"}),
     );
     assert_eq!(result["pages"], 2);
     // A kept drawing's own fields are not given with it.
     let error = refused(
         &mut doc,
-        json!({"cmd": "export_drawing", "path": pdf, "drawing": "D1", "hidden_lines": true}),
+        json!({"cmd": "export_drawing", "text_as_lines": false, "path": pdf, "drawing": "D1", "hidden_lines": true}),
     );
     assert!(error.contains("is exported as it is"), "{error}");
     std::fs::remove_dir_all(&dir).ok();
@@ -1305,7 +1354,7 @@ fn export_drawing_lays_out_a_drawing_the_design_can_keep() {
     let b = dir.join("b.svg").to_string_lossy().into_owned();
     command(
         &mut doc,
-        json!({"cmd": "export_drawing", "path": a, "sheet": "A3", "views": ["front", "top", "right"],
+        json!({"cmd": "export_drawing", "text_as_lines": false, "path": a, "sheet": "A3", "views": ["front", "top", "right"],
                "title": "Blocks", "hidden_lines": true, "dimensions": true, "date": "2026-10-26"}),
     );
     command(
@@ -1314,7 +1363,7 @@ fn export_drawing_lays_out_a_drawing_the_design_can_keep() {
     );
     command(
         &mut doc,
-        json!({"cmd": "export_drawing", "path": b, "drawing": "D1"}),
+        json!({"cmd": "export_drawing", "text_as_lines": false, "path": b, "drawing": "D1"}),
     );
     let (a, b) = (
         std::fs::read_to_string(&a).unwrap(),
@@ -1368,7 +1417,7 @@ fn export_drawing_numbers_the_drawings_it_lays_out() {
     let svg = dir.join("again.svg").to_string_lossy().into_owned();
     command(
         &mut doc,
-        json!({"cmd": "export_drawing", "path": svg, "drawing": "D1"}),
+        json!({"cmd": "export_drawing", "text_as_lines": false, "path": svg, "drawing": "D1"}),
     );
     let text = std::fs::read_to_string(&svg).unwrap();
     assert!(text.contains("BY HAND"), "the hand-made note is written");
@@ -2292,7 +2341,7 @@ fn a_text_has_its_font_weight_slant_and_underline() {
     let svg_path = dir.join("sheet.svg").to_string_lossy().into_owned();
     let pdf_path = dir.join("sheet.pdf").to_string_lossy().into_owned();
     for path in [&svg_path, &pdf_path] {
-        command(&mut doc, json!({"cmd": "export_drawing", "drawing": "D1", "path": path}));
+        command(&mut doc, json!({"cmd": "export_drawing", "text_as_lines": false, "drawing": "D1", "path": path}));
     }
     let svg = std::fs::read_to_string(&svg_path).unwrap();
     assert!(svg.contains(r#"font-family="Times New Roman, Times, serif""#), "{svg}");
@@ -2447,7 +2496,7 @@ fn droid_and_the_technical_lettering_are_embedded_with_their_own_widths() {
     let dir = std::env::temp_dir().join(format!("embedded-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let pdf_path = dir.join("sheet.pdf").to_string_lossy().into_owned();
-    command(&mut doc, json!({"cmd": "export_drawing", "drawing": "D1", "path": pdf_path}));
+    command(&mut doc, json!({"cmd": "export_drawing", "text_as_lines": false, "drawing": "D1", "path": pdf_path}));
     let pdf = std::fs::read(&pdf_path).unwrap();
     let text = String::from_utf8_lossy(&pdf).into_owned();
     if let Some(keep) = std::env::var_os("MITCAD_KEEP_PDF") {
@@ -2544,7 +2593,7 @@ fn a_texts_letters_can_be_spaced_out() {
     let svg_path = dir.join("sheet.svg").to_string_lossy().into_owned();
     let pdf_path = dir.join("sheet.pdf").to_string_lossy().into_owned();
     for path in [&svg_path, &pdf_path] {
-        command(&mut doc, json!({"cmd": "export_drawing", "drawing": "D1", "path": path}));
+        command(&mut doc, json!({"cmd": "export_drawing", "text_as_lines": false, "drawing": "D1", "path": path}));
     }
     assert!(std::fs::read_to_string(&svg_path).unwrap().contains(r#"letter-spacing="1""#));
     let pdf = std::fs::read(&pdf_path).unwrap();
@@ -2556,4 +2605,74 @@ fn a_texts_letters_can_be_spaced_out() {
     );
     assert!(error.contains("spacing"), "{error}");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn isometric_views_and_sections_say_why_they_show_no_hidden_edges() {
+    // mitcad#2447: an isometric view's Hidden Edges looked as if it worked
+    // and drew nothing. The `drawing` query says why a view draws no hidden
+    // edges whatever its style, and the application shows it on the switch.
+    let mut doc = drawn();
+    let added =
+        |doc: &mut Document<MockKernel>, def: Value| command(doc, def)["view"].as_u64().unwrap();
+    let corner = added(
+        &mut doc,
+        json!({"cmd": "add_drawing_view", "drawing": "D1", "type": "projected", "parent": 1,
+               "side": "above_right", "style": {"hidden_lines": true}}),
+    );
+    let iso = added(
+        &mut doc,
+        json!({"cmd": "add_drawing_view", "drawing": "D1", "type": "base", "direction": "iso",
+               "at": [320, 220], "style": {"hidden_lines": true}}),
+    );
+    let section = added(
+        &mut doc,
+        json!({"cmd": "add_drawing_view", "drawing": "D1", "type": "section", "parent": 1,
+               "line": [[85, 105], [85, 135]], "at": [300, 120]}),
+    );
+    let detail = added(
+        &mut doc,
+        json!({"cmd": "add_drawing_view", "drawing": "D1", "type": "detail",
+               "parent": section, "center": [300, 120], "radius": 6, "at": [300, 40],
+               "style": {"hidden_lines": true}}),
+    );
+    command(
+        &mut doc,
+        json!({"cmd": "edit_drawing_view", "drawing": "D1", "view": 1,
+               "style": {"hidden_lines": true}}),
+    );
+    // The front and the right view, and since mitcad#4116 the isometric
+    // ones: their style decides.
+    for id in [1, 2, corner, iso] {
+        assert!(
+            view(&doc, "D1", id)["no_hidden_lines"].is_null(),
+            "view {id}"
+        );
+    }
+    assert_eq!(view(&doc, "D1", section)["no_hidden_lines"], "section");
+    assert_eq!(view(&doc, "D1", detail)["no_hidden_lines"], "section");
+    // Turned on the sheet, the isometric view still draws them
+    // (mitcad#729).
+    command(
+        &mut doc,
+        json!({"cmd": "edit_drawing_view", "drawing": "D1", "view": iso, "rotation": 30}),
+    );
+    assert!(view(&doc, "D1", iso)["no_hidden_lines"].is_null());
+    // What the query says is what the views draw.
+    let d = doc.find_drawing("D1").unwrap();
+    let sheet = &d.sheets[0];
+    assert!(sheet.spec(1).unwrap().hidden);
+    for id in [corner, iso] {
+        let id = id as u32;
+        assert!(sheet.isometric(id), "view {id}");
+        assert!(sheet.style(id).hidden_lines, "view {id}");
+        assert!(sheet.spec(id).unwrap().hidden, "view {id}");
+    }
+    for id in [section, detail] {
+        let id = id as u32;
+        assert!(!sheet.isometric(id), "view {id}");
+        assert!(sheet.no_hidden_lines(id).is_some(), "view {id}");
+        assert!(sheet.style(id).hidden_lines, "view {id}");
+        assert!(!sheet.spec(id).unwrap().hidden, "view {id}");
+    }
 }

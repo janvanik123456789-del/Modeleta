@@ -165,6 +165,21 @@ const DIMENSIONS: [(&str, &str, usize, usize); 6] = [
     ),
 ];
 
+/// An ellipse's major radius (`b0ee89a7…`) and minor radius (`904e96b4…`)
+/// dimensions: the parameter, then the ellipse among the entities after it
+/// *(seen: two ellipses of one part, each with both, their parameters the
+/// ellipses' radii; mitcad#2831)*.
+const ELLIPSE_RADII: [(&str, &str); 2] = [
+    (
+        "b0ee89a7d111c0e680006fb1e13554c7",
+        "SketchEllipseMajorRadiusDimension",
+    ),
+    (
+        "904e96b4d111c0e680006fb1e13554c7",
+        "SketchEllipseMinorRadiusDimension",
+    ),
+];
+
 /// A fixed point or curve (`b07b170f…`): one entity after the parameter
 /// *(seen)*.
 pub const FIX: [u8; 16] = type_id("b07b170fd11196e680006fb1e13554c7");
@@ -440,17 +455,109 @@ fn references_in(dc: &Definitions, record: usize) -> Vec<usize> {
     out
 }
 
+/// An ellipse's major or minor radius dimension (`ELLIPSE_RADII`) as the
+/// dump's, without its id, with its parameter's record and whether it
+/// drives. `kind` is the record's; where the parameter's value is the
+/// other radius of the ellipse and not this one, it is the other's.
+fn ellipse_radius(
+    dc: &Definitions,
+    record: usize,
+    kind: &str,
+    ids: &HashMap<usize, String>,
+    curves: &[Value],
+    params: &Parameters,
+    held: &dyn Fn(usize) -> bool,
+) -> Result<(Value, usize, bool), String> {
+    let (parameter, rest) = constraint_body(dc, record).map_err(|err| err.to_string())?;
+    let ellipse = rest
+        .iter()
+        .filter_map(|&v| dc::reference(v))
+        .find(|&r| dc.is(r, &ELLIPSE))
+        .ok_or("no ellipse")?;
+    let id = ids
+        .get(&ellipse)
+        .cloned()
+        .ok_or("an entity that was not read")?;
+    let p = parameter
+        .and_then(|r| params.by_record(r))
+        .ok_or("its parameter was not read")?;
+    let radius = |key: &str| {
+        curves
+            .iter()
+            .find(|c| c["id"] == id.as_str())
+            .and_then(|c| c["geometry"][key].as_f64())
+    };
+    let near = |r: Option<f64>| r.is_some_and(|r| (r - p.value).abs() <= 1e-9 * r.abs().max(1.0));
+    let (major, minor) = (near(radius("majorRadius")), near(radius("minorRadius")));
+    let kind = match kind {
+        "SketchEllipseMajorRadiusDimension" if minor && !major => {
+            "SketchEllipseMinorRadiusDimension"
+        }
+        "SketchEllipseMinorRadiusDimension" if major && !minor => {
+            "SketchEllipseMajorRadiusDimension"
+        }
+        k => k,
+    };
+    let driving = p.in_table && !held(ellipse);
+    Ok((
+        json!({
+            "type": kind,
+            "isDriving": driving,
+            "value": p.value,
+            "refs": {"ellipse": id},
+            "parameter": {"kind": "parameter", "name": p.name, "value": p.value, "unit": ""},
+        }),
+        p.record,
+        driving,
+    ))
+}
+
+/// The curves offsets made: the second of each pair of an offset record
+/// (`groups::OFFSET`: a curve and its offset, twice).
+fn offset_results(dc: &Definitions, entities: &[usize]) -> std::collections::HashSet<usize> {
+    entities
+        .iter()
+        .filter(|&&e| dc.is(e, &crate::groups::OFFSET))
+        .filter_map(|&e| constraint_body(dc, e).ok())
+        .flat_map(|(_, rest)| {
+            let curves: Vec<usize> = rest
+                .iter()
+                .take(4)
+                .filter_map(|&v| dc::reference(v))
+                .collect();
+            match curves[..] {
+                [_, a, _, b] => vec![a, b],
+                _ => Vec::new(),
+            }
+        })
+        .collect()
+}
+
 /// A placed block: its definition's entities and the placement, a rigid
-/// motion of the plane.
+/// motion of the plane. An instance that ends after its definition with
+/// the reference to its group of points (`cf8d56f2…`) and two u32, and so
+/// stores no placement, lies where its definition lays it out: the
+/// identity (mitcad#3069: a block of a 2021 part, major 25, whose lines lie
+/// where the profiles the sketch's extrusion selected have them).
 fn block(dc: &Definitions, record: usize) -> Option<(Vec<usize>, [[f64; 3]; 2])> {
     let definition = references_in(dc, record)
         .into_iter()
         .find(|&r| dc.is(r, &BLOCK_DEFINITION))?;
+    let unmoved = entity(dc, record).ok().is_some_and(|(_, mut r)| {
+        r.reference().ok().flatten() == Some(definition)
+            && r.left() == 12
+            && r.reference()
+                .ok()
+                .flatten()
+                .is_some_and(|g| dc.is(g, &BLOCK_GROUP))
+    });
     let bytes = dc.bytes(record);
-    let mut r = Reader::at(bytes, bytes.len().checked_sub(52)?);
-    let mut v = [0.0; 6];
-    for x in &mut v {
-        *x = r.f64().ok()?;
+    let mut v = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    if !unmoved {
+        let mut r = Reader::at(bytes, bytes.len().checked_sub(52)?);
+        for x in &mut v {
+            *x = r.f64().ok()?;
+        }
     }
     let [a, b, c, d, e, f] = v;
     let rigid = v.iter().all(|x| x.is_finite())
@@ -546,6 +653,14 @@ pub fn sketch(
         ],
         None => p,
     };
+    // The curves an offset made carry the flag 0x40000 as geometry
+    // projected from the model does, but their offset holds them: they move
+    // with their sources and the offset's dimension, and are no reference
+    // geometry (mitcad#2831: an offset of an offset came in fixed, the
+    // dimension that drives it driven).
+    let offset_results = offset_results(dc, &entities);
+    let projected_flag =
+        |e: usize, flags: u32| flags & PROJECTED != 0 && !offset_results.contains(&e);
     let mut ids: HashMap<usize, String> = HashMap::new();
     let mut points = Vec::new();
     let mut at: HashMap<usize, [f64; 2]> = HashMap::new();
@@ -560,7 +675,7 @@ pub fn sketch(
                 let [px, py] = place(e, [px, py]);
                 let id = format!("p{}", points.len());
                 let mut p = json!({"id": id, "xyz": [px, py, 0.0]});
-                if flags & PROJECTED != 0 {
+                if projected_flag(e, flags) {
                     p["isReference"] = json!(true);
                 }
                 at.insert(e, [px, py]);
@@ -652,7 +767,7 @@ pub fn sketch(
                 // point of its control polygon.
                 let control: Option<Vec<String>> = polygons
                     .get(&e)
-                    .filter(|_| flags & PROJECTED == 0)
+                    .filter(|_| !projected_flag(e, flags))
                     .and_then(|polygon| {
                         poles
                             .iter()
@@ -809,7 +924,7 @@ pub fn sketch(
             if flags & (CONSTRUCTION | CENTER_LINE) != 0 {
                 c["isConstruction"] = json!(true);
             }
-            if flags & PROJECTED != 0 {
+            if projected_flag(e, flags) {
                 c["isReference"] = json!(true);
             }
             Ok((c, flags & CONSTRUCTION != 0 && flags & CENTER_LINE == 0))
@@ -907,7 +1022,7 @@ pub fn sketch(
     };
     // Geometry projected from the model and the end and centre points of
     // projected curves: Mitcad keeps them where they are.
-    let projected = |r: usize| entity(dc, r).is_ok_and(|(f, _)| f & PROJECTED != 0);
+    let projected = |r: usize| entity(dc, r).is_ok_and(|(f, _)| projected_flag(r, f));
     let mut held_points: std::collections::HashSet<usize> = std::collections::HashSet::new();
     for &c in &entities {
         if projected(c) && !dc.is(c, &POINT) {
@@ -1073,13 +1188,42 @@ pub fn sketch(
             }
             continue;
         }
+        if let Some(&(_, kind)) = ELLIPSE_RADII.iter().find(|(c, _)| *c == t) {
+            match ellipse_radius(dc, e, kind, &ids, &curves, params, &held) {
+                Ok((mut d, record, driving)) => {
+                    if driving {
+                        used.push(record);
+                    }
+                    d["id"] = json!(format!("d{}", dimensions.len()));
+                    dimensions.push(d);
+                }
+                Err(err) => dropped.push(format!("{kind} {e}: {err}")),
+            }
+            continue;
+        }
         if let Some(&(_, kind, first, count)) = DIMENSIONS.iter().find(|(c, _, _, _)| *c == t) {
             let dim = (|| -> Result<Value, String> {
                 let (parameter, rest) = constraint_body(dc, e).map_err(|err| err.to_string())?;
+                // A placed block's point as the sketch sees it stands for
+                // the entity of the block's definition it names, a point or
+                // a line (mitcad#3069: distances to a block's lines).
+                let through_block = |v: u32| -> u32 {
+                    dc::reference(v)
+                        .filter(|&r| dc.is(r, &BLOCK_POINT))
+                        .and_then(|r| {
+                            references_in(dc, r)
+                                .into_iter()
+                                .find(|m| placed.contains_key(m))
+                        })
+                        .and_then(|m| u32::try_from(m + 1).ok())
+                        .map_or(v, |m| m | 0x8000_0000)
+                };
                 let entities: Vec<u32> = rest
                     .get(first..first + count)
                     .ok_or("too few entities")?
-                    .to_vec();
+                    .iter()
+                    .map(|&v| through_block(v))
+                    .collect();
                 let local: Vec<String> = entities
                     .iter()
                     .map(|&v| local(v).ok_or("an entity that was not read"))

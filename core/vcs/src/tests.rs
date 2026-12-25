@@ -12,6 +12,9 @@ use mitcad_model::features::Brep;
 use mitcad_model::testing::MockKernel;
 use mitcad_model::{Document, FileFormat};
 use mitcad_model_api::DocumentApi;
+// The api and the model for the mock kernel come compiled from the support
+// crate instead of being compiled again here (mitcad#3741).
+use mitcad_model_tests_support as _;
 
 use super::*;
 
@@ -43,8 +46,32 @@ mod library_https;
 mod tutorials_tests;
 // Components not for print services (mitcad#2214).
 mod library_print;
+// Components not sectioned in drawings (mitcad#3135).
+mod library_sections;
 // Other files of a project (mitcad#2204).
 mod project_files;
+// The installed libraries as the model's resolver lists them
+// (mitcad#2691).
+mod library_installed;
+// The Library Manager and Community library versions kept as clones
+// (mitcad#2776).
+mod library_manager;
+// Library designs of several parts (mitcad#2909).
+mod library_parts;
+// No chat conversation saved with a design enters or leaves the version
+// history (mitcad#3289).
+mod conversation_3289;
+// A project's part numbers and its numbering's reservations (mitcad#3538).
+mod part_numbers_3538;
+// Releases of designs (mitcad#3548).
+mod releases_3548;
+// A project's design policy and its own presets (mitcad#4973).
+mod design_policy_4973;
+// A part cut to length whose design has no length option offers its
+// length all the same (mitcad#4462).
+mod cut_length_4462;
+// A drawing's 2D drafting chunk files under version control (mitcad#4734).
+mod drafting_4734;
 
 // The design files are the three suffixes (CAD_CAT, docs/SOUBOROVY-SYSTEM.md).
 #[test]
@@ -662,6 +689,62 @@ fn unrecorded_uppercase_designs_protect_referenced_store_files() {
 }
 
 #[test]
+fn hidden_backup_design_retains_project_geometry() {
+    let scratch = Scratch::new("hidden-backup-store");
+    let (repo, mut doc, part) = project(&scratch);
+    let first = repo
+        .commit(std::slice::from_ref(&part), "First", &author())
+        .unwrap()
+        .commit
+        .unwrap();
+    let folder = repo.root().join(".backup");
+    fs::create_dir(&folder).unwrap();
+    let backup = folder.join("part.mitcad");
+    fs::copy(&part, &backup).unwrap();
+
+    // These designs cannot retain geometry in the enclosing store.
+    let nested = folder.join("subproject");
+    Project::init(&nested).unwrap();
+    for folder in [
+        nested,
+        repo.root().join(".git"),
+        repo.root().join(".mitcad"),
+    ] {
+        fs::write(folder.join("ignored.mitcad"), "not a design").unwrap();
+    }
+
+    let bolt = brep_file("6 bolt");
+    doc.command(r#"{"cmd": "delete_feature", "uid": "F3"}"#)
+        .unwrap();
+    doc.save_file(&part, FileFormat::Auto).unwrap();
+    let outcome = repo
+        .commit(std::slice::from_ref(&part), "Remove bolt", &author())
+        .unwrap();
+    assert!(outcome.removed.contains(&bolt));
+    assert!(outcome.deleted.is_empty(), "{outcome:?}");
+    let mut reopened = Document::load_design(&backup, MockKernel::default()).unwrap();
+    assert!(
+        reopened.load_warnings().is_empty(),
+        "{:?}",
+        reopened.load_warnings()
+    );
+    assert_eq!(bodies(&mut reopened).len(), 3);
+
+    fs::remove_file(&backup).unwrap();
+    repo.restore(&part, &first, None, &author()).unwrap();
+    doc.save_file(&part, FileFormat::Auto).unwrap();
+    let outcome = repo
+        .commit(
+            std::slice::from_ref(&part),
+            "Remove unreferenced bolt",
+            &author(),
+        )
+        .unwrap();
+    assert!(outcome.deleted.contains(&bolt), "{outcome:?}");
+    assert!(!repo.root().join(bolt).exists());
+}
+
+#[test]
 fn changes_and_renames_between_versions() {
     let scratch = Scratch::new("changes");
     let (repo, mut doc, part) = project(&scratch);
@@ -1047,7 +1130,8 @@ fn versions_summarise_their_changes_and_follow_renames() {
         .into_iter()
         .map(|s| s.map(Result::unwrap))
         .collect();
-    let diff = |from: &str, to: &str| repo.diff(&renamed, from, Some(to)).unwrap().summary;
+    // The summary for a person (mitcad#1741, mitcad#3077).
+    let diff = |from: &str, to: &str| repo.diff(&renamed, from, Some(to)).unwrap().plain_summary();
     assert_eq!(
         summaries,
         [
@@ -1173,7 +1257,7 @@ fn versions_follow_renames_when_the_destination_name_was_reused() {
     let diff = repo.diff(&plate, &first, Some("HEAD")).unwrap();
     assert_eq!(
         summaries[0].as_ref().unwrap().as_ref().unwrap(),
-        &diff.summary
+        &diff.plain_summary()
     );
     assert!(diff.summary.starts_with("d3 20 mm -> 25 mm"));
     let outcome = repo.restore(&plate, &first, None, &author()).unwrap();

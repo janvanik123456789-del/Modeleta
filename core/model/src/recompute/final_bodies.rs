@@ -282,8 +282,17 @@ pub(crate) fn writes(
         | D::MultiLoft(_)
         | D::ProjectCurve(_)
         | D::Extract(_)
+        | D::IsoparametricCurve(_)
         | D::SpatialSketch(_)
-        | D::CoordinateSystem(_) => Writes::Nothing,
+        | D::CoordinateSystem(_)
+        | D::BlendCurve(_)
+        | D::ReferenceEdges(_)
+        | D::EquationCurve(_)
+        | D::CurveOnFace(_)
+        | D::OffsetCurve(_)
+        | D::CompositeCurve(_)
+        | D::CurveThroughPoints(_)
+        | D::MeasuredParameter(_) => Writes::Nothing,
         _ if entry.def.active_cut_scope().is_some() => Writes::All,
         D::Extrude(e) => by_operation(e.operation, &e.participants),
         D::Revolve(r) => by_operation(r.operation, &r.participants),
@@ -291,6 +300,7 @@ pub(crate) fn writes(
         D::Cylinder(p) => by_operation(p.operation, &p.participants),
         D::Sphere(p) => by_operation(p.operation, &p.participants),
         D::Torus(p) => by_operation(p.operation, &p.participants),
+        D::Tube(p) => by_operation(p.operation, &p.participants),
         D::Form(f) => by_operation(f.operation, &f.participants),
         D::Base(b) => by_operation(b.operation, &b.participants)
             .union(Writes::bodies(b.replaces.iter().copied())),
@@ -299,9 +309,13 @@ pub(crate) fn writes(
         D::OffsetFace(o) => Writes::bodies([o.body]),
         D::PressPull(p) => Writes::bodies([p.body]),
         D::Thread(t) => Writes::bodies(t.faces.iter().map(|face| face.body)),
-        D::Combine(c) => {
-            Writes::bodies(std::iter::once(c.target).chain(c.tools.iter().map(|tool| tool.body)))
-        }
+        D::Combine(c) => Writes::bodies(
+            c.target
+                .into_iter()
+                .chain(c.tools.iter().map(|tool| tool.body)),
+        ),
+        // A shared picked occurrence can get machined bodies of its own.
+        D::PocketInsert(_) => Writes::All,
         D::Move(m) => Writes::bodies(m.bodies.iter().copied()),
         D::ComponentFromBodies(c) => Writes::bodies(c.bodies.iter().copied()),
         D::BodyTransfer(t) => Writes::bodies(t.bodies.iter().copied()),

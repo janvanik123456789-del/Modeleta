@@ -31,6 +31,7 @@ Id příkazu se nikdy nemění. Druh říká, co spuštění udělá: pohled (m�
 | Id | Název | Co dělá | Klávesa | Druh |
 |---|---|---|---|---|
 | `measure.pick` | Měření | Změří vybrané plochy, hrany nebo body |  | formulář |
+| `measure.section` | Analýza řezu | Ořízne pohled rovinou a změří průřez |  | formulář |
 | `ai.chat` | AI | Otevře chat s AI |  | pohled |
 
 ## Zobrazení
@@ -112,19 +113,22 @@ Id příkazu se nikdy nemění. Druh říká, co spuštění udělá: pohled (m�
 
 | Id | Název | Co dělá | Klávesa | Druh |
 |---|---|---|---|---|
+| `assembly.insert` | Vložit díl | Vloží do sestavy díl ze souboru |  | formulář |
 | `assembly.coincidence` | Vazba ztotožnění: roviny v jedné rovině, osy souosé, body na sobě | Spojí roviny, osy nebo body, aby splynuly |  | formulář |
 | `assembly.contact` | Vazba dotyku: plochy se dotýkají | Přiloží dvě plochy k sobě |  | formulář |
 | `assembly.offset` | Vazba odsazení: prvky ve vzdálenosti | Drží dva prvky v zadané vzdálenosti |  | formulář |
 | `assembly.angle` | Úhlová vazba | Drží dva prvky v zadaném úhlu |  | formulář |
-| `assembly.fix_together` | Spojit dohromady: vybrané součásti se hýbou jako jedna | Spojí vybrané součásti, aby se pohybovaly jako jedna |  | formulář |
-| `assembly.fix` | Upevnit součást: vybraná součást zůstane na místě (znovu: uvolnit) | Ukotví součást na místě nebo ji zase uvolní |  | formulář |
+| `assembly.fix` | Ukotvit / uvolnit: vybraný díl zůstane na místě (znovu: volný) | Ukotví součást na místě nebo ji zase uvolní |  | formulář |
+| `assembly.fix_together` | Pevná skupina: vybrané díly se pohybují jako jeden | Spojí vybrané součásti, aby se pohybovaly jako jedna |  | formulář |
+| `assembly.interference` | Kontrola kolizí: najde díly, které se prostupují | Vypíše díly, které se prostupují nebo dotýkají |  | formulář |
+| `assembly.freedom` | Stupně volnosti: co se hýbe | Vypíše, co se ještě může hýbat, s manipulátorem |  | formulář |
+| `assembly.marks` | Značky vazeb | Zobrazí nebo skryje značky vazeb |  | pohled |
 
 ## Výkres
 
 | Id | Název | Co dělá | Klávesa | Druh |
 |---|---|---|---|---|
 | `drawing.delete` | Smazat výběr | Smaže vybrané prvky výkresu |  | změna |
-| `drawing.sheet` | Nastavení listu: formát, orientace, promítání, šablona, razítko, norma | Nastaví formát, orientaci, promítání, šablonu a rohové razítko |  | formulář |
 | `drawing.export` | Export výkresu: PDF, SVG, DXF nebo DWG | Uloží výkres do PDF, SVG, DXF nebo DWG |  | dialog |
 | `drawing.print` | Tisknout list ve skutečné velikosti | Vytiskne list v jeho skutečné velikosti |  | dialog |
 | `drawing.update` | Aktualizovat: znovu promítnout pohledy z modelu | Promítne pohledy znovu z modelu |  | změna |

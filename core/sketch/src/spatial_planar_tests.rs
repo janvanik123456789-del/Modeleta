@@ -64,6 +64,7 @@ fn output_with(
         targets: inputs.targets,
         references: inputs.curves,
         surfaces: inputs.surfaces,
+        patterns: inputs.patterns,
         solved: Some(solved),
         failure: None,
     }
@@ -199,6 +200,41 @@ fn a_point_off_the_plane_is_named() {
     );
 }
 
+/// The lifted sketch of mitcad#4223 retains a projected reference for
+/// its planar profiles, and keeps its actual geometry above the plane.
+#[test]
+fn an_included_reference_can_partition_the_sketch_plane() {
+    let mut def = SpatialSketchDef::default();
+    def.points.push(SpatialPoint {
+        id: p(1),
+        at: [3.0, 4.0, 5.0],
+    });
+    def.points.push(SpatialPoint {
+        id: p(2),
+        at: [7.0, 4.0, 5.0],
+    });
+    def.curves.push(SpatialCurve::line(p(3), p(1), p(2), false));
+    def.planar.references.push(Ref::Curve(p(3)));
+    let output = output(&def, &Parameters::default());
+    assert!(planar_view(&def, &output).reference_curves.is_empty());
+    def.planar.project_reference_profiles = true;
+    let projected = planar_view(&def, &output).reference_curves;
+    assert_eq!(projected.len(), 1);
+    assert_eq!(
+        projected[0],
+        (
+            p(3),
+            crate::geometry::Curve2::Line {
+                a: [3.0, 4.0],
+                b: [7.0, 4.0]
+            }
+        )
+    );
+    assert_eq!(output.solved.as_ref().unwrap().points[&p(2)][2], 5.0);
+    def.planar.construction_references.push(Ref::Curve(p(3)));
+    assert!(planar_view(&def, &output).reference_curves.is_empty());
+}
+
 /// W9 (mitcad#1550): a closed loop in the sketch plane bounds a region with
 /// the keys a planar sketch's square has; a closed loop out of the plane
 /// bounds none.
@@ -270,6 +306,9 @@ fn a_kept_pattern_binds_its_copies_in_the_plane() {
             center: p(2),
             count: 4,
             angle: parameter(&mut params, TAU),
+            symmetric: false,
+            radial_count: 1,
+            radial_spacing: None,
         },
         entities: vec![Ref::Point(p(1))],
         copies,
@@ -351,7 +390,7 @@ fn a_point_attached_to_a_clockwise_arcs_end_stays_there() {
         else {
             panic!("k{id}: {:?}", constraint.kind);
         };
-        assert_eq!(held, p(point));
+        assert_eq!(held, Ref::Point(p(point)));
         let end_at = point_at(&flat.def, end);
         assert!(
             (end_at[0] - at[0]).abs() <= TOL && (end_at[1] - at[1]).abs() <= TOL,
@@ -420,6 +459,8 @@ fn a_projected_arc_bounding_a_profile_converts_back_as_profile_geometry() {
         after: None,
         outline: false,
         automatic: false,
+        boundaries: Vec::new(),
+        part: None,
     });
     let params = Parameters::default();
     let before = planar.regions_of(&solve_planar(&planar, &params), &[]);

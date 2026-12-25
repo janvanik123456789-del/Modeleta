@@ -81,6 +81,14 @@ std::vector<geometry::BoundaryCurve> curves_of(rust::Slice<const BoundaryData> i
       }
       const gp_Pnt origin(data.plane[0], data.plane[1], data.plane[2]);
       curve.plane = gp_Pln(origin, gp_Dir(data.plane[3], data.plane[4], data.plane[5]));
+      // The face a network's curve meets (mitcad#4571).
+      if (!data.face.empty()) {
+        if (data.face_body >= bodies.size()) {
+          throw std::invalid_argument("a curve's face's body is not given");
+        }
+        curve.face_body = bodies.items()[data.face_body].get();
+        curve.face = std::string(data.face);
+      }
       break;
     }
     case 1:
@@ -102,16 +110,18 @@ std::vector<geometry::BoundaryCurve> curves_of(rust::Slice<const BoundaryData> i
 } // namespace
 
 std::shared_ptr<geometry::Shape> blend_surface(rust::Str feature, const ShapeList& bodies, const BlendEndData& from,
-                                               const BlendEndData& to) {
-  return geometry::blend_surface(std::string(feature), end_of(from, bodies), end_of(to, bodies));
+                                               const BlendEndData& to, bool reverse_pairing) {
+  return geometry::blend_surface(std::string(feature), end_of(from, bodies), end_of(to, bodies), reverse_pairing);
 }
 
 std::shared_ptr<geometry::Shape> boundary_surface(rust::Str feature, const ShapeList& bodies,
                                                   rust::Slice<const SweepCurve> curves, bool fill,
                                                   rust::Slice<const BoundaryData> u,
-                                                  rust::Slice<const BoundaryData> v) {
+                                                  rust::Slice<const BoundaryData> v,
+                                                  rust::Slice<const BoundaryData> guides) {
   if (fill) {
-    return geometry::boundary_fill(std::string(feature), curves_of(u, bodies, curves));
+    return geometry::boundary_fill(std::string(feature), curves_of(u, bodies, curves),
+                                   curves_of(guides, bodies, curves));
   }
   return geometry::boundary_network(std::string(feature), curves_of(u, bodies, curves),
                                     curves_of(v, bodies, curves));

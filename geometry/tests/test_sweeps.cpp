@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 #include <optional>
 #include <set>
@@ -13,6 +14,8 @@
 #include <string>
 
 #include <BRepAdaptor_Curve.hxx>
+#include <BRepAlgoAPI_Common.hxx>
+#include <BRepPrimAPI_MakeCylinder.hxx>
 #include <BRepAdaptor_Surface.hxx>
 #include <BRepBuilderAPI_MakeEdge.hxx>
 #include <BRepBuilderAPI_MakeVertex.hxx>
@@ -116,6 +119,28 @@ double face_min_x(const Shape& shape, const std::string& name) {
   return faces.size() == 1 ? bounding_box(Shape(shape.face(faces.front()))).min.X() : -1e9;
 }
 
+// (mitcad#4681) How far along the path the sweep's refusal of a narrowing
+// Taper Angle says it closes the profile; -1 where it is built or refused
+// otherwise (the message printed).
+double taper_closing_at(const SweepSpec& spec) {
+  const std::string lead = "the narrowing Taper Angle closes the profile, or a part of it, ";
+  const std::string tail = " mm along the path from it, before the end of the sweep; make the Taper Angle closer "
+                           "to zero or the path shorter";
+  try {
+    sweep(spec);
+  } catch (const std::exception& error) {
+    const std::string text = error.what();
+    const std::size_t at = text.find(lead);
+    if (at != std::string::npos && text.find(tail) != std::string::npos) {
+      return std::stod(text.substr(at + lead.size()));
+    }
+    std::fprintf(stderr, "unexpected error: %s\n", text.c_str());
+    return -1.0;
+  }
+  std::fprintf(stderr, "no error, expected the taper to close the profile\n");
+  return -1.0;
+}
+
 void test_sweeps() {
   // sweep_path: V = pi r^2 L (Pappus).
   const ShapePtr bent = sweep(circle_sweep(bent_path(), 5));
@@ -177,7 +202,8 @@ void test_sweeps() {
   const double r1 = 5 + length / 10;
   CHECK_NEAR_TOL(precise_volume(*sweep(bent_taper)), kPi * 10.0 / 3.0 * (r1 * r1 * r1 - 125), 1e-4);
   bent_taper.taper = -std::atan(0.1);
-  CHECK(throws_with([&] { sweep(bent_taper); }, "taper closes the profile"));
+  // (mitcad#4681) In words, with where: 5 / 0.1 mm along the path.
+  CHECK(near(taper_closing_at(bent_taper), 50.0, 1e-3));
   // Each side of a square leans out by the angle (the outline is offset, not
   // scaled): 5 degrees over 50 mm make the side 10 + 2 * 50 tan 5.
   SweepSpec lean = twist;
@@ -660,6 +686,58 @@ void test_coils() {
   const ShapePtr spiral = coil(flat);
   CHECK_NEAR_TOL(precise_volume(*spiral), kPi * 4 * 2 * kPi * 2 * 26, 1e-4);
   CHECK(near(bounding_box(*spiral).max.Z(), 2, 1e-3));
+  // Less than a turn (a knurl's groove, mitcad#2756): the sides that the
+  // section's edges along the axis sweep are exact cylinders about the
+  // axis, with their names; the others stay as swept. A triangle of height
+  // 1 on diameter 22: its flat side at 10.5, its centroid at 11 - 1/6.
+  CoilSpec groove;
+  groove.feature = "F2";
+  groove.diameter = 22;
+  groove.revolutions = 0.5;
+  groove.pitch = 40;
+  groove.size = 1;
+  groove.section = CoilSection::TriangularExternal;
+  const auto cylinder_of = [](const Shape& shape, const std::string& name) -> std::optional<gp_Cylinder> {
+    const std::vector<int> found = shape.find_faces(name);
+    if (found.size() != 1) {
+      return std::nullopt;
+    }
+    const BRepAdaptor_Surface surface(shape.face(found.front()));
+    if (surface.GetType() != GeomAbs_Cylinder) {
+      return std::nullopt;
+    }
+    return surface.Cylinder();
+  };
+  const auto on_z = [](const gp_Cylinder& cylinder) {
+    return cylinder.Axis().Direction().IsParallel(gp::DZ(), 1e-12) && std::abs(cylinder.Location().X()) < 1e-12 &&
+           std::abs(cylinder.Location().Y()) < 1e-12;
+  };
+  const ShapePtr knurl = coil(groove);
+  CHECK(BRepCheck_Analyzer(knurl->occt()).IsValid());
+  CHECK_NEAR_TOL(precise_volume(*knurl), 2 * kPi * (11 - 1.0 / 6) * 0.5 / std::sqrt(3.0), 1e-5);
+  CHECK(faces_named(*knurl, "F2:start") == 1 && faces_named(*knurl, "F2:end") == 1);
+  const std::optional<gp_Cylinder> bottom = cylinder_of(*knurl, "F2:side1");
+  CHECK(bottom && near(bottom->Radius(), 10.5, 1e-12) && on_z(*bottom));
+  CHECK(!cylinder_of(*knurl, "F2:side0") && !cylinder_of(*knurl, "F2:side2"));
+  // The knurl's other groove, clockwise from z = -1: on the same cylinder.
+  groove.clockwise = true;
+  groove.frame.origin = gp_Pnt(0, 0, -1);
+  const ShapePtr crossing = coil(groove);
+  CHECK(BRepCheck_Analyzer(crossing->occt()).IsValid());
+  const std::optional<gp_Cylinder> other = cylinder_of(*crossing, "F2:side1");
+  CHECK(other && bottom && near(other->Radius(), bottom->Radius(), 1e-15) && on_z(*other));
+  // A square: both its sides along the axis, inside and outside.
+  groove.clockwise = false;
+  groove.frame.origin = gp_Pnt(0, 0, 0);
+  groove.section = CoilSection::Square;
+  const ShapePtr square = coil(groove);
+  CHECK(BRepCheck_Analyzer(square->occt()).IsValid());
+  CHECK_NEAR_TOL(precise_volume(*square), 2 * kPi * 11 * 0.5, 1e-5);
+  const std::optional<gp_Cylinder> inner = cylinder_of(*square, "F2:side1");
+  const std::optional<gp_Cylinder> outer = cylinder_of(*square, "F2:side3");
+  CHECK(inner && near(inner->Radius(), 10.5, 1e-12) && on_z(*inner));
+  CHECK(outer && near(outer->Radius(), 11.5, 1e-12) && on_z(*outer));
+  CHECK(!cylinder_of(*square, "F2:side0") && !cylinder_of(*square, "F2:side2"));
   // Overlapping turns and a section across the axis fail.
   spring.section = CoilSection::Square;
   spring.pitch = 2;
@@ -741,6 +819,69 @@ std::optional<gp_Pnt> face_center(const Shape& shape, const std::string& prefix)
     }
   }
   return std::nullopt;
+}
+
+// FreeCAD 0.21's growing helices (`freecad_0_21`, mitcad#2818), which it
+// sweeps along a far spiral of one piece per turn with an auxiliary spine:
+// the volumes and the end caps' centres FreeCAD 0.21.2 stores for circles
+// in planes through the axis (on XZ, the axis Z). The end caps lie a
+// fraction of a micrometre off the planes through the axis (the far
+// frame's slight turn), which 1.0's construction does not give.
+void test_freecad_0_21_helices() {
+  HelixSweepSpec spec;
+  spec.feature = "F1";
+  spec.frame.x_axis = gp_Dir(1, 0, 0);
+  spec.frame.y_axis = gp_Dir(0, 0, 1);
+  spec.freecad = true;
+  spec.freecad_0_21 = true;
+  const auto check = [&](double volume, const gp_Pnt& end) {
+    const ShapePtr helix = helix_sweep(spec);
+    CHECK(BRepCheck_Analyzer(helix->occt()).IsValid());
+    CHECK_NEAR_TOL(precise_volume(*helix), volume, 1e-7);
+    CHECK(faces_with(*helix, "F1:start(") == 1 && faces_with(*helix, "F1:end(") == 1);
+    CHECK(faces_with(*helix, "F1:side(") >= 1);
+    const std::optional<gp_Pnt> cap = face_center(*helix, "F1:end(");
+    CHECK(cap && cap->Distance(end) < 1e-6);
+    return helix;
+  };
+  // Narrowing at 8 degrees, reversed: a circle of radius 1 ten out and 80
+  // up, pitch 4, 3 turns down the axis.
+  spec.regions = {circle(1, 10, 80, 1)};
+  spec.axis = gp_Ax1(gp_Pnt(0, 0, 0), gp_Dir(0, 0, -1));
+  spec.flip = true;
+  spec.pitch = 4;
+  spec.revolutions = 3;
+  spec.growth = 4 * std::tan(-8.0 * kPi / 180.0);
+  check(542.2408097090844, gp_Pnt(8.313509980, 0.000149635, 68));
+  // Growing 0.5 a turn, left-handed: eight out and 120 up, 3 turns in 15
+  // (1.0 and 1.1 hold 429 mm3 here).
+  spec.regions = {circle(1, 8, 120, 1)};
+  spec.axis = gp_Ax1(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1));
+  spec.flip = false;
+  spec.left_handed = true;
+  spec.pitch = 5;
+  spec.growth = 0.5;
+  check(518.1537540059933, gp_Pnt(9.499999996, 0.000147438, 135));
+  // Outside a cone: a circle of radius 1.5 at (50, 0, 1) about an axis at
+  // x = 40, pitch 6, 3 turns narrowing at 5 degrees; FreeCAD keeps what it
+  // sweeps through of a rod of radius 10 and length 20 about the axis.
+  spec.regions = {circle(1, 50, 1, 1.5)};
+  spec.axis = gp_Ax1(gp_Pnt(40, 0, 0), gp_Dir(0, 0, 1));
+  spec.left_handed = false;
+  spec.pitch = 6;
+  spec.growth = 6 * std::tan(-5.0 * kPi / 180.0);
+  const ShapePtr tool = check(1227.4829973394892, gp_Pnt(48.425204051, -0.000130457, 19));
+  const TopoDS_Shape rod = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(40, 0, 0), gp::DZ()), 10, 20).Shape();
+  BRepAlgoAPI_Common common(rod, tool->occt());
+  CHECK(common.IsDone());
+  if (common.IsDone()) {
+    // (FreeCAD's stored result measures 943.846 by its default volume
+    // integration and 944.069 by the import's; the tool's checks above are
+    // the exact ones.)
+    GProp_GProps props;
+    BRepGProp::VolumeProperties(common.Shape(), props, 1e-10);
+    CHECK_NEAR_TOL(props.Mass(), 943.8459348086607, 5e-4);
+  }
 }
 
 // Mitcad's growing helices (mitcad#83): the profile, a circle of radius 1
@@ -1252,10 +1393,15 @@ void test_lofts() {
   CHECK(surface->face_count() == 1 && faces_named(*surface, "F5:side(c1)") == 1);
   CHECK(surface->find_faces("F5:start(r{c1})").empty() && !TopExp_Explorer(surface->occt(), TopAbs_SOLID).More());
 
-  // A section with holes is not lofted.
+  // A section with a hole paired with one without (a hollow loft,
+  // mitcad#3207, needs one in each: geometry.loft_hollow) lofts the outer
+  // outlines (mitcad#5245): the same frustum, solid across the hole.
   LoftSpec holed = frustum;
   holed.sections[0].region.loops.push_back(circle(9, 0, 0, 5).loops.front());
-  CHECK(throws_with([&] { loft(holed); }, "unsupported: a loft section 1 with holes"));
+  const ShapePtr outlines = loft(holed);
+  CHECK_NEAR_TOL(precise_volume(*outlines), 30.0 / 3 * (1600 + 400 + 800), 1e-6);
+  CHECK(faces_named(*outlines, start_cap("F5", 1)) == 1 && faces_named(*outlines, end_cap("F5", 5)) == 1);
+  CHECK(outlines->find_faces("F5:side(c9)").empty());
 }
 
 // The bracket of ui_rib: a 60 x 40 x 5 base and a 5 x 40 x 40 plate on it.
@@ -1694,6 +1840,118 @@ bool inside(const Shape& shape, const gp_Pnt& point) {
   return classifier.State() == TopAbs_IN;
 }
 
+// Whether a coil's section of half height `half` (along the axis) lies at
+// the axial height `z`, `radius` from the axis, at the angle `phi` about the
+// frame's normal from its x axis (negative clockwise): the points a tenth
+// of `half` inside it along the axis are in the coil, those a tenth
+// outside it are not.
+bool section_at(const Shape& coil, const Frame& frame, double radius, double phi, double z, double half) {
+  const gp_Vec x(frame.x_axis);
+  const gp_Vec y(frame.y_axis);
+  const gp_Vec n(frame.normal());
+  const gp_Pnt centre = frame.origin.Translated(x * (radius * std::cos(phi)) + y * (radius * std::sin(phi)) + n * z);
+  const auto at = [&](double along) { return centre.Translated(n * along); };
+  return inside(coil, centre) && inside(coil, at(0.9 * half)) && inside(coil, at(-0.9 * half)) &&
+         !inside(coil, at(1.1 * half)) && !inside(coil, at(-1.1 * half));
+}
+
+// A coil's flat ends (mitcad#3361): 3 turns of pitch 10 round a 40 mm
+// diameter, a 4 mm circle. A flat part of a quarter turn and a transition
+// of a quarter turn at one end add half a turn and 10 / 2 pi * (pi / 2) /
+// 2 = 1.25 of rise; the section stays in planes through the axis, so the
+// volume is its area times its centre's path, 3.5 turns of radius 20.
+void test_coils_with_flat_ends() {
+  CoilSpec spring;
+  spring.feature = "F1";
+  spring.diameter = 40;
+  spring.revolutions = 3;
+  spring.pitch = 10;
+  spring.size = 4;
+  const ShapePtr plain = coil(spring);
+  // The start only: on the plane over its quarter turn, then rising; the
+  // end as before, half a turn further round and 1.25 higher.
+  spring.start_flat = kPi / 2;
+  spring.start_transition = kPi / 2;
+  const ShapePtr start = coil(spring);
+  CHECK(valid(*start));
+  CHECK_NEAR_TOL(precise_volume(*start), kPi * 4 * 2 * kPi * 20 * 3.5, 1e-5);
+  CHECK(faces_named(*start, "F1:start") == 1 && faces_named(*start, "F1:end") == 1);
+  for (const double phi : {0.1, kPi / 4, kPi / 2 - 0.1}) {
+    CHECK(section_at(*start, spring.frame, 20, phi, 0.0, 2.0));
+  }
+  // The coil without ends has risen there.
+  for (const double phi : {kPi / 4, kPi / 2 - 0.1}) {
+    CHECK(!section_at(*plain, spring.frame, 20, phi, 0.0, 2.0));
+  }
+  CHECK(near(bounding_box(*start).min.Z(), -2, 2e-2) && near(bounding_box(*start).max.Z(), 33.25, 1e-3));
+  std::optional<gp_Pnt> cap = face_center(*start, "F1:end");
+  CHECK(cap && cap->Distance(gp_Pnt(-20, 0, 31.25)) < 1e-5);
+  // The end only, clockwise: the start as before, the last quarter turn
+  // flat at 31.25.
+  spring.start_flat = spring.start_transition = 0;
+  spring.end_transition = kPi / 2;
+  spring.end_flat = kPi / 2;
+  spring.clockwise = true;
+  const ShapePtr end = coil(spring);
+  CHECK(valid(*end));
+  CHECK_NEAR_TOL(precise_volume(*end), kPi * 4 * 2 * kPi * 20 * 3.5, 1e-5);
+  for (const double phi : {6.5 * kPi + 0.1, 6.75 * kPi, 7 * kPi - 0.1}) {
+    CHECK(section_at(*end, spring.frame, 20, -phi, 31.25, 2.0));
+  }
+  cap = face_center(*end, "F1:start");
+  CHECK(cap && cap->Distance(gp_Pnt(20, 0, 0)) < 1e-5);
+  cap = face_center(*end, "F1:end");
+  CHECK(cap && cap->Distance(gp_Pnt(-20, 0, 31.25)) < 1e-5);
+  // Both ends on a plane tilted 30 degrees about X, away from the origin:
+  // a square of side 4, a cone widening 5 degrees; the flat parts keep
+  // their radius, the end's 20 + 32.5 tan 5 degrees.
+  CoilSpec tilted = spring;
+  tilted.clockwise = false;
+  tilted.section = CoilSection::Square;
+  tilted.angle = 5 * kPi / 180;
+  tilted.start_flat = tilted.start_transition = kPi / 2;
+  tilted.frame.origin = gp_Pnt(5, 5, 5);
+  tilted.frame.y_axis = gp_Dir(0, std::cos(kPi / 6), std::sin(kPi / 6));
+  const ShapePtr both = coil(tilted);
+  CHECK(valid(*both));
+  CHECK(faces_named(*both, "F1:start") == 1 && faces_named(*both, "F1:end") == 1);
+  const double wide = 20 + 32.5 * std::tan(tilted.angle);
+  for (const double phi : {0.1, kPi / 4, kPi / 2 - 0.1}) {
+    CHECK(section_at(*both, tilted.frame, 20, phi, 0.0, 2.0));
+    CHECK(section_at(*both, tilted.frame, wide, 8 * kPi - phi, 32.5, 2.0));
+  }
+  // A flat part of three quarters of a turn: the turn after it passes
+  // through it (1.25 higher a turn on), so the coil is swept in pieces and
+  // fused: one solid, less than the volume of its 4 turns.
+  spring.clockwise = false;
+  spring.end_transition = spring.end_flat = 0;
+  spring.start_flat = 1.5 * kPi;
+  spring.start_transition = kPi / 2;
+  const ShapePtr closed = coil(spring);
+  CHECK(valid(*closed));
+  CHECK(faces_named(*closed, "F1:start") == 1 && faces_named(*closed, "F1:end") == 1);
+  CHECK(precise_volume(*closed) < kPi * 4 * 2 * kPi * 20 * 4 && precise_volume(*closed) > kPi * 4 * 2 * kPi * 20 * 3);
+  CHECK(section_at(*closed, spring.frame, 20, kPi, 0.0, 2.0));
+  // A flat part of a full turn, a spiral's ends and negative angles fail.
+  spring.start_flat = 2 * kPi;
+  CHECK(throws_with([&] { coil(spring); }, "less than a full turn"));
+  spring.start_flat = -0.1;
+  CHECK(throws_with([&] { coil(spring); }, "must not be negative"));
+  spring.start_flat = kPi / 2;
+  spring.spiral = true;
+  spring.revolutions = 2;
+  spring.pitch = 6;
+  CHECK(throws_with([&] { coil(spring); }, "a spiral coil has no flat ends"));
+  // A cone that the rise its ends add narrows into the axis: the square's
+  // inner side starts 18 from it and comes 18 tan closer over 32.5 of rise
+  // (over 30 without the ends it does not reach it).
+  CoilSpec narrow = tilted;
+  narrow.angle = -std::atan(18.0 / 31.0);
+  CHECK(throws_with([&] { coil(narrow); }, "narrows it into its axis"));
+  narrow.start_flat = narrow.start_transition = narrow.end_transition = narrow.end_flat = 0;
+  CHECK(valid(*coil(narrow)));
+}
+
 // A rib's and a web's Draft Angle (mitcad#2102): the sides lean so that the
 // wall is thicker where it meets the body, its thickness measured at the
 // curves.
@@ -1986,6 +2244,36 @@ void test_guide_surfaces() {
   prism.rail.clear();
   prism.guide = {{twisted, "F3:nothing"}};
   CHECK(throws_with([&] { sweep(prism); }, "does not exist"));
+}
+
+// A nut's thread swept along the crest of the mating thread beside it,
+// guided by a surface about the axis, its profile taller than the pitch
+// (mitcad#2836): a band 5.25 high (pitch 5) from radius 10.2 to 12 with a
+// tooth reaching in to radius 9.4, in the XZ plane. The helix of radius 10
+// (3 turns from z = 0) passes 0.2 beside the band where it crosses the
+// plane at z = 5 and z = 10, equally near the profile; the middle of the
+// profile's bounds is nearer the second. The profile lies at the first
+// along the path, so the turns reach from z = 5 - 0.1 - 5 down to
+// 20.15 up. The sweep is the screw motion: the union of the turns, the
+// band (N - 1) pitch + 5.25 high at each angle and the tooth's turns by
+// Pappus, V = pi (12^2 - 10.2^2) 15.25 + 3 * 2 pi * 9.9333 * 1.28.
+void test_guided_helix_over_itself() {
+  const ShapePtr cylinder = extrude("F2", {circle(1, 0, 0, 9)}, -1, 25);
+  SweepSpec nut;
+  nut.feature = "F5";
+  nut.frame.x_axis = gp_Dir(1, 0, 0);
+  nut.frame.y_axis = gp_Dir(0, 0, 1);
+  nut.regions = {polygon({{12, 4.9}, {12, 10.15}, {10.2, 10.15}, {10.2, 9.1}, {9.4, 7.5}, {10.2, 5.9}, {10.2, 4.9}})};
+  nut.path = {{"c1", helix3(10, 5, 3)}};
+  nut.guide = {{cylinder, "F2:side(c1)"}};
+  const ShapePtr swept = sweep(nut);
+  CHECK(BRepCheck_Analyzer(swept->occt()).IsValid());
+  const double band = kPi * (144 - 10.2 * 10.2) * 15.25;
+  const double tooth = 3 * 2 * kPi * (10.2 + 10.2 + 9.4) / 3 * (0.5 * 3.2 * 0.8);
+  CHECK_NEAR_TOL(precise_volume(*swept), band + tooth, 1e-4);
+  CHECK(near(bounding_box(*swept).min.Z(), -0.1, 1e-3));
+  CHECK(near(bounding_box(*swept).max.Z(), 20.15, 1e-3));
+  CHECK(faces_with(*swept, "F5:start(") == 1 && faces_with(*swept, "F5:end(") == 1);
 }
 
 // The distance from `point` to the nearest face of the shape named `name`;
@@ -2486,71 +2774,85 @@ void test_helix_slivers_within_the_bodies_faces() {
       {"a short run-out", 8, 12, 10, 0.3, 1.25, 0.8, 7.6, 9.5, false, false},
   };
   for (const Case& c : cases) {
-    Frame xz;
-    xz.x_axis = c.yz ? gp_Dir(0, 1, 0) : gp_Dir(1, 0, 0);
-    xz.y_axis = gp_Dir(0, 0, 1);
-    const ShapePtr block = extrude("F1", {circle(1, 0, 0, c.outer)}, 0, 2 * c.bottom);
-    const ShapePtr bore = extrude("F2", {circle(2, 0, 0, c.bore)}, 0, c.bottom);
-    const BooleanResult blind = boolean(BooleanOp::Cut, {block.get()}, *bore);
-    CHECK(blind.pieces.size() == 1);
-    if (blind.pieces.size() != 1) {
-      continue;
-    }
-    const ShapePtr body = blind.pieces.front().shape;
-    HelixSweepSpec spec;
-    spec.feature = "F3";
-    spec.frame = xz;
-    spec.axis = gp_Ax1(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1));
-    spec.pitch = c.pitch;
-    spec.revolutions = c.turns;
-    spec.left_handed = c.left;
-    spec.regions = {polygon(
-        {{c.bore, c.start}, {c.bore + c.depth, c.start + c.pitch / 2}, {c.bore, c.start + c.pitch}})};
-    spec.bodies = {body};
-    const ShapePtr helix = helix_sweep(spec);
-    CHECK(BRepCheck_Analyzer(helix->occt()).IsValid());
-    const BooleanResult cut = boolean(BooleanOp::Cut, {body.get()}, *helix);
-    CHECK(cut.pieces.size() == 1);
-    if (cut.pieces.size() != 1) {
-      continue;
-    }
-    const ShapePtr threaded = cut.pieces.front().shape;
-    CHECK(detail::is_valid(threaded->occt()));
-    // The material inside the bore's cylinder beyond its bottom.
-    const ShapePtr core = extrude("F4", {circle(3, 0, 0, c.bore)}, c.bottom, 2 * c.bottom);
-    const BooleanResult inside = boolean(BooleanOp::Intersect, {threaded.get()}, *core);
-    CHECK(inside.pieces.size() == 1);
-    if (inside.pieces.size() == 1) {
-      const double volume = precise_volume(*inside.pieces.front().shape);
-      if (!near(volume, kPi * c.bore * c.bore * c.bottom, 1e-8)) {
-        std::fprintf(stderr, "helix slivers, %s: inside the bore's cylinder %.9g, expected %.9g\n", c.what,
-                     volume, kPi * c.bore * c.bore * c.bottom);
-        ++failures;
+    // (mitcad#5644) A kernel error names the case and the step it ended,
+    // and the other cases still run.
+    const char* step = "the blind bore";
+    try {
+      Frame xz;
+      xz.x_axis = c.yz ? gp_Dir(0, 1, 0) : gp_Dir(1, 0, 0);
+      xz.y_axis = gp_Dir(0, 0, 1);
+      const ShapePtr block = extrude("F1", {circle(1, 0, 0, c.outer)}, 0, 2 * c.bottom);
+      const ShapePtr bore = extrude("F2", {circle(2, 0, 0, c.bore)}, 0, c.bottom);
+      const BooleanResult blind = boolean(BooleanOp::Cut, {block.get()}, *bore);
+      CHECK(blind.pieces.size() == 1);
+      if (blind.pieces.size() != 1) {
+        continue;
       }
-    }
-    // The ring over the thread's end fills it: the part from the bottom up
-    // is whole.
-    const double ring_to = c.bottom + 5;
-    const ShapePtr ring = ring_body(c.bore, c.outer, c.ring_from, ring_to);
-    const BooleanResult joined = boolean(BooleanOp::Join, {threaded.get()}, *ring);
-    CHECK(joined.pieces.size() == 1);
-    if (joined.pieces.size() != 1) {
-      continue;
-    }
-    CHECK(detail::is_valid(joined.pieces.front().shape->occt()));
-    const ShapePtr top = extrude("F5", {circle(4, 0, 0, c.outer)}, c.bottom, ring_to);
-    const BooleanResult filled = boolean(BooleanOp::Intersect, {joined.pieces.front().shape.get()}, *top);
-    CHECK(filled.pieces.size() == 1);
-    if (filled.pieces.size() == 1) {
-      const double volume = precise_volume(*filled.pieces.front().shape);
-      GProp_GProps area;
-      BRepGProp::SurfaceProperties(filled.pieces.front().shape->occt(), area, 1.0e-8);
-      const double r2 = c.outer * c.outer;
-      if (!near(volume, kPi * r2 * 5, 1e-8) || !near(area.Mass(), 2 * kPi * r2 + 2 * kPi * c.outer * 5, 1e-8)) {
-        std::fprintf(stderr, "helix slivers, %s: the ring's part %.9g mm3, %.9g mm2, expected %.9g, %.9g\n", c.what,
-                     volume, area.Mass(), kPi * r2 * 5, 2 * kPi * r2 + 2 * kPi * c.outer * 5);
-        ++failures;
+      const ShapePtr body = blind.pieces.front().shape;
+      HelixSweepSpec spec;
+      spec.feature = "F3";
+      spec.frame = xz;
+      spec.axis = gp_Ax1(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1));
+      spec.pitch = c.pitch;
+      spec.revolutions = c.turns;
+      spec.left_handed = c.left;
+      spec.regions = {polygon(
+          {{c.bore, c.start}, {c.bore + c.depth, c.start + c.pitch / 2}, {c.bore, c.start + c.pitch}})};
+      spec.bodies = {body};
+      step = "the helix";
+      const ShapePtr helix = helix_sweep(spec);
+      CHECK(BRepCheck_Analyzer(helix->occt()).IsValid());
+      step = "the thread's cut";
+      const BooleanResult cut = boolean(BooleanOp::Cut, {body.get()}, *helix);
+      CHECK(cut.pieces.size() == 1);
+      if (cut.pieces.size() != 1) {
+        continue;
       }
+      const ShapePtr threaded = cut.pieces.front().shape;
+      CHECK(detail::is_valid(threaded->occt()));
+      // The material inside the bore's cylinder beyond its bottom.
+      step = "the intersection with the bore's cylinder beyond its bottom";
+      const ShapePtr core = extrude("F4", {circle(3, 0, 0, c.bore)}, c.bottom, 2 * c.bottom);
+      const BooleanResult inside = boolean(BooleanOp::Intersect, {threaded.get()}, *core);
+      CHECK(inside.pieces.size() == 1);
+      if (inside.pieces.size() == 1) {
+        const double volume = precise_volume(*inside.pieces.front().shape);
+        if (!near(volume, kPi * c.bore * c.bore * c.bottom, 1e-8)) {
+          std::fprintf(stderr, "helix slivers, %s: inside the bore's cylinder %.9g, expected %.9g\n", c.what,
+                       volume, kPi * c.bore * c.bore * c.bottom);
+          ++failures;
+        }
+      }
+      // The ring over the thread's end fills it: the part from the bottom up
+      // is whole.
+      step = "the ring's join";
+      const double ring_to = c.bottom + 5;
+      const ShapePtr ring = ring_body(c.bore, c.outer, c.ring_from, ring_to);
+      const BooleanResult joined = boolean(BooleanOp::Join, {threaded.get()}, *ring);
+      CHECK(joined.pieces.size() == 1);
+      if (joined.pieces.size() != 1) {
+        continue;
+      }
+      CHECK(detail::is_valid(joined.pieces.front().shape->occt()));
+      step = "the intersection with the ring's part";
+      const ShapePtr top = extrude("F5", {circle(4, 0, 0, c.outer)}, c.bottom, ring_to);
+      const BooleanResult filled = boolean(BooleanOp::Intersect, {joined.pieces.front().shape.get()}, *top);
+      CHECK(filled.pieces.size() == 1);
+      if (filled.pieces.size() == 1) {
+        const double volume = precise_volume(*filled.pieces.front().shape);
+        GProp_GProps area;
+        BRepGProp::SurfaceProperties(filled.pieces.front().shape->occt(), area, 1.0e-8);
+        const double r2 = c.outer * c.outer;
+        const double side = 2 * kPi * c.outer * 5;
+        if (!near(volume, kPi * r2 * 5, 1e-8) || !near(area.Mass(), 2 * kPi * r2 + side, 1e-8)) {
+          std::fprintf(stderr, "helix slivers, %s: the ring's part %.9g mm3, %.9g mm2, expected %.9g, %.9g\n",
+                       c.what, volume, area.Mass(), kPi * r2 * 5, 2 * kPi * r2 + side);
+          ++failures;
+        }
+      }
+    } catch (const std::exception& error) {
+      std::fprintf(stderr, "helix slivers, %s: %s: %s\n", c.what, step, error.what());
+      ++failures;
     }
   }
 }
@@ -3092,6 +3394,137 @@ void test_parallel_loft() {
   CHECK(throws_with([&] { loft(spec); }, "it needs one"));
 }
 
+// A sweep's Taper Angle (mitcad#4681, a report of a circle swept along a
+// sketched line failing with any taper): a circle swept with +5 and -5
+// degrees along one line, a line and a tangent arc, and two lines meeting
+// at a corner (each run tapered on from the last, the corner mitred), the
+// profile at an end and in the middle of the path; the refusals in words.
+void test_sweep_tapers() {
+  const double five = 5.0 * kPi / 180.0;
+  const double t = std::tan(five);
+  // A frustum's volume: radius r0 to r1 over the length.
+  const auto frustum = [](double length, double r0, double r1) {
+    return kPi * length / 3.0 * (r0 * r0 + r0 * r1 + r1 * r1);
+  };
+  const auto sound = [](const ShapePtr& shape) {
+    return shape && solids(*shape).size() == 1 && BRepCheck_Analyzer(shape->occt()).IsValid();
+  };
+  const auto caps_once = [](const ShapePtr& shape) {
+    return faces_named(*shape, "F5:start(r{c1})") == 1 && faces_named(*shape, "F5:end(r{c1})") == 1;
+  };
+  for (const double way : {1.0, -1.0}) {
+    // One line, the profile at its start and at its end: a frustum.
+    SweepSpec line = circle_sweep(line_path(0, 50), 5);
+    line.taper = way * five;
+    const ShapePtr cone = sweep(line);
+    CHECK(sound(cone) && caps_once(cone));
+    CHECK_NEAR_TOL(precise_volume(*cone), frustum(50, 5, 5 + way * 50 * t), 1e-5);
+    CHECK(near(face_min_x(*cone, "F5:end(r{c1})"), 50, 1e-6));
+    SweepSpec back = circle_sweep(line_path(-50, 0), 5);
+    back.taper = way * five;
+    const ShapePtr back_cone = sweep(back);
+    CHECK(sound(back_cone) && caps_once(back_cone));
+    CHECK_NEAR_TOL(precise_volume(*back_cone), frustum(50, 5, 5 + way * 50 * t), 1e-5);
+    // The profile in the middle: a frustum each way from it, its caps
+    // start beyond the profile and end before it.
+    SweepSpec middle = circle_sweep(line_path(-20, 30), 5);
+    middle.taper = way * five;
+    const ShapePtr both = sweep(middle);
+    CHECK(sound(both) && caps_once(both));
+    CHECK_NEAR_TOL(precise_volume(*both), frustum(20, 5, 5 + way * 20 * t) + frustum(30, 5, 5 + way * 30 * t),
+                   1e-5);
+    CHECK(near(face_min_x(*both, "F5:start(r{c1})"), 30, 1e-6));
+    CHECK(near(face_min_x(*both, "F5:end(r{c1})"), -20, 1e-6));
+
+    // A line and a tangent arc of radius 20: V = pi int (8 + s t)^2 ds.
+    const Path smooth = {{"c1", line3(gp_Pnt(0, 0, 0), gp_Pnt(40, 0, 0))},
+                         {"c2", arc3(gp_Pnt(40, 20, 0), gp_Dir(0, 0, 1), gp_Dir(1, 0, 0), 20, -kPi / 2, 0)}};
+    SweepSpec arc = circle_sweep(smooth, 8);
+    arc.taper = way * five;
+    const ShapePtr bend = sweep(arc);
+    const double length = 40 + 10 * kPi;
+    const double slope = way * t;
+    CHECK(sound(bend) && caps_once(bend));
+    CHECK_NEAR_TOL(precise_volume(*bend), kPi * (std::pow(8 + slope * length, 3) - 512) / (3 * slope), 1e-4);
+
+    // Two lines 40 long meeting square: each run a frustum, the second on
+    // from where the first ends; the mitre adds about what the runs share
+    // inside the corner (exactly that without a taper). A narrowing taper
+    // from a larger circle, so that it stays open.
+    const Path corner = {{"c1", line3(gp_Pnt(0, 0, 0), gp_Pnt(40, 0, 0))},
+                         {"c2", line3(gp_Pnt(40, 0, 0), gp_Pnt(40, 40, 0))}};
+    const double r0 = way > 0 ? 5 : 10;
+    const double rc = r0 + slope * 40;
+    const double r2 = rc + slope * 40;
+    SweepSpec cornered = circle_sweep(corner, r0);
+    cornered.taper = way * five;
+    const ShapePtr elbow = sweep(cornered);
+    CHECK(sound(elbow) && caps_once(elbow));
+    const double elbow_volume = precise_volume(*elbow);
+    CHECK_NEAR_TOL(elbow_volume, frustum(40, r0, rc) + frustum(40, rc, r2), 0.03);
+    // The end cap: the circle of radius r2 on y = 40, about x = 40.
+    const std::vector<int> end = elbow->find_faces("F5:end(r{c1})");
+    CHECK(end.size() == 1);
+    if (end.size() == 1) {
+      const BoundingBox box = bounding_box(Shape(elbow->face(end.front())));
+      CHECK(near(box.min.Y(), 40, 1e-6) && near(box.max.Y(), 40, 1e-6));
+      CHECK(near(box.min.X(), 40 - r2, 1e-4) && near(box.max.X(), 40 + r2, 1e-4));
+    }
+    CHECK(near(face_min_x(*elbow, "F5:start(r{c1})"), 0, 1e-6));
+    // The profile at the end of the same path run the other way: the same
+    // elbow, its start cap at the profile.
+    const Path reversed = {{"c2", line3(gp_Pnt(40, 40, 0), gp_Pnt(40, 0, 0))},
+                           {"c1", line3(gp_Pnt(40, 0, 0), gp_Pnt(0, 0, 0))}};
+    SweepSpec cornered_back = circle_sweep(reversed, r0);
+    cornered_back.taper = way * five;
+    const ShapePtr elbow_back = sweep(cornered_back);
+    CHECK(sound(elbow_back) && caps_once(elbow_back));
+    CHECK_NEAR_TOL(precise_volume(*elbow_back), elbow_volume, 1e-5);
+    CHECK(near(face_min_x(*elbow_back, "F5:start(r{c1})"), 0, 1e-6));
+    // The profile in the middle of a path with a corner.
+    const Path longer = {{"c1", line3(gp_Pnt(-20, 0, 0), gp_Pnt(40, 0, 0))},
+                         {"c2", line3(gp_Pnt(40, 0, 0), gp_Pnt(40, 40, 0))}};
+    SweepSpec through = circle_sweep(longer, r0);
+    through.taper = way * five;
+    const ShapePtr elbow_inside = sweep(through);
+    CHECK(sound(elbow_inside) && caps_once(elbow_inside));
+    CHECK_NEAR_TOL(precise_volume(*elbow_inside),
+                   frustum(20, r0, r0 + slope * 20) + frustum(40, r0, rc) + frustum(40, rc, r2), 0.03);
+  }
+  // A square along the corner: its sides lean out by the angle on both
+  // runs, side a = 10 + 2 s t: V about int a^2 ds.
+  SweepSpec square;
+  square.feature = "F5";
+  square.frame = yz();
+  square.regions = {rectangle(1, -5, -5, 10, 10)};
+  square.path = {{"c1", line3(gp_Pnt(0, 0, 0), gp_Pnt(40, 0, 0))},
+                 {"c2", line3(gp_Pnt(40, 0, 0), gp_Pnt(40, 40, 0))}};
+  square.taper = five;
+  const ShapePtr box_elbow = sweep(square);
+  CHECK(sound(box_elbow));
+  const double a1 = 10 + 2 * 80 * t;
+  CHECK_NEAR_TOL(precise_volume(*box_elbow), (a1 * a1 * a1 - 1000) / (6 * t), 0.03);
+  CHECK(faces_named(*box_elbow, start_cap("F5", 1)) == 1 && faces_named(*box_elbow, end_cap("F5", 1)) == 1);
+
+  // Refused in words: with the Parallel orientation, and a narrowing taper
+  // that closes the circle r / tan 5 degrees along the path, on a line and
+  // past a corner.
+  SweepSpec parallel = circle_sweep(line_path(0, 50), 5);
+  parallel.taper = five;
+  parallel.orientation = SweepOrientation::Parallel;
+  CHECK(throws_with([&] { sweep(parallel); },
+                    "a Taper Angle is not taken with the Parallel orientation, which keeps the profile's direction "
+                    "along the path: set Orientation to Perpendicular or the Taper Angle to 0"));
+  SweepSpec closing = circle_sweep(line_path(0, 100), 5);
+  closing.taper = -five;
+  CHECK(near(taper_closing_at(closing), 5 / t, 1e-3));
+  SweepSpec closing_round = circle_sweep({{"c1", line3(gp_Pnt(0, 0, 0), gp_Pnt(40, 0, 0))},
+                                          {"c2", line3(gp_Pnt(40, 0, 0), gp_Pnt(40, 40, 0))}},
+                                         5);
+  closing_round.taper = -five;
+  CHECK(near(taper_closing_at(closing_round), 5 / t, 1e-3));
+}
+
 // The suite's parts sweeps.1-sweeps.5 (test_main.cpp), each a ctest of its
 // own so that they run beside each other (mitcad#870). Every test is in
 // exactly one part. The Windows round of 28.10.2026 put nearly all the time
@@ -3122,6 +3555,7 @@ void sweeps_tests_2() {
   guarded("web corners", test_web_corners);
   guarded("rib draft", test_rib_draft);
   guarded("web curves", test_web_curves);
+  guarded("freecad 0.21 helices", test_freecad_0_21_helices);
 }
 
 void sweeps_tests_3() {
@@ -3145,9 +3579,12 @@ void sweeps_tests_4() {
 
 void sweeps_tests_5() {
   guarded("helices with flat ends", test_helices_with_flat_ends);
+  guarded("coils with flat ends", test_coils_with_flat_ends);
   guarded("helix turns that meet in one edge", test_helix_turns_meet_in_one_edge);
   guarded("guide surfaces", test_guide_surfaces);
   guarded("web grids", test_web_grids);
+  guarded("guided helix over itself", test_guided_helix_over_itself);
+  guarded("sweep tapers", test_sweep_tapers);
 }
 
 } // namespace test

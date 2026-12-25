@@ -13,11 +13,18 @@
 //!
 //! A kind the user allowed always (Always allow, per agent) runs in every
 //! mode. The kinds: `read`, `edit`, `document_save`, `document_open`,
-//! `model_export`, `screenshot_file`, `render_file` (`model_render` with a
+//! `model_export`, `insert_board` (`model_insert_board`, mitcad#2648),
+//! `import_file` (`model_import`, mitcad#4405: its path, or the name of
+//! the file sent inline), `screenshot_file`, `render_file` (`model_render` with a
 //! path, mitcad#1487), `file_command` (a `file.*` command of
 //! `ui_command`), `undo_past_start` and `other` (a tool this policy does not
 //! know, which asks); and `document_new` (mitcad#1266), a new design beside
-//! the open ones, which is classed as a model edit.
+//! the open ones, which is classed as a model edit; and `form_edit`
+//! (`cloud_publish_suggest`, mitcad#2609), a suggestion filled into MitCad
+//! Cloud's open publish form, which runs in every mode as a read does: the
+//! user checks the form before Publish; `feedback_refine` (mitcad#2626), a
+//! refined wish filled into Send Feedback's open form, is one too: the user
+//! checks it before sending.
 
 use serde_json::{Value, json};
 
@@ -82,6 +89,10 @@ fn classify(
         "document_list" | "model_query" | "ui_state" | "ui_log" | "ui_camera" | "ui_select" => {
             (Class::Read, "read", None)
         }
+        // Scene-aware navigation's picks and bounds only read (mitcad#3224).
+        "ui_pick" | "ui_bounds" => (Class::Read, "read", None),
+        // ui_navigate moves the view only, as ui_camera does (mitcad#3226).
+        "ui_navigate" => (Class::Read, "read", None),
         "ui_screenshot" => match path() {
             Some(file) => (Class::Guarded, "screenshot_file", Some(file)),
             None => (Class::Read, "read", None),
@@ -130,9 +141,33 @@ fn classify(
             (Class::Read, "read", None)
         }
         "ui_guide" => (Class::Edit, "edit", None),
+        // A form edit (mitcad#2609): the suggestion fills MitCad Cloud's open
+        // publish form, which the user checks before pressing Publish; no
+        // design, file or account changes, so no card in any mode.
+        "cloud_publish_suggest" => (Class::Read, "form_edit", None),
+        // Refine with AI in Send Feedback (mitcad#2626): the refined wish
+        // fills the open feedback form, which the user checks and sends.
+        "feedback_refine" => (Class::Read, "form_edit", None),
+        // The message band's close button (mitcad#4286): the message stays
+        // in the history and its stub; nothing of the design changes.
+        "ui_close_message" => (Class::Read, "read", None),
         "document_save" => (Class::Guarded, "document_save", path()),
         "document_open" => (Class::Guarded, "document_open", path()),
         "model_export" => (Class::Guarded, "model_export", path()),
+        // A circuit board read from a file into the design (mitcad#2648).
+        "model_insert_board" => (Class::Guarded, "insert_board", path()),
+        // A mesh or CAD file read into the design (mitcad#4405): the card
+        // names its path, or the name of the file sent inline.
+        "model_import" => {
+            let file = path().or_else(|| {
+                arguments
+                    .get("filename")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                    .map(|name| super::cut(name, 1000))
+            });
+            (Class::Guarded, "import_file", file)
+        }
         // A new, empty design beside the open ones (mitcad#1266): it
         // replaces and writes over nothing, so it runs as a model edit does.
         "document_new" => {

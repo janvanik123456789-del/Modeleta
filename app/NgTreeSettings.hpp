@@ -10,7 +10,7 @@ namespace cadcat {
 
 struct NgTreeSettings {
     // A product's tree opens fully each time it is rebuilt (classic CAD: Automatic expand).
-    bool expand_product = true;
+    bool expand_product = false;
 
     static NgTreeSettings load() {
         NgTreeSettings s;

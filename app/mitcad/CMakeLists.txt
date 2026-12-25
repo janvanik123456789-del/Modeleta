@@ -6,6 +6,7 @@ qt_add_library(cadcat_drawings STATIC
   drawings/DrawingSheetView.cpp
   drawings/DrawingTemplates.cpp
   drawings/DrawingTools.cpp
+  drawings/PartsTable.cpp
   drawings/DrawingWorkspace.cpp
   drawings/DrawingsPanel.cpp
   drawings/SheetSizeRows.cpp

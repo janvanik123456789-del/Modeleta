@@ -174,7 +174,7 @@ fn an_arc_with_a_coincident_line_end_adds_no_redundancy() {
     planar.constraints.push(Constraint::new(
         k(1),
         ConstraintKind::Coincident {
-            point: p(2),
+            point: Ref::Point(p(2)),
             entity: Ref::Point(p(4)),
         },
     ));
@@ -290,7 +290,7 @@ fn linked_projections_keep_following_their_sources() {
     planar.constraints.push(Constraint::new(
         k(1),
         ConstraintKind::Coincident {
-            point: p(6),
+            point: Ref::Point(p(6)),
             entity: Ref::Curve(p(9)),
         },
     ));
@@ -312,6 +312,8 @@ fn linked_projections_keep_following_their_sources() {
             after: None,
             outline: false,
             automatic: false,
+            boundaries: Vec::new(),
+            part: None,
         });
     }
     let converted = spatial_from_planar(&planar, None).unwrap();
@@ -456,6 +458,8 @@ fn what_a_3d_sketch_has_no_form_for_is_kept() {
         after: None,
         outline: false,
         automatic: false,
+        boundaries: Vec::new(),
+        part: None,
     });
     let converted = spatial_from_planar(&planar, None).unwrap();
     let def = &converted.def;

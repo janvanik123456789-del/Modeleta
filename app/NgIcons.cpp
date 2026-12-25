@@ -1335,6 +1335,24 @@ const QHash<QString, Draw> &drawings() {
              p.drawEllipse(QPointF(20, 15), 2.3, 2.3);
              p.drawEllipse(QPointF(4, 20), 2.3, 2.3);
          }},
+        {"modeleta_section", [](QPainter &p) {   // a block with its cut face hatched, the plane's arrow above
+             const QColor deep(109, 40, 217), violet(139, 92, 246), orange(245, 158, 11);
+             p.setPen(QPen(deep, 1.2));
+             p.setBrush(violet);
+             p.drawPolygon(QPolygonF() << QPointF(3, 13) << QPointF(16, 13) << QPointF(16, 21) << QPointF(3, 21));
+             p.drawPolygon(QPolygonF() << QPointF(16, 13) << QPointF(21, 9) << QPointF(21, 17) << QPointF(16, 21));
+             p.setBrush(orange);
+             p.drawPolygon(QPolygonF() << QPointF(3, 13) << QPointF(8, 9) << QPointF(21, 9) << QPointF(16, 13));
+             p.setPen(QPen(deep, 0.9));
+             for (int i = 0; i < 3; ++i) {
+                 p.drawLine(QPointF(7 + i * 4.0, 12.6), QPointF(11 + i * 4.0, 9.4));
+             }
+             p.setPen(QPen(deep, 1.8, Qt::SolidLine, Qt::RoundCap));
+             p.drawLine(QPointF(12, 9), QPointF(12, 4));
+             p.setPen(Qt::NoPen);
+             p.setBrush(deep);
+             p.drawPolygon(QPolygonF() << QPointF(12, 1.5) << QPointF(9, 5.5) << QPointF(15, 5.5));
+         }},
         {"modeleta_measure", [](QPainter &p) {   // Modeleta's own: a violet ruler with a lime length over it
              const QColor violet(139, 92, 246), deep(109, 40, 217), lime(132, 204, 22);
              p.setPen(QPen(deep, 1.0));
@@ -1539,6 +1557,16 @@ const QHash<QString, Draw> &drawings() {
              p.setBrush(kLightBlue);
              p.drawEllipse(QPointF(6, 6), 4, 4);
          }},
+        {"drawing_free_table", [](QPainter &p) {   // an empty table
+             line_pen(p, kInk, 1.1);
+             p.setBrush(kPaper);
+             p.drawRect(QRectF(4, 5, 18, 16));
+             p.fillRect(QRectF(4.5, 5.5, 17, 3.5), kLightBlue);
+             p.drawLine(QPointF(4, 9.5), QPointF(22, 9.5));
+             p.drawLine(QPointF(4, 15), QPointF(22, 15));
+             p.drawLine(QPointF(10, 5), QPointF(10, 21));
+             p.drawLine(QPointF(16, 5), QPointF(16, 21));
+         }},
         {"drawing_balloon", [](QPainter &p) {   // a number in a circle on a leader
              line_pen(p, kInk, 1.1);
              p.drawLine(QPointF(4, 21), QPointF(13, 13));
@@ -1628,6 +1656,11 @@ const QHash<QString, Draw> &drawings() {
         {"asm_offset", sharp::asm_offset},
         {"asm_angle", sharp::asm_angle},
         {"asm_fix", sharp::asm_fix},
+        {"constraint_offset", sharp::asm_offset},
+        {"asm_insert", sharp::asm_insert},
+        {"asm_clash", sharp::asm_clash},
+        {"asm_dof", sharp::asm_dof},
+        {"asm_marks", sharp::asm_marks},
         {"asm_fix_together", sharp::asm_fix_together},
         {"bool_remove", sharp::bool_remove},
         {"bool_intersect", sharp::bool_intersect},

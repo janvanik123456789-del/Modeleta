@@ -7,6 +7,7 @@
 
 use serde_json::{Map, Value, json};
 
+use super::effort::valid_effort;
 use super::{MAX_RESULT_CHARS, MAX_TEXT_CHARS, cut, pictures, text_field, valid_model};
 
 /// The oldest Claude Code the chat starts: `--tools`, `--strict-mcp-config`,
@@ -104,6 +105,18 @@ pub fn arguments(request: &Value) -> Result<Value, String> {
         arguments.push("--model".to_owned());
         arguments.push(model.to_owned());
     }
+    // The reasoning effort chosen in the panel (mitcad#3311): none for
+    // Default, so that Claude Code's own settings and environment decide.
+    let effort = text_field(request, "effort");
+    if !effort.is_empty() {
+        if !valid_effort(effort) {
+            return Err(
+                "the effort level's name has characters an effort level has not".to_owned(),
+            );
+        }
+        arguments.push("--effort".to_owned());
+        arguments.push(effort.to_owned());
+    }
     Ok(json!({"arguments": arguments, "mcp_config": config, "guidance": super::guidance()}))
 }
 
@@ -119,12 +132,19 @@ pub fn models() -> Value {
 
 /// One user message for the process's stdin, as one line: the text, the
 /// context the panel attaches (the selection) and pictures (the view).
+/// `handoff` (mitcad#2927), the earlier conversation given to a session
+/// that replaces one that could not be resumed, goes before them.
 pub fn message(request: &Value) -> Result<Value, String> {
     let text = text_field(request, "text").trim();
     if text.is_empty() {
         return Err("a message needs its text".to_owned());
     }
-    let mut content = vec![json!({"type": "text", "text": cut(text, MAX_TEXT_CHARS)})];
+    let mut content = Vec::new();
+    let handoff = text_field(request, "handoff").trim();
+    if !handoff.is_empty() {
+        content.push(json!({"type": "text", "text": cut(handoff, MAX_TEXT_CHARS)}));
+    }
+    content.push(json!({"type": "text", "text": cut(text, MAX_TEXT_CHARS)}));
     let context = text_field(request, "context").trim();
     if !context.is_empty() {
         content.push(json!({"type": "text", "text": cut(context, MAX_TEXT_CHARS)}));
@@ -133,13 +153,17 @@ pub fn message(request: &Value) -> Result<Value, String> {
         content.push(json!({"type": "image", "source": {
             "type": "base64", "media_type": media, "data": data}}));
     }
-    let line = json!({
+    let mut frame = json!({
         "type": "user",
         "message": {"role": "user", "content": content},
         "parent_tool_use_id": null,
-    })
-    .to_string()
-        + "\n";
+    });
+    let id = text_field(request, "steering_id");
+    if !id.is_empty() {
+        frame["uuid"] = json!(id);
+        frame["priority"] = json!("next");
+    }
+    let line = frame.to_string() + "\n";
     Ok(json!({"line": line}))
 }
 
@@ -204,6 +228,29 @@ pub struct ClaudeStream {
     streamed: Vec<String>,
 }
 
+fn confirmed_messages(frame: &Map<String, Value>) -> Vec<Value> {
+    if frame
+        .get("parent_tool_use_id")
+        .is_some_and(|id| !id.is_null())
+    {
+        return Vec::new();
+    }
+    let ids = frame.get("user_message_uuids");
+    if let Some(ids) = ids.and_then(Value::as_array) {
+        ids.iter()
+            .filter_map(Value::as_str)
+            .map(|id| super::steering_event(id, "accepted", ""))
+            .collect()
+    } else {
+        frame
+            .get("user_message_uuid")
+            .and_then(Value::as_str)
+            .map(|id| super::steering_event(id, "accepted", ""))
+            .into_iter()
+            .collect()
+    }
+}
+
 impl ClaudeStream {
     pub fn feed(&mut self, line: &str) -> Vec<Value> {
         let line = line.trim_end_matches(['\r', '\n']);
@@ -219,8 +266,16 @@ impl ClaudeStream {
             .unwrap_or_default()
         {
             "system" => self.system(&message),
-            "stream_event" => self.stream_event(message.get("event").unwrap_or(&Value::Null)),
-            "assistant" => self.assistant(message.get("message").unwrap_or(&Value::Null)),
+            "stream_event" => {
+                let mut events = confirmed_messages(&message);
+                events.extend(self.stream_event(message.get("event").unwrap_or(&Value::Null)));
+                events
+            }
+            "assistant" => {
+                let mut events = confirmed_messages(&message);
+                events.extend(self.assistant(message.get("message").unwrap_or(&Value::Null)));
+                events
+            }
             "user" => tool_results(message.get("message").unwrap_or(&Value::Null)),
             "result" => {
                 self.message = None;
@@ -231,12 +286,24 @@ impl ClaudeStream {
                     .and_then(Value::as_bool)
                     .unwrap_or(false)
                     || subtype != "success";
-                vec![json!({
+                let mut events = confirmed_messages(&message);
+                events.push(json!({
                     "kind": "turn_end",
                     "error": error,
                     "subtype": subtype,
                     "text": cut(&string(&message, "result"), MAX_TEXT_CHARS),
                     "session": string(&message, "session_id"),
+                }));
+                events
+            }
+            "control_response" => {
+                let response = message.get("response").unwrap_or(&Value::Null);
+                vec![json!({
+                    "kind": "interrupt_receipt",
+                    "id": response["request_id"],
+                    "success": response["subtype"] == "success",
+                    "cancelled": response["response"]["cancelled"],
+                    "still_queued": response["response"]["still_queued"],
                 })]
             }
             _ => Vec::new(),
@@ -299,13 +366,21 @@ impl ClaudeStream {
             }
             _ => {}
         }
-        vec![json!({
+        let mut init = json!({
             "kind": "init",
+            "capabilities": message.get("capabilities"),
             "session": string(message, "session_id"),
             "model": cut(&string(message, "model"), 100),
             "bridge": bridge,
             "bridge_error": error.map(|text| cut(&text, 500)),
-        })]
+        });
+        // The effort level, only when Claude Code reports one (mitcad#3311):
+        // the panel never shows the requested level as confirmed.
+        let effort = string(message, "effort");
+        if valid_effort(&effort) {
+            init["effort"] = json!(effort);
+        }
+        vec![init]
     }
 
     fn stream_event(&mut self, event: &Value) -> Vec<Value> {

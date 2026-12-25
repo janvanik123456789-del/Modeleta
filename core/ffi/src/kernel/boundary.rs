@@ -195,18 +195,32 @@ fn neutral(b: &BoundaryBody) -> Body {
                 point_loops: Vec::new(),
             })
             .collect(),
-        lumps: b
-            .shells
-            .iter()
-            .map(|faces| Lump {
-                shells: vec![Shell {
-                    faces: faces.clone(),
-                    wire_edges: Vec::new(),
-                }],
-            })
-            .collect(),
+        lumps: lumps(b),
         transform: None,
     }
+}
+
+/// A lump of each shell that is no cavity, its cavities' shells after its
+/// own (mitcad#3085: one solid bounded by all of them).
+fn lumps(b: &BoundaryBody) -> Vec<Lump> {
+    let shell = |s: usize| Shell {
+        faces: b.shells[s].clone(),
+        wire_edges: Vec::new(),
+    };
+    (0..b.shells.len())
+        .filter(|s| !b.cavities.iter().any(|[c, _]| c == s))
+        .map(|s| Lump {
+            shells: std::iter::once(s)
+                .chain(
+                    b.cavities
+                        .iter()
+                        .filter(|[_, outer]| *outer == s)
+                        .map(|[c, _]| *c),
+                )
+                .map(shell)
+                .collect(),
+        })
+        .collect()
 }
 
 pub(super) fn boundary_body(
@@ -227,6 +241,7 @@ pub(super) fn boundary_body(
         tidied: Default::default(),
         check: Default::default(),
         stored_blends: Vec::new(),
+        offsets: Default::default(),
     };
     let source = Source {
         document: "",

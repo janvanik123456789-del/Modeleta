@@ -217,6 +217,7 @@ void NgShell::closeEvent(QCloseEvent *event) {
         const NgDocument *assembly = d->context != nullptr ? d->context->document.get() : d->document.get();
         return !is_session_root(QString::fromStdString(assembly->path()));
     });
+    order.insert(order.begin(), drawing_docs_.begin(), drawing_docs_.end());
     for (Doc *doc : order) {
         if (!confirm_close(*doc)) {
             event->ignore();   // the user cancelled: the program stays
@@ -346,7 +347,7 @@ NgShell::NgShell(QWidget *parent) : QMainWindow(parent) {
     // Version 0.1 does not start a new part or assembly yet (the design comes back with Modeleta's own tools): greyed
     // here, on the File bar and on the start page.
     new_action_->setEnabled(false);
-    new_assembly->setEnabled(false);
+    (void)new_assembly;   // 0.2: an assembly can be started
     // Drawing sits under Assembly Design (a drawing belongs to the part or product in focus).
     drawing_menu_ = mechanical->addMenu(tr("&Drawing"));
     connect(drawing_menu_, &QMenu::aboutToShow, this, [this] { rebuild_drawing_menu(); });
@@ -358,6 +359,13 @@ NgShell::NgShell(QWidget *parent) : QMainWindow(parent) {
     file_menu->addAction(tr("&Import..."), this, &NgShell::import_document);
     file_menu->addAction(tr("Save &as..."), this,
                          [this] { save_document(true); });
+    QAction *into_model = file_menu->addAction(QCoreApplication::translate("cadcat", "Save into the &Model"), this, [this] { merge_drawings_back(); });
+    into_model->setVisible(false);
+    connect(file_menu, &QMenu::aboutToShow, this, [this, into_model] {
+        const Doc *doc = working_doc();
+        into_model->setVisible(doc != nullptr && doc->document->drawing_file());
+        into_model->setEnabled(doc != nullptr && !doc->document->model_path().empty());
+    });
     file_menu->addAction(tr("Save A&ll"), this, [this] { save_all(); });
     file_menu->addAction(tr("Save Mana&gement..."), this, [this] { save_management(); });
     file_menu->addAction(tr("E&xport..."), this, [this] { export_step(); });
@@ -408,6 +416,7 @@ NgShell::NgShell(QWidget *parent) : QMainWindow(parent) {
     connect(command_line_, &QLineEdit::returnPressed, this, &NgShell::run_command_line);
     statusBar()->addPermanentWidget(command_line_);
 
+    add_help_menu();
     apply_version_limits();
     show_start_page(true);
     if (const QString wanted = qEnvironmentVariable("MODELETA_DEBUG_RECENT"); !wanted.isEmpty()) {
@@ -441,10 +450,12 @@ QWidget *NgShell::build_start_page() {
     auto *part = new QPushButton(QCoreApplication::translate("cadcat", "New &Part"));
     auto *product = new QPushButton(QCoreApplication::translate("cadcat", "New &Assembly"));
     part->setEnabled(false);   // version 0.1: see the File menu
-    product->setEnabled(false);
     auto *line = new QHBoxLayout;
     line->addWidget(part);
     line->addWidget(product);
+    auto *drawing = new QPushButton(QCoreApplication::translate("cadcat", "&Drawing"));
+    connect(drawing, &QPushButton::clicked, this, [this] { new_sheet(); });
+    line->addWidget(drawing);
     line->addStretch(1);
     box->addLayout(line);
     connect(part, &QPushButton::clicked, this, [this] { new_document(false); });
@@ -717,9 +728,8 @@ void NgShell::build_part_bar() {
     build_geo_bar();
     build_tools_bar();
     {
-        // The classic Constraints toolbar of Assembly Design: Coincidence, Contact, Offset, Angle, then Fix Together and Fix.
+        // The assembly's bar, on the right: Insert Part, the four constraints, Ground and Rigid Group.
         assembly_bar_ = new QToolBar(QCoreApplication::translate("cadcat", "Constraints"), this);
-        retire_bar(assembly_bar_);
         assembly_bar_->setObjectName(QStringLiteral("ConstraintsBar"));
         assembly_bar_->setToolButtonStyle(Qt::ToolButtonIconOnly);
         assembly_bar_->setMovable(true);
@@ -731,13 +741,21 @@ void NgShell::build_part_bar() {
             action->setToolTip(tip);
             connect(action, &QAction::triggered, this, [run] { run(); });
         };
+        constraint("asm_insert", QCoreApplication::translate("cadcat", "Insert Part"), [this] { open_insert(); });
+        assembly_bar_->addSeparator();
         constraint("asm_coincidence", QCoreApplication::translate("cadcat", "Coincidence Constraint: planes coplanar, axes concentric, points together"), [this] { insert_constraint(QStringLiteral("coincidence")); });
         constraint("asm_contact", QCoreApplication::translate("cadcat", "Contact Constraint: faces touching"), [this] { insert_constraint(QStringLiteral("contact")); });
         constraint("asm_offset", QCoreApplication::translate("cadcat", "Offset Constraint: elements at a distance"), [this] { insert_constraint(QStringLiteral("offset")); });
         constraint("asm_angle", QCoreApplication::translate("cadcat", "Angle Constraint"), [this] { insert_constraint(QStringLiteral("angle")); });
         assembly_bar_->addSeparator();
-        constraint("asm_fix_together", QCoreApplication::translate("cadcat", "Fix Together: the picked components move as one"), [this] { fix_together(); });
-        constraint("asm_fix", QCoreApplication::translate("cadcat", "Fix Component: the picked component stays in place (again: free)"), [this] { fix_component(); });
+        constraint("asm_fix", QCoreApplication::translate("cadcat", "Ground / Release: the chosen component stays in place (again: free)"), [this] { fix_component(); });
+        constraint("asm_fix_together", QCoreApplication::translate("cadcat", "Rigid Group: the chosen components move as one"), [this] { fix_together(); });
+        constraint("asm_clash", QCoreApplication::translate("cadcat", "Interference Check: find the parts that run into each other"), [this] { open_clash(); });
+        constraint("asm_dof", QCoreApplication::translate("cadcat", "Degrees of Freedom: what moves"), [this] { open_dof(); });
+        if (QAction *marks = findChild<QAction *>(QStringLiteral("ShowConstraintMarks"))) {
+            assembly_bar_->addSeparator();
+            assembly_bar_->addAction(marks);
+        }
         assembly_bar_->setVisible(false);
     }
     apply_icon_size();
@@ -1758,6 +1776,7 @@ QString NgShell::preselected_construction(Doc &doc) {
 }
 
 void NgShell::open_measure() {
+    close_section(true);   // the cut stays, so that it can be measured
     Doc *doc = active_doc();
     if (doc == nullptr || doc->viewer == nullptr) {
         hint_->setText(QCoreApplication::translate("cadcat", "Measure: open a part or an assembly first"));
@@ -1765,6 +1784,8 @@ void NgShell::open_measure() {
     }
     close_appearance();   // one command panel on the right at a time
     close_move();
+    close_insert();
+    close_constraint();
     if (measure_dock_ == nullptr) {
         // The narrow panel on the right a command opens (docs/PROHLIZEC.md), Modeleta's own Measure tool.
         measure_panel_ = new modeleta::MeasurePanel(this);
@@ -1983,6 +2004,8 @@ void NgShell::open_appearance() {
     }
     close_measure();
     close_move();
+    close_insert();
+    close_constraint();
     if (appearance_dock_ == nullptr) {
         appearance_panel_ = new NgAppearancePanel(this);
         appearance_dock_ = new QDockWidget(this);
@@ -3745,7 +3768,7 @@ void NgShell::refresh_from_part_windows(Doc &assembly) {
 bool NgShell::limit_menu(QMenu *menu) {
     // The View and Window menus are wholly of viewing; the drawing submenu wholly of drawings.
     QStringList live = {tr("&Import..."), tr("Save &as..."), tr("Save A&ll"), tr("Save Mana&gement..."), tr("E&xit"), tr("&Drawing"), tr("&Options..."),
-                        tr("&Measure"), tr("Measure &Inertia..."), tr("Measure I&nertia..."), tr("&Axis System...")};
+                        tr("&Assembly"), tr("Insert &Part..."), tr("&Ground / Release"), tr("Rigid Grou&p"), tr("&Interference Check..."), tr("Degrees of &freedom..."), tr("&Coincidence..."), tr("Co&ntact..."), tr("&Offset..."), tr("An&gle..."), tr("&Delete\tDel"), tr("&Measure"), tr("Measure &Inertia..."), tr("Measure I&nertia..."), tr("&Axis System...")};
     bool any = false;
     for (QAction *action : menu->actions()) {
         if (action->isSeparator()) {
@@ -3771,7 +3794,7 @@ bool NgShell::limit_menu(QMenu *menu) {
 void NgShell::apply_version_limits() {
     for (QAction *top : menuBar()->actions()) {
         QMenu *menu = top->menu();
-        if (menu == nullptr || menu == view_menu_ || menu == window_menu_) {
+        if (menu == nullptr || menu == view_menu_ || menu == window_menu_ || menu == app_tools_menu_ || menu == help_menu_) {
             continue;
         }
         limit_menu(menu);
@@ -3906,6 +3929,9 @@ void NgShell::add_view_actions() {
         QAction *measure = measure_bar_->addAction(toolbar_icon(QStringLiteral("modeleta_measure")), QCoreApplication::translate("cadcat", "Measure"));
         measure->setToolTip(QCoreApplication::translate("cadcat", "Measure: pick faces, edges or points; one is measured on its own, two against each other (M)"));
         connect(measure, &QAction::triggered, this, [this] { open_measure(); });
+        QAction *section = measure_bar_->addAction(toolbar_icon(QStringLiteral("modeleta_section")), QCoreApplication::translate("cadcat", "Section Analysis"));
+        section->setToolTip(QCoreApplication::translate("cadcat", "Section Analysis: cut the view at a plane and read the cross section"));
+        connect(section, &QAction::triggered, this, [this] { open_section(); });
         QAction *chat = measure_bar_->addAction(QStringLiteral("AI"));
         chat->setToolTip(QCoreApplication::translate("cadcat", "AI chat") + QStringLiteral(" (Ctrl+Shift+L)"));
         connect(chat, &QAction::triggered, this, [this] { open_chat(); });
@@ -4011,6 +4037,34 @@ void NgShell::add_view_actions() {
         }
     });
     view_menu->addAction(compass_action_);
+    {
+        // Every plane, the wireframe or the surfaces of the picture at once; not remembered for the next start.
+        auto *kinds = view_menu->addMenu(QCoreApplication::translate("cadcat", "Show / Hide"));
+        const std::pair<const char *, int> entries[] = {{QT_TRANSLATE_NOOP("cadcat", "Origin Planes"), NgViewer::HideOriginPlanes},
+                                                        {QT_TRANSLATE_NOOP("cadcat", "Planes"), NgViewer::HidePlanes},
+                                                        {QT_TRANSLATE_NOOP("cadcat", "Wireframe Geometry"), NgViewer::HideWireframe},
+                                                        {QT_TRANSLATE_NOOP("cadcat", "Surface Geometry"), NgViewer::HideSurfaces},
+                                                        {QT_TRANSLATE_NOOP("cadcat", "Constraint Marks"), NgViewer::HideConstraintMarks}};
+        for (const auto &[text, kind] : entries) {
+            QAction *action = kinds->addAction(QCoreApplication::translate("cadcat", text));
+            action->setCheckable(true);
+            action->setChecked(true);
+            if (kind == NgViewer::HideConstraintMarks) {
+                // also a button of the assembly's bar, put there when the bar is built
+                action->setObjectName(QStringLiteral("ShowConstraintMarks"));
+                action->setIcon(toolbar_icon(QStringLiteral("asm_marks")));
+            }
+            connect(action, &QAction::toggled, this, [this, kind](bool shown) {
+                hidden_kinds_ = shown ? hidden_kinds_ & ~kind : hidden_kinds_ | kind;
+                for (Doc *doc : docs_) {
+                    if (doc->viewer != nullptr) {
+                        doc->viewer->set_hidden_kinds(hidden_kinds_);
+                        rebuild_tree(*doc);
+                    }
+                }
+            });
+        }
+    }
     view_menu->addAction(tr("Res&et Compass"), this, [this] {
         if (NgViewer *viewer = active_viewer()) {
             viewer->reset_compass();
@@ -4249,6 +4303,9 @@ void NgShell::tile_side_by_side() {
         return;
     }
     for (QMdiSubWindow *window : windows) {
+        if (window->isHidden()) {
+            continue;
+        }
         window->showNormal();
     }
     const QRect area = mdi_->viewport()->rect();
@@ -4271,6 +4328,9 @@ void NgShell::update_window_menu() {
 
     const auto windows = mdi_->subWindowList();
     for (QMdiSubWindow *window : windows) {
+        if (window->isHidden()) {
+            continue;   // the model behind a drawing file
+        }
         QAction *action = window_menu_->addAction(window->windowTitle());
         action->setCheckable(true);
         action->setChecked(window == mdi_->activeSubWindow());
@@ -4306,7 +4366,19 @@ void NgShell::show_start_page(bool on) {
     }
 }
 
+NgShell::~NgShell() {
+    if (mdi_ != nullptr) {
+        mdi_->disconnect(this);   // the windows go one by one while the shell is torn down: nothing answers them
+    }
+}
+
 void NgShell::on_activation(QMdiSubWindow *window) {
+    if (Doc *now = active_doc(); insert_dock_ != nullptr && (now == nullptr || now->viewer != insert_viewer_)) {
+        close_insert();   // another document is in front
+    }
+    if (Doc *now = active_doc(); constraint_dock_ != nullptr && (now == nullptr || now->viewer != constraint_viewer_)) {
+        close_constraint();
+    }
     Q_UNUSED(window);
     NgViewer *viewer = active_viewer();
 
@@ -4321,6 +4393,10 @@ void NgShell::on_activation(QMdiSubWindow *window) {
     uncheck_tools();
     show_document_name();
     update_graphic_bar();
+    update_titles();   // a drawing coming to the front says whether its model was saved meanwhile
+    if (const DrawingWindow *drawing = active_drawing(); drawing != nullptr && drawing->owner->document->model_stale()) {
+        hint_->setText(QCoreApplication::translate("cadcat", "The model was changed: Update reads it again."));
+    }
     if (Doc *shown = active_doc(); shown != nullptr && shown->document->is_product() && shown->context == nullptr) {
         refresh_from_part_windows(*shown);
     }
@@ -4376,6 +4452,19 @@ bool NgShell::eventFilter(QObject *watched, QEvent *event) {
     // The tree floats on the view's face: whatever reshapes that face,
     // the card keeps its ground on it.
     if (event->type() == QEvent::Close && !closing_all_) {
+        // A drawing file is its drawings: closing the last of them asks to save the file.
+        for (const DrawingWindow &drawing : drawings_) {
+            if (drawing.window != watched || !drawing.owner->document->drawing_file()) {
+                continue;
+            }
+            const auto open = std::count_if(drawings_.begin(), drawings_.end(),
+                                            [&drawing](const DrawingWindow &other) { return other.owner == drawing.owner; });
+            if (open == 1 && !confirm_close(*drawing.owner)) {
+                event->ignore();
+                return true;
+            }
+            break;
+        }
         for (Doc *doc : docs_) {
             if (doc->window == watched && !confirm_close(*doc)) {
                 event->ignore();
@@ -4590,15 +4679,19 @@ NgDocument *NgShell::read_part(const QString &absolute_file) {
         NgDocument *raw = document.get();
         read_cache_[absolute_file] = {modified, std::move(document)};
         return raw;
-    } catch (const KernelError &) {
+    } catch (const KernelError &error) {
+        // Remembered too, until the file changes: a sub-assembly placed hundreds of times was tried hundreds of times.
+        log_line(QStringLiteral("read on the side failed: %1: %2").arg(absolute_file, QString::fromStdString(error.what())));
+        read_cache_[absolute_file] = {modified, nullptr};
         return nullptr;
     }
 }
 
 void NgShell::append_assembly_wireframe(NgDocument &assembly, const std::array<double, 16> &base, const QString &skip_file,
                                         std::vector<NgViewer::ConstructionItem> &items, int depth,
-                                        const std::function<bool(const QString &)> *file_hidden, bool hidden_space, bool inherited) {
-    if (depth > 6 || assembly.path().empty()) {
+                                        const std::function<bool(const QString &)> *file_hidden, bool hidden_space, bool inherited,
+                                        const QString &skip_only, const QString &above) {
+    if (depth > 6) {   // (an imported assembly has no file yet: its parts' planes are drawn all the same)
         return;
     }
     const QJsonObject components = QJsonDocument::fromJson(QByteArray::fromStdString(assembly.query(R"({"query":"components"})"))).object();
@@ -4607,18 +4700,65 @@ void NgShell::append_assembly_wireframe(NgDocument &assembly, const std::array<d
         links.insert(value.toObject().value(QStringLiteral("uid")).toString(), value.toObject().value(QStringLiteral("link")).toString());
     }
     const QDir home = QFileInfo(QString::fromStdString(assembly.path())).dir();
+    // The three origin planes of a part (xy blue, yz red, zx green), as the part's own window draws them.
+    const auto add_origins = [&items](const Placement &world, const QString &key, const QString &path) {
+        struct Origin { const char *name; double x[3]; double y[3]; double rgb[3]; };
+        const Origin origins[] = {{"xy", {1, 0, 0}, {0, 1, 0}, {0.27, 0.51, 0.92}},
+                                  {"yz", {0, 1, 0}, {0, 0, 1}, {0.88, 0.27, 0.23}},
+                                  {"xz", {1, 0, 0}, {0, 0, 1}, {0.27, 0.69, 0.33}}};
+        for (const Origin &origin : origins) {
+            NgViewer::ConstructionItem plane;
+            plane.uid = QStringLiteral("ctx:%1|datum:%2").arg(key, QString::fromLatin1(origin.name));
+            plane.kind = QStringLiteral("plane");
+            plane.occurrence = path;
+            const double zero[3] = {0, 0, 0};
+            move_triple(world, zero, plane.a, true);
+            move_triple(world, origin.x, plane.b, false);
+            move_triple(world, origin.y, plane.c, false);
+            plane.colored = true;
+            plane.rgb[0] = origin.rgb[0];
+            plane.rgb[1] = origin.rgb[1];
+            plane.rgb[2] = origin.rgb[2];
+            items.push_back(plane);
+        }
+    };
+    // The parts of an imported assembly that have no file yet: their planes are drawn all the same.
+    QSet<QString> ready, unsplit;
+    for (const QJsonValue &value : QJsonDocument::fromJson(QByteArray::fromStdString(assembly.query(R"({"query":"timeline"})"))).object()
+             .value(QStringLiteral("features")).toArray()) {
+        if (value.toObject().value(QStringLiteral("type")).toString() == QLatin1String("base")) {
+            ready.insert(value.toObject().value(QStringLiteral("uid")).toString());
+        }
+    }
+    for (const QJsonValue &value : QJsonDocument::fromJson(QByteArray::fromStdString(assembly.query(R"({"query":"bodies"})"))).array()) {
+        const QJsonObject body = value.toObject();
+        const QString component = body.value(QStringLiteral("component")).toString();
+        if (!component.isEmpty() && links.value(component).isEmpty()
+            && ready.contains(body.value(QStringLiteral("uid")).toString().section(QLatin1Char('.'), 0, 0))) {
+            unsplit.insert(component);
+        }
+    }
     const std::function<void(const QJsonArray &, const Placement &)> walk = [&](const QJsonArray &occurrences, const Placement &parent) {
         for (const QJsonValue &value : occurrences) {
             const QJsonObject occurrence = value.toObject();
             const Placement world = times(parent, placement_of_rows(occurrence.value(QStringLiteral("transform")).toArray()));
             const QString link = links.value(occurrence.value(QStringLiteral("component")).toString());
             const bool hidden = inherited || (file_hidden != nullptr && !occurrence.value(QStringLiteral("visible")).toBool(true));
+            const QString component = occurrence.value(QStringLiteral("component")).toString();
+            const QString path = above + occurrence.value(QStringLiteral("path")).toString();
+            if (link.isEmpty() && unsplit.contains(component) && occurrence.value(QStringLiteral("children")).toArray().isEmpty()) {
+                const QString key = QStringLiteral("comp:") + component;
+                if (file_hidden == nullptr || (hidden || (*file_hidden)(key)) == hidden_space) {
+                    add_origins(world, key, path);
+                }
+            }
             if (!link.isEmpty()) {
                 const QString file = QFileInfo(QDir::isRelativePath(link) ? home.filePath(link) : link).absoluteFilePath();
-                if (file != skip_file) {
+                const bool edited = file == skip_file && (skip_only.isEmpty() || (depth == 0 && occurrence.value(QStringLiteral("uid")).toString() == skip_only));
+                if (!edited) {
                     if (NgDocument *part = read_part(file)) {
                         if (part->is_product()) {
-                            append_assembly_wireframe(*part, world, skip_file, items, depth + 1, file_hidden, hidden_space, hidden);
+                            append_assembly_wireframe(*part, world, skip_file, items, depth + 1, file_hidden, hidden_space, hidden, skip_only, path + QLatin1Char('/'));
                         } else if (file_hidden == nullptr || (hidden || (*file_hidden)(file)) == hidden_space) {
                             // The part's construction elements, moved to where the assembly puts the part.
                             const QJsonObject timeline = QJsonDocument::fromJson(QByteArray::fromStdString(part->query(R"({"query":"timeline"})"))).object();
@@ -4626,25 +4766,7 @@ void NgShell::append_assembly_wireframe(NgDocument &assembly, const std::array<d
                             for (const QJsonValue &row : timeline.value(QStringLiteral("features")).toArray()) {
                                 rows.insert(row.toObject().value(QStringLiteral("uid")).toString(), row.toObject());
                             }
-                            // The three origin planes of the part (xy blue, yz red, zx green), as the part's own window draws them.
-                            struct Origin { const char *name; double x[3]; double y[3]; double rgb[3]; };
-                            const Origin origins[] = {{"xy", {1, 0, 0}, {0, 1, 0}, {0.27, 0.51, 0.92}},
-                                                      {"yz", {0, 1, 0}, {0, 0, 1}, {0.88, 0.27, 0.23}},
-                                                      {"xz", {1, 0, 0}, {0, 0, 1}, {0.27, 0.69, 0.33}}};
-                            for (const Origin &origin : origins) {
-                                NgViewer::ConstructionItem plane;
-                                plane.uid = QStringLiteral("ctx:%1|datum:%2").arg(file, QString::fromLatin1(origin.name));
-                                plane.kind = QStringLiteral("plane");
-                                const double zero[3] = {0, 0, 0};
-                                move_triple(world, zero, plane.a, true);
-                                move_triple(world, origin.x, plane.b, false);
-                                move_triple(world, origin.y, plane.c, false);
-                                plane.colored = true;
-                                plane.rgb[0] = origin.rgb[0];
-                                plane.rgb[1] = origin.rgb[1];
-                                plane.rgb[2] = origin.rgb[2];
-                                items.push_back(plane);
-                            }
+                            add_origins(world, file, path);
                             for (const QJsonValue &datum_value : QJsonDocument::fromJson(QByteArray::fromStdString(part->query(R"({"query":"datums"})"))).array()) {
                                 const QJsonObject datum = datum_value.toObject();
                                 const QJsonObject row = rows.value(datum.value(QStringLiteral("uid")).toString());
@@ -4706,7 +4828,19 @@ void NgShell::append_assembly_wireframe(NgDocument &assembly, const std::array<d
             walk(occurrence.value(QStringLiteral("children")).toArray(), world);
         }
     };
-    walk(components.value(QStringLiteral("occurrences")).toArray(), base);
+    if (depth > 0) {
+        walk(components.value(QStringLiteral("occurrences")).toArray(), base);
+    } else {
+        // Everything a component at the top brings is marked as its own, however deep it stands.
+        for (const QJsonValue &value : components.value(QStringLiteral("occurrences")).toArray()) {
+            const size_t from = items.size();
+            walk(QJsonArray{value}, base);
+            const QString top = value.toObject().value(QStringLiteral("uid")).toString();
+            for (size_t k = from; k < items.size(); ++k) {
+                items[k].top = top;
+            }
+        }
+    }
 }
 
 namespace {
@@ -4800,7 +4934,8 @@ NgGraphics NgShell::assembly_graphics(NgDocument &assembly, int depth) {
         const auto close = [](double x, double y) { return std::abs(x - y) <= 1e-5 * std::max({1.0, std::abs(x), std::abs(y)}); };
         return a.faces == b.faces && a.edges == b.edges && a.vertices == b.vertices && close(a.volume, b.volume) && close(a.area, b.area);
     };
-    const std::vector<std::pair<QString, Signature>> own_signatures = signatures(assembly);
+    // Measuring every body takes many seconds on a big assembly, so it waits for a linked part that has a look to hand over.
+    std::optional<std::vector<std::pair<QString, Signature>>> own_signatures;
     QHash<QString, NgGraphics> given;                                              // each linked file's graphics, by the file's own bodies
     QHash<QString, std::vector<std::pair<QString, Signature>>> file_bodies;        // and what its bodies are
     QHash<QString, QSet<QString>> taken;                                           // the file's bodies an occurrence has been matched with
@@ -4825,7 +4960,6 @@ NgGraphics NgShell::assembly_graphics(NgDocument &assembly, int depth) {
             NgGraphics graphics;
             std::vector<std::pair<QString, Signature>> shown;
             if (part != nullptr) {
-                shown = signatures(*part);
                 if (part->is_product()) {
                     // a sub-assembly: its parts' looks, and over them its own
                     const NgGraphics sub = assembly_graphics(*part, depth + 1);
@@ -4864,12 +4998,21 @@ NgGraphics NgShell::assembly_graphics(NgDocument &assembly, int depth) {
                 } catch (const KernelError &) {
                 }
             }
+            if (part != nullptr && !graphics.isEmpty()) {
+                shown = signatures(*part);
+            }
             given.insert(file, graphics);
             file_bodies.insert(file, shown);
         }
+        if (given[file].isEmpty()) {
+            continue;   // nothing to hand over
+        }
+        if (!own_signatures) {
+            own_signatures = signatures(assembly);
+        }
         const QString to = QString::fromStdString(uid);
         const Signature *mine = nullptr;
-        for (const auto &entry : own_signatures) {
+        for (const auto &entry : *own_signatures) {
             if (entry.first == to) {
                 mine = &entry.second;
             }
@@ -5007,10 +5150,38 @@ QString NgShell::circle_through(const QString &target, const QString &source) {
 std::array<double, 16> NgShell::frame_of(Doc &part) {
     std::array<double, 16> world = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     const QString own = QFileInfo(QString::fromStdString(part.document->path())).absoluteFilePath();
+    if (const QString clicked = clicked_instance(part); !clicked.isEmpty()) {
+        const NgPartRef ref{part.context_component.toStdString(), clicked.toStdString(), {}};
+        return part.context->document->placement_of(ref);   // the one clicked, not the first placement of the file
+    }
     if (part_world(*part.context->document, own, world, world)) {
         return world;
     }
     return part.context->document->placement_of(context_ref(part));   // an internal component of the assembly
+}
+
+QString NgShell::clicked_instance(Doc &part) {
+    if (part.context == nullptr || part.context_occurrence.isEmpty()) {
+        return QString();
+    }
+    NgDocument &assembly = *part.context->document;
+    const QJsonObject components = QJsonDocument::fromJson(QByteArray::fromStdString(assembly.query(R"({"query":"components"})"))).object();
+    const QDir home = QFileInfo(QString::fromStdString(assembly.path())).dir();
+    const QString own = QFileInfo(QString::fromStdString(part.document->path())).absoluteFilePath();
+    for (const QJsonValue &value : components.value(QStringLiteral("occurrences")).toArray()) {
+        const QJsonObject occurrence = value.toObject();
+        if (occurrence.value(QStringLiteral("uid")).toString() != part.context_occurrence) {
+            continue;
+        }
+        for (const QJsonValue &component : components.value(QStringLiteral("components")).toArray()) {
+            if (component.toObject().value(QStringLiteral("uid")) == occurrence.value(QStringLiteral("component"))) {
+                const QString link = component.toObject().value(QStringLiteral("link")).toString();
+                const QString file = QFileInfo(QDir::isRelativePath(link) ? home.filePath(link) : link).absoluteFilePath();
+                return !link.isEmpty() && file == own ? part.context_occurrence : QString();
+            }
+        }
+    }
+    return QString();
 }
 
 std::array<double, 16> NgShell::placement_between_files(Doc &part, const QString &source_file, const NgPartRef &fallback) {
@@ -5048,6 +5219,13 @@ void NgShell::select_assembly_row_of(Doc &doc, const QString &file) {
 }
 
 namespace {
+
+// The colours to pick from, for the bar of a drawing and for Look in the right-click menu: the pure basic ones first
+// (black, white, red, green, blue, yellow ...), then their darker and lighter kin.
+const QColor kPalette[] = {QColor(255, 255, 255), QColor(0, 0, 0),     QColor(255, 0, 0),     QColor(0, 255, 0),
+                           QColor(0, 0, 255),     QColor(255, 255, 0), QColor(0, 255, 255),   QColor(255, 0, 255),
+                           QColor(200, 200, 204), QColor(120, 120, 128), QColor(255, 128, 0), QColor(0, 128, 0),
+                           QColor(0, 0, 128),     QColor(128, 0, 128), QColor(150, 110, 70),  QColor(180, 210, 240)};
 
 QPixmap color_swatch(const QColor &color, const QSize &size = QSize(34, 16), bool active = true) {
     QPixmap pixmap(size);
@@ -5156,16 +5334,12 @@ void NgShell::build_graphic_bar() {
     auto *grid = new QGridLayout(palette_widget);
     grid->setContentsMargins(6, 6, 6, 6);
     grid->setSpacing(3);
-    const QColor palette[] = {QColor(200, 200, 204), QColor(120, 120, 128), QColor(30, 30, 34), QColor(255, 255, 255),
-                              QColor(220, 60, 50), QColor(240, 140, 40), QColor(245, 215, 70), QColor(110, 180, 80),
-                              QColor(60, 160, 140), QColor(70, 140, 230), QColor(60, 80, 190), QColor(150, 90, 200),
-                              QColor(230, 120, 170), QColor(150, 110, 70), QColor(180, 210, 240), QColor(250, 225, 190)};
     for (int i = 0; i < 16; ++i) {
         auto *chip = new QToolButton(palette_widget);
-        chip->setIcon(QIcon(color_swatch(palette[i], QSize(18, 18))));
+        chip->setIcon(QIcon(color_swatch(kPalette[i], QSize(18, 18))));
         chip->setIconSize(QSize(18, 18));
         chip->setAutoRaise(true);
-        connect(chip, &QToolButton::clicked, this, [this, palette_menu, color = palette[i]] {
+        connect(chip, &QToolButton::clicked, this, [this, palette_menu, color = kPalette[i]] {
             palette_menu->close();
             apply_graphic(NgGraphicField::Color, QVariant::fromValue(color));
         });
@@ -5510,23 +5684,19 @@ void NgShell::fill_look_menu(QMenu &menu, QMenu &root, Doc &doc, const LookLevel
             }
         });
     };
-    static const QColor palette[] = {QColor(200, 200, 204), QColor(120, 120, 128), QColor(30, 30, 34), QColor(255, 255, 255),
-                                     QColor(220, 60, 50), QColor(240, 140, 40), QColor(245, 215, 70), QColor(110, 180, 80),
-                                     QColor(60, 160, 140), QColor(70, 140, 230), QColor(60, 80, 190), QColor(150, 90, 200),
-                                     QColor(230, 120, 170), QColor(150, 110, 70), QColor(180, 210, 240), QColor(250, 225, 190)};
     auto *chips = new QWidget(&menu);
     auto *grid = new QGridLayout(chips);
     grid->setContentsMargins(8, 6, 8, 4);
     grid->setSpacing(3);
     for (int i = 0; i < 16; ++i) {
         auto *chip = new QToolButton(chips);
-        chip->setIcon(QIcon(color_swatch(palette[i], QSize(18, 18))));
+        chip->setIcon(QIcon(color_swatch(kPalette[i], QSize(18, 18))));
         chip->setIconSize(QSize(18, 18));
         chip->setAutoRaise(true);
         chip->setObjectName(QStringLiteral("look_chip_%1").arg(i));
         QMenu *top = &root;
         QMenu *own = &menu;
-        connect(chip, &QToolButton::clicked, this, [give, top, own, color = palette[i]] {
+        connect(chip, &QToolButton::clicked, this, [give, top, own, color = kPalette[i]] {
             own->close();
             top->close();
             give(NgGraphicField::Color, QVariant::fromValue(color));
@@ -5939,6 +6109,7 @@ NgShell::Doc *NgShell::add_document(std::unique_ptr<NgDocument> document,
     // window shows none of them.
     doc->viewer->set_datum_planes(
         !doc->document->is_product());
+    doc->viewer->set_hidden_kinds(hidden_kinds_);
     connect(doc->viewer, &NgViewer::tool_done, this, &NgShell::uncheck_tools);
     // Graphic Properties follows what is selected, in the picture or in the tree.
     connect(doc->viewer, &NgViewer::body_picked, this, [this](const QString &) { QTimer::singleShot(0, this, [this] { update_graphic_bar(); measure_feed(); }); });
@@ -6343,6 +6514,12 @@ NgShell::Doc *NgShell::add_document(std::unique_ptr<NgDocument> document,
         }
     });
     connect(doc->viewer, &NgViewer::context_menu_requested, this, [this, doc](const QPoint &global) {
+        // While a view's direction is waited for, the menu offers the view as the 3D window shows it.
+        if (orientation_.active && orientation_.doc == doc && orientation_.menu) {
+            const auto menu = orientation_.menu;   // choosing destroys the wait and this function with it
+            menu(global);
+            return;
+        }
         // A right click on a body or a plane in the picture: the same menu as the tree row of that element.
         const QScopedValueRollback<bool> from_view(menu_from_view_, true);
         const QModelIndex index = doc->tree->selected_index();
@@ -6384,11 +6561,12 @@ NgShell::Doc *NgShell::add_document(std::unique_ptr<NgDocument> document,
         if (found == docs_.end()) {
             return;
         }
+        (*found)->window = nullptr;   // gone already
         close_drawings_of(*found);   // their sheets stand on this document's kernel
         delete (*found)->context;   // the assembly parked behind a part that was being edited
         delete *found;   // the view left with the window, the kernel's side goes here
         docs_.erase(found);
-        if (docs_.empty()) {
+        if (docs_.empty() && drawings_.empty()) {
             show_start_page(true);
         }
         show_document_name();
@@ -6440,6 +6618,10 @@ bool NgShell::openPath(const QString &requested) {
     // The ring at once: left to itself Windows shows it only when the window has not answered for some seconds.
     QApplication::setOverrideCursor(Qt::WaitCursor);
     auto busy = qScopeGuard([] { QApplication::restoreOverrideCursor(); });
+    // A drawing file whose model is not where it says: asked where it is now.
+    if (is_drawing_file(path)) {
+        return find_drawing_model(path) && open_drawing_file(path);
+    }
     std::unique_ptr<NgDocument> document;
     // A neutral file's free points: the kernel reads bodies only, so they are read beside it.
     const bool cad = is_cad_import_file(path);   // another CAD system's design, replayed with its history
@@ -6578,6 +6760,9 @@ bool NgShell::openPath(const QString &requested) {
     Doc *made = add_document(std::move(document), imported ? QFileInfo(path).completeBaseName() : QFileInfo(path).fileName(),
                              QStringLiteral("%1 %2").arg(imported ? QCoreApplication::translate("cadcat", "Imported") : QCoreApplication::translate("cadcat", "Opened"),
                                                          QFileInfo(path).fileName()));
+    if (made != nullptr && is_drawing_file(path)) {
+        open_first_drawing(*made);
+    }
     if (made != nullptr && cad) {
         show_import_report(QFileInfo(path).fileName(), import_report);
     }
@@ -6631,7 +6816,7 @@ void NgShell::show_import_report(const QString &file, const QJsonObject &report)
 void NgShell::open_document() {
     const QString path = QFileDialog::getOpenFileName(
         this, QStringLiteral("Open"), QString(),
-        QCoreApplication::translate("cadcat", "Modeleta designs (*.mlpart *.mlasm *.mitpart *.mitproduct *.mitcad);;All files (*)"));
+        QCoreApplication::translate("cadcat", "Modeleta designs (*.mlpart *.mlasm *.mldrw *.mitpart *.mitproduct *.mitcad);;All files (*)"));
     if (!path.isEmpty()) {
         openPath(path);
     }
@@ -6660,6 +6845,9 @@ bool NgShell::save_document(bool as) {
 }
 
 bool NgShell::save_doc(Doc &doc, bool as) {
+    if (doc.document->drawing_file()) {
+        return save_drawing(doc, as);
+    }
     QString path = QString::fromStdString(doc.document->path());
     if (in_session(path)) {
         const bool root = is_session_root(path);
@@ -6826,10 +7014,19 @@ void NgShell::refresh_session_files() {
         return nullptr;
     };
     QStringList files;
+    // Only in a folder whose assembly is still a temporary one and where something was saved: elsewhere the files are
+    // as the split wrote them, or nobody reads them any more (saved out), and each takes seconds to open.
+    QSet<QString> stale;
+    for (const QString &root : session_roots_) {
+        const QString folder = QFileInfo(root).absolutePath();
+        if (session_edited_.contains(folder)) {
+            stale.insert(folder);
+        }
+    }
     QDirIterator found(session_root(), {QStringLiteral("*.mlasm")}, QDir::Files, QDirIterator::Subdirectories);
     while (found.hasNext()) {
         const QString path = found.next();
-        if (!is_session_root(path)) {
+        if (!is_session_root(path) && stale.contains(QFileInfo(path).absolutePath())) {
             files << path;
         }
     }
@@ -6877,6 +7074,32 @@ bool NgShell::in_session(const QString &path) const {
 
 namespace {
 
+// The sub-assemblies the kernel does not make a file of: those that place a part more than once (screws), directly or
+// below. Such a one stays inside its assembly; its parts are files of their own all the same.
+QSet<QString> repeating_components(const QJsonArray &occurrences) {
+    QSet<QString> repeating;
+    const auto inside = [](auto &&self, const QJsonArray &nodes, QStringList &out) -> void {
+        for (const QJsonValue &value : nodes) {
+            out << value.toObject().value(QStringLiteral("component")).toString();
+            self(self, value.toObject().value(QStringLiteral("children")).toArray(), out);
+        }
+    };
+    const auto find = [&repeating, &inside](auto &&self, const QJsonArray &nodes) -> void {
+        for (const QJsonValue &value : nodes) {
+            const QJsonObject node = value.toObject();
+            const QJsonArray children = node.value(QStringLiteral("children")).toArray();
+            QStringList below;
+            inside(inside, children, below);
+            if (QSet<QString>(below.begin(), below.end()).size() < below.size()) {
+                repeating.insert(node.value(QStringLiteral("component")).toString());
+            }
+            self(self, children);
+        }
+    };
+    find(find, occurrences);
+    return repeating;
+}
+
 // A component's name as a file name: a STEP may name one "=>[0:1:1:214]".
 QString file_name_of(const QString &name) {
     QString out;
@@ -6890,8 +7113,8 @@ QString file_name_of(const QString &name) {
     return out.isEmpty() ? QStringLiteral("Part") : out.left(120);
 }
 
-// Above this many components an import is not split into files of its own at once (minutes for a mould): a part is made a
-// file when it is first opened.
+// Above this many components an import is not split into files at once (minutes for a mould): a part is made a file when it is
+// first opened or saved. The tree shows the same rows either way (NgTreeModel).
 const int kSplitAtImport = qEnvironmentVariableIsSet("MODELETA_DEBUG_SPLIT_LIMIT") ? qEnvironmentVariableIntValue("MODELETA_DEBUG_SPLIT_LIMIT") : 60;
 
 }  // namespace
@@ -6934,26 +7157,7 @@ void NgShell::split_into_session(Doc &doc, const QString &stem) {
         walk(walk, components.value(QStringLiteral("occurrences")).toArray(), 0);
         // The kernel does not make a file of a sub-assembly that places a part in it more than once (screws): such a
         // sub-assembly stays inside the assembly, its parts are files of their own all the same.
-        QSet<QString> repeating;
-        const auto inside = [](auto &&self, const QJsonArray &nodes, QStringList &out) -> void {
-            for (const QJsonValue &value : nodes) {
-                out << value.toObject().value(QStringLiteral("component")).toString();
-                self(self, value.toObject().value(QStringLiteral("children")).toArray(), out);
-            }
-        };
-        const auto find_repeating = [&repeating, &inside](auto &&self, const QJsonArray &nodes) -> void {
-            for (const QJsonValue &value : nodes) {
-                const QJsonObject node = value.toObject();
-                const QJsonArray children = node.value(QStringLiteral("children")).toArray();
-                QStringList below;
-                inside(inside, children, below);
-                if (QSet<QString>(below.begin(), below.end()).size() < below.size()) {
-                    repeating.insert(node.value(QStringLiteral("component")).toString());
-                }
-                self(self, children);
-            }
-        };
-        find_repeating(find_repeating, components.value(QStringLiteral("occurrences")).toArray());
+        const QSet<QString> repeating = repeating_components(components.value(QStringLiteral("occurrences")).toArray());
         struct Row {
             QString uid, name, kind;
             int depth = 0;
@@ -7131,6 +7335,16 @@ void NgShell::update_titles() {
         doc->window->setWindowTitle(doc->base_name + (session ? QCoreApplication::translate("cadcat", " (not saved)") : QString())
                                     + (changed ? QStringLiteral(" *") : QString()));
     }
+    for (DrawingWindow &drawing : drawings_) {
+        if (drawing.owner->document->drawing_file()) {
+            const bool unsaved = in_session(QString::fromStdString(drawing.owner->document->path()));
+            drawing.window->setWindowTitle(QStringLiteral("%1 - %2%3").arg(drawing.owner->base_name
+                                               + (unsaved ? QCoreApplication::translate("cadcat", " (not saved)") : QString())
+                                               + (drawing.owner->document->model_stale()
+                                                      ? QCoreApplication::translate("cadcat", " (model changed)") : QString()), drawing.content->name(),
+                                           drawing.owner->document->modified() ? QStringLiteral(" *") : QString()));
+        }
+    }
 }
 
 bool NgShell::confirm_close(Doc &doc) {
@@ -7178,6 +7392,11 @@ bool NgShell::confirm_close(Doc &doc) {
 }
 
 void NgShell::save_all() {
+    for (Doc *doc : drawing_docs_) {
+        if (doc->document->modified() && !save_drawing(*doc, false)) {
+            return;
+        }
+    }
     // Parts first, in every window (also the parts of an assembly edited in its window), then the assemblies.
     for (Doc *doc : docs_) {
         if (!doc->document->is_product() && !save_window_session(*doc)) {
@@ -7553,8 +7772,24 @@ void NgShell::save_management(const QString &automatic_folder) {
     }
     std::stable_sort(component_rows.begin(), component_rows.end(),
                      [](const NgSaveEntry &a, const NgSaveEntry &b) { return a.depth > b.depth; });
+    // The view and the tree are drawn once, after all the files: a redraw after each took seconds per ten files.
+    QHash<Doc *, QSet<QString>> stay;   // of each assembly, the sub-assemblies that cannot be files of their own
+    QStringList kept, failed;
+    QSet<Doc *> written;
     for (const NgSaveEntry &entry : component_rows) {
         Doc *owner = docs_[entry.owner];
+        if (!stay.contains(owner)) {
+            try {
+                stay.insert(owner, repeating_components(QJsonDocument::fromJson(QByteArray::fromStdString(owner->document->query(
+                                                            R"({"query":"components"})"))).object().value(QStringLiteral("occurrences")).toArray()));
+            } catch (const KernelError &) {
+                stay.insert(owner, {});
+            }
+        }
+        if (stay.value(owner).contains(entry.component)) {
+            kept << entry.name;
+            continue;
+        }
         // The links a written file holds are relative to the folder of the product that owns it.
         QString base = owner->document->path().empty()
                            ? QString()
@@ -7574,11 +7809,13 @@ void NgShell::save_management(const QString &automatic_folder) {
                 command.insert(QStringLiteral("base"), base);
             }
             owner->document->command(QJsonDocument(command).toJson(QJsonDocument::Compact).toStdString());
-            refresh_document(*owner, false);
+            written.insert(owner);
         } catch (const KernelError &error) {
-            report_error(QString::fromStdString(error.what()));
-            return;
+            failed << QString::fromStdString(error.what());   // the rest are saved all the same
         }
+    }
+    for (Doc *owner : written) {
+        refresh_document(*owner, false);
     }
     for (const NgSaveEntry &entry : entries) {
         if (entry.doc < 0 || entry.action.isEmpty()) {
@@ -7607,6 +7844,22 @@ void NgShell::save_management(const QString &automatic_folder) {
     show_document_name();
     refresh_linking_products(nullptr);
     hint_->setText(QCoreApplication::translate("cadcat", "Saved"));
+    for (const QString &name : kept) {
+        log_line(QStringLiteral("save management: %1 stays inside its assembly (a part placed more than once)").arg(name));
+    }
+    for (const QString &problem : failed) {
+        log_line(QStringLiteral("save management: %1").arg(problem));
+    }
+    if (automatic_folder.isEmpty() && !(kept.isEmpty() && failed.isEmpty())) {
+        QStringList said;
+        if (!kept.isEmpty()) {
+            said << QCoreApplication::translate("cadcat", "These sub-assemblies place a part more than once and stay inside their assembly:\n%1").arg(kept.join(QLatin1Char('\n')));
+        }
+        if (!failed.isEmpty()) {
+            said << QCoreApplication::translate("cadcat", "Not saved as files of their own:\n%1").arg(failed.join(QLatin1Char('\n')));
+        }
+        QMessageBox::information(this, QCoreApplication::translate("cadcat", "Save Management"), said.join(QStringLiteral("\n\n")));
+    }
 }
 
 void NgShell::set_document(std::unique_ptr<NgDocument> document, const QString &hint) {
@@ -7796,6 +8049,9 @@ bool NgShell::dump_tree(const QString &path) {
 void NgShell::remember_recent(const QString &path) {
     if (in_session(path)) {
         return;   // a file of the session goes when the program ends
+    }
+    if (qEnvironmentVariableIsSet("MODELETA_DEBUG_DRAWING_FILE")) {
+        return;   // a check's own files are not the user's recent ones
     }
     const QString native = QDir::toNativeSeparators(QFileInfo(path).absoluteFilePath());
     recent_.removeAll(native);
@@ -8065,7 +8321,8 @@ void NgShell::refresh_document(Doc &doc, bool fit) {
             if (doc.context != nullptr) {
                 // A part edited in its assembly: the wireframe of the other parts is there to be seen and clicked as well.
                 const std::array<double, 16> frame = inverse_rigid(frame_of(doc));
-                append_assembly_wireframe(*doc.context->document, frame, QFileInfo(QString::fromStdString(doc.document->path())).absoluteFilePath(), items);
+                append_assembly_wireframe(*doc.context->document, frame, QFileInfo(QString::fromStdString(doc.document->path())).absoluteFilePath(), items, 0, nullptr,
+                                          false, false, clicked_instance(doc));
             }
             doc.viewer->set_construction(std::move(items));
         } catch (const KernelError &) {
@@ -8247,6 +8504,37 @@ void NgShell::apply_tree(Doc &doc, const NgTreeNode &tree) {
 
 namespace {
 
+// What a linked file answered, kept while neither it nor a file it links changes: a mould has over a hundred files, and
+// opening them all again for every redraw of the tree took many seconds.
+struct ReadFile {
+    QVector<QPair<QString, QPair<qint64, qint64>>> stamps;   // the file and the files it links: when changed, how long
+    cadcat::NgLinkedAnswers answers;
+};
+
+QPair<qint64, qint64> stamp_of(const QString &file) {
+    const QFileInfo info(file);
+    return {info.lastModified().toMSecsSinceEpoch(), info.size()};
+}
+
+// The files a file links, directly and below, with their stamps (from the answers already read).
+void stamp_links(const QString &owner_file, const QJsonObject &components, const QHash<QString, ReadFile> &known,
+                 QVector<QPair<QString, QPair<qint64, qint64>>> &stamps) {
+    const QDir folder = QFileInfo(owner_file).absoluteDir();
+    for (const QJsonValue &value : components.value(QStringLiteral("components")).toArray()) {
+        const QString link = value.toObject().value(QStringLiteral("link")).toString();
+        if (link.isEmpty()) {
+            continue;
+        }
+        const QString file = QFileInfo(folder.filePath(link)).absoluteFilePath();
+        const auto below = known.constFind(file);
+        if (below != known.constEnd()) {
+            stamps += below->stamps;
+        } else {
+            stamps.append({file, stamp_of(file)});
+        }
+    }
+}
+
 // The classic session: every file a product links is a document of its own. The ones that hold
 // placements are read on the side (opened without a window) so the product's tree can show what
 // the kernel leaves out of a linked component. Each component gets `link_abs`, its file's absolute path.
@@ -8269,7 +8557,18 @@ void read_links(const QString &owner_file, QJsonObject &components,
         if (linked.contains(file) || !QFileInfo::exists(file)) {
             continue;
         }
+        static QHash<QString, ReadFile> known;
+        const auto kept = known.constFind(file);
+        if (kept != known.constEnd()
+            && std::all_of(kept->stamps.begin(), kept->stamps.end(), [](const auto &one) { return stamp_of(one.first) == one.second; })) {
+            cadcat::NgLinkedAnswers sub = kept->answers;
+            linked.insert(file, sub);
+            read_links(file, sub.components, linked, depth + 1);
+            linked[file] = sub;
+            continue;
+        }
         try {
+            const QPair<qint64, qint64> stamp = stamp_of(file);
             const std::unique_ptr<NgDocument> other = NgDocument::open(file.toStdString());
             const auto ask = [&other](const char *json) {
                 return QJsonDocument::fromJson(QByteArray::fromStdString(other->query(json)));
@@ -8280,9 +8579,13 @@ void read_links(const QString &owner_file, QJsonObject &components,
             if (!other->is_product()) {
                 sub.timeline = ask(R"({"query":"timeline"})").object();
             }
+            const cadcat::NgLinkedAnswers answered = sub;
             linked.insert(file, sub);   // before the recursion: a file that links itself ends here
             read_links(file, sub.components, linked, depth + 1);
             linked[file] = sub;
+            ReadFile read{{{file, stamp}}, answered};
+            stamp_links(file, answered.components, known, read.stamps);
+            known.insert(file, read);
         } catch (const std::exception &) {
             // A file that does not open stays what the kernel shows: one component with its bodies.
         }
@@ -8313,6 +8616,7 @@ void NgShell::rebuild_tree(Doc &doc) {
             }
             return rows;
         }();
+        answers.analyses = ask(R"({"query":"analyses"})").array();
         for (const QJsonValue &value : doc.measures) {
             const QJsonObject record = value.toObject();
             QString shown = record.value(QStringLiteral("label")).toString();
@@ -8503,13 +8807,66 @@ void NgShell::rebuild_tree(Doc &doc) {
     if (!product && doc.context != nullptr) {
         tree = context_tree(doc, tree);   // the part edited in its product: the product's tree, this part's tree in its place
     }
+    if (hidden_kinds_ != 0 && doc.viewer != nullptr) {
+        // What View > Show / Hide took out of the picture stands grey, like anything hidden.
+        QSet<QString> names = doc.viewer->names_hidden_by_kind();
+        if ((hidden_kinds_ & NgViewer::HideSurfaces) != 0) {
+            // The picture knows an assembly's surfaces only as the assembly's bodies; a part's own rows are told from its file.
+            for (auto part = answers.linked.cbegin(); part != answers.linked.cend(); ++part) {
+                QHash<QString, bool> sheets;   // by the feature that made the bodies: all of them surfaces
+                for (const QJsonValue &value : part.value().bodies) {
+                    const QJsonObject body = value.toObject();
+                    const QString feature = body.value(QStringLiteral("uid")).toString().section(QLatin1Char('.'), 0, 0);
+                    sheets.insert(feature, sheets.value(feature, true) && body.value(QStringLiteral("kind")).toString() == QLatin1String("sheet"));
+                }
+                for (auto it = sheets.cbegin(); it != sheets.cend(); ++it) {
+                    if (it.value()) {
+                        names.insert(QStringLiteral("ctx:%1|%2").arg(part.key(), it.key()));
+                    }
+                }
+            }
+        }
+        const std::function<void(NgTreeNode &)> dim = [&](NgTreeNode &node) {
+            for (NgTreeNode &child : node.children) {
+                dim(child);
+            }
+            bool hidden = node.kind == NgNodeKind::Datum && !node.plane.isEmpty() && (hidden_kinds_ & NgViewer::HideOriginPlanes) != 0;
+            if (node.kind == NgNodeKind::Feature || node.kind == NgNodeKind::Body || node.kind == NgNodeKind::PartBody) {
+                hidden = (!node.uid.isEmpty() && names.contains(node.uid)) || (!node.context_key.isEmpty() && names.contains(node.context_key));
+            } else if (node.kind == NgNodeKind::GeoSet && !node.children.isEmpty()) {
+                hidden = std::all_of(node.children.cbegin(), node.children.cend(), [](const NgTreeNode &child) { return child.state == NgNodeState::Hidden; });
+            }
+            if (hidden && (node.state == NgNodeState::Normal || node.state == NgNodeState::Warning)) {
+                node.state = NgNodeState::Hidden;
+            }
+        };
+        dim(tree);
+    }
+    {
+        const std::function<void(NgTreeNode &)> dim_marks = [&](NgTreeNode &node) {
+            for (NgTreeNode &child : node.children) {
+                dim_marks(child);
+            }
+            if (node.kind == NgNodeKind::Constraint && !node.item_id.startsWith(QLatin1String("rigid:"))
+                && (node.state == NgNodeState::Normal || node.state == NgNodeState::Warning)
+                && ((hidden_kinds_ & NgViewer::HideConstraintMarks) != 0
+                    || (node.item_id.startsWith(QLatin1String("ground:")) && doc.hidden_grounds.contains(node.item_id.mid(7))))) {
+                node.state = NgNodeState::Hidden;
+            }
+        };
+        dim_marks(tree);
+    }
+    const bool first_tree = doc.tree_model->rowCount() == 0;
     apply_tree(doc, tree);
     if (!product && doc.context != nullptr) {
         doc.tree->expand_all();
     }
     if (product && NgTreeSettings::load().expand_product) {
         doc.tree->expand_all();   // a new product opens to show its parts
+    } else if (product && first_tree) {
+        doc.tree->collapse_all();   // the parts listed, each closed; from then on the person's own folding stays
     }
+    sync_section(doc);
 }
 
 
@@ -8582,6 +8939,10 @@ void NgShell::on_tree_double_click(Doc &doc, const QModelIndex &index) {
     QString kind = item->data(KindRole).toString();
     if (kind == QLatin1String("drawing")) {
         open_drawing(doc, item->data(UidRole).toString());
+        return;
+    }
+    if (kind == QLatin1String("analysis")) {
+        open_section(item->data(UidRole).toString());
         return;
     }
     if (kind == QLatin1String("measure")) {
@@ -8942,7 +9303,11 @@ void NgShell::enter_part(Doc &window, const QString &component, const QString &n
     clear_part_state(*shown);
     load_part_state(*shown);
     shown->viewer->set_datum_planes(true);
-    refresh_document(*shown, true);
+    // The part is drawn in its own coordinates, the assembly around it: the camera goes with them, so nothing moves on the
+    // screen. The assembly's constraint marks are its own and step aside.
+    shown->viewer->set_constraint_marks({});
+    shown->viewer->carry_camera(inverse_rigid(frame_of(*shown)));
+    refresh_document(*shown, false);
     activate_workbench(shown);
     update_titles();
     statusBar()->showMessage(QCoreApplication::translate("cadcat", "%1 is edited in %2").arg(name, parked->base_name), 4000);
@@ -8957,6 +9322,7 @@ void NgShell::leave_part(Doc &window, bool refresh) {
         shown->sketcher->end();
     }
     save_part_state(*shown);
+    shown->viewer->carry_camera(frame_of(*shown));   // back into the assembly's coordinates
     Doc::PartSession session;
     session.document = std::move(shown->document);
     session.sketcher = shown->sketcher;
@@ -9030,7 +9396,17 @@ void NgShell::refresh_context(Doc &part) {
         if (part.context != nullptr) {
             const QString own = QFileInfo(QString::fromStdString(part.document->path())).absoluteFilePath();
             std::array<double, 16> world = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-            if (part_world(*part.context->document, own, world, world)) {
+            if (const QString clicked = clicked_instance(part); !clicked.isEmpty()) {
+                // Only the clicked placement is left out: the other pieces of the same part stay around it.
+                std::vector<bool> skip;
+                const QJsonArray instances = QJsonDocument::fromJson(QByteArray::fromStdString(part.context->document->query(R"({"query":"instances"})"))).array();
+                for (const QJsonValue &value : instances) {
+                    if (value.toObject().value(QStringLiteral("visible")).toBool(true)) {
+                        skip.push_back(value.toObject().value(QStringLiteral("occurrence")).toString() == clicked);
+                    }
+                }
+                around = part.context->document->bodies_around_flags(skip, frame_of(part));
+            } else if (part_world(*part.context->document, own, world, world)) {
                 // Found by its file: also inside a sub-assembly linked from a file, where the bodies are merged.
                 around = part.context->document->bodies_around_flags(part_flags(*part.context->document, own), world);
             } else {
@@ -9107,7 +9483,7 @@ void NgShell::set_workbench_menu(const QString &id) {
     }
     const bool assembly = entry != nullptr && id == QLatin1String("product.assembly");
     insert_menu_->menuAction()->setVisible(entry != nullptr);
-    tools_menu_->menuAction()->setVisible(entry != nullptr);
+    tools_menu_->menuAction()->setVisible(false);   // its entries are not made yet; Options is in the menu bar's Tools
     analyze_menu_->menuAction()->setVisible(entry != nullptr);   // Part Design has its Analyze menu too (the measures)
     for (QAction *action : assembly_edit_actions_) {
         action->setVisible(assembly);
@@ -9209,17 +9585,18 @@ void NgShell::set_workbench_menu(const QString &id) {
     } else if (id == QLatin1String("product.assembly")) {
         // The Assembly Design page. P3 and P6 wake these entries; the
         // Product Structure toolbar will repeat Component later.
+        insert_menu_->addAction(tr("Insert &Part..."), this, [this] { open_insert(); });
         auto *component_menu = insert_menu_->addMenu(tr("Co&mponent"));
         component_menu->addAction(tr("New Component..."), this, [this] { new_component(); });
         component_menu->addAction(tr("Existing Component..."), this,
                                   [this] { insert_existing_component(); });
         insert_menu_->addSeparator();
-        insert_menu_->addAction(tr("&Coincidence..."), this, [this] { insert_constraint(QStringLiteral("coincidence")); });
-        insert_menu_->addAction(tr("Co&ntact..."), this, [this] { insert_constraint(QStringLiteral("contact")); });
-        insert_menu_->addAction(tr("&Offset..."), this, [this] { insert_constraint(QStringLiteral("offset")); });
-        insert_menu_->addAction(tr("An&gle..."), this, [this] { insert_constraint(QStringLiteral("angle")); });
-        insert_menu_->addAction(tr("Fix &Together"), this, [this] { fix_together(); });
-        insert_menu_->addAction(tr("F&ix"), this, [this] { fix_component(); });
+        insert_menu_->addAction(toolbar_icon(QStringLiteral("asm_coincidence")), tr("&Coincidence..."), this, [this] { insert_constraint(QStringLiteral("coincidence")); });
+        insert_menu_->addAction(toolbar_icon(QStringLiteral("asm_contact")), tr("Co&ntact..."), this, [this] { insert_constraint(QStringLiteral("contact")); });
+        insert_menu_->addAction(toolbar_icon(QStringLiteral("asm_offset")), tr("&Offset..."), this, [this] { insert_constraint(QStringLiteral("offset")); });
+        insert_menu_->addAction(toolbar_icon(QStringLiteral("asm_angle")), tr("An&gle..."), this, [this] { insert_constraint(QStringLiteral("angle")); });
+        insert_menu_->addAction(toolbar_icon(QStringLiteral("asm_fix")), tr("&Ground / Release"), this, [this] { fix_component(); });
+        insert_menu_->addAction(toolbar_icon(QStringLiteral("asm_fix_together")), tr("Rigid Grou&p"), this, [this] { fix_together(); });
         grey_all(insert_menu_, {QT_TR_NOOP("&Quick Constraint")});
         insert_menu_->addSeparator();
         grey_all(insert_menu_, {QT_TR_NOOP("&Reuse Pattern..."), QT_TR_NOOP("Fast M&ulti-Instantiation"),
@@ -9240,10 +9617,11 @@ void NgShell::set_workbench_menu(const QString &id) {
         tools_menu_->addSeparator();
         tools_menu_->addAction(tr("&Options..."), this, [this] { open_options(); });
 
+        analyze_menu_->addAction(toolbar_icon(QStringLiteral("asm_clash")), tr("&Interference Check..."), this, [this] { open_clash(); });
+        analyze_menu_->addAction(toolbar_icon(QStringLiteral("asm_dof")), tr("Degrees of &freedom..."), this, [this] { open_dof(); });
         grey_all(analyze_menu_, {QT_TR_NOOP("Bill of Mate&rial..."), QT_TR_NOOP("&Update..."), QT_TR_NOOP("&Constraints..."),
-                                 QT_TR_NOOP("Degrees of &freedom..."), QT_TR_NOOP("Depe&ndencies..."),
-                                 QT_TR_NOOP("&Mechanical Structure..."), QT_TR_NOOP("Co&mpute Clash..."),
-                                 QT_TR_NOOP("Cla&sh...")});
+                                 QT_TR_NOOP("Depe&ndencies..."),
+                                 QT_TR_NOOP("&Mechanical Structure...")});
         analyze_menu_->addSeparator();
         analyze_menu_->addAction(tr("&Measure"), QKeySequence(Qt::Key_M), this, [this] { open_measure(); });
         analyze_menu_->addAction(tr("Measure &Inertia..."), this, [this] { open_inertia_analysis(); });
@@ -9263,7 +9641,7 @@ void NgShell::set_workbench_menu(const QString &id) {
         if (!insert_menu_->actions().isEmpty()) {
             insert_menu_->addSeparator();
         }
-        insert_menu_->addAction(tr("&Drawing"), this, [this] { new_drawing(); });
+        insert_menu_->addAction(tr("&Drawing"), this, [this] { add_drawing(); });
     }    statusBar()->showMessage(
         QStringLiteral("%1 (%2)").arg(QString::fromLatin1(entry->title), id), 3000);
 }
@@ -9343,6 +9721,23 @@ void NgShell::exec_tree_menu(QMenu &menu, const QPoint &global_pos) {
     }
     if (menu_doc_ != nullptr && menu_at_.isValid()) {
         add_appearance_menu(menu, *menu_doc_, menu_at_, menu_from_view_);
+    }
+    // Folding the tree from the row itself; from the 3D view there is no row to fold.
+    if (!menu_from_view_ && menu_doc_ != nullptr && menu_doc_->tree != nullptr && menu_at_.isValid()) {
+        NgTreeOverlay *const tree = menu_doc_->tree;
+        // The whole selection when the clicked row is one of several selected.
+        QModelIndexList rows = tree->selected_indexes();
+        const QModelIndex at = menu_at_;
+        if (!rows.contains(at)) {
+            rows = {at};
+        }
+        menu.addSeparator();
+        if (menu_doc_->tree_model->hasChildren(at)) {
+            menu.addAction(QCoreApplication::translate("cadcat", "Collapse Branch"), tree, [tree, rows] { tree->set_branches_open(rows, false); });
+            menu.addAction(QCoreApplication::translate("cadcat", "Expand Branch"), tree, [tree, rows] { tree->set_branches_open(rows, true); });
+        }
+        menu.addAction(QCoreApplication::translate("cadcat", "Collapse All Parts"), tree, [tree] { tree->collapse_all(); });
+        menu.addAction(QCoreApplication::translate("cadcat", "Expand Whole Tree"), tree, [tree] { tree->expand_all(); });
     }
     menu.exec(global_pos);
 }
@@ -9482,6 +9877,16 @@ void NgShell::hide_show_pressed() {
         }
         return;
     }
+    if (row.data(KindRole).toString() == QLatin1String("constraints_folder")) {
+        toggle_constraints(*doc, {});
+        return;
+    }
+    if (row.data(KindRole).toString() == QLatin1String("constraint")) {
+        const QString id = row.data(SketchItemRole).toString();
+        const QStringList chosen = chosen_constraints(*doc);
+        toggle_constraints(*doc, chosen.contains(id) ? chosen : QStringList{id});
+        return;
+    }
     if (set_assembly_rows_visible(*doc, row, row.data(NgTreeOverlay::DimRole).toBool())) {
         return;
     }
@@ -9506,6 +9911,10 @@ void NgShell::delete_pressed() {
         return;
     }
     if (doc->tree == nullptr) {
+        return;
+    }
+    if (const QStringList constraints = chosen_constraints(*doc); !constraints.isEmpty()) {
+        delete_constraints(*doc, constraints);
         return;
     }
     if (doc->document->is_product()) {
@@ -9639,6 +10048,13 @@ void NgShell::on_tree_menu(Doc &doc, const QModelIndex &at, const QPoint &global
     const QString uid = item->data(UidRole).toString();
     const bool suppressed = item->data(SuppressedRole).toBool();
 
+    if (kind == QLatin1String("analysis")) {
+        analysis_menu(doc, uid, global_pos);
+        return;
+    }
+    if (kind == QLatin1String("analysis_folder")) {
+        return;
+    }
     if (kind == QLatin1String("drawing")) {
         QMenu menu(this);
         menu.addAction(tr("Open"), this, [this, &doc, uid] { open_drawing(doc, uid); });
@@ -9729,6 +10145,12 @@ void NgShell::on_tree_menu(Doc &doc, const QModelIndex &at, const QPoint &global
         return;
     }
 
+    if (kind == QLatin1String("constraints_folder")) {
+        QMenu menu(this);
+        menu.addAction(QCoreApplication::translate("cadcat", "Hide/Show"), QKeySequence(Qt::Key_Space), this, [this, &doc] { toggle_constraints(doc, {}); });
+        exec_tree_menu(menu, global_pos);
+        return;
+    }
     if (kind == QLatin1String("constraint")) {
         // The classic right-click on a constraint: what is held against what, the elements lit, and delete.
         const QString id = item->data(SketchItemRole).toString();
@@ -9736,9 +10158,31 @@ void NgShell::on_tree_menu(Doc &doc, const QModelIndex &at, const QPoint &global
         const QString set = slash > 0 ? id.left(slash) : uid;
         const int number = slash > 0 ? id.mid(slash + 1).toInt() : 1;
         QMenu menu(this);
-        if (id.startsWith(QLatin1String("ground:"))) {
+        // Several rows chosen: the menu is about all of them.
+        if (const QStringList chosen = chosen_constraints(doc); chosen.size() > 1 && chosen.contains(id)) {
+            menu.addAction(QCoreApplication::translate("cadcat", "Hide/Show"), QKeySequence(Qt::Key_Space), this, [this, &doc, chosen] { toggle_constraints(doc, chosen); });
+            menu.addAction(tr("Delete"), QKeySequence(Qt::Key_Delete), this, [this, &doc, chosen] { delete_constraints(doc, chosen); });
+            exec_tree_menu(menu, global_pos);
+            return;
+        }
+        if (id.startsWith(QLatin1String("rigid:"))) {
+            // A Rigid Group row: deleting it lets the components move apart again.
+            menu.addAction(tr("Delete"), [this, &doc, uid] {
+                try {
+                    doc.document->command(command_json(kernel_command(QStringLiteral("delete_feature"), {{QStringLiteral("uid"), uid}})).toStdString());
+                    doc.viewer->drop_picks();
+                    refresh_document(doc, false);
+                    rebuild_tree(doc);
+                    keep_session(doc);
+                    update_titles();
+                } catch (const KernelError &error) {
+                    report_error(QString::fromStdString(error.what()));
+                }
+            });
+        } else if (id.startsWith(QLatin1String("ground:"))) {
             // A Fix row: the component held in place; deleting the row frees it.
             const QString occurrence = id.mid(7);
+            menu.addAction(QCoreApplication::translate("cadcat", "Hide/Show"), QKeySequence(Qt::Key_Space), this, [this, &doc, id] { toggle_constraints(doc, {id}); });
             menu.addAction(tr("Show Elements"), [this, &doc, occurrence] { light_fixed(doc, occurrence); });
             menu.addSeparator();
             menu.addAction(tr("Delete"), [this, &doc, occurrence] {
@@ -9756,7 +10200,7 @@ void NgShell::on_tree_menu(Doc &doc, const QModelIndex &at, const QPoint &global
             exec_tree_menu(menu, global_pos);
             return;
         }
-        menu.addAction(tr("Definition..."), [this, &doc, set, number, label = item->text()] { constraint_info(doc, set, number, label); });
+        menu.addAction(tr("Definition..."), [this, &doc, set, number, label = item->text()] { edit_constraint(doc, set, number, label); });
         // The classic Define In Work Object: the next command is made below this constraint (what comes after it waits, rolled back, until the work
         // object is the last one again).
         menu.addAction(tr("Define In Work Object"), [this, &doc, set] {
@@ -9774,6 +10218,7 @@ void NgShell::on_tree_menu(Doc &doc, const QModelIndex &at, const QPoint &global
                 report_error(QString::fromStdString(error.what()));
             }
         });
+        menu.addAction(QCoreApplication::translate("cadcat", "Hide/Show"), QKeySequence(Qt::Key_Space), this, [this, &doc, id] { toggle_constraints(doc, {id}); });
         menu.addAction(tr("Show Elements"), [this, &doc, set, number] { light_constraint(doc, set, number); });
         menu.addSeparator();
         menu.addAction(tr("Delete"), [this, &doc, set] {
@@ -10354,6 +10799,9 @@ void NgShell::on_tree_menu(Doc &doc, const QModelIndex &at, const QPoint &global
                     run(kernel_command(QStringLiteral("ground_occurrence"), {{QStringLiteral("occurrence"), uid}, {QStringLiteral("grounded"), !fixed}}));
                     hint_->setText(fixed ? QCoreApplication::translate("cadcat", "The component is free again") : QCoreApplication::translate("cadcat", "The component is fixed in space"));
                 });
+                if (chosen_components(doc).size() > 1) {
+                    menu.addAction(toolbar_icon(QStringLiteral("asm_fix_together")), tr("Rigid Grou&p"), this, [this] { fix_together(); });
+                }
                 menu.addAction(tr("Delete"), QKeySequence(Qt::Key_Delete), this, [this, &doc, uid] { delete_components(doc, {uid}); });
             }
         }
@@ -10564,6 +11012,17 @@ void NgShell::insert_existing_component() {
 void NgShell::undo_redo(bool redo) {
     Doc *doc = working_doc();
     if (doc == nullptr) {
+        return;
+    }
+    if (doc->document->drawing_file()) {
+        try {
+            doc->document->command(redo ? R"({"cmd":"redo"})" : R"({"cmd":"undo"})");
+            refresh_drawings(doc);
+        } catch (const KernelError &error) {
+            report_error(QString::fromStdString(error.what()));
+        }
+        update_titles();
+        update_undo_state(doc);
         return;
     }
     appearance_save();   // a colour the Appearance panel has not written yet is the step to take back
@@ -13152,7 +13611,12 @@ void NgShell::rename_selected() {
 
 void NgShell::show_document_name() {
     const Doc *doc = active_doc();
-    const std::string &path = doc == nullptr ? std::string() : doc->document->path();
+    std::string path = doc == nullptr ? std::string() : doc->document->path();
+    for (const DrawingWindow &drawing : drawings_) {
+        if (doc == nullptr && drawing.window == mdi_->activeSubWindow() && drawing.owner->document->drawing_file()) {
+            path = drawing.owner->document->path();
+        }
+    }
     const QString program = QStringLiteral("Modeleta %1").arg(QCoreApplication::applicationVersion());
     setWindowTitle(path.empty() ? program : QFileInfo(QString::fromStdString(path)).fileName() + QStringLiteral(" - ") + program);
 }

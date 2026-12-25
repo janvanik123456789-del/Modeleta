@@ -336,13 +336,34 @@ std::optional<BooleanResult> cut_within(const Shape& before, const Shape& after,
   if (around.empty()) {
     cut.touched.assign(targets.size(), false);
   } else {
+    // The pieces keep `after`'s face names (mitcad#2888): the removed
+    // material's faces that `after` gave it (a pocket's walls and floor,
+    // the chamfer on its rim) carry them, as in the cut of the whole
+    // bodies. A pattern built once renames them for each copy; without
+    // them its copies' faces had no names.
     BRep_Builder builder;
     TopoDS_Compound compound;
     builder.MakeCompound(compound);
+    std::vector<Shape::NamedFace> named;
+    bool valid = true;
     for (const ShapePtr& piece : around) {
       builder.Add(compound, piece->occt());
+      valid = valid && piece->checked_valid().value_or(false);
+      for (int i = 0; i < piece->face_count(); ++i) {
+        if (!piece->face_names(i).empty()) {
+          named.push_back({piece->face(i), piece->face_names(i)});
+        }
+      }
     }
-    cut = boolean(BooleanOp::Cut, targets, Shape(compound));
+    const Shape tool(compound, named);
+    // The pieces of one result the checker found valid (the clip), apart:
+    // so is their compound, and the cut passes by the faces it keeps of
+    // them (mitcad#5491: a thread's crest whole over all its turns, kept
+    // into the removed material, was checked again in full).
+    if (valid) {
+      tool.set_checked_valid(true);
+    }
+    cut = boolean(BooleanOp::Cut, targets, tool);
   }
   // A part of `before` in a box that `after` does not reach is removed
   // as it is.
@@ -436,6 +457,10 @@ BooleanResult removed_material(const Shape& before, const Shape& after, double s
     }
     return boolean(BooleanOp::Cut, {&before}, after);
   });
+}
+
+std::vector<int> faces_apart(const Shape& of, const Shape& from, double slack) {
+  return far_faces(of, from, slack, false);
 }
 
 std::optional<BooleanResult> join_near_copy(const Shape& body, const Shape& copy, double slack) {

@@ -170,16 +170,13 @@ mod tests {
         def.entities.push(Entity::point(EntityUid(2), [1.0, 0.0]));
         def.constraints.push(Constraint::new(
             ConstraintUid(4),
-            ConstraintKind::HorizontalPoints {
-                a: EntityUid(2),
-                b: EntityUid(7),
-            },
+            ConstraintKind::horizontal_points(EntityUid(2), EntityUid(7)),
         ));
         def.dimensions.push(Dimension::new(
             ConstraintUid(1),
             DimensionKind::Distance {
-                a: EntityUid(2),
-                b: EntityUid(2),
+                a: Ref::Point(EntityUid(2)),
+                b: Ref::Point(EntityUid(2)),
             },
             None,
         ));

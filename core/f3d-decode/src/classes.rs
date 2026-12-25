@@ -17,7 +17,10 @@ pub const OCCURRENCE_CONTAINER: &str = "904F885E-D859-4755-A7EF-6EBED8732FAD";
 pub const BREP_REF: &str = "40DCC3F41D-E94F-B3B1-3E95-9B6ABE572C";
 /// A component's body blob holder: references the [`BREP_REF`] object and
 /// the component (which references it back). Not in [`KNOWN`], whose
-/// classes count as known bytes in the coverage table.
+/// classes count as known bytes in the coverage table. The component's
+/// Bodies folder is an object of this class too, which lists its bodies
+/// and keeps the folder's light bulb
+/// ([`super::folders::folder_light_bulbs`], mitcad#2966).
 pub const BLOB_HOLDER: &str = "CD57BC48-50EC-47DC-975A-FB6DEA72F4DA";
 pub const SKETCH: &str = "44A64366-4BD3-4B24-881A-F94C206E8F2D";
 pub const SKETCH_FEATURE: &str = "8DA771B7-52ED-42FC-94E2-2353FE141373";
@@ -45,6 +48,10 @@ pub const SKETCH_CONSTRAINT: &str = "60403D47-0C49-49B0-BDE8-1679608164A2";
 /// [`SKETCH_CONSTRAINT`], mitcad#1177): it keeps each character's
 /// placement before its sketch reference.
 pub const TEXT_PATH_CONSTRAINT: &str = "9D30FCDC-EA07-4141-93E2-918B1A59E962";
+/// The tangency relation (a subclass of [`SKETCH_CONSTRAINT`], mitcad#4377):
+/// three bytes before its sketch reference say at which ends its curves
+/// touch and whether their directions agree there.
+pub const TANGENCY_CONSTRAINT: &str = "24DB790E-3DCD-4336-AFA3-6F119EF2239B";
 /// Base class of all sketch dimensions.
 pub const SKETCH_DIMENSION: &str = "855F0A64-6286-4FFC-B918-BC394F600107";
 pub const LINEAR_DIMENSION: &str = "8C780195-72C0-4A56-A911-E43AB14357F2";
@@ -88,10 +95,18 @@ pub const INT_HOLDER: &str = "A085449A-5144-4B2B-B455-7F7035A40559";
 /// the parameter holder, its default expression `1 mm` before the owner.
 /// Not in [`KNOWN`].
 pub const TEXT_HOLDER: &str = "E5460B7B-000B-4A70-AB52-4C2FCC470EB2";
-/// A `Geometry` object, one per design, that a sketch refers to right
-/// before its name and entity list (its own meaning is open); the sketch's
-/// light bulb comes before that reference (mitcad#6). Not in [`KNOWN`].
+/// A component's Sketches folder, one per component, that a sketch refers
+/// to right before its name and entity list; the sketch's light bulb comes
+/// before that reference (mitcad#6). The folder lists the component's
+/// sketches, ends with a reference to the component and keeps the folder's
+/// own light bulb ([`super::folders::folder_light_bulbs`],
+/// mitcad#2966). Not in [`KNOWN`].
 pub const SKETCH_NAME_ANCHOR: &str = "5275CBA4-3D7D-40DC-A651-1DFF3FC8AFBF";
+/// A component's Construction folder (mitcad#2966): lists its
+/// construction planes, axes and points, ends with a reference to the
+/// component and keeps the folder's light bulb
+/// ([`super::folders::folder_light_bulbs`]). Not in [`KNOWN`].
+pub const CONSTRUCTION_FOLDER: &str = "A8635B5F-1E2C-45FD-8BA9-0173B0FEB75E";
 /// A sketch offset (mitcad#36): its curves, chains, dimension, constraint
 /// and signed distance ([`super::sketch::offsets`]). Not in [`KNOWN`].
 pub const OFFSET: &str = "AFC07C10-99AC-5304-AE1B-DBEE335B0E43";
@@ -109,6 +124,9 @@ pub const MESH_GUID: &str = "A8338A26-5436-433C-8BAC-C3CF024AD595";
 /// A reference to [`MESH_GUID`] and the container's entry name
 /// `ParaMeshGeometry.<uuid>.paramesh`.
 pub const MESH_ENTRY: &str = "A1BAA3F6-4B67-4A0D-BACC-75F38A2230F3";
+/// A mesh body's wrapper: its first reference is the mesh body, which
+/// names it back (mitcad#2899: not a step on the body).
+pub const MESH_WRAPPER: &str = "E5B3F49A-D8D0-4EEF-BC2B-FCDDAEF9745E";
 
 /// Classes whose meaning is known, with the reference decoder's names.
 pub const KNOWN: &[(&str, &str)] = &[
@@ -287,13 +305,10 @@ pub const ITEM_CLASSES: &[(&str, &str)] = &[
     ("8DBAF917-44EA-4D28-8410-201D9454C98B", "Occurrence"),
     // Patterns of occurrences: inputs and copies are occurrences.
     (
-        "E8816367-E309-4C27-A220-7862EE1A3498",
+        RECTANGULAR_OCCURRENCE_PATTERN,
         "RectangularOccurrencePattern",
     ),
-    (
-        "85B1FC69-B27E-45F0-A531-385861034644",
-        "CircularOccurrencePattern",
-    ),
+    (CIRCULAR_OCCURRENCE_PATTERN, "CircularOccurrencePattern"),
     ("21E03EC1-0E53-406D-A852-6D088D4D1E95", "GroundOccurrence"),
     ("71BBEDD5-81F8-4585-816B-05908C207204", "MirrorComponent"),
     ("428956BD-1956-4BAF-A4F8-D01D0C465FF1", "DerivedContext"),
@@ -323,7 +338,32 @@ pub const ITEM_CLASSES: &[(&str, &str)] = &[
     // develops about a stationary face, and their refold.
     ("EC187027-FF97-48A3-8031-F923807E630B", "UnfoldFeature"),
     ("483D584F-29AA-46DA-ABA2-F139B0ED8100", "RefoldFeature"),
+    // Scales of bodies (mitcad#3935).
+    (SCALE, "ScaleFeature"),
+    // Replaced faces (mitcad#4376).
+    (REPLACE_FACE, "ReplaceFaceFeature"),
 ];
+
+/// A replace face (class version 1; mitcad#4376): after its root part `u8
+/// tangent chain` (1 adds the faces tangent to the replaced ones), `u32 n |
+/// n refs` to the input slots ([`BODY_INPUT`]) of its replacement (role 9:
+/// faces or a body; role 33: a construction plane), `u32 m | m refs` to the
+/// slots of the faces it replaces (role 16), a null GUID and the item's
+/// inputs: each slot followed by its members *(the reference models'
+/// replacements by a face of another body and by a surface, with the
+/// tangent chain on and off)*.
+pub const REPLACE_FACE: &str = "8BD31492-18F4-45C9-8512-D720CCFC2450";
+
+/// A scale of bodies (class version 3; mitcad#3935): after its root part
+/// `f64 factor` (0 when it scales along the axes), a reference to its
+/// [`KEY_POINT`] input (the point it scales about, whose entity reference
+/// names the origin or construction point), the holder of its factor (a
+/// `ScaleFactor` parameter) or of the three along the axes (`ScaleX`,
+/// `ScaleY`, `ScaleZ`), its body input slot, and the item's inputs before
+/// the tail: the holders, the slot, the body reference, the entity
+/// reference and the key point *(the reference models' uniform and
+/// non-uniform scales about the origin and about a construction point)*.
+pub const SCALE: &str = "D45FD6C4-161B-4240-BFAC-83A7C2C97A0C";
 
 /// A cylinder primitive (mitcad#154, mitcad#25): `u32 operation | u8 1 |
 /// refs`, a frame input among them, then `u8 flag | [f64[16]]`: the
@@ -455,6 +495,15 @@ pub const SNAPSHOT: &str = "8EE00B00-76BB-49AB-8C25-E837FEC5BDA5";
 /// [`OCCURRENCE`]s, or the item that made it), the component the path
 /// starts in, and per item that placed it the path's placement.
 pub const OCCURRENCE_PLACEMENTS: &str = "549FBB80-B890-473E-A5C0-415D3D9BF4E6";
+/// A rectangular pattern of occurrences (`RectangularOccurrencePattern`):
+/// its record names the occurrences it copies (through an
+/// [`OCCURRENCE_REF`]), not the copies. Each copy's
+/// [`OCCURRENCE_PLACEMENTS`] names no path, the pattern as its first item
+/// and the copy's stored transform as its matrix (mitcad#3674).
+pub const RECTANGULAR_OCCURRENCE_PATTERN: &str = "E8816367-E309-4C27-A220-7862EE1A3498";
+/// A circular pattern of occurrences (`CircularOccurrencePattern`), as
+/// [`RECTANGULAR_OCCURRENCE_PATTERN`].
+pub const CIRCULAR_OCCURRENCE_PATTERN: &str = "85B1FC69-B27E-45F0-A531-385861034644";
 
 // Inputs read from the learning dump (mitcad#96).
 
@@ -542,3 +591,42 @@ pub const DERIVED_CONTEXT: &str = "428956BD-1956-4BAF-A4F8-D01D0C465FF1";
 /// their own feature of a class based on [`BASE_FEATURE`], which holds the
 /// copied bodies.
 pub const BODY: &str = "D3937028-C20C-4E65-B010-94AD418A5C20";
+
+// Holes of printed circuit boards (mitcad#2493).
+
+/// The hole feature's class (`HoleFeature`).
+pub const HOLE: &str = "1C037A07-4A15-43F6-ABFC-BBF61B9038D4";
+/// A printed circuit board's hole (the timeline's `PCBHole<n>`): its class
+/// derives from [`HOLE`]'s and its record is a hole's, after a part of its
+/// own (a reference to a key point on the board's other face, which the
+/// item's input list repeats at its end). Its parameters are a hole's
+/// (`HoleDiameter`, `TipAngle`, `HoleDepth`: the board's thickness).
+pub const PCB_HOLE: &str = "3E2187AA-75CC-4375-A509-3909CA4BFA26";
+
+/// The decoder's type name of an item whose class it does not know by
+/// its GUID but by the class it derives from and whose record it keeps:
+/// [`PCB_HOLE`] is read as a `HoleFeature`.
+pub fn derived_name(guid: &str) -> Option<&'static str> {
+    (guid == PCB_HOLE).then_some("HoleFeature")
+}
+
+// Electronics boards (mitcad#3002).
+
+/// An electronics board item (`PCBFeature`): its record names the board's
+/// own extrusion first (an [`EXTRUDE`] object no timeline item lists, with
+/// the item tail the history's operation is numbered by: the outline
+/// sketch's profile extruded by the board's thickness, a new body), then
+/// the thickness parameter, the outline sketch's feature and the placed
+/// packages.
+pub const PCB_FEATURE: &str = "B0EEF272-DF39-419E-905C-38FDB5032817";
+/// A component mirror item (`MirrorComponent`): its record names the
+/// mirror plane as a [`FRAME_INPUT`], the mirrored occurrences
+/// ([`OCCURRENCE`]) and the [`CREATE_COMPONENT`] of the new component.
+pub const MIRROR_COMPONENT: &str = "71BBEDD5-81F8-4585-816B-05908C207204";
+/// A component creation: names the component made (through one object).
+pub const CREATE_COMPONENT: &str = "78B9DEFC-DA1C-4ED0-A395-40890BDAE590";
+/// A component's origin (mitcad#5112): its origin point, axes ([`ORIGIN_AXIS`])
+/// and planes ([`ORIGIN_PLANE`]); the [`COMPONENT`] refers to it. A
+/// component's feature may name another component's origin entities (a
+/// plane at an angle about the root's Y axis picked in the assembly).
+pub const ORIGIN_SET: &str = "2972A3B8-3627-49BC-8C3D-18707605EC44";

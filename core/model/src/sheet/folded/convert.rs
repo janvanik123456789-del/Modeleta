@@ -8,7 +8,11 @@
 //!
 //! - Without bends the body must be a plate of the rules' thickness behind
 //!   the face: the sheet rebuilt from the face must have the body's volume
-//!   and centre of mass.
+//!   and centre of mass. A body that is no such plate converts across the
+//!   bends it has formed as cylindrical faces between its flat faces
+//!   ([`formed`], mitcad#2962), each keeping the body's radius; otherwise
+//!   the refusal gives the body's volume over the face's area, saying that
+//!   it is no wall thickness.
 //! - With bends, the planar faces reached from the picked face across the
 //!   bend edges are panels, each on the sheet's front with the rules'
 //!   thickness behind it: a shell of that wall thickness keeps its walls, a
@@ -71,6 +75,14 @@ use mitcad_vec3::{cross, dot};
 
 use mitcad_vec3::Vec3 as V3;
 
+// Bends the body has as cylindrical faces (mitcad#2962).
+mod formed;
+// Hardware and formed features set aside, countersunk holes developed at
+// one diameter (mitcad#4088).
+mod aside;
+// Walls of a formed sheet that meet without a bend, ripped (mitcad#4088).
+mod contacts;
+
 fn unit(a: V3) -> Result<V3, String> {
     let l = norm(a);
     if l <= 1e-12 {
@@ -94,11 +106,29 @@ const MEET: f64 = 1e-3;
 const SNAP: f64 = 1e-6;
 
 /// A planar face of the body: its plane (outward normal) and edges.
+#[derive(Clone)]
 struct Face {
     name: FaceName,
     origin: V3,
     normal: V3,
     curves: Vec<Curve3>,
+    /// The other faces of one panel in the same plane (mitcad#4602): a
+    /// cut-out across the whole panel and the formed bends on both its
+    /// sides splits it into pieces, each a face of the body. `curves` holds
+    /// all their edges; the panel's outline is one region per piece.
+    pieces: Vec<FaceName>,
+}
+
+impl Face {
+    /// Whether `name` is this panel's face or one of its pieces.
+    fn is(&self, name: &FaceName) -> bool {
+        self.name == *name || self.pieces.contains(name)
+    }
+
+    /// The panel's face and its pieces.
+    fn names(&self) -> impl Iterator<Item = &FaceName> {
+        std::iter::once(&self.name).chain(&self.pieces)
+    }
 }
 
 fn face<K: Kernel>(
@@ -131,6 +161,7 @@ fn face<K: Kernel>(
         origin,
         normal: unit(normal)?,
         curves,
+        pieces: Vec::new(),
     })
 }
 
@@ -161,6 +192,33 @@ fn outline(
     feature: FeatureUid,
     slot: &mut u32,
 ) -> Result<MaterialRegion, String> {
+    let mut regions = outlines(face, frame, feature, slot)?;
+    if regions.len() != 1 {
+        return Err(placed_at(
+            vec![NoticePlace::face(face.name.to_string())],
+            format!(
+                "the outline of a face is not one region ({} found)",
+                regions.len()
+            ),
+            format!(
+                "the outline of face {} is not one region ({} found)",
+                face.name,
+                regions.len()
+            ),
+        ));
+    }
+    Ok(regions.remove(0))
+}
+
+/// The outline of the panel `face` in `frame` (on its plane): one region
+/// for its face and one for each of its pieces (mitcad#4602), exteriors
+/// counter-clockwise.
+fn outlines(
+    face: &Face,
+    frame: &SketchFrame,
+    feature: FeatureUid,
+    slot: &mut u32,
+) -> Result<Vec<MaterialRegion>, String> {
     let n = frame.normal();
     if dot(sub(face.origin, frame.origin), n).abs() > 1e-6 || dot(face.normal, n).abs() < 1.0 - 1e-9
     {
@@ -181,23 +239,39 @@ fn outline(
         .map(|c| crate::sheet::rederive::planar_curve(c, frame))
         .collect::<Result<Vec<_>, _>>()?;
     let mut regions = crate::sheet::rederive::regions(feature, slot, curves)?;
-    if regions.len() != 1 {
-        return Err(placed_at(
-            vec![NoticePlace::face(face.name.to_string())],
-            format!(
-                "the outline of a face is not one region ({} found)",
-                regions.len()
-            ),
-            format!(
-                "the outline of face {} is not one region ({} found)",
-                face.name,
-                regions.len()
-            ),
-        ));
+    let wanted = 1 + face.pieces.len();
+    if regions.len() != wanted {
+        let found = regions.len();
+        return Err(if face.pieces.is_empty() {
+            placed_at(
+                vec![NoticePlace::face(face.name.to_string())],
+                format!("the outline of a face is not one region ({found} found)"),
+                format!(
+                    "the outline of face {} is not one region ({found} found)",
+                    face.name
+                ),
+            )
+        } else {
+            placed_at(
+                face.names()
+                    .map(|name| NoticePlace::face(name.to_string()))
+                    .collect(),
+                format!(
+                    "the faces of a panel that a cut-out splits into {wanted} pieces do not \
+                     make one region each ({found} found)"
+                ),
+                format!(
+                    "the faces of the panel of face {} that a cut-out splits into {wanted} \
+                     pieces do not make one region each ({found} found)",
+                    face.name
+                ),
+            )
+        });
     }
-    let mut region = regions.remove(0);
-    orient(&mut region)?;
-    Ok(region)
+    for region in &mut regions {
+        orient(region)?;
+    }
+    Ok(regions)
 }
 
 fn chart_point(frame: &SketchFrame, p: V3) -> [f64; 2] {
@@ -228,6 +302,7 @@ fn edge_on(state: &SheetState, panel: PanelId, a: V3, b: V3) -> Result<BoundaryR
                 curve: e.piece.curve.clone(),
                 piece: Some(e.piece.piece),
                 range: None,
+                at: None,
             });
         }
     }
@@ -265,14 +340,18 @@ fn into_face(face: &Face, start: V3, end: V3, feature: FeatureUid) -> Result<Opt
     let across = unit(cross(face.normal, along))?;
     let probe = frame_on(start, face.normal, along)?;
     let mut probe_slot = 0;
-    let region = outline(face, &probe, feature, &mut probe_slot)?;
+    // A panel split into pieces (mitcad#4602): the piece the edge is on.
+    let regions = outlines(face, &probe, feature, &mut probe_slot)?;
     let length = dot(sub(end, start), along);
     let middle: V3 = std::array::from_fn(|i| start[i] + along[i] * length / 2.0);
     Ok([1e-3, -1e-3]
         .into_iter()
         .find(|s| {
             let p: V3 = std::array::from_fn(|i| middle[i] + across[i] * s);
-            crate::sheet::flat::contains(&region, chart_point(&probe, p))
+            let at = chart_point(&probe, p);
+            regions
+                .iter()
+                .any(|region| crate::sheet::flat::contains(region, at))
         })
         .map(|s| scale(across, s.signum())))
 }
@@ -518,6 +597,12 @@ pub(crate) fn convert<K: Kernel>(
         .copied()
         .ok_or_else(|| format!("body {} has no owner", d.body))?;
     let uid = ctx.uid;
+    // Faces laid flat approximately, by triangulation (mitcad#2442).
+    if let Some(output) =
+        super::triangulated::convert(d, ctx, &shape, &fixed_name, owner, &rules_version, &rules)?
+    {
+        return Ok(output);
+    }
     // A cylindrical or conical face is a curved panel of its own; other
     // curved faces are refused saying why (mitcad#2435).
     let surface = ctx
@@ -538,11 +623,13 @@ pub(crate) fn convert<K: Kernel>(
             bends: Vec::new(),
             joins: Vec::new(),
             opened: Vec::new(),
+            opened_panels: Vec::new(),
             lineage: Vec::new(),
             overlays: Vec::new(),
             gaps: Vec::new(),
             invalidated: None,
             blockers: Vec::new(),
+            approximation: None,
         };
         return super::curved::convert(d, ctx, &shape, &fixed_name, &surface, base, &rules);
     }
@@ -583,13 +670,29 @@ pub(crate) fn convert<K: Kernel>(
         bends: Vec::new(),
         joins: Vec::new(),
         opened: Vec::new(),
+        opened_panels: Vec::new(),
         lineage: Vec::new(),
         overlays: Vec::new(),
         gaps: Vec::new(),
         invalidated: None,
         blockers: Vec::new(),
+        approximation: None,
     };
     if d.bends.is_empty() {
+        // Not a plate of the picked face: the bends the body has formed as
+        // cylindrical faces between its flat faces (mitcad#2962).
+        let area = region_area(&base)?;
+        let volume = ctx
+            .kernel
+            .mass_properties(&shape)
+            .map_err(kernel_error)?
+            .volume;
+        let t = rules.thickness;
+        if (volume / area - t).abs() > 1e-6 * t.max(1.0)
+            && let Some(reached) = formed::reach(ctx, &shape, fixed.clone())?
+        {
+            return formed::convert(ctx, (d, &shape), state, &rules, reached, slot);
+        }
         if let Some(rip) = d.rips.first() {
             return Err(placed_at(
                 vec![NoticePlace::edge(rip.to_string())],
@@ -601,7 +704,7 @@ pub(crate) fn convert<K: Kernel>(
                 ),
             ));
         }
-        return plate(ctx, d, &shape, state, &rules, region_area(&base)?);
+        return plate(ctx, d, (&shape, &fixed), state, &rules, (area, slot));
     }
     let thickness = rules.thickness;
     let gap = d.corner_gap.unwrap_or(thickness);
@@ -1075,28 +1178,72 @@ pub(crate) fn convert<K: Kernel>(
     publish(ctx, state, &rules, None)
 }
 
-/// A plate: the sheet of the picked face must be the body.
+/// A plate: the sheet of the picked face `fixed` must be the body, but for
+/// the items set aside and the countersunk holes developed at one diameter
+/// (mitcad#4088); the picked face's chart is made again (its curves `slot`
+/// on) where they change its holes.
 fn plate<K: Kernel>(
     ctx: &mut EvalContext<'_, K>,
     d: &SheetConvertDef<f64>,
-    shape: &K::Shape,
-    state: SheetState,
+    (shape, fixed): (&K::Shape, &Face),
+    mut state: SheetState,
     rules: &crate::features::sheet::SheetRulesDef<f64>,
-    area: f64,
+    (area, mut slot): (f64, u32),
 ) -> Result<FeatureOutput<K::Shape>, String> {
     let body = ctx.kernel.mass_properties(shape).map_err(kernel_error)?;
     let t = rules.thickness;
+    let mode = d.countersinks.unwrap_or_default();
+    let aside = aside::analyse(ctx, shape, std::slice::from_ref(fixed), &[], t, mode)?;
+    if !aside.is_empty() {
+        if let Some(Some(curves)) = aside.curves.first() {
+            let face = Face {
+                curves: curves.clone(),
+                ..fixed.clone()
+            };
+            let (frame, _) = plane(&state.charts[0])?;
+            state.charts[0].regions = vec![outline(&face, &frame, ctx.uid, &mut slot)?];
+        }
+        let output = publish(ctx, state, rules, None)?;
+        let Some(crate::features::BodyChange::Set(_, sheet)) = output.changes.first() else {
+            return Err("the converted sheet has no shape".into());
+        };
+        let slack = ctx
+            .kernel
+            .changed_volume(&[shape], &[sheet])
+            .map_or(0.0, |(_, slack)| slack.max(0.0));
+        let allowed = slack + 1e-6 * body.volume.abs().max(1.0);
+        if aside::explained(ctx, shape, sheet, &aside.zones, allowed) {
+            aside.warn(ctx, mode);
+            return Ok(output);
+        }
+        return Err(placed_at(
+            vec![NoticePlace::face(d.face.to_string())],
+            "the body is not a plate of even thickness behind the face, besides the items set \
+             aside and the countersunk holes: the sheet of that face differs from it elsewhere",
+            format!(
+                "the body is not a plate of even thickness behind face {} outside the items and \
+                 countersinks the conversion takes",
+                d.face
+            ),
+        ));
+    }
     let measured = body.volume / area;
     if (measured - t).abs() > 1e-6 * t.max(1.0) {
         return Err(placed_at(
             vec![NoticePlace::face(d.face.to_string())],
             format!(
-                "the body is not a plate of its rules' thickness {t} mm behind the face: its \
-                 volume over the face's area is {measured:.6} mm"
+                "the body is not a plate of its rules' thickness {t} mm behind the face: the \
+                 body's whole volume divided by this one face's area is {measured:.6} mm, which \
+                 is no measured wall thickness; a body of several flat faces converts with the \
+                 sharp edges between them picked as Bend Edges, or across bends it has as \
+                 cylindrical faces"
             ),
             format!(
-                "the body is not a plate of its rules' thickness {t} mm behind face {}: its volume \
-                 over the face's area is {measured:.6} mm",
+                "the body is not a plate of its rules' thickness {t} mm behind face {}: the \
+                 body's whole volume divided by this one face's area is {measured:.6} mm, which \
+                 is no measured wall thickness; a body of several flat faces converts with the \
+                 sharp edges between them picked as bend edges, or across bends it has as \
+                 cylindrical faces",
                 d.face
             ),
         ));
@@ -1106,10 +1253,7 @@ fn plate<K: Kernel>(
         return Err("the converted sheet has no shape".into());
     };
     let rebuilt = ctx.kernel.mass_properties(sheet).map_err(kernel_error)?;
-    let size = body.volume.abs().cbrt().max(1.0);
-    if (rebuilt.volume - body.volume).abs() > 1e-6 * body.volume.abs().max(1.0)
-        || (0..3).any(|i| (rebuilt.center[i] - body.center[i]).abs() > 1e-6 * size)
-    {
+    if !same_solid(&body, &rebuilt) {
         return Err(placed_at(
             vec![NoticePlace::face(d.face.to_string())],
             "the body is not a plate of even thickness behind the face: the sheet of that face \
@@ -1122,6 +1266,132 @@ fn plate<K: Kernel>(
         ));
     }
     Ok(output)
+}
+
+/// Whether a sheet rebuilt from a face is the body it was read from: the
+/// same volume and centre of mass.
+fn same_solid(
+    body: &crate::kernel::MassProperties,
+    rebuilt: &crate::kernel::MassProperties,
+) -> bool {
+    let size = body.volume.abs().cbrt().max(1.0);
+    (rebuilt.volume - body.volume).abs() <= 1e-6 * body.volume.abs().max(1.0)
+        && (0..3).all(|i| (rebuilt.center[i] - body.center[i]).abs() <= 1e-6 * size)
+}
+
+/// A panel of Panelize made a sheet part (mitcad#3337): what it is cut
+/// from and where it goes.
+pub(crate) struct PanelPlate<'a, S> {
+    /// The body the panel was cut from, with the panel's face.
+    pub source: &'a S,
+    pub face: &'a FaceName,
+    /// The panel as Panelize cut it.
+    pub slab: &'a S,
+    /// The panel's body and its slot among the feature's panels.
+    pub panel: BodyUid,
+    pub slot: u32,
+    pub owner: crate::ids::ComponentUid,
+    /// The sheet rules and their version.
+    pub rules: FeatureUid,
+    pub rules_version: String,
+}
+
+/// The panel `p` rebuilt as a one-panel sheet of `rules` (mitcad#3337),
+/// the no-bend path of a conversion: the face's outline read exactly from
+/// the body it was cut from, the material behind it, and the panel must be
+/// that plate (its volume over the face's area the rules' thickness, the
+/// rebuilt sheet of its volume and centre of mass). The flat pattern's x
+/// axis runs along the outline's longest straight edge, so that its box is
+/// the panel's length and width, not the design's axes. Its shape and
+/// sheet state; a panel that is no such plate (a slanted wall, a varying
+/// thickness) is refused in words.
+pub(crate) fn panel_plate<K: Kernel>(
+    ctx: &mut EvalContext<'_, K>,
+    p: PanelPlate<'_, K::Shape>,
+    rules: &crate::features::sheet::SheetRulesDef<f64>,
+) -> Result<(K::Shape, SheetState), String> {
+    let fixed = face(ctx, p.source, p.face)?;
+    let into = scale(fixed.normal, -1.0);
+    let hint = fixed
+        .curves
+        .iter()
+        .filter_map(|c| match c {
+            Curve3::Line { start, end } => Some(sub(*end, *start)),
+            _ => None,
+        })
+        .max_by(|a, b| norm(*a).total_cmp(&norm(*b)))
+        .unwrap_or([1.0, 0.0, 0.0]);
+    let frame = frame_on(fixed.origin, into, hint)?;
+    // Each panel's curves in a range of their own.
+    let mut slot = p
+        .slot
+        .checked_mul(100_000)
+        .and_then(|s| s.checked_add(FACE_CURVES))
+        .ok_or("too many panels in one step")?;
+    let base = outline(&fixed, &frame, ctx.uid, &mut slot)?;
+    let area = region_area(&base)?;
+    let state = SheetState {
+        schema: 2,
+        algorithm: ALGORITHM_VERSION,
+        body: p.panel,
+        owner: p.owner,
+        shape_generation: String::new(),
+        rules: p.rules,
+        rules_version: p.rules_version,
+        panels: Vec::new(),
+        charts: vec![SheetPatch {
+            domain: SheetDomainRef::Panel(PanelId {
+                feature: ctx.uid,
+                slot: p.slot,
+            }),
+            regions: vec![base],
+            embedding: SheetEmbedding::Plane {
+                front_frame: frame,
+                front_to_back_sign: MaterialParity::Positive,
+            },
+        }],
+        bends: Vec::new(),
+        joins: Vec::new(),
+        opened: Vec::new(),
+        opened_panels: Vec::new(),
+        lineage: Vec::new(),
+        overlays: Vec::new(),
+        gaps: Vec::new(),
+        invalidated: None,
+        blockers: Vec::new(),
+        approximation: None,
+    };
+    let t = rules.thickness;
+    let not_a_plate = |measured: f64| {
+        crate::notice::said(
+            "it is not a flat plate of the panel thickness behind its face (a slanted wall or a \
+             varying thickness)",
+            format!(
+                "panel {} of face {} is not a plate of thickness {t} mm: its volume over the \
+                 face's area is {measured:.6} mm, or the sheet of the face differs from it",
+                p.panel, p.face
+            ),
+        )
+    };
+    let slab = ctx.kernel.mass_properties(p.slab).map_err(kernel_error)?;
+    let measured = slab.volume / area;
+    if (measured - t).abs() > 1e-6 * t.max(1.0) {
+        return Err(not_a_plate(measured));
+    }
+    let mut output = publish(ctx, state, rules, None)?;
+    let shape = output.changes.drain(..).find_map(|change| match change {
+        crate::features::BodyChange::Set(body, shape) if body == p.panel => Some(shape),
+        _ => None,
+    });
+    let (Some(shape), Some(SheetChange::Set(state))) = (shape, output.sheets.remove(&p.panel))
+    else {
+        return Err("the panel's sheet has no shape".into());
+    };
+    let rebuilt = ctx.kernel.mass_properties(&shape).map_err(kernel_error)?;
+    if !same_solid(&slab, &rebuilt) {
+        return Err(not_a_plate(measured));
+    }
+    Ok((shape, state))
 }
 
 /// A refusal about faces and edges of the body (mitcad#1612): `said` in

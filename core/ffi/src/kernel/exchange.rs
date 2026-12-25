@@ -122,6 +122,14 @@ pub mod ffi {
         /// The volume before the solids were oriented (negative when the
         /// faces have the material on their outer side).
         raw_volume: f64,
+        /// What each step of the build took (mitcad#5286): the steps'
+        /// names (built, healed, oriented, checked, ...) and their seconds,
+        /// in the build's order.
+        step_names: Vec<String>,
+        step_seconds: Vec<f64>,
+        /// Where the build went, in words: each step's seconds and the
+        /// edges healing projected, by surface kind (mitcad#4954).
+        build_steps: String,
     }
 
     unsafe extern "C++" {
@@ -225,6 +233,11 @@ pub mod ffi {
         /// `.ipt` import with its history, mitcad#60); an error when an
         /// allocation failed in the checker (mitcad#132).
         fn shape_is_valid(shape: &Shape) -> Result<bool>;
+        /// What OCCT's checker finds wrong with the shape, each once, as
+        /// `<sub-shape kind> <status>` keys in snake case (`face
+        /// self_intersecting_wire`); empty when it is valid (Convert Mesh's
+        /// refusal says why, mitcad#3085). An error as `shape_is_valid`'s.
+        fn shape_validity_problems(shape: &Shape) -> Result<Vec<String>>;
     }
 
     extern "Rust" {
@@ -236,7 +249,8 @@ pub mod ffi {
         /// reference folder (`mitcad_f3d::testreferences`, mitcad#196) into
         /// `dir`: `Assembly v1.f3d` and `Assembly v1.refs/` with
         /// `Holder v1.f3d`, `Part v2.f3d` and `references.json`; or the
-        /// two files in `<folder>/` without `references.json`.
+        /// two files in `<folder>/` without `references.json` (`.`: in
+        /// `dir` beside the assembly, mitcad#3539).
         fn f3d_write_test_references(dir: &str, folder: &str) -> Result<()>;
         /// Writes the test assembly as `.f3z` packages into `dir`
         /// (`mitcad_f3d::testreferences::package_file`, mitcad#229):
@@ -252,6 +266,12 @@ pub mod ffi {
         /// with it (`import_f3d`'s `dump`), the extrusion gives the file's
         /// cube and the rounding removes less than the file's bevel.
         fn f3d_write_test_deviation(dir: &str) -> Result<()>;
+        /// Writes the synthetic design with a mesh body to `path`
+        /// (`mitcad_f3d::testmeshes::mesh_file`, mitcad#1366): its mesh
+        /// body placed 20 mm along X with its material and appearance, and
+        /// a mesh container no record places (the C++ bridge test
+        /// `core.f3d_mesh_bodies`, mitcad#4444).
+        fn f3d_write_test_meshes(path: &str) -> Result<()>;
 
         // .ipt import (mitcad#60).
         /// Writes a small .ipt part file for tests (`mitcad_ipt::testdata`):
@@ -282,6 +302,10 @@ pub mod ffi {
         /// tests (`mitcad_ipt::testassembly::write_test_project`): a top
         /// assembly as saved elsewhere, a sub-assembly and parts.
         fn ipt_write_test_assembly(dir: &str) -> Result<()>;
+        /// Writes the test project's missing part, moved and renamed, into
+        /// a folder outside the project for tests (mitcad#2658,
+        /// `mitcad_ipt::testassembly::write_moved_parts`).
+        fn ipt_write_test_moved_parts(dir: &str) -> Result<()>;
 
         // .f3d import (mitcad#82).
         /// `f3d_build_body` advanced (its healing, face by face): progress
@@ -421,6 +445,16 @@ fn f3d_write_test_deviation(dir: &str) -> Result<(), String> {
     std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// The file of [`ffi::f3d_write_test_meshes`].
+fn f3d_write_test_meshes(path: &str) -> Result<(), String> {
+    if let Some(parent) = std::path::Path::new(path).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    std::fs::write(path, mitcad_f3d::testmeshes::mesh_file()).map_err(|e| format!("{path}: {e}"))
+}
+
 /// The part of [`ffi::ipt_write_test_file`].
 fn ipt_write_test_file(path: &str) -> Result<(), String> {
     std::fs::write(path, mitcad_ipt::testdata::test_part()).map_err(|e| format!("{path}: {e}"))
@@ -469,5 +503,11 @@ fn ipt_write_test_appearance_file(path: &str) -> Result<(), String> {
 /// The project of [`ffi::ipt_write_test_assembly`].
 fn ipt_write_test_assembly(dir: &str) -> Result<(), String> {
     mitcad_ipt::testassembly::write_test_project(std::path::Path::new(dir))
+        .map_err(|e| format!("{dir}: {e}"))
+}
+
+/// The files of [`ffi::ipt_write_test_moved_parts`].
+fn ipt_write_test_moved_parts(dir: &str) -> Result<(), String> {
+    mitcad_ipt::testassembly::write_moved_parts(std::path::Path::new(dir))
         .map_err(|e| format!("{dir}: {e}"))
 }

@@ -48,8 +48,14 @@ use crate::kernel::exchange::ffi::{
 };
 use crate::kernel::{OcctKernel, Shape};
 
-/// Faces, edges, vertices and the rounded sum of the vertices of a body.
-type BodyKey = (usize, usize, usize, [i64; 3]);
+// What tells a body of a blob from the others, which operations are an
+// item's, the states asked for first and their bases, the bodies healed
+// while the file is read and the mesh bodies: `mitcad_import::f3d_stored`,
+// with their tests there (mitcad#4444).
+use mitcad_import::f3d_stored::{
+    BodyKey, EARLY_MIN_FACES, REUSE_MIN_FACES, STATES_AHEAD, bases_of, body_key, first_asked,
+    heal_while_reading, item_changed, read_meshes,
+};
 
 /// The largest distance (mm) from an edge's end to its vertex that a body
 /// of a history state may have and still be built.
@@ -101,18 +107,6 @@ struct ItemResult {
     result: i64,
     /// The component that owns the item (`_f3d.component`).
     owner: Option<u64>,
-}
-
-/// Whether an item changed its blob's bodies: its operation `result` did
-/// (it is among `changed`), or one of the operations no item names between
-/// the last one an earlier item named in the blob (`after`) and its own,
-/// which are its own (mitcad#719: a pattern of holes whose copies are
-/// operations of their own before its last, which changes nothing). The
-/// operations before the first named one are the blob's own start, not
-/// the item's: an item that failed in the file there stays one.
-fn item_changed(changed: &HashSet<i64>, after: Option<i64>, result: i64) -> bool {
-    changed.contains(&result)
-        || after.is_some_and(|after| changed.iter().any(|&op| after < op && op < result))
 }
 
 /// The bodies of one document of an .f3d or .f3z file, converted to the
@@ -193,54 +187,18 @@ pub struct StoredFile {
     healed: Arc<Mutex<HashMap<usize, Option<SharedPtr<F3dBuilt>>>>>,
     /// The design's mesh bodies, placed (mitcad#1366, [`read_meshes`]).
     meshes: Vec<mitcad_import::StoredMesh>,
-}
-
-/// The smallest body (faces) whose build reuses healed faces
-/// (`mitcad::brep::kMinReuseFaces`): smaller ones have no base.
-const REUSE_MIN_FACES: usize = 256;
-
-/// The bases and heirs of variants ([`StoredFile::bases`]), each base and
-/// heir whatever the heir's own size, given each variant's record, whether
-/// a variant of a state the replay asks for is large, and each history
-/// blob's states (their variants, oldest state first, each with whether
-/// the replay asks for it: the base comes from the nearest such state
-/// before).
-fn bases_of(
-    records: &[usize],
-    large: impl Fn(usize) -> bool,
-    histories: &[Vec<(&[usize], bool)>],
-) -> (Vec<Option<usize>>, Vec<Vec<usize>>) {
-    let mut bases = vec![None; records.len()];
-    let mut heirs = vec![Vec::new(); records.len()];
-    for states in histories {
-        // The nearest state before that the replay asks for.
-        let mut anchor: Option<&[usize]> = None;
-        for (k, &(after, asked)) in states.iter().enumerate() {
-            if k > 0 {
-                let before = states[k - 1].0;
-                for &v in after {
-                    // (A variant is in consecutive states only: one in the
-                    // state before is not new here, nor in any earlier.)
-                    if before.contains(&v) {
-                        continue;
-                    }
-                    if let Some(&b) = anchor
-                        .into_iter()
-                        .flatten()
-                        .find(|&&b| records[b] == records[v])
-                        .filter(|&&b| large(b))
-                    {
-                        bases[v] = Some(b);
-                        heirs[b].push(v);
-                    }
-                }
-            }
-            if asked {
-                anchor = Some(after);
-            }
-        }
-    }
-    (bases, heirs)
+    /// Variants of the bodies of blobs without a history that are below
+    /// their top level and are one face each (mitcad#4225): a `.smb` blob
+    /// saves each face the design refers to as a body of that face, which
+    /// is in no state; an input whose face no history state holds takes
+    /// one as its stored copy (`_f3d.stored_copy`). Converted while the
+    /// blob is read, as the inputs are found at the same time (from the
+    /// dump before they are), so which ones they name is not known yet.
+    copies: Vec<usize>,
+    /// The flat patterns the file keeps in assets of their own
+    /// (mitcad#4318): their blobs are not read, as their bodies are no
+    /// bodies of the design.
+    flat_patterns: usize,
 }
 
 /// Which global states the replay asks for by the timeline
@@ -261,38 +219,6 @@ fn anchors_of(
         }
     }
     anchors
-}
-
-/// The first `count` states the replay asks for by the timeline
-/// (`anchors`, [`StoredFile::anchors`]), oldest first: those whose bodies
-/// its first item builds ahead ([`STATES_AHEAD`] after the one it asks
-/// for).
-fn first_asked(anchors: &[bool], count: usize) -> Vec<usize> {
-    (0..anchors.len())
-        .filter(|&s| anchors[s])
-        .take(count)
-        .collect()
-}
-
-/// Which of `variants` (of the states the replay asks for first) are healed
-/// while the file is read ([`StoredFile::heal_first_asked`]): those of
-/// [`EARLY_MIN_FACES`] faces or more (`faces`) without a base (`bases`, by
-/// variant) that are not healing already (`healing`), largest first.
-fn heal_while_reading(
-    variants: &[usize],
-    faces: impl Fn(usize) -> usize,
-    bases: &[Option<usize>],
-    healing: &[usize],
-) -> Vec<usize> {
-    let mut chosen: Vec<(usize, usize)> = variants
-        .iter()
-        .copied()
-        .filter(|&v| bases.get(v).copied().flatten().is_none() && !healing.contains(&v))
-        .map(|v| (v, faces(v)))
-        .filter(|&(_, f)| f >= EARLY_MIN_FACES)
-        .collect();
-    chosen.sort_by_key(|&(v, f)| (std::cmp::Reverse(f), v));
-    chosen.into_iter().map(|(v, _)| v).collect()
 }
 
 /// A body's build shared by the tries of an import ([`StoredFile::builds`]).
@@ -426,6 +352,8 @@ impl StoredFile {
             heirs: Vec::new(),
             healed: Arc::new(Mutex::new(HashMap::new())),
             meshes: read_meshes(doc, dump),
+            copies: Vec::new(),
+            flat_patterns: doc.flat_pattern_assets().len(),
         };
         // The threads converting the bodies, shared with the large bodies
         // healed while the file is read (mitcad#245), which take at most
@@ -436,7 +364,14 @@ impl StoredFile {
             faces_left: EARLY_FACES,
             builds: Vec::new(),
         };
-        for blob in doc.body_blobs() {
+        // A flat pattern's blobs (mitcad#4318) hold the developed blank of
+        // a sheet-metal component, with a history of its own: no body of
+        // the design, in no state the replay passes through.
+        for blob in doc
+            .body_blobs()
+            .into_iter()
+            .filter(|b| !b.in_flat_pattern())
+        {
             let data = doc
                 .read_large(&blob.entry)
                 .map_err(|e| format!("{}: {e}", blob.entry))?;
@@ -566,6 +501,20 @@ impl StoredFile {
                         .collect();
                     b.states.push((i64::MIN, ids));
                     geometry.plain.push(index);
+                    // The faces the design refers to, each a body below
+                    // the top level (mitcad#4225): converted beside the
+                    // blob's state, never part of it, for the inputs that
+                    // take them as stored copies.
+                    for (r, top) in convert::body_records(&file) {
+                        if top {
+                            continue;
+                        }
+                        let body = convert::convert_body(&file, r, &options);
+                        if body.body.faces.len() == 1 {
+                            let v = geometry.variant(index, body);
+                            geometry.copies.push(v);
+                        }
+                    }
                     None
                 }
             };
@@ -850,22 +799,9 @@ impl StoredFile {
         );
     }
 
-    /// What tells a body of a blob from the others: its numbers of faces,
-    /// edges and vertices and the sum of its vertices.
+    /// What tells a body of a blob from the others ([`body_key`]).
     fn body_key(&self, v: usize) -> BodyKey {
-        let body = &self.body(v).body;
-        let mut sum = [0.0; 3];
-        for vertex in &body.vertices {
-            for (s, p) in sum.iter_mut().zip(vertex.point) {
-                *s += p;
-            }
-        }
-        (
-            body.faces.len(),
-            body.edges.len(),
-            body.vertices.len(),
-            sum.map(|s| (s * 1e4).round() as i64),
-        )
+        body_key(&self.body(v).body)
     }
 
     /// The solids of components stored only in `.smb` blobs (no history
@@ -1392,6 +1328,7 @@ impl F3dGeometry {
             let variant = &file.variants[v];
             if file.lost_faces(v) {
                 broken += 1;
+                trace_lost_faces(file, v);
             }
             let blob = &file.blobs[variant.blob];
             let name = blob.entry.rsplit('/').next().unwrap_or(&blob.entry);
@@ -1422,6 +1359,36 @@ fn trace_body(file: &StoredFile, variant: usize, what: &str) {
         entry.rsplit('/').next().unwrap_or(entry),
         v.record,
         file.body(variant).body.faces.len()
+    );
+}
+
+/// Traces why a variant's body counts as having lost faces in the
+/// conversion (`MITCAD_IMPORT_TRACE`; mitcad#3992).
+fn trace_lost_faces(file: &StoredFile, variant: usize) {
+    if std::env::var_os("MITCAD_IMPORT_TRACE").is_none() {
+        return;
+    }
+    let v = &file.variants[variant];
+    let entry = &file.blobs[v.blob].entry;
+    let body = file.body(variant);
+    let c = &body.check;
+    eprintln!(
+        "import: body {}#{} ({} faces) lost faces in the conversion: {} skipped faces, {} \
+         unknown edges, {} unpaired coedges, {} open loops, {} vertex gaps (largest {:.2e} mm), \
+         solid {}, {} free edges; issues {:?}; check {:?}",
+        entry.rsplit('/').next().unwrap_or(entry),
+        v.record,
+        body.body.faces.len(),
+        body.skipped_faces,
+        body.unknown_edges,
+        c.unpaired_coedges,
+        c.open_loops,
+        c.vertex_mismatches,
+        c.max_vertex_gap,
+        body.body.is_solid(),
+        c.free_edges,
+        body.issues.iter().take(6).collect::<Vec<_>>(),
+        c.messages.iter().take(6).collect::<Vec<_>>(),
     );
 }
 
@@ -1634,10 +1601,6 @@ pub(crate) fn build_stored_body(
 }
 
 // Large bodies healed while the file is read (mitcad#245).
-
-/// The smallest body (faces) healed while the file is read: smaller ones
-/// take the replay little time.
-const EARLY_MIN_FACES: usize = 1000;
 
 /// The faces of all bodies healed while the file is read: the shapes wait
 /// for the replay in memory.
@@ -1930,12 +1893,8 @@ impl StoredFile {
     }
 }
 
-// The history's bodies built ahead of the replay (mitcad#103).
-
-/// How many history states after the one the replay asks for have their
-/// bodies built ahead (of those it asks for by the timeline,
-/// [`StoredFile::anchors`]).
-const STATES_AHEAD: usize = 4;
+// The history's bodies built ahead of the replay (mitcad#103), STATES_AHEAD
+// (`mitcad_import::f3d_stored`) after the one the replay asks for.
 
 /// Moves whenever a body's build makes progress, on any thread: a try
 /// waiting for a build ahead of it ticks its watchdog with it.
@@ -2228,87 +2187,32 @@ impl StoredGeometry<SharedPtr<Shape>> for F3dGeometry {
         }
         out
     }
-}
 
-/// The design's mesh bodies (mitcad#1366): each mesh body record of the
-/// design (`_f3d.mesh_bodies`) with its container's triangles placed in
-/// millimetres, or why they could not be read; a container no record names
-/// is not placed, and comes in as such a reason.
-fn read_meshes(doc: &F3dFile, dump: Option<&Dump>) -> Vec<mitcad_import::StoredMesh> {
-    let records: &[mitcad_dump::MeshBody] = dump
-        .and_then(|d| d.f3d.as_ref())
-        .and_then(|f| f.mesh_bodies.as_deref())
-        .unwrap_or(&[]);
-    let entries = doc.mesh_entries();
-    fn base(entry: &str) -> &str {
-        entry.rsplit('/').next().unwrap_or(entry)
-    }
-    let mut named = HashSet::new();
-    let mut out: Vec<mitcad_import::StoredMesh> = records
-        .iter()
-        .map(|record| {
-            let entry = record
-                .file
-                .as_deref()
-                .and_then(|file| entries.iter().find(|e| base(e) == file));
-            if let Some(entry) = entry {
-                named.insert(entry.clone());
-            }
-            mitcad_import::StoredMesh {
-                source: record.file.clone().unwrap_or_else(|| {
-                    format!("the mesh body of object {}", record.id.unwrap_or_default())
-                }),
-                feature: record.feature,
-                component: record.component,
-                name: record.name.clone().filter(|n| !n.trim().is_empty()),
-                mesh: read_mesh(doc, record, entry.map(String::as_str)),
-                id: record.id,
-            }
-        })
-        .collect();
-    out.extend(
-        entries
+    // Stored copies of bodies (mitcad#4069) and of faces (mitcad#4225, the
+    // bodies below a blob's top level that inputs name).
+    fn stored_copy(&mut self, source: &str) -> Option<StoredBody<SharedPtr<Shape>>> {
+        let (entry, record) = source.rsplit_once('#')?;
+        let record: usize = record.parse().ok()?;
+        let file = &self.file;
+        let in_blob = |v: &usize| {
+            let e = &file.blobs[file.variants[*v].blob].entry;
+            e.rsplit('/').next().unwrap_or(e) == entry
+        };
+        let variant = file
+            .plain
             .iter()
-            .filter(|e| !named.contains(*e))
-            .map(|e| mitcad_import::StoredMesh {
-                source: base(e).to_owned(),
-                feature: None,
-                component: None,
-                name: None,
-                mesh: Err("no mesh body of the design places it".to_owned()),
-                id: None,
-            }),
-    );
-    out
-}
+            .flat_map(|&b| file.blobs[b].states[0].1.iter().copied())
+            .chain(file.copies.iter().copied())
+            .filter(in_blob)
+            .find(|&v| file.variants[v].record == record)?;
+        let (mut bodies, _) = self.bodies(&[variant]);
+        bodies.pop()
+    }
 
-/// One mesh body record's triangles, placed in millimetres.
-fn read_mesh(
-    doc: &F3dFile,
-    record: &mitcad_dump::MeshBody,
-    entry: Option<&str>,
-) -> Result<mitcad_import::MeshData, String> {
-    if let Some(e) = &record.error {
-        return Err(e.clone());
+    // Flat patterns (mitcad#4318).
+    fn flat_patterns(&mut self) -> usize {
+        self.file.flat_patterns
     }
-    let entry = entry.ok_or_else(|| match &record.file {
-        Some(file) => format!("the file has no container {file}"),
-        None => "the design names no container for it".to_owned(),
-    })?;
-    let data = doc.read_large(entry).map_err(|e| format!("{entry}: {e}"))?;
-    let container = mitcad_f3d_file::paramesh::parse(&data)?;
-    if let Some(key) = &record.key
-        && !container.has_property_text(key)
-    {
-        return Err(format!(
-            "its container does not repeat the design's key {key}"
-        ));
-    }
-    let placed = container.placed(record.transform.as_ref());
-    Ok(mitcad_import::MeshData {
-        points: placed.points,
-        triangles: placed.triangles,
-    })
 }
 
 /// The mesh bodies of one document, for the import of the stored bodies
@@ -2383,10 +2287,24 @@ pub struct TimelineOptions {
     /// the file still gives the bodies.
     #[serde(default)]
     pub dump: Option<String>,
-    /// Do not check the replay against the ASM history.
+    /// Do not use the file's ASM history (`mitcad_import::Options::verify`
+    /// off; mitcad#5206). This turns off more than the checks of the replay
+    /// against the history's states: the history is also what chooses the
+    /// profiles, edges and bodies the decoded definitions leave open
+    /// (core/import/docs/f3d-history.md), and what gives a failing item its
+    /// own state's bodies as a fallback (without it, the file's final
+    /// bodies stand in from that item on). Without it, every item takes
+    /// its definition as decoded (an extrude the profiles as decoded; a
+    /// chamfer or fillet whose edges the decoder cannot find in the replay
+    /// fails), so the replay may differ from the file; the report says the
+    /// history was not used. The final comparison of the bodies still runs
+    /// (that is `no_compare`).
     #[serde(default)]
     pub no_verify: bool,
-    /// Leave out items that fail instead of using the file's bodies.
+    /// Leave out items that fail (skipped, with the reason) instead of
+    /// putting base features of the file's bodies in their place
+    /// (`mitcad_import::Options::fallback` off): the timeline continues
+    /// without them, so the result need not have the file's geometry.
     #[serde(default)]
     pub no_fallback: bool,
     /// Skip the geometric comparison of the final bodies (volumes only).
@@ -2396,6 +2314,14 @@ pub struct TimelineOptions {
     /// trying definitions.
     #[serde(default)]
     pub time_limit: Option<f64>,
+    /// The last timeline item replayed (mitcad#4951): the modelling items
+    /// after it take the file's bodies without trying definitions, as after
+    /// a stop (`mitcad_import::Options::stop_at`, [`first_unreplayed`]), and
+    /// the final bodies are compared by volume only. For a test that checks
+    /// items before the end of a long timeline. Not passed on to the
+    /// documents the design refers to.
+    #[serde(default)]
+    pub last_item: Option<i64>,
     /// A factor on the time an item is tried from its own start first
     /// (`mitcad_import::Options::own_start_scale`, half of the item's 60 s;
     /// mitcad#847), and on a thread's sizing offset's 2 s (mitcad#874): a debug build's checks give it their slowdown, so that
@@ -2488,16 +2414,33 @@ pub struct TimelineOptions {
     /// Not passed on to the documents the design refers to.
     #[serde(default)]
     pub accept_deviations: Option<AcceptDeviationsOption>,
+    /// Only count the timeline items the import replays (mitcad#2635,
+    /// `f3d_references::replayed_items`), importing nothing: the design's
+    /// and those of each document it refers to that the import imports,
+    /// once however often it is referred to. `{"items", "designs": [{"file",
+    /// "design", "items"}]}`. Takes the import's own options (`design`,
+    /// `dump`, `references`, `reference_files`, `no_references`).
+    #[serde(default)]
+    pub count_items: bool,
+    /// The name of the document this import is for, when it is a document
+    /// the design opened refers to (`f3d_references`): its items' traces
+    /// name it for the progress dialog (mitcad#2635).
+    #[serde(skip)]
+    pub(crate) document_name: Option<String>,
 }
 
 /// The import's `own_start_scale` of
 /// [`TimelineOptions::own_start_time_scale`] (mitcad#847): 1 without a
-/// factor above 0.
+/// factor above 0 (`mitcad_import::Options::own_start_scale_of`, with its
+/// test there, mitcad#4444).
 fn own_start_scale(options: &TimelineOptions) -> f64 {
-    options
-        .own_start_time_scale
-        .filter(|s| s.is_finite() && *s > 0.0)
-        .unwrap_or(1.0)
+    mitcad_import::Options::own_start_scale_of(options.own_start_time_scale)
+}
+/// The first timeline item a try does not replay, from
+/// [`TimelineOptions::last_item`] (mitcad#4951): the one after it, the
+/// import's `stop_at`.
+fn first_unreplayed(options: &TimelineOptions) -> Option<i64> {
+    options.last_item.map(|last| last.saturating_add(1))
 }
 
 /// [`TimelineOptions::accept_deviations`].
@@ -2576,7 +2519,8 @@ struct Try {
     progress: Option<Arc<mitcad_import::Progress>>,
     /// The request to stop early: the document's job (T1e).
     stop: Option<Arc<RecomputeMonitor>>,
-    /// Where a stopped try stopped (`mitcad_import::Options::stop_at`).
+    /// Where a stopped try stopped (`mitcad_import::Options::stop_at`), or
+    /// the item after the last one asked for ([`first_unreplayed`]).
     stop_at: Option<i64>,
     /// Items whose definitions gave no state in earlier tries
     /// (`mitcad_import::Options::failed_items`).
@@ -2838,15 +2782,23 @@ struct Prepared {
     others: Vec<String>,
 }
 
-/// Reads the design to import and its bodies.
-fn prepare(path: &str, options: &TimelineOptions) -> Result<Prepared, ApiError> {
+/// The design of a file's `package` that its import replays, opened and
+/// decoded, with its index in `labels` (the package's labels): the one
+/// `options.design` names, else a package's root design where its manifest
+/// names it (mitcad#229), else the one with the most timeline items.
+fn chosen_design<'p>(
+    package: &'p mitcad_f3d_design::Package,
+    labels: &[String],
+    options: &TimelineOptions,
+) -> Result<
+    (
+        usize,
+        mitcad_f3d_design::PackageDocument<'p>,
+        mitcad_f3d_design::FileDesign,
+    ),
+    ApiError,
+> {
     let fail = |e: String| ApiError(e);
-    let clock = Instant::now();
-    let package = mitcad_f3d_design::package(std::path::Path::new(path)).map_err(fail)?;
-    if package.is_empty() {
-        return Err(ApiError(format!("{path} holds no design")));
-    }
-    let labels: Vec<String> = package.labels().map(str::to_owned).collect();
     // The design asked for, else a package's root design where its
     // manifest names it (mitcad#229).
     let named = match &options.design {
@@ -2870,7 +2822,7 @@ fn prepare(path: &str, options: &TimelineOptions) -> Result<Prepared, ApiError> 
     // chosen one's inputs are found in the bodies' history (mitcad#103).
     // A package's designs are inflated one at a time, the best so far kept
     // (mitcad#923).
-    let (chosen, opened, mut decoded) = match named {
+    Ok(match named {
         Some(index) => {
             let doc = package.open(index).map_err(fail)?;
             let design = mitcad_f3d_design::decode_streams(&doc, &labels[index]).map_err(fail)?;
@@ -2889,7 +2841,57 @@ fn prepare(path: &str, options: &TimelineOptions) -> Result<Prepared, ApiError> 
             let (index, _, doc, design) = best.expect("the package holds a design");
             (index, doc, design)
         }
+    })
+}
+
+/// The external dump an import replays instead of the file's design
+/// (`options.dump`), if it is given.
+fn external_dump(options: &TimelineOptions) -> Result<Option<Dump>, ApiError> {
+    match &options.dump {
+        Some(dump_path) => {
+            let text = std::fs::read_to_string(dump_path)
+                .map_err(|e| ApiError(format!("{dump_path}: {e}")))?;
+            Ok(Some(
+                Dump::from_json(&text).map_err(|e| ApiError(format!("{dump_path}: {e}")))?,
+            ))
+        }
+        None => Ok(None),
+    }
+}
+
+/// The design an import of `path` replays, its label and timeline as
+/// [`prepare`] reads them, without the bodies or the items' inputs: for
+/// counting the items the import replays (mitcad#2635,
+/// [`crate::f3d_references::replayed_items`]). None: the file has no
+/// design segment, and its stored bodies come in as they are.
+pub(crate) fn design_to_replay(
+    path: &str,
+    options: &TimelineOptions,
+) -> Result<(String, Option<Dump>), ApiError> {
+    let package = mitcad_f3d_design::package(std::path::Path::new(path)).map_err(ApiError)?;
+    if package.is_empty() {
+        return Err(ApiError(format!("{path} holds no design")));
+    }
+    let labels: Vec<String> = package.labels().map(str::to_owned).collect();
+    let (chosen, opened, decoded) = chosen_design(&package, &labels, options)?;
+    drop(opened);
+    let dump = match external_dump(options)? {
+        Some(external) => Some(external),
+        None => decoded.dump,
     };
+    Ok((labels[chosen].clone(), dump))
+}
+
+/// Reads the design to import and its bodies.
+fn prepare(path: &str, options: &TimelineOptions) -> Result<Prepared, ApiError> {
+    let fail = |e: String| ApiError(e);
+    let clock = Instant::now();
+    let package = mitcad_f3d_design::package(std::path::Path::new(path)).map_err(fail)?;
+    if package.is_empty() {
+        return Err(ApiError(format!("{path} holds no design")));
+    }
+    let labels: Vec<String> = package.labels().map(str::to_owned).collect();
+    let (chosen, opened, mut decoded) = chosen_design(&package, &labels, options)?;
     let doc: &F3dFile = &opened;
     let label = labels[chosen].clone();
     let others: Vec<String> = labels
@@ -2901,14 +2903,7 @@ fn prepare(path: &str, options: &TimelineOptions) -> Result<Prepared, ApiError> 
     trace_reading("design streams decoded", clock);
     // (An external dump stands in for the file's design.)
     let resolve = options.dump.is_none();
-    let external = match &options.dump {
-        Some(dump_path) => {
-            let text = std::fs::read_to_string(dump_path)
-                .map_err(|e| ApiError(format!("{dump_path}: {e}")))?;
-            Some(Dump::from_json(&text).map_err(|e| ApiError(format!("{dump_path}: {e}")))?)
-        }
-        None => None,
-    };
+    let external = external_dump(options)?;
     // Its items name the history's operations where they carry the file's
     // result numbers (`_f3d.result_no`, as the decoder's own dump does; a
     // synthetic design of the tests, mitcad#379); else the file's design
@@ -2984,7 +2979,13 @@ fn prepare(path: &str, options: &TimelineOptions) -> Result<Prepared, ApiError> 
         && !options.no_references
         && let Some(dump) = decoded.dump.as_ref()
     {
-        let files = crate::f3d_references::external_files(path, &label, options, dump);
+        let (files, other_versions) =
+            crate::f3d_references::external_files(path, &label, options, dump);
+        // The derives made in a version of their source design that is not
+        // at hand (mitcad#4185).
+        if let Some(dump) = decoded.dump.as_mut() {
+            mitcad_import::derive::mark_sources_of_other_versions(dump, &other_versions);
+        }
         if !files.is_empty() {
             let clock = Instant::now();
             let documents: Vec<mitcad_f3d_design::inputs::ExternalFile<'_>> = files
@@ -3076,6 +3077,10 @@ impl Document {
         if options.list {
             return list_designs(path);
         }
+        if options.count_items {
+            let counted = crate::f3d_references::replayed_items(path, &options)?;
+            return Ok(serde_json::to_string_pretty(&counted).expect("serializes"));
+        }
         if options.list_references {
             // The application runs the listing in the import process
             // (mitcad#922: `--import-worker --list-references`), watched by
@@ -3163,6 +3168,7 @@ impl Document {
                         no_compare: options.no_compare,
                         progress: Some(progress.clone()),
                         stop,
+                        stop_at: first_unreplayed(options),
                         ..Try::default()
                     };
                     MemoryGuard::new(options).around(&progress, || {
@@ -3197,6 +3203,7 @@ impl Document {
         let mut attempt = Try {
             no_compare: options.no_compare,
             stop,
+            stop_at: first_unreplayed(options),
             ..Try::default()
         };
         // The file is read once: the tries share its design and bodies.
@@ -3227,6 +3234,17 @@ impl Document {
             let stack = spawn_import(move || {
                 // Dropped last, once the try's document and shapes are gone.
                 let _ended = ended;
+                // For tests, stall the top-level replay before its first item
+                // so the watchdog retries with only the file's stored bodies.
+                if !try_owned.bodies_only
+                    && options_owned.stack.is_empty()
+                    && std::env::var_os("MITCAD_IMPORT_STALL").is_some_and(|v| v == "start")
+                {
+                    while !watched.abandoned() {
+                        std::thread::sleep(MEMORY_POLL);
+                    }
+                    return;
+                }
                 let mut document = Document(mitcad_model::Document::new(OcctKernel));
                 let result = document.import_try(
                     &prepared_shared,
@@ -3275,6 +3293,17 @@ impl Document {
                 match receiver.recv_timeout(MEMORY_POLL) {
                     Ok(Handover((document, result))) => {
                         let mut report = result?;
+                        // An assembly can keep all its bodies in other
+                        // documents. Retrying without its structure can then
+                        // produce an empty design instead of a recovery.
+                        if attempt.bodies_only
+                            && document.0.features().next().is_none()
+                            && document.0.assembly().occurrences.is_empty()
+                        {
+                            return Err(ApiError(
+                                "the import stopped before it could recover the design".to_owned(),
+                            ));
+                        }
                         if let Some(design) = report.designs.first_mut() {
                             design.warnings.extend(warnings);
                         }
@@ -3436,6 +3465,9 @@ impl Document {
             failed_items: attempt.failed.clone(),
             threads: options.threads.unwrap_or(1).max(1),
             own_start_scale: own_start_scale(options),
+            // A slower machine's tests (MITCAD_TEST_TIME_SCALE, mitcad#2683):
+            // every time of an item that many times as long; 1 for users.
+            time_scale: f64::from(mitcad_model::abandon::test_time_scale()),
             spawn: Some(worker_spawner()),
             commands: Some(import_commands()),
             geometric_tolerance: options
@@ -3452,6 +3484,16 @@ impl Document {
             // keep their coordinates, which its placements of them assume
             // (mitcad#1937).
             upright: options.stack.is_empty(),
+            document_name: options.document_name.clone(),
+            // Derives made in a design being imported around this one
+            // (mitcad#2966).
+            context_derives: prepared
+                .dump
+                .as_ref()
+                .map(|d| crate::f3d_references::context_derives(path, &prepared.label, options, d))
+                .unwrap_or_default(),
+            // Documents found only at another version (mitcad#4035).
+            other_versions: references.other_versions().to_vec(),
             learn: options
                 .learn
                 .clone()
@@ -3473,7 +3515,19 @@ impl Document {
             &import_options,
             references.has_documents().then_some(&sources),
         );
+        if mitcad_import::tracing() {
+            eprintln!(
+                "import: [{:.2}] the design's replay ended",
+                mitcad_import::trace_clock()
+            );
+        }
         references.finish(path, &self.0, &mut design);
+        if mitcad_import::tracing() {
+            eprintln!(
+                "import: [{:.2}] the documents' entries finished",
+                mitcad_import::trace_clock()
+            );
+        }
         let mut report = mitcad_import::ImportReport {
             file: file_name(path).to_owned(),
             designs: vec![design],
@@ -3518,329 +3572,5 @@ impl Document {
             "notices": mitcad_model::notice::to_json(&design.notices()),
             "report": serde_json::to_value(&report).expect("the report serializes"),
         }))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The own-start time scale of the command's JSON (`mitcad-cli
-    /// import-f3d --own-start-time-scale`) reaches the import's options
-    /// (mitcad#847): it scales the time an item is tried from its own
-    /// start (half of the item's 60 s) and a thread's sizing offset's
-    /// (mitcad#874), and leaves the item's time as it is; left out or not
-    /// above 0, 30 s.
-    #[test]
-    fn the_own_start_time_scale_reaches_the_import_s_options() {
-        let import = |json: Value| {
-            let options: TimelineOptions = serde_json::from_value(json).unwrap();
-            mitcad_import::Options {
-                own_start_scale: own_start_scale(&options),
-                ..mitcad_import::Options::default()
-            }
-        };
-        let scaled = import(json!({"own_start_time_scale": 3.0}));
-        assert_eq!(scaled.own_start_scale, 3.0);
-        assert_eq!(scaled.own_start_seconds(), 90.0);
-        // (A thread's sizing offset too, mitcad#874.)
-        assert_eq!(scaled.sizing_offset_seconds(), 6.0);
-        assert_eq!(scaled.item_seconds, 60.0);
-        let halved = import(json!({"own_start_time_scale": 0.5}));
-        assert_eq!(halved.own_start_seconds(), 15.0);
-        for json in [
-            json!({}),
-            json!({"own_start_time_scale": 0.0}),
-            json!({"own_start_time_scale": -2.0}),
-        ] {
-            assert_eq!(import(json).own_start_seconds(), 30.0);
-        }
-    }
-
-    /// An item changed its blob where its operation did, or where the
-    /// operations no item names since the last named one did (a pattern
-    /// whose copies come before its last operation, mitcad#719); the
-    /// operations before the blob's first named one are not an item's.
-    #[test]
-    fn an_item_changed_its_blob_by_its_own_operations() {
-        // Operations 2 (the blob's start), 10 (named), 12, 13 (no item
-        // names them) changed the bodies; 11 and 14 did not.
-        let changed: HashSet<i64> = [2, 10, 12, 13].into();
-        assert!(item_changed(&changed, None, 10));
-        // An item that failed in the file after the blob's start.
-        assert!(!item_changed(&changed, None, 11));
-        // A pattern whose copies are 12 and 13, its own last 14.
-        assert!(item_changed(&changed, Some(10), 14));
-        // An item that failed in the file right after a named one.
-        assert!(!item_changed(&changed, Some(10), 11));
-    }
-
-    /// A history like a path pattern's (mitcad#676): three small states
-    /// the replay asks for, the copies' states it skips, the pattern's own
-    /// state with a large body whose state before has no large body (no
-    /// base), the next states' bodies based on it, and a large new body in
-    /// a later state.
-    struct Pattern {
-        states: Vec<Vec<usize>>,
-        anchors: Vec<bool>,
-        records: Vec<usize>,
-        faces: Vec<usize>,
-    }
-
-    fn pattern() -> Pattern {
-        Pattern {
-            // Global states (one blob): their variants.
-            states: vec![
-                vec![0],
-                vec![1],
-                vec![2],
-                vec![3],
-                vec![4],
-                vec![5],
-                vec![6],
-                vec![7],
-                vec![8],
-                vec![8, 9],
-            ],
-            anchors: vec![
-                true, true, true, false, false, false, true, true, true, true,
-            ],
-            records: vec![1, 1, 1, 1, 1, 1, 1, 1, 1, 2],
-            faces: vec![12, 29, 37, 2_000, 2_100, 2_200, 8_191, 6_721, 6_723, 5_000],
-        }
-    }
-
-    fn bases(p: &Pattern, upto: usize) -> Vec<Option<usize>> {
-        let history: Vec<(&[usize], bool)> = p
-            .states
-            .iter()
-            .zip(&p.anchors)
-            .take(upto + 1)
-            .map(|(s, &a)| (&s[..], a))
-            .collect();
-        bases_of(&p.records, |v| p.faces[v] >= REUSE_MIN_FACES, &[history]).0
-    }
-
-    #[test]
-    fn the_first_states_asked_for_skip_those_between() {
-        let p = pattern();
-        assert_eq!(
-            first_asked(&p.anchors, STATES_AHEAD + 1),
-            vec![0, 1, 2, 6, 7]
-        );
-        assert_eq!(first_asked(&p.anchors, 2), vec![0, 1]);
-        assert_eq!(first_asked(&[false, false], 3), Vec::<usize>::new());
-    }
-
-    #[test]
-    fn the_bases_of_the_first_states_come_from_those_states_alone() {
-        // As the whole history gives them: a base is in an earlier state.
-        let p = pattern();
-        let first = first_asked(&p.anchors, STATES_AHEAD + 1);
-        let last = *first.last().unwrap();
-        let (some, all) = (bases(&p, last), bases(&p, p.states.len() - 1));
-        for v in first.iter().flat_map(|&s| p.states[s].iter().copied()) {
-            assert_eq!(some[v], all[v], "variant {v}");
-        }
-        // The pattern's state has no base (37 faces before it), the next
-        // state's body has the pattern's as its base.
-        assert_eq!(all[6], None);
-        assert_eq!(all[7], Some(6));
-    }
-
-    #[test]
-    fn a_pattern_s_large_state_is_healed_while_the_file_is_read() {
-        let p = pattern();
-        let first = first_asked(&p.anchors, STATES_AHEAD + 1);
-        let variants: Vec<usize> = first
-            .iter()
-            .flat_map(|&s| p.states[s].iter().copied())
-            .collect();
-        let bases = bases(&p, *first.last().unwrap());
-        let faces = |v: usize| p.faces[v];
-        // Not the small bodies, not the one with a base, not the later
-        // state's (not among the first asked for).
-        assert_eq!(heal_while_reading(&variants, faces, &bases, &[]), vec![6]);
-        // Not one healing already (a blob's oldest state's).
-        assert!(heal_while_reading(&variants, faces, &bases, &[6]).is_empty());
-        // Largest first.
-        let no_bases = vec![None; p.faces.len()];
-        assert_eq!(
-            heal_while_reading(&[3, 4, 5, 6, 7], faces, &no_bases, &[]),
-            vec![6, 7, 5, 4, 3]
-        );
-    }
-
-    /// A design's mesh body (mitcad#1366, `mitcad_f3d::testmeshes`): its
-    /// container's triangles placed in millimetres, with its item, its
-    /// component and its name; a container no record names is reported;
-    /// imported, the item comes in as a base feature of the mesh body.
-    #[test]
-    fn a_mesh_body_comes_in_with_its_placement() {
-        use mitcad_f3d::testmeshes as t;
-        use mitcad_model::Kernel as _;
-        let doc = F3dFile::from_bytes(t::mesh_file()).unwrap();
-        let design = mitcad_f3d_design::decode_streams(&doc, "test").unwrap();
-        let meshes = read_meshes(&doc, design.dump.as_ref());
-        assert_eq!(meshes.len(), 2);
-        let first = &meshes[0];
-        assert_eq!(
-            (first.feature, first.component),
-            (Some(t::MESH_ITEM), Some(t::ROOT_COMPONENT))
-        );
-        assert_eq!(first.name.as_deref(), Some(t::MESH_NAME));
-        let mesh = first.mesh.as_ref().unwrap();
-        let near = |a: [f64; 3], b: [f64; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-6);
-        assert!(near(mesh.points[0], [20.0, 0.0, 0.0]));
-        assert!(near(mesh.points[1], [21.0, 0.0, 0.0]));
-        assert_eq!(mesh.triangles.len(), 4);
-        assert_eq!(meshes[1].source, t::STRAY_FILE);
-        assert!(meshes[1].mesh.as_ref().unwrap_err().contains("places it"));
-        // The import.
-        let dir = std::env::temp_dir().join(format!("mitcad-f3d-mesh-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("mesh.f3d");
-        std::fs::write(&path, t::mesh_file()).unwrap();
-        let mut document = Document(mitcad_model::Document::new(OcctKernel));
-        let report = document
-            .import_timeline(&path.display().to_string(), &TimelineOptions::default())
-            .unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        let design = &report.designs[0];
-        assert_eq!(design.items.len(), 1, "{}", report.text());
-        assert_eq!(
-            design.items[0].outcome.as_str(),
-            "parametric",
-            "{}",
-            report.text()
-        );
-        assert!(
-            design.warnings.iter().any(|w| w.contains(t::STRAY_FILE)),
-            "{}",
-            report.text()
-        );
-        let bodies = document.0.bodies();
-        assert_eq!(bodies.len(), 1);
-        assert_eq!(bodies[0].name, t::MESH_NAME);
-        let kernel = document.0.kernel();
-        assert_eq!(
-            kernel.body_kind(bodies[0].shape).unwrap(),
-            mitcad_model::BodyKind::Mesh
-        );
-        let tolerance = mitcad_model::exchange::MeshTolerance {
-            deviation: 0.1,
-            angle: 0.5,
-            face_triangles: 0,
-            max_edge: 0.0,
-        };
-        let triangles = kernel.triangle_mesh(bodies[0].shape, &tolerance).unwrap();
-        assert_eq!(triangles.triangles.len(), 4);
-        assert!(
-            triangles
-                .vertices
-                .iter()
-                .any(|&v| near(v, [21.0, 0.0, 0.0]))
-        );
-        assert!(
-            triangles
-                .vertices
-                .iter()
-                .any(|&v| near(v, [20.0, 0.0, 1.0]))
-        );
-        // Its physical material and appearance, from its envelopes
-        // (mitcad#1376).
-        assert_eq!(meshes[0].id, Some(t::MESH_BODY_RECORD));
-        let attributes = document.0.body_attributes(bodies[0].uid);
-        assert_eq!(attributes.material.as_deref(), Some("steel"));
-        assert_eq!(attributes.appearance.as_deref(), Some("f3d_steel_satin"));
-        let looks = &design.appearances;
-        assert_eq!((looks.bodies_set, looks.bodies), (1, 1), "{looks:?}");
-        assert_eq!((looks.materials_set, looks.materials), (1, 1), "{looks:?}");
-        assert!(looks.gaps.is_empty(), "{looks:?}");
-    }
-
-    /// The import of the stored bodies alone (`import_f3d` without the
-    /// timeline) brings the synthetic design's mesh body in with its
-    /// placement, its physical material and its appearance (mitcad#1376);
-    /// the container no record names is reported as not read.
-    #[test]
-    fn the_stored_bodies_alone_bring_the_mesh_body_with_its_look() {
-        use mitcad_f3d::testmeshes as t;
-        use mitcad_model::Kernel as _;
-        let dir =
-            std::env::temp_dir().join(format!("mitcad-f3d-mesh-bodies-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("mesh.f3d");
-        std::fs::write(&path, t::mesh_file()).unwrap();
-        let path = path.display().to_string();
-        let mut document = Document(mitcad_model::Document::new(OcctKernel));
-        let report: Value =
-            serde_json::from_str(&document.import_f3d(&path, "{}").unwrap()).unwrap();
-        let mut again = Document(mitcad_model::Document::new(OcctKernel));
-        let text = again.import_f3d(&path, r#"{"text": true}"#).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        // No B-rep bodies; the mesh body and the stray container.
-        assert_eq!(report["imported"], json!([]), "{report}");
-        let meshes = report["meshes"].as_array().unwrap();
-        assert_eq!(meshes.len(), 2, "{report}");
-        assert_eq!(meshes[0]["source"], t::MESH_FILE, "{report}");
-        assert_eq!(meshes[0]["triangles"], 4, "{report}");
-        assert_eq!(meshes[0]["material"], "steel", "{report}");
-        assert_eq!(meshes[0]["appearance"], "f3d_steel_satin", "{report}");
-        assert_eq!(meshes[1]["source"], t::STRAY_FILE, "{report}");
-        assert!(
-            meshes[1]["error"]
-                .as_str()
-                .is_some_and(|e| e.contains("places it")),
-            "{report}"
-        );
-        assert!(report.get("mesh_gaps").is_none(), "{report}");
-        // The mesh body, placed 20 mm along X.
-        let bodies = document.0.bodies();
-        assert_eq!(bodies.len(), 1);
-        assert_eq!(bodies[0].name, t::MESH_NAME);
-        let kernel = document.0.kernel();
-        assert_eq!(
-            kernel.body_kind(bodies[0].shape).unwrap(),
-            mitcad_model::BodyKind::Mesh
-        );
-        let tolerance = mitcad_model::exchange::MeshTolerance {
-            deviation: 0.1,
-            angle: 0.5,
-            face_triangles: 0,
-            max_edge: 0.0,
-        };
-        let triangles = kernel.triangle_mesh(bodies[0].shape, &tolerance).unwrap();
-        assert_eq!(triangles.triangles.len(), 4);
-        let near = |a: [f64; 3], b: [f64; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-6);
-        for corner in [[20.0, 0.0, 0.0], [21.0, 0.0, 0.0], [20.0, 0.0, 1.0]] {
-            assert!(
-                triangles.vertices.iter().any(|&v| near(v, corner)),
-                "{corner:?}"
-            );
-        }
-        // Its material and appearance, the appearance's parameters from
-        // the asset.
-        let attributes = document.0.body_attributes(bodies[0].uid);
-        assert_eq!(attributes.material.as_deref(), Some("steel"));
-        assert_eq!(attributes.appearance.as_deref(), Some("f3d_steel_satin"));
-        let satin = document.0.appearance("f3d_steel_satin").unwrap();
-        assert_eq!(satin.name, t::APPEARANCE_NAME);
-        assert_eq!(satin.base_color, [0.6262; 3]);
-        assert_eq!(satin.metalness, 1.0);
-        assert!((satin.roughness - t::APPEARANCE_ROUGHNESS).abs() < 1e-12);
-        // One undo step for the whole import.
-        assert_eq!(document.0.undo().as_deref(), Some("Import mesh.f3d"));
-        assert!(document.0.bodies().is_empty());
-        assert!(document.0.custom_appearances().is_empty());
-        // The text summary.
-        assert!(
-            text.contains("Imported 1 mesh bodies (1 not read)"),
-            "{text}"
-        );
-        assert!(
-            text.contains("mesh body of 4 triangles, appearance f3d_steel_satin, material steel"),
-            "{text}"
-        );
     }
 }

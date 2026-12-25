@@ -6,15 +6,18 @@
 //! (`third_party/solidcraft/mesh_convert.rs`): the extrusion direction among
 //! the triangles' normals, the two caps' boundary loops (which must be the
 //! same), every side vertex on them; a loop of corners on one circle with
-//! its chords within the tolerance is that circle, other loops polygons. A
-//! mesh of any other shape is refused and nothing is converted.
+//! its chords within the tolerance is that circle, other loops polygons in
+//! which a run of corners on one circle within the tolerance is one arc (a
+//! rounded corner, a slot's round end; mitcad#5013, `outline.rs`). A mesh
+//! of any other shape is refused and nothing is converted.
 //!
 //! The solid is the kernel's extrusion of the section, so its faces are
 //! named as an extrusion's: `<feature>:side(<segment>)`, `start(<region>)`
 //! at the low cap and `end(<region>)` at the high one, the section's edges
 //! numbered as curves `c1`, `c2`, ... loop by loop (an outer loop
 //! counter-clockwise from its lowest corner, a hole clockwise, a circle one
-//! curve). The body keeps its id, name and appearance; the mesh it was
+//! curve, an arc one curve and so one cylindrical side face). The body
+//! keeps its id, name and appearance; the mesh it was
 //! stays as the features before this one left it.
 //!
 //! The Faceted solid mode (mitcad#1082, `faceted.rs`) takes any closed
@@ -25,12 +28,18 @@
 //! hides it (`document/mesh_convert.rs`).
 
 mod faceted;
+mod faceted_detail;
 #[cfg(test)]
 mod faceted_tests;
 #[path = "../../../../third_party/solidcraft/mesh_convert.rs"]
 mod prism;
 #[cfg(test)]
 mod tests;
+mod validity;
+// Arcs inside the section's loops (mitcad#5013).
+mod outline;
+#[cfg(test)]
+mod outline_tests;
 
 use serde::{Deserialize, Serialize};
 
@@ -38,14 +47,17 @@ use super::mapping::map_params;
 use super::{
     BodyChange, CheckContext, EvalContext, Evaluate, FeatureInfo, FeatureOutput, References,
 };
+use crate::boundary::BoundaryReport;
 use crate::exchange::MeshTolerance;
 use crate::ids::{BodyUid, EntityUid};
 use crate::kernel::{ExtrudeSpec, Kernel};
+use crate::notice::FeatureError;
 use crate::parameters::ParamId;
 use crate::profile::{ProfileLoop, ProfileRegion, ProfileSegment, SegmentGeometry};
 use crate::topo::{RegionKey, SegmentKey};
 
 pub use faceted::{Faceted, MAX_ANGLE, MAX_TRIANGLES, faceted_solid};
+pub use outline::{OutlineEdge, SectionArc};
 pub use prism::{
     MAX_TOLERANCE, MIN_TOLERANCE, Prism, SectionLoop, SectionRegion, convert_prismatic_mesh,
 };
@@ -202,8 +214,16 @@ impl<K: Kernel> Evaluate<K> for MeshConvertDef {
                 end: prism.height,
             })
             .map_err(|e| e.to_string())?;
-        if matches!(ctx.kernel.is_valid(&solid), Ok(false)) {
-            return Err("the rebuilt solid is not valid; no geometry was converted".to_owned());
+        match validity::invalid_reasons(ctx.kernel, &solid) {
+            None => {}
+            Some(reasons) if reasons.is_empty() => {
+                return Err("the rebuilt solid is not valid; no geometry was converted".to_owned());
+            }
+            Some(reasons) => {
+                return Err(format!(
+                    "the rebuilt solid is not valid ({reasons}); no geometry was converted"
+                ));
+            }
         }
         // The kernel's solid holds the section's volume (a kernel that does
         // not measure is trusted).
@@ -241,22 +261,30 @@ fn faceted_output<K: Kernel>(
         .boundary_body(&faceted.boundary)
         .map_err(|e| format!("the faceted solid: {e}"))?;
     if report.left_out > 0 || !report.solid {
-        let mut message = format!(
-            "the {faces} planar faces of the mesh do not build a closed solid ({} left out); no \
-             geometry was converted",
-            report.left_out
-        );
-        if let Some(first) = report.messages.first() {
-            message.push_str(&format!(": {first}"));
-        }
-        return Err(message);
+        return Err(not_closed(ctx.kernel, &built, faces, &report));
     }
     let (solid, _) = ctx
         .kernel
         .adopt_shape(ctx.uid, &built, 0)
         .map_err(|e| format!("the faceted solid's faces: {e}"))?;
-    if matches!(ctx.kernel.is_valid(&solid), Ok(false)) {
-        return Err("the faceted solid is not valid; no geometry was converted".to_owned());
+    match validity::invalid_reasons(ctx.kernel, &solid) {
+        None => {}
+        Some(reasons) if reasons.is_empty() => {
+            return Err("the faceted solid is not valid; no geometry was converted".to_owned());
+        }
+        Some(reasons) => {
+            let message =
+                format!("the faceted solid is not valid ({reasons}); no geometry was converted");
+            // The agents' detail (mitcad#3476): which faces the checker
+            // finds at fault and their measures.
+            let found =
+                faceted_detail::invalid_faces(ctx.kernel, &solid, &faceted.boundary, tolerance);
+            if found.is_empty() {
+                return Err(message);
+            }
+            let detail = format!("{message} (the geometry kernel's first note: {found})");
+            return Err(FeatureError::new(message).with_detail(detail).text());
+        }
     }
     // The kernel's solid holds the mesh's volume (a kernel that does not
     // measure is trusted).
@@ -274,6 +302,46 @@ fn faceted_output<K: Kernel>(
         changes: vec![BodyChange::Set(BodyUid::new(ctx.uid, 0), solid)],
         ..FeatureOutput::default()
     })
+}
+
+/// The refusal of planar faces that do not build a closed solid
+/// (mitcad#3166): why in words, what the geometry kernel's checker finds
+/// in what was built first, then what its builder could not build; the
+/// builder's first note, which numbers faces and edges, is the agents'
+/// detail only (`docs/ui-conventions.md`, "What a message says").
+fn not_closed<K: Kernel>(
+    kernel: &K,
+    built: &K::Shape,
+    faces: usize,
+    report: &BoundaryReport,
+) -> String {
+    let mut why: Vec<String> = validity::invalid_reasons(kernel, built)
+        .filter(|reasons| !reasons.is_empty())
+        .into_iter()
+        .collect();
+    why.extend(
+        validity::notes_in_words(&report.messages)
+            .into_iter()
+            .map(str::to_owned),
+    );
+    let left_out = report.left_out;
+    let message = if why.is_empty() {
+        format!(
+            "the {faces} planar faces of the mesh do not build a closed solid ({left_out} left \
+             out); no geometry was converted"
+        )
+    } else {
+        format!(
+            "the {faces} planar faces of the mesh do not build a closed solid ({left_out} left \
+             out; {}); no geometry was converted",
+            why.join("; ")
+        )
+    };
+    let detail = match report.messages.first() {
+        Some(first) => format!("{message} (the geometry kernel's first note: {first})"),
+        None => message.clone(),
+    };
+    FeatureError::new(message).with_detail(detail).text()
 }
 
 /// The section as the kernel's profile regions, its edges numbered as
@@ -326,5 +394,41 @@ fn loop_segments(section: &SectionLoop, next: &mut u32) -> Vec<ProfileSegment> {
                 })
                 .collect()
         }
+        SectionLoop::Outline(edges) => {
+            let n = edges.len();
+            let first = *next;
+            *next += n as u32;
+            let curve = |i: usize| EntityUid(first + (i % n) as u32);
+            (0..n)
+                .map(|i| ProfileSegment {
+                    key: SegmentKey::between(curve(i), curve(i + n - 1), curve(i + 1)),
+                    geometry: outline_geometry(edges[i], edges[(i + 1) % n].start),
+                })
+                .collect()
+        }
+    }
+}
+
+/// An edge of a loop of lines and arcs (mitcad#5013) as a segment's curve:
+/// a line, or an arc counter-clockwise between its ends, which lie on its
+/// circle.
+fn outline_geometry(edge: OutlineEdge, end: [f64; 2]) -> SegmentGeometry {
+    let Some(arc) = edge.arc else {
+        return SegmentGeometry::Line {
+            start: edge.start,
+            end,
+        };
+    };
+    let angle = |p: [f64; 2]| (p[1] - arc.center[1]).atan2(p[0] - arc.center[0]);
+    let (from, to) = if arc.sweep > 0.0 {
+        (edge.start, end)
+    } else {
+        (end, edge.start)
+    };
+    SegmentGeometry::Arc {
+        center: arc.center,
+        radius: arc.radius,
+        start_angle: angle(from),
+        end_angle: angle(to),
     }
 }

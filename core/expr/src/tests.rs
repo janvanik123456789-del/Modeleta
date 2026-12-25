@@ -261,6 +261,108 @@ fn inch_and_foot_marks_after_numbers() {
     assert_eq!(parse_err("(3)'").kind, ParseErrorKind::UnterminatedText);
 }
 
+#[track_caller]
+fn assert_inches(text: &str, inches: f64) {
+    let q = eval_as(text, &[], Unit::IN).unwrap_or_else(|e| panic!("{text:?}: {e}"));
+    assert_eq!(q.dims, Dims::LENGTH, "{text:?}");
+    assert_close(q.value, inches * 25.4);
+}
+
+#[test]
+fn fractional_inch_literals() {
+    // mitcad#3252: a mixed number and a fraction with the inch mark are
+    // one value each.
+    assert_length("1 5/8\"", 41.275);
+    assert_length("1 5/8 \"", 41.275);
+    assert_length("5/8\"", 15.875);
+    assert_length("5/8''", 15.875);
+    assert_length("1 5/8 in", 41.275);
+    assert_length("1 1/2'", 457.2);
+    // Feet and fractional inches.
+    assert_length("10' 2 1/2\"", 122.5 * 25.4);
+    assert_length("10'2 1/2\"", 122.5 * 25.4);
+    assert_length("10' 1/2\"", 120.5 * 25.4);
+    assert_length("-10' 2 1/2\"", -122.5 * 25.4);
+    assert_length("2 * 10' 2 1/2\"", 245.0 * 25.4);
+    assert_length("2 * 5/8\"", 31.75);
+    assert_length("-5/8\"", -15.875);
+    // In an inch design (bare numbers in inches): the reported formulas.
+    assert_inches("1 5/8 - 7/8", 0.75);
+    assert_inches("(1 1/2)/2", 0.75);
+    assert_inches("1 5/8\" - 7/8\"", 0.75);
+    assert_inches("1 5/8", 1.625);
+    assert_inches("10' 2 1/2\"", 122.5);
+    // Inside formulas, with names and functions.
+    let vars = [("d1", len(25.4))];
+    assert_eq!(
+        try_eval("d1 + 1 1/2\"", &vars).map(|q| q.dims),
+        Ok(Dims::LENGTH)
+    );
+    assert_close(try_eval("d1 + 1 1/2\"", &vars).unwrap().value, 63.5);
+    assert_close(num("max(1 1/2; 2 3/4)"), 2.75);
+    assert_close(num("1 1/2 * 2"), 3.0);
+    assert_close(num("1 1/2 ^ 2"), 2.25);
+    assert_close(num("-1 1/2"), -1.5);
+    assert_close(num("1 5/8/2"), 0.8125);
+    // A hyphen subtracts: `1-5/8` is not a mixed number.
+    assert_close(num("1-5/8"), 0.375);
+    assert_close(num("1 - 5/8"), 0.375);
+    assert_inches("1-5/8\"", 0.375);
+    // Right after the foot mark a hyphen joins feet and inches, as .f3d
+    // designs write them and store their values: `0'- 3/4"` is 3/4 inch.
+    assert_inches("0'- 3/4\"", 0.75);
+    assert_inches("0'-3/8\"", 0.375);
+    assert_inches("10'-2 1/2\"", 122.5);
+    assert_inches("3'-6\"", 42.0);
+    assert_inches("-3'-6\"", -42.0);
+    // With a space before it, or without the inch mark after, it subtracts.
+    assert_inches("3' - 6\"", 30.0);
+    assert_inches("3'-6", 30.0);
+    assert_inches("3'-6\" - 1", 41.0);
+    // Ordinary division keeps its meaning without the inch mark.
+    assert_close(num("5/8"), 0.625);
+    assert_eq!(parse("5/8"), parse("5 / 8"));
+    assert_ne!(eval("1/2 in").dims, Dims::LENGTH);
+    assert_close(eval("1/2 in").value, 1.0 / 50.8);
+    assert_close(num("1.5/2"), 0.75);
+    assert_close(num("15/8 * 2"), 3.75);
+    // Only whole numbers make a mixed number or a fraction literal.
+    assert!(Expr::parse("1.5 1/2").is_err());
+    assert!(Expr::parse("1 1.5/2").is_err());
+    assert!(Expr::parse("1 1/2.5").is_err());
+    assert!(Expr::parse("1 000").is_err());
+    assert!(Expr::parse("1 2").is_err());
+    assert_ne!(eval("1.5/2\"").dims, Dims::LENGTH);
+    // A zero denominator is a division by zero.
+    assert!(matches!(
+        eval_err("1 1/0"),
+        EvalError::DivisionByZero { .. }
+    ));
+    assert!(matches!(
+        eval_err("1/0\""),
+        EvalError::DivisionByZero { .. }
+    ));
+    // A literal as a number is: plain, printed as the number it is.
+    assert!(parse("1 5/8\"").is_plain_number());
+    assert!(parse("-1 5/8\"").is_plain_number());
+    assert!(parse("1 5/8").is_plain_number());
+    for (text, printed) in [
+        ("1 5/8\"", "1.625 in"),
+        ("5/8\"", "0.625 in"),
+        ("1 1/2", "1.5"),
+        ("10' 2 1/2\"", "10 ft + 2.5 in"),
+        ("2 * 1 1/2", "2 * 1.5"),
+    ] {
+        let e = parse(text);
+        assert_eq!(e.to_string(), printed, "{text:?}");
+        assert_eq!(parse(printed), e, "{text:?}");
+    }
+    // The literal's span covers the whole of it.
+    let e = parse("1 5/8 + d1");
+    assert_eq!(e.references(), ["d1"]);
+    assert_eq!(e.reference_spans()[0].1, Span::new(8, 10));
+}
+
 #[test]
 fn equality_ignores_positions() {
     assert_eq!(parse("1+2"), parse("  1 +   2 "));
@@ -1713,6 +1815,11 @@ fn f3d_internal_units() {
         ("360.0 deg", "deg", 2.0 * PI),
         ("1 in", "in", 2.54),
         ("4", "", 4.0),
+        // Feet and fractional inches as .f3d designs write them, the
+        // values they store (mitcad#3252).
+        ("0'- 3/4\"", "mm", 1.905),
+        ("0'- 3/8\"", "mm", 0.9525),
+        ("0'- 5/8\"", "mm", 1.5875000000000001),
     ];
     for (expression, unit, internal) in checks {
         let (q, agrees) =
@@ -3281,4 +3388,132 @@ fn expressions_without_columns_read_as_before() {
         assert_eq!(parse(&e.to_string()), e, "{text}");
         assert!(e.table_references().is_empty(), "{text}");
     }
+}
+
+#[test]
+fn typed_parameters_have_implicit_limits() {
+    // mitcad#2691: an integer snaps to whole numbers, a boolean to 0 and
+    // 1, and a type that does not fit the unit is refused with the reason.
+    let mut table = ParameterTable::new(ctx());
+    let typed = |value_type| ParamLimits {
+        value_type: Some(value_type),
+        ..ParamLimits::default()
+    };
+    let count = table
+        .add(spec("Count", "2.6", Unit::NONE).with_limits(typed(ParamType::Integer)))
+        .unwrap();
+    let p = table.get(count).unwrap();
+    assert_eq!(p.value(), 3.0);
+    assert_eq!(p.limited(), Some(Limited::Step));
+    assert_eq!(p.value_type(), ParamType::Integer);
+    // Its own step still applies.
+    table
+        .set_limits(
+            count,
+            ParamLimits {
+                step: Some("2".to_owned()),
+                ..typed(ParamType::Integer)
+            },
+        )
+        .unwrap();
+    assert_eq!(table.value(count), 2.0);
+    // A strict integer refuses a value that is not whole (2.6).
+    let e = table
+        .set_limits(
+            count,
+            ParamLimits {
+                strict: true,
+                ..typed(ParamType::Integer)
+            },
+        )
+        .and_then(|_| table.set_expression(count, "2.5"))
+        .unwrap_err();
+    assert!(e.to_string().contains("is not on a step of 1"), "{e}");
+    let holes = table
+        .add(spec("Holes", "0.8", Unit::NONE).with_limits(typed(ParamType::Boolean)))
+        .unwrap();
+    assert_eq!(table.value(holes), 1.0);
+    assert_eq!(table.get(holes).unwrap().limits().values, None);
+    assert_eq!(
+        table
+            .get(holes)
+            .unwrap()
+            .allowed_values()
+            .map(<[Value]>::len),
+        Some(2)
+    );
+    // A comparison is a driven boolean.
+    table.set_expression(holes, "Count > 1").unwrap();
+    assert_eq!(table.value(holes), 1.0);
+    // A unit that does not fit: the reason in words.
+    let e = table
+        .add(spec("Flag", "1 mm", Unit::MM).with_limits(typed(ParamType::Boolean)))
+        .unwrap_err();
+    assert_eq!(
+        e.message(None).as_deref(),
+        Some("Flag is in mm: a boolean has no unit.")
+    );
+    let e = table
+        .add(spec("Finish", "'flat'", Unit::TEXT).with_limits(typed(ParamType::Choice)))
+        .unwrap_err();
+    assert!(e.to_string().contains("a choice needs values"), "{e}");
+    // Without a type set: derived.
+    let label = table.add(spec("Label", "'Shelf'", Unit::TEXT)).unwrap();
+    assert_eq!(table.get(label).unwrap().value_type(), ParamType::Text);
+    let width = table.add(spec("Width", "40 mm", Unit::MM)).unwrap();
+    assert_eq!(table.get(width).unwrap().value_type(), ParamType::Number);
+}
+
+// ------------------------------------- the parameters table's cells (#2672)
+
+#[test]
+fn number_in_unit_is_one_literal_in_that_unit() {
+    let number = |text: &str, unit: Unit| parse(text).number_in_unit(text, unit);
+    assert_eq!(number("10 mm", Unit::MM).as_deref(), Some("10"));
+    assert_eq!(number("10mm", Unit::MM).as_deref(), Some("10"));
+    assert_eq!(number("2.50 mm", Unit::MM).as_deref(), Some("2.50"));
+    assert_eq!(number("-2.5 mm", Unit::MM).as_deref(), Some("-2.5"));
+    assert_eq!(number("(-2.5) mm", Unit::MM).as_deref(), Some("-2.5"));
+    assert_eq!(number("30 deg", Unit::DEG).as_deref(), Some("30"));
+    // A bare number has no unit to leave out.
+    assert_eq!(number("10", Unit::MM), None);
+    // Another unit than the parameter's, and anything computed, stay.
+    assert_eq!(number("1 in", Unit::MM), None);
+    assert_eq!(number("10 mm", Unit::IN), None);
+    assert_eq!(number("2 * 5 mm", Unit::MM), None);
+    assert_eq!(number("w + 1 mm", Unit::MM), None);
+    assert_eq!(number("(10 + 1) mm", Unit::MM), None);
+    assert_eq!(number("10 mm + 0 mm", Unit::MM), None);
+}
+
+#[test]
+fn the_table_shows_numbers_without_the_parameters_unit() {
+    let mut t = ParameterTable::new(ctx());
+    let bare = t.add(spec("bare", "10", Unit::MM)).unwrap();
+    let explicit = t.add(spec("explicit", "10 mm", Unit::MM)).unwrap();
+    let imperial = t.add(spec("imperial", "1 in", Unit::MM)).unwrap();
+    let formula = t.add(spec("formula", "bare + 1 mm", Unit::MM)).unwrap();
+    let label = t.add(spec("label", "'10 mm'", Unit::TEXT)).unwrap();
+    let shown = |t: &ParameterTable, id: ParamId| {
+        let p = t.get(id).unwrap();
+        (p.shown_expression(), p.formatted_number(DEFAULT_DECIMALS))
+    };
+    // Saved 10 and 10 mm both show 10 and 10; the saved text is kept.
+    assert_eq!(shown(&t, bare), ("10".into(), "10".into()));
+    assert_eq!(shown(&t, explicit), ("10".into(), "10".into()));
+    assert_eq!(t.get(explicit).unwrap().expression(), "10 mm");
+    // 1 in in millimetres keeps its unit, its value is 25.4.
+    assert_eq!(shown(&t, imperial), ("1 in".into(), "25.4".into()));
+    // A formula and a text as they are.
+    assert_eq!(shown(&t, formula), ("bare + 1 mm".into(), "11".into()));
+    assert_eq!(shown(&t, label), ("'10 mm'".into(), "10 mm".into()));
+    // A unit change: each expression evaluates as before, the bare one in
+    // the new unit, the explicit one still in millimetres, which now show.
+    t.set_unit(bare, Unit::IN).unwrap();
+    t.set_unit(explicit, Unit::IN).unwrap();
+    assert_eq!(t.value(bare), 254.0);
+    assert_eq!(t.value(explicit), 10.0);
+    assert_eq!(shown(&t, bare), ("10".into(), "10".into()));
+    assert_eq!(t.get(explicit).unwrap().shown_expression(), "10 mm");
+    assert_eq!(t.get(explicit).unwrap().formatted_value(3), "0.394 in");
 }

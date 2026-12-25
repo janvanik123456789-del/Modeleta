@@ -7,10 +7,11 @@
 //!
 //! | Name | Form | Example |
 //! |---|---|---|
-//! | segment | `c<curve>[<start>,<end>]`, an end being `c<n>`, `c<n>+c<m>…` (several curves meet there, increasing) or `-` (free); `c<curve>` for a closed curve; `#k` for repeats | `c3[c2,c4]`, `c7[c2+c5,c4]` |
+//! | segment | `c<curve>[<start>,<end>]`, an end being `c<n>`, `c<n>+c<m>…` (several curves meet there, increasing) or `-` (free); `c<curve>` for a closed curve; `#k` for repeats; another sketch's curve in a profile of several sketches' curves `s<sketch>.c<curve>` (mitcad#3212) | `c3[c2,c4]`, `c7[c2+c5,c4]`, `s4.c3[c1,c2]` |
 //! | region | `r{<outer boundary segments, sorted>}` | `r{c1[c4,c2],c2[c1,c3],c3[c2,c4],c4[c3,c1]}` |
 //! | face | `<feature>:<role>[(<key>)][#k…]` | `F3:side(c1[c4,c2])`, `F3:end(r{c5})#1` |
 //! | edge | `E{<face>\|<face>}[#k]`, faces sorted | `E{F3:end(r{c5})\|F3:side(c5)}` |
+//! | free curve | `E{<curve>\|<curve>}[#k]`, the pair of the curve's own face-like name (mitcad#3441) | `E{F7:inst1(F7:curve(E{…}))\|F7:inst1(F7:curve(E{…}))}` |
 //! | vertex | `V{<face>\|<face>\|…}[#k]`, faces sorted | `V{F3:end(…)\|F3:side(…)\|F3:side(…)}` |
 //!
 //! - A segment is the piece of a sketch curve in a profile, named by the
@@ -22,6 +23,11 @@
 //!   and `corner(<vertex>)`. New features add roles; the grammar takes any
 //!   lowercase role with an optional key (a segment, region, edge, vertex,
 //!   face or number).
+//! - An edge that bounds no face (a Reference Geometry body's copy of an
+//!   edge, mitcad#3441) has no faces to be named by: the feature that
+//!   makes it gives it a name of its own in a face's form, which
+//!   instances wrap as they wrap faces, and its edge name is the pair of
+//!   that name, as a seam's is the pair of its face.
 //! - A face may carry several names (faces merged by a boolean). When an
 //!   operation splits a face, every piece keeps the name with a suffix `#k`
 //!   in a deterministic geometric order; a reference without the suffix
@@ -32,6 +38,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use crate::ids::{EntityUid, FeatureUid, parse_number, string_serde};
 
@@ -50,6 +57,14 @@ pub enum CurveId {
     /// A supporting face's boundary, by its canonical topological edge
     /// name. It bounds profiles without being a stored sketch entity.
     FaceEdge(Box<FaceBoundaryRef>),
+    /// A curve of another sketch in a profile of curves assembled from
+    /// several sketches (mitcad#3212), written `s<sketch>.c<curve>`
+    /// (`s4.c3`: curve c3 of the sketch F4); the profile's own sketch's
+    /// curves are `c<n>`.
+    SketchCurve {
+        sketch: FeatureUid,
+        curve: EntityUid,
+    },
 }
 
 /// Persistent identity of an implicit supporting-face boundary. Named
@@ -85,7 +100,7 @@ impl CurveId {
     pub fn entity(&self) -> Option<EntityUid> {
         match self {
             Self::Curve(uid) => Some(*uid),
-            Self::Glyph { .. } | Self::FaceEdge(_) => None,
+            Self::Glyph { .. } | Self::FaceEdge(_) | Self::SketchCurve { .. } => None,
         }
     }
 
@@ -93,7 +108,7 @@ impl CurveId {
     pub fn text(&self) -> Option<EntityUid> {
         match self {
             Self::Glyph { text, .. } => Some(*text),
-            Self::Curve(_) | Self::FaceEdge(_) => None,
+            Self::Curve(_) | Self::FaceEdge(_) | Self::SketchCurve { .. } => None,
         }
     }
 
@@ -118,6 +133,7 @@ impl fmt::Display for CurveId {
                 contour,
             } => write!(f, "t{}.g{glyph}.c{contour}", text.0),
             Self::FaceEdge(edge) => write!(f, "b{{{edge}}}"),
+            Self::SketchCurve { sketch, curve } => write!(f, "s{}.c{}", sketch.0, curve.0),
         }
     }
 }
@@ -186,21 +202,176 @@ impl SegmentKey {
     }
 }
 
-/// A profile region: the segments of its outer boundary.
+/// A profile region: the segments of its outer boundary. Or, as a profile
+/// reference, a whole sketch text (mitcad#4339), written `r{t<n>}`: every
+/// region of the text's ink as the text lays out at each evaluation (the
+/// sketch finds them, `SketchOutput::found`); it has no segments.
+///
+/// A whole text's key holds one mark in place of segments
+/// ([`RegionKey::whole_text_mark`], a glyph no text lays out), so that the
+/// key stays as small as a region's: the names and the feature definitions
+/// that hold region keys do not grow (a separate field made several of
+/// them large enum variants).
+///
+/// The segments are shared between copies (mitcad#4885): a key names every
+/// segment of its region, and each edge name of an extrusion's cap holds
+/// the cap's name, so a profile of 800 segments made 1 600 copies of an
+/// 800-segment set at each build. Equal keys that share their segments
+/// compare equal without going through them.
+///
+/// Its text is made once for the copies that share the segments
+/// (mitcad#4966): names that hold a long outline's key (an extrusion's cap,
+/// each edge and vertex on it) are written out to be ordered, matched and
+/// handed to the geometry library, and writing 800 segments each time took
+/// far longer than copying the text.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RegionKey {
-    segments: BTreeSet<SegmentKey>,
+    segments: Arc<Segments>,
+}
+
+/// A region key's segments, with its text written when the key is made
+/// (mitcad#4966). Equal, ordered, hashed and shown by the segments alone.
+struct Segments {
+    set: BTreeSet<SegmentKey>,
+    text: String,
+}
+
+impl Segments {
+    fn new(set: BTreeSet<SegmentKey>) -> Self {
+        let text = written(&set);
+        Self { set, text }
+    }
+}
+
+/// The text of a region key with these segments: `r{t<n>}` for a whole
+/// text's mark, else `r{<segment>,…}`.
+fn written(set: &BTreeSet<SegmentKey>) -> String {
+    use fmt::Write as _;
+    let mut segments = set.iter();
+    if let (
+        Some(SegmentKey {
+            curve:
+                CurveId::Glyph {
+                    text,
+                    glyph: u32::MAX,
+                    contour: u32::MAX,
+                },
+            ends: None,
+            occurrence: None,
+        }),
+        None,
+    ) = (segments.next(), segments.next())
+    {
+        return format!("r{{t{}}}", text.0);
+    }
+    let mut text = String::from("r{");
+    for (i, segment) in set.iter().enumerate() {
+        if i > 0 {
+            text.push(',');
+        }
+        // Writing into a String does not fail.
+        let _ = write!(text, "{segment}");
+    }
+    text.push('}');
+    text
+}
+
+impl std::ops::Deref for Segments {
+    type Target = BTreeSet<SegmentKey>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.set
+    }
+}
+
+impl PartialEq for Segments {
+    fn eq(&self, other: &Self) -> bool {
+        self.set == other.set
+    }
+}
+
+impl Eq for Segments {}
+
+impl std::hash::Hash for Segments {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.set.hash(state);
+    }
+}
+
+impl PartialOrd for Segments {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Segments {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.set.cmp(&other.set)
+    }
+}
+
+impl fmt::Debug for Segments {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.set.fmt(f)
+    }
 }
 
 impl RegionKey {
     /// Fails for an empty boundary.
     pub fn new(segments: impl IntoIterator<Item = SegmentKey>) -> Option<Self> {
         let segments: BTreeSet<_> = segments.into_iter().collect();
-        (!segments.is_empty()).then_some(Self { segments })
+        (!segments.is_empty()).then(|| Self {
+            segments: Arc::new(Segments::new(segments)),
+        })
     }
 
+    /// The whole text `text` of the sketch (mitcad#4339): `r{t<n>}`.
+    pub fn whole_text(text: EntityUid) -> Self {
+        Self {
+            segments: Arc::new(Segments::new(BTreeSet::from([Self::whole_text_mark(text)]))),
+        }
+    }
+
+    /// The one segment a whole text's key holds: the text's glyph and
+    /// contour `u32::MAX`, which no text lays out (a glyph number is the
+    /// glyph's place in the text).
+    fn whole_text_mark(text: EntityUid) -> SegmentKey {
+        SegmentKey {
+            curve: CurveId::Glyph {
+                text,
+                glyph: u32::MAX,
+                contour: u32::MAX,
+            },
+            ends: None,
+            occurrence: None,
+        }
+    }
+
+    /// The text a whole-text key names; None for a region's own key.
+    pub fn text(&self) -> Option<EntityUid> {
+        let mut segments = self.segments.iter();
+        match (segments.next(), segments.next()) {
+            (
+                Some(SegmentKey {
+                    curve:
+                        CurveId::Glyph {
+                            text,
+                            glyph: u32::MAX,
+                            contour: u32::MAX,
+                        },
+                    ends: None,
+                    occurrence: None,
+                }),
+                None,
+            ) => Some(*text),
+            _ => None,
+        }
+    }
+
+    /// The segments of its outer boundary; none for a whole text.
     pub fn segments(&self) -> impl Iterator<Item = &SegmentKey> {
-        self.segments.iter()
+        let whole_text = self.text().is_some();
+        self.segments.iter().filter(move |_| !whole_text)
     }
 }
 
@@ -297,11 +468,27 @@ impl FaceName {
             // A derived part's face is named after a face of its source,
             // in the source's own ids (mitcad#375): no features here.
             Some(RoleKey::Face(_)) if self.role == "part" => {}
+            // A face a replaced component had (mitcad#2640): named in the
+            // ids it had, which may be gone.
+            Some(RoleKey::Face(_)) if self.role == REPLACED_ROLE => {}
             Some(RoleKey::Face(face)) => face.collect_features(features),
             _ => {}
         }
     }
+
+    /// A face of `feature` standing for `old`, a face of a component that
+    /// Replace Component replaced which the replacement has no match for
+    /// (mitcad#2640): `F9:replaced(F3:import(4))`. No face carries the
+    /// name, so what refers to it stays and fails until it is given other
+    /// geometry; `old` keeps the ids it had and names no feature of the
+    /// design.
+    pub fn replaced(feature: FeatureUid, old: FaceName) -> Self {
+        Self::new(feature, REPLACED_ROLE, Some(RoleKey::Face(Box::new(old))))
+    }
 }
+
+/// The role of [`FaceName::replaced`] (mitcad#2640).
+pub const REPLACED_ROLE: &str = "replaced";
 
 /// The name of an edge: the two faces that meet there.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -429,14 +616,9 @@ impl fmt::Display for SegmentKey {
 
 impl fmt::Display for RegionKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("r{")?;
-        for (i, segment) in self.segments.iter().enumerate() {
-            if i > 0 {
-                f.write_str(",")?;
-            }
-            segment.fmt(f)?;
-        }
-        f.write_str("}")
+        // Written when the key was made, for the copies that share its
+        // segments (mitcad#4966).
+        f.write_str(&self.segments.text)
     }
 }
 
@@ -546,6 +728,41 @@ struct Parser<'a> {
     pos: usize,
 }
 
+/// Region keys at least this long (characters) are kept as read, so that
+/// the same text read again shares them (mitcad#4966, `Parser::region`).
+const READ_REGIONS_FROM: usize = 512;
+/// How many such keys a thread keeps; all are let go when there are more.
+const READ_REGIONS_KEPT: usize = 64;
+
+thread_local! {
+    /// The long region keys read on this thread, by their text as read.
+    static READ_REGIONS: std::cell::RefCell<std::collections::HashMap<String, RegionKey>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Where the region key at `start` (`r{…}`) ends: after the `}` that
+/// closes its `{`, braces within it in pairs (`E{…}`, `V{…}` of curves on
+/// a face's edges); none when it does not start there or is not closed.
+fn region_end(text: &[u8], start: usize) -> Option<usize> {
+    if !text.get(start..)?.starts_with(b"r{") {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (i, b) in text.iter().enumerate().skip(start + 1) {
+        match b {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 impl<'a> Parser<'a> {
     fn new(text: &'a str) -> Self {
         Self { text, pos: 0 }
@@ -640,6 +857,12 @@ impl<'a> Parser<'a> {
                 contour,
             });
         }
+        // Another sketch's curve (mitcad#3212).
+        if self.peek() == Some(b's') {
+            let sketch = FeatureUid(self.number("s", "a sketch 's<number>'")?);
+            let curve = EntityUid(self.number(".c", "'.c<number>' after the sketch")?);
+            return Ok(CurveId::SketchCurve { sketch, curve });
+        }
         self.number(
             "c",
             "a curve 'c<number>' or 't<number>.g<number>.c<number>'",
@@ -682,13 +905,55 @@ impl<'a> Parser<'a> {
     }
 
     fn region(&mut self) -> Result<RegionKey, TopoError> {
+        // A long key read before on this thread, the same text (mitcad#4966):
+        // the names of a long outline's cap, its edges and vertices each
+        // hold the cap's key, and reading 800 segments for each edge built
+        // as many sets of them.
+        let start = self.pos;
+        let end = region_end(self.text.as_bytes(), start);
+        if let Some(end) = end.filter(|end| end - start >= READ_REGIONS_FROM) {
+            let found =
+                READ_REGIONS.with(|read| read.borrow().get(&self.text[start..end]).cloned());
+            if let Some(region) = found {
+                self.pos = end;
+                return Ok(region);
+            }
+        }
+        let region = self.region_read()?;
+        if let Some(end) = end.filter(|end| *end == self.pos && end - start >= READ_REGIONS_FROM) {
+            READ_REGIONS.with(|read| {
+                let mut read = read.borrow_mut();
+                if read.len() >= READ_REGIONS_KEPT {
+                    read.clear();
+                }
+                read.insert(self.text[start..end].to_owned(), region.clone());
+            });
+        }
+        Ok(region)
+    }
+
+    fn region_read(&mut self) -> Result<RegionKey, TopoError> {
         self.expect("r{", "'r{'")?;
+        // A whole text (mitcad#4339): `r{t<n>}`, a text and no contour.
+        if self.peek() == Some(b't') {
+            let start = self.pos;
+            let text = EntityUid(self.number("t", "a text 't<number>'")?);
+            if self.eat("}") {
+                return Ok(RegionKey::whole_text(text));
+            }
+            self.pos = start;
+        }
         let mut segments = vec![self.segment()?];
         while self.eat(",") {
             segments.push(self.segment()?);
         }
         self.expect("}", "',' or '}'")?;
-        Ok(RegionKey::new(segments).expect("at least one segment"))
+        let region = RegionKey::new(segments).expect("at least one segment");
+        // A whole text's mark written out is no glyph of a text.
+        if region.text().is_some() {
+            return self.error("a glyph a text lays out");
+        }
+        Ok(region)
     }
 
     fn face(&mut self) -> Result<FaceName, TopoError> {
@@ -736,7 +1001,8 @@ impl<'a> Parser<'a> {
         } else if rest.starts_with("r{") {
             Ok(RoleKey::Region(self.region()?))
         } else if rest.starts_with("b{")
-            || ((rest.starts_with('c') || rest.starts_with('t')) && second_is_digit)
+            || ((rest.starts_with('c') || rest.starts_with('t') || rest.starts_with('s'))
+                && second_is_digit)
         {
             Ok(RoleKey::Segment(self.segment()?))
         } else if rest.starts_with('F') && second_is_digit {
@@ -904,8 +1170,43 @@ mod tests {
         assert_eq!(glyphs.to_string(), "r{c3[c1,c2],t7.g2.c0,t7.g10.c0}");
         assert!("t7.c0".parse::<SegmentKey>().is_err());
         assert!("t7.g01.c0".parse::<SegmentKey>().is_err());
+        // A whole text (mitcad#4339): no segments, the text alone.
+        let whole: RegionKey = "r{t7}".parse().unwrap();
+        assert_eq!(whole, RegionKey::whole_text(EntityUid(7)));
+        assert_eq!(whole.text(), Some(EntityUid(7)));
+        assert_eq!(whole.segments().count(), 0);
+        assert_eq!(whole.to_string(), "r{t7}");
+        assert_eq!(glyphs.text(), None);
+        assert_ne!(whole, "r{t7.g0.c0}".parse::<RegionKey>().unwrap());
+        for bad in [
+            "r{t7,c1}",
+            "r{t07}",
+            "r{t}",
+            "r{t7",
+            "r{t7.g4294967295.c4294967295}",
+        ] {
+            assert!(bad.parse::<RegionKey>().is_err(), "accepted {bad:?}");
+        }
+        // No larger than a region's segments: the definitions holding keys
+        // keep their size (shared segments, mitcad#4885, make it a pointer).
+        assert!(std::mem::size_of::<RegionKey>() <= std::mem::size_of::<BTreeSet<SegmentKey>>());
+        // A copy shares the segments and is equal to the original.
+        let shared = rectangle();
+        let copy = shared.clone();
+        assert!(Arc::ptr_eq(&shared.segments, &copy.segments));
+        assert_eq!(copy, shared);
+        assert_eq!(copy.to_string(), shared.to_string());
         let face: FaceName = "F4:side(t7.g2.c0)#1".parse().unwrap();
         assert_eq!(face.to_string(), "F4:side(t7.g2.c0)#1");
+        // Another sketch's curves in a profile of several sketches'
+        // (mitcad#3212), after the glyphs.
+        round_trip::<SegmentKey>("s4.c3[c1,s4.c2]");
+        let mixed: RegionKey = "r{s4.c3[c1,c1],c1[s4.c3,s4.c3]}".parse().unwrap();
+        assert_eq!(mixed.to_string(), "r{c1[s4.c3,s4.c3],s4.c3[c1,c1]}");
+        let side: FaceName = "F6:side(s4.c3[c1,c1])".parse().unwrap();
+        assert_eq!(side.to_string(), "F6:side(s4.c3[c1,c1])");
+        assert!("s4.c03".parse::<SegmentKey>().is_err());
+        assert!("s4".parse::<SegmentKey>().is_err());
     }
 
     #[test]
@@ -1109,5 +1410,97 @@ mod tests {
         ] {
             assert!(text.parse::<TopoName>().is_err(), "accepted {text:?}");
         }
+    }
+
+    /// A face a replaced component had (mitcad#2640) reads back and names
+    /// only the replacement's feature: the old ids may be gone.
+    #[test]
+    fn a_replaced_face_names_only_its_new_feature() {
+        let old: FaceName = "F3:import(4)".parse().unwrap();
+        let face = FaceName::replaced(FeatureUid(9), old);
+        assert_eq!(face.to_string(), "F9:replaced(F3:import(4))");
+        round_trip::<FaceName>("F9:replaced(F3:import(4))");
+        assert_eq!(face.features(), BTreeSet::from([FeatureUid(9)]));
+        let edge = EdgeName::new(
+            FaceName::replaced(FeatureUid(9), "F3:import(1)".parse().unwrap()),
+            FaceName::replaced(FeatureUid(9), "F3:import(2)".parse().unwrap()),
+        );
+        assert_eq!(edge.features(), BTreeSet::from([FeatureUid(9)]));
+    }
+
+    /// Line i of a closed outline of `n` lines c1..cn.
+    fn outline_line(n: u32, i: u32) -> SegmentKey {
+        let k = |j: u32| c(1 + (j + n) % n);
+        SegmentKey::between(k(i), k(i + n - 1), k(i + 1))
+    }
+
+    /// A long outline's key (mitcad#4966, GitHub mitcad/Mitcad#1285): its
+    /// text is written once for the copies that share it and stays what
+    /// the segments write; the cap's edge names read back share one key, as
+    /// equal as before, and a key whose curves are a face's edges (braces
+    /// within it) reads back the same.
+    #[test]
+    fn a_long_outline_key_is_written_once_and_read_back_shared() {
+        let n = 800;
+        let key = RegionKey::new((0..n).map(|i| outline_line(n, i))).unwrap();
+        let written: Vec<String> = key.segments().map(|s| s.to_string()).collect();
+        let text = format!("r{{{}}}", written.join(","));
+        assert!(text.len() > READ_REGIONS_FROM);
+        assert_eq!(key.to_string(), text);
+        assert_eq!(key.clone().to_string(), text);
+        assert_eq!(text.parse::<RegionKey>().unwrap(), key);
+
+        let f2 = FeatureUid(2);
+        let cap = FaceName::start(f2, key.clone());
+        let edges: Vec<EdgeName> = (0..n)
+            .map(|i| EdgeName::new(cap.clone(), FaceName::side(f2, outline_line(n, i))))
+            .collect();
+        let read: Vec<EdgeName> = edges
+            .iter()
+            .map(|e| e.to_string().parse().unwrap())
+            .collect();
+        assert_eq!(read, edges);
+        let keys: Vec<&RegionKey> = read
+            .iter()
+            .flat_map(|e| e.faces.iter())
+            .filter_map(|f| match &f.key {
+                Some(RoleKey::Region(region)) => Some(region),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(keys.len(), n as usize);
+        assert!(
+            keys.iter()
+                .all(|k| Arc::ptr_eq(&k.segments, &keys[0].segments))
+        );
+        // Ordered as their texts, as before.
+        let mut sorted = edges.clone();
+        sorted.sort();
+        let mut texts: Vec<String> = edges.iter().map(|e| e.to_string()).collect();
+        texts.sort();
+        assert_eq!(
+            sorted.iter().map(|e| e.to_string()).collect::<Vec<_>>(),
+            texts
+        );
+
+        // Curves on a face's edges: braces within the key.
+        let on_edges = RegionKey::new((0..40).map(|i| SegmentKey {
+            curve: CurveId::FaceEdge(Box::new(FaceBoundaryRef::Named(EdgeName::new(
+                FaceName::side(f2, outline_line(n, i)),
+                cap.clone(),
+            )))),
+            ends: None,
+            occurrence: None,
+        }))
+        .unwrap();
+        let text = on_edges.to_string();
+        let first: RegionKey = text.parse().unwrap();
+        let again: RegionKey = text.parse().unwrap();
+        assert_eq!(first, on_edges);
+        assert!(Arc::ptr_eq(&first.segments, &again.segments));
+        let face: FaceName = format!("F5:start({text})#1").parse().unwrap();
+        assert_eq!(face.to_string(), format!("F5:start({text})#1"));
+        // Not closed: refused as before, also after the key was read.
+        assert!(text[..text.len() - 1].parse::<RegionKey>().is_err());
     }
 }

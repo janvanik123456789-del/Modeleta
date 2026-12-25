@@ -270,6 +270,7 @@ fn round_trip_program() -> Program {
         feed,
     };
     p.operations.push(ProgramOp {
+        copy: None,
         name: "Pocket 1".into(),
         tool: Tool::flat_end_mill(1, 6.0),
         spindle_rpm: 18000.0,
@@ -297,8 +298,10 @@ fn round_trip_program() -> Program {
             ],
             ..Toolpath::default()
         },
+        notes: String::new(),
     });
     p.operations.push(ProgramOp {
+        copy: None,
         name: "Drill 1".into(),
         tool: Tool::flat_end_mill(2, 3.0),
         spindle_rpm: 10000.0,
@@ -322,6 +325,7 @@ fn round_trip_program() -> Program {
             ],
             ..Toolpath::default()
         },
+        notes: String::new(),
     });
     p
 }
@@ -340,13 +344,17 @@ fn machine(changer: ToolChanger) -> Machine {
             spin_up_seconds: 2.5,
             nose_diameter: 40.0,
             nose_length: 60.0,
+            power_kw: None,
         },
         max_feed: 5000.0,
         rapid_feed: 8000.0,
+        rigidity: None,
         zones: vec![],
         tool_changer: changer,
         park: Some([5.0, 790.0, -2.0]),
+        table: None,
         lathe: None,
+        tool_change_z: None,
     }
 }
 
@@ -452,7 +460,16 @@ fn every_dialects_program_reads_back_as_its_moves_within_the_rounding() {
                         assert!(near3(end(last), mv.to(), tol), "{at}: {last:?} {mv:?}");
                         match *mv {
                             Move::Rapid { .. } => {
-                                assert!(got.iter().all(|g| g.motion == Motion::Rapid), "{at}");
+                                // Across in X and Y together a G1 at the
+                                // machine's fastest feed where the rapids
+                                // do not go straight (mitcad#2901).
+                                let straight = d.straight_reposition_feed(Some(&m));
+                                assert!(
+                                    got.iter().all(|g| g.motion == Motion::Rapid
+                                        || straight.is_some_and(|f| g.motion == Motion::Feed
+                                            && (g.feed.unwrap() - f).abs() <= feed_tol)),
+                                    "{at}"
+                                );
                             }
                             Move::Line { feed, .. } => {
                                 assert_eq!(got.len(), 1, "{at}");
@@ -466,21 +483,28 @@ fn every_dialects_program_reads_back_as_its_moves_within_the_rounding() {
                                     assert!((g.feed.unwrap() - feed).abs() <= feed_tol, "{at}");
                                 }
                                 if s.arcs {
-                                    assert_eq!(got.len(), 1, "{at}");
-                                    let Motion::Arc {
-                                        center: c,
-                                        ccw: turn,
-                                        plane,
-                                    } = got[0].motion
-                                    else {
-                                        panic!("{at}: {:?}", got[0]);
-                                    };
-                                    assert_eq!((turn, plane), (ccw, Plane::Xy), "{at}");
+                                    // A whole turn is two half turns where
+                                    // the controller takes no whole turn.
                                     assert!(
-                                        (c[0] - center[0]).abs() <= 2.0 * tol
-                                            && (c[1] - center[1]).abs() <= 2.0 * tol,
-                                        "{at}: {c:?}"
+                                        got.len() == 1 || (!d.full_circles() && got.len() == 2),
+                                        "{at}"
                                     );
+                                    for g in &got {
+                                        let Motion::Arc {
+                                            center: c,
+                                            ccw: turn,
+                                            plane,
+                                        } = g.motion
+                                        else {
+                                            panic!("{at}: {g:?}");
+                                        };
+                                        assert_eq!((turn, plane), (ccw, Plane::Xy), "{at}");
+                                        assert!(
+                                            (c[0] - center[0]).abs() <= 2.0 * tol
+                                                && (c[1] - center[1]).abs() <= 2.0 * tol,
+                                            "{at}: {c:?}"
+                                        );
+                                    }
                                 } else {
                                     assert!(got.iter().all(|g| g.motion == Motion::Feed), "{at}");
                                 }

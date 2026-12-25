@@ -273,6 +273,71 @@ double length_of(const Vec3 &p) { return std::sqrt(p[0] * p[0] + p[1] * p[1] + p
 
 } // namespace
 
+std::optional<QJsonObject> direction_from_view(const std::array<double, 3> &eye, const std::array<double, 3> &up, const std::array<double, 3> *edge,
+                                               bool upright, const std::array<double, 3> *normal, QString *problem) {
+    using Vec = std::array<double, 3>;
+    const auto dot = [](const Vec &a, const Vec &b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+    const auto cross = [](const Vec &a, const Vec &b) { return Vec{a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]}; };
+    // `a` without its part along the unit `b`.
+    const auto across = [&dot](const Vec &a, const Vec &b) {
+        const double k = dot(a, b);
+        return Vec{a[0] - k * b[0], a[1] - k * b[1], a[2] - k * b[2]};
+    };
+    const auto unit = [&dot](Vec &a) {
+        const double length = std::sqrt(dot(a, a));
+        if (length < 1e-9) {
+            return false;
+        }
+        for (double &component : a) {
+            component /= length;
+        }
+        return true;
+    };
+    const auto json = [](const Vec &a) { return QJsonArray{a[0], a[1], a[2]}; };
+    const double nearly = std::cos(15.0 * 3.14159265358979323846 / 180.0);
+
+    Vec toward = eye;
+    if (!unit(toward)) {
+        return std::nullopt;
+    }
+    if (normal != nullptr) {
+        Vec n = *normal;
+        if (unit(n) && std::abs(dot(n, toward)) >= nearly) {
+            const double sense = dot(n, toward) < 0 ? -1.0 : 1.0;
+            toward = {sense * n[0], sense * n[1], sense * n[2]};
+        }
+    }
+    Vec screen_up = across(up, toward);
+    if (!unit(screen_up)) {
+        return std::nullopt;
+    }
+    if (edge == nullptr) {
+        return QJsonObject{{QStringLiteral("toward_eye"), json(toward)}, {QStringLiteral("up"), json(screen_up)}};
+    }
+    Vec line = *edge;
+    if (!unit(line)) {
+        return std::nullopt;
+    }
+    if (std::abs(dot(line, toward)) > 0.95) {
+        if (problem != nullptr) {
+            *problem = QCoreApplication::translate("cadcat", "The edge points at you: turn the view so that it is seen as a line");
+        }
+        return std::nullopt;
+    }
+    if (std::abs(dot(line, toward)) <= std::sqrt(1.0 - nearly * nearly)) {
+        toward = across(toward, line);
+        unit(toward);
+    }
+    Vec along = across(line, toward);
+    unit(along);
+    const Vec screen_right = cross(screen_up, toward);
+    const bool back = dot(along, upright ? screen_up : screen_right) < -1e-9;
+    if (back) {
+        along = {-along[0], -along[1], -along[2]};
+    }
+    return QJsonObject{{QStringLiteral("toward_eye"), json(toward)}, {QStringLiteral("up"), json(upright ? along : cross(toward, along))}};
+}
+
 std::optional<QJsonObject> direction_from_line_and_plane(const std::array<double, 3> &line, const std::array<double, 3> &normal, QString *problem,
                                                          const std::array<double, 3> *from, const std::array<double, 3> *center) {
     const double ln = length_of(normal);
@@ -303,7 +368,8 @@ std::optional<QJsonObject> direction_from_line_and_plane(const std::array<double
     return QJsonObject{{QStringLiteral("toward_eye"), QJsonArray{n[0], n[1], n[2]}}, {QStringLiteral("x_axis"), QJsonArray{x[0], x[1], x[2]}}};
 }
 
-std::optional<QJsonObject> direction_from_picks(const std::vector<NgPickedGeometry> &picks, QString *problem, const std::array<double, 3> *center) {
+std::optional<QJsonObject> direction_from_picks(const std::vector<NgPickedGeometry> &picks, QString *problem, const std::array<double, 3> *center,
+                                                const std::array<double, 3> *eye) {
     std::vector<NgPickedGeometry> edges;
     std::vector<NgPickedGeometry> points;
     std::vector<NgPickedGeometry> planes;
@@ -355,14 +421,21 @@ std::optional<QJsonObject> direction_from_picks(const std::vector<NgPickedGeomet
         x[k] /= lx;
         n[k] /= ln;
     }
+    // The side: the one the 3D window shows. It does not hang on which end of the edge came first.
+    if (eye != nullptr && n[0] * (*eye)[0] + n[1] * (*eye)[1] + n[2] * (*eye)[2] < 0) {
+        for (double &component : n) {
+            component = -component;
+        }
+    }
     // The sheet's up is toward_eye x x_axis; turn the view round so that it points up in the model (Z, or Y when it lies flat).
     const Vec3 up = cross(n, x);
     // The first line is the bottom horizontal when the part's middle is known: up points from the line toward the part.
     const Vec3 start = !edges.empty() ? edges[0].a : points[0].a;
     const double toward_part = center != nullptr ? dot_of(minus(*center, start), up) : 0.0;
     const bool turn = std::abs(toward_part) > 1e-9 ? toward_part < 0 : (up[2] < -1e-9 || (std::abs(up[2]) <= 1e-9 && up[1] < 0));
+    // Turned upright: in its own plane when the side is given, else by looking from the other side.
     if (turn) {
-        for (double &component : n) {
+        for (double &component : eye != nullptr ? x : n) {
             component = -component;
         }
     }

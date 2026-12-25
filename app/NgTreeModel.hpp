@@ -47,6 +47,8 @@ enum class NgNodeKind {
     Measure,        // one kept measure: Measure Between.1, Measure Item.2 ...
     DrawingFolder,  // "Drawings": the drawings of the document (opened by a double-click)
     Drawing,        // one drawing
+    AnalysisFolder,  // "Analysis": the section analyses kept in the document
+    Analysis,        // one of them
     MeshSet,        // "Meshes": the mesh bodies (STL), which are no solids of a PartBody and no construction elements
 };
 
@@ -115,6 +117,8 @@ struct NgTreeAnswers {
     QJsonArray measures;
     // Optional: the document's drawings [{id, name}] (the `drawings` query), listed in a "Drawings" folder at the end of the tree.
     QJsonArray drawings;
+    // Optional: the document's section analyses [{name, visible}] (the `analyses` query), in an "Analysis" folder at the end.
+    QJsonArray analyses;
 };
 
 // STROM.md §1.4: the classic name of a feature, `Kind.number` (`Pad.1`, `Edge Fillet.3`), or "" for a

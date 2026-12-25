@@ -3,6 +3,7 @@
 
 // Planar sections of bodies and the clipped view of section analysis.
 
+#include <array>
 #include <cstddef>
 #include <string>
 #include <vector>
@@ -87,6 +88,15 @@ struct ClipReport {
 TopoDS_Shape clip(const TopoDS_Shape& shape, const Plane& plane,
                   std::vector<ClippedFace>* faces = nullptr, ClipReport* report = nullptr);
 
+// clip of a shape whose bounding box `box` the caller has already (bounds(),
+// or any box that holds the shape, as clip_side takes it), so that it is
+// not measured again (mitcad#3086: Section Analysis keeps each body's box,
+// and measuring the optimal box of every face of each body cut again at
+// every distance was a good part of a round's time). An empty box is
+// measured as clip measures it. The same result as clip otherwise.
+TopoDS_Shape clip_in_box(const TopoDS_Shape& shape, const Bounds& box, const Plane& plane,
+                         std::vector<ClippedFace>* faces = nullptr, ClipReport* report = nullptr);
+
 // One attempt of clip on a shape with surfaces, whichever side of the
 // plane it lies on: the result as clip gives it, or Error when that cut
 // fails. For tests of each attempt; clip tries them in turn.
@@ -110,5 +120,83 @@ PlaneReach plane_reach(const Bounds& box, const Plane& plane);
 // shapes, and a cut keeps or removes such a shape whole as well.
 enum class ClipSide { Kept, Removed, Cut };
 ClipSide clip_side(const Bounds& box, const Plane& plane);
+
+// --- A section limited to a strip of its plane (mitcad#2479) -----------------
+
+// The points of a plane whose distance from the plane's origin along
+// `along` (a direction in the plane; any length but zero, its part along
+// the normal is left out) lies between `from` and `to` (mm, from < to). A
+// drawing's section limited to the line drawn on its parent view: the
+// strip runs along the line, across the whole shape the other way.
+struct Strip {
+  Vec3 along{1.0, 0.0, 0.0};
+  double from = 0.0;
+  double to = 0.0;
+};
+
+// Section within the strip only: the curves and faces where the strip cuts
+// the shape. Throws Error for a mesh body (its triangle-by-triangle cut
+// knows a whole plane only), a strip without width or a direction along
+// the normal.
+Section section_within(const TopoDS_Shape& shape, const Plane& plane, const Strip& strip);
+
+// clip limited to the strip: only what lies on the normal side of the
+// plane and within the strip goes, the prism of the strip along the
+// normal; the rest of the shape stays whole, its faces at the strip's
+// edges included. The same attempts in turn as clip; a shape whose box
+// lies behind the plane or outside the strip is the shape itself. Throws
+// Error for a mesh body, as section_within.
+TopoDS_Shape clip_within(const TopoDS_Shape& shape, const Plane& plane, const Strip& strip,
+                         ClipReport* report = nullptr);
+
+// --- A section limited to a closed region of its plane (mitcad#3519) --------
+
+// A closed polygon in a plane: its corners (u, v) measured from the plane's
+// origin along `u_axis` (a direction in the plane; any length but zero, its
+// part along the normal is left out) and along normal x u_axis, the last
+// corner not repeated, its sides not crossing. A drawing's local section:
+// the boundary drawn on the view, the plane at the cut's depth.
+//
+// Its sides (mitcad#3589) when they are not straight from corner to corner:
+// lines, arcs and cubic Bézier curves in the same (u, v), joined end to end
+// (within kRegionJoin), the last ending where the first starts; `corners`
+// then the points along them, which the checks use. The region is the area
+// they bound exactly.
+struct RegionSide {
+  enum class Kind { Line, Arc, Bezier };
+  Kind kind = Kind::Line;
+  // A line's two ends, a Bézier curve's four points.
+  std::vector<std::array<double, 2>> points;
+  // An arc's: from `start` (radians from u towards v) through the signed
+  // `sweep` about `center`.
+  std::array<double, 2> center{0.0, 0.0};
+  double radius = 0.0;
+  double start = 0.0;
+  double sweep = 0.0;
+};
+
+// How far the ends of a region's neighbouring sides may lie apart, the
+// plane's units (mitcad#3589).
+constexpr double kRegionJoin = 1e-4;
+
+struct Region {
+  Vec3 u_axis{1.0, 0.0, 0.0};
+  std::vector<std::array<double, 2>> corners;
+  std::vector<RegionSide> sides;
+};
+
+// Section within the region only: the curves and faces where the region
+// cuts the shape. Throws Error for a mesh body (as section_within), a
+// region of fewer than three corners, without area or crossing itself, or
+// a direction along the normal.
+Section section_in_region(const TopoDS_Shape& shape, const Plane& plane, const Region& region);
+
+// clip limited to the region: only what lies on the normal side of the
+// plane and inside the region goes, the prism of the region along the
+// normal; the rest of the shape stays whole. The same attempts in turn as
+// clip; a shape whose box lies behind the plane or beside the region is
+// the shape itself. Throws Error as section_in_region does.
+TopoDS_Shape clip_in_region(const TopoDS_Shape& shape, const Plane& plane, const Region& region,
+                            ClipReport* report = nullptr);
 
 } // namespace mitcad::analysis

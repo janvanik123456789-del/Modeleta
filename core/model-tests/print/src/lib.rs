@@ -7,6 +7,10 @@
 //! this crate (core/model-tests/README.md).
 #![cfg(test)]
 
+// The api's commands for the mock kernel come compiled from the support
+// crate instead of being compiled again here (mitcad#2867).
+use mitcad_model_tests_support as _;
+
 mod filament_appearance_tests;
 mod filament_variants_tests;
 mod print_bed_tests;
@@ -45,3 +49,15 @@ mod slicer_project_form_tests;
 // The G92 E0 reset of relative extrusion and the M600 filament change
 // G-code left to a printer's own system preset (mitcad#2211, mitcad#2235).
 mod layer_reset_preset_tests;
+// Split for the print bed: pieces that fit the printer's bed, joined by
+// pins or dovetails, alike pieces counted on a plate (mitcad#2691).
+mod split_for_bed_tests;
+// A body's print orientation: a face or a direction, kept through option
+// changes, laid so by the exports, plates and Print Analysis (mitcad#2910).
+mod print_orientation_tests;
+// Support Regions: support enforcers and blockers written as the slicers'
+// support painting in 3MF (mitcad#4406).
+mod support_regions_4406_tests;
+// Faces coloured on their own as a slicer's multi-filament painting
+// (mitcad#4348).
+mod painted_faces_tests;

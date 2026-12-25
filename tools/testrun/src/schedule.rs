@@ -9,6 +9,33 @@ use crate::concurrency::admits;
 use crate::ctest::Status;
 use crate::profile::{Prediction, ResultKind};
 
+/// A long entry (mitcad#3963): its predicted wall time is at least this,
+/// seconds. It starts before everything else, in the priority lane or not
+/// (`long_entry`); while the machine of the run is above its CPU gate it
+/// waits for a node rather than starting there (`cluster::for_a_node`);
+/// while no node takes it, a node is held for it (`cluster::place`).
+/// 240 s since mitcad#4054 (300 s before): a big check's ctest tail after
+/// the compile gate is some nine to twelve minutes, the priority lane takes
+/// about three of them to start, and the predictions of entries near five
+/// minutes scatter by a fifth: `rvt.corpus`, predicted 298.7 s and so not a
+/// long entry, ran 262 and 366 s in bundle-dev-695 and -696 and started
+/// with the rest after the lane.
+pub const LONG_WALL: f64 = 240.0;
+
+/// Whether a test is a long entry, which goes ahead of everything else
+/// (mitcad#3963, mitcad#4038): one whose predicted wall time is at least
+/// `LONG_WALL`, in the priority lane or outside it. In a big bundle's check
+/// the lane held most of the run (1541 to 1813 of some 2120 entries, and in
+/// later checks every entry), so a long entry waited behind the lane's
+/// order, found the nodes full and ran last, minutes after everything else.
+/// Such an entry starts first (`pick`, the highest rank first), is not held
+/// back by the lane's reserve (`admit`), and the lane's entries leave it its
+/// first claim on memory (`leaves_room`); everything else keeps the lane's
+/// order.
+pub fn long_entry(c: &Candidate) -> bool {
+    c.prediction.wall >= LONG_WALL
+}
+
 /// The machine's limits.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -36,6 +63,55 @@ pub struct Limits {
     pub pair_weight: f64,
     /// No test starts while the machine has less memory available, bytes.
     pub memory_floor: u64,
+    /// What the host runs with one thread on each of its cores, in the
+    /// units of `cores` (mitcad#4906, `whole_cores`): a node's capacity
+    /// without its cores' further threads, the machine of the run's
+    /// physical cores. While a long entry runs on the host, and for a long
+    /// entry itself, the CPU gate and the tests at once count this instead
+    /// of `cores`. 0 (or at least `cores`): the same as `cores`.
+    pub full_cores: f64,
+    /// From which predicted wall time an entry that is not a UI entry keeps
+    /// a whole core on the host too (mitcad#4906, `whole_cores`): on a
+    /// cluster node the cluster folder's `whole-core-from`
+    /// (`processor::Shares::whole_core_from`, by default
+    /// `cluster::NODE_WALL`). 0 (the machine of the run): the long entries
+    /// only (`LONG_WALL`); above `LONG_WALL` counts as `LONG_WALL`.
+    pub whole_core_from: f64,
+}
+
+impl Limits {
+    /// What the host runs with one thread on each of its cores
+    /// (`full_cores`), at most `cores`.
+    pub fn whole(&self) -> f64 {
+        if self.full_cores > 0.0 {
+            self.full_cores.min(self.cores).max(1.0)
+        } else {
+            self.cores
+        }
+    }
+
+    /// From which `core_wall` a running entry or a candidate makes the host
+    /// count its whole cores (`whole_core_from`, at most `LONG_WALL`).
+    pub fn whole_from(&self) -> f64 {
+        if self.whole_core_from > 0.0 {
+            self.whole_core_from.min(LONG_WALL)
+        } else {
+            LONG_WALL
+        }
+    }
+}
+
+/// The predicted wall time by which an entry keeps a whole core on its host
+/// (mitcad#4906, `whole_cores`, `Limits::whole_from`): its own for an entry
+/// that is not a UI entry and for a long entry; 0 for a UI entry below
+/// `LONG_WALL`, whose room among the UI entries sets its neighbours (as
+/// `cluster::node_wall` keeps `LONG_WALL` for it).
+pub fn core_wall(c: &Candidate) -> f64 {
+    if c.ui && !long_entry(c) {
+        0.0
+    } else {
+        c.prediction.wall
+    }
 }
 
 /// A test that waits to start and whose dependencies are done.
@@ -54,8 +130,13 @@ pub struct Candidate<'a> {
     /// beside it (None: no limit of its own).
     pub ui: bool,
     pub ui_room: Option<usize>,
-    /// Runs alone: RUN_SERIAL, or a rerun after its memory limit.
+    /// Runs alone on its host: RUN_SERIAL, or a rerun (after its memory
+    /// limit, after failing beside other UI entries, on a node after its
+    /// node was lost).
     pub alone: bool,
+    /// RUN_SERIAL: runs alone across all the hosts of the run (the build
+    /// tree is shared); a rerun only on its own (mitcad#2870).
+    pub serial: bool,
     pub locks: &'a [String],
 }
 
@@ -74,6 +155,18 @@ pub struct Running {
     /// The UI entries running, and the smallest room among them.
     pub ui: usize,
     pub ui_room: Option<usize>,
+    /// The tests running on other hosts of the run (cluster nodes or, for
+    /// a node, the machine of the run and the other nodes, mitcad#2843):
+    /// their count; their RUN_SERIAL and resource locks are in `alone` and
+    /// `locks`, which hold across the hosts.
+    pub elsewhere: usize,
+    /// The long entries running on the host (`long_entry`, mitcad#4906:
+    /// the host then keeps its CPU gate on its whole cores, `whole_cores`).
+    pub long: usize,
+    /// The longest `core_wall` of the entries running on the host
+    /// (mitcad#4906): at the host's `Limits::whole_from` or more, its CPU
+    /// gate counts its whole cores (`whole_cores`).
+    pub core_wall: f64,
 }
 
 impl Running {
@@ -86,6 +179,10 @@ impl Running {
             self.other_memory += c.prediction.memory;
         }
         self.cores += c.prediction.cores;
+        if long_entry(c) {
+            self.long += 1;
+        }
+        self.core_wall = self.core_wall.max(core_wall(c));
         if c.sensitive {
             self.sensitive += 1;
         }
@@ -98,6 +195,17 @@ impl Running {
                 (a, b) => a.or(b),
             };
         }
+    }
+
+    /// A test running on another host (mitcad#2843): it counts for the
+    /// rules that hold across the hosts (a RUN_SERIAL test, the resource
+    /// locks: the build tree is shared), not for this host's memory, cores
+    /// or UI entries, nor a rerun alone there (alone on its own host only,
+    /// mitcad#2870).
+    pub fn add_elsewhere(&mut self, c: &Candidate) {
+        self.elsewhere += 1;
+        self.alone |= c.alone && c.serial;
+        self.locks.extend(c.locks.iter().cloned());
     }
 }
 
@@ -172,12 +280,14 @@ pub fn pending(predicted: u64, current: Option<u64>) -> u64 {
     predicted.saturating_sub(current.unwrap_or(0))
 }
 
-/// The rules every mode keeps: tests that run alone, resource locks.
+/// The rules every mode keeps: tests that run alone, resource locks. A
+/// RUN_SERIAL test waits for every host to be idle; a rerun alone only for
+/// its own host (mitcad#2870).
 fn admit_common(c: &Candidate, running: &Running) -> Result<(), Refusal> {
-    if running.count == 0 {
+    if running.count == 0 && running.elsewhere == 0 {
         return Ok(());
     }
-    if running.alone || c.alone {
+    if running.alone || (c.alone && (running.count > 0 || c.serial)) {
         return Err(Refusal::Alone);
     }
     if c.locks.iter().any(|lock| running.locks.contains(lock)) {
@@ -203,8 +313,37 @@ pub fn admit(c: &Candidate, running: &Running, now: &Now, limits: &Limits) -> Re
     if running.count == 0 {
         return Ok(());
     }
+    admit_within(c, running, now, limits)
+}
+
+/// A cluster node (mitcad#2843): whether the test may start there now, by
+/// the node's own limits (`running`, `now` and `limits` are the node's).
+/// As `admit`, but an idle node takes only what fits its budget: a test
+/// larger than that waits for the machine of the run.
+pub fn admit_node(
+    c: &Candidate,
+    running: &Running,
+    now: &Now,
+    limits: &Limits,
+) -> Result<(), Refusal> {
+    admit_common(c, running)?;
+    admit_within(c, running, now, limits)
+}
+
+/// The limits of a host with tests running: the slots, the memory budget
+/// and the lane's reserve, the memory available, the CPU gate, the
+/// timing-sensitive tests and the UI entries. A long entry outside the lane
+/// (`long_entry`, mitcad#3963) is not held back by the lane's reserve.
+fn admit_within(
+    c: &Candidate,
+    running: &Running,
+    now: &Now,
+    limits: &Limits,
+) -> Result<(), Refusal> {
+    let (now, limits) = &whole_cores(c, running, now, limits);
+    let reserved = !c.lane && !long_entry(c) && now.lane_waiting;
     // One slot is kept for the lane while lane tests wait.
-    let slots = if !c.lane && now.lane_waiting && running.lane == 0 {
+    let slots = if reserved && running.lane == 0 {
         limits.max_parallel.saturating_sub(1).max(1)
     } else {
         limits.max_parallel
@@ -216,7 +355,7 @@ pub fn admit(c: &Candidate, running: &Running, now: &Now, limits: &Limits) -> Re
     if running.memory.saturating_add(memory) > limits.budget {
         return Err(Refusal::Memory);
     }
-    if !c.lane && now.lane_waiting {
+    if reserved {
         let others = (limits.budget as f64 * (1.0 - limits.lane_share)) as u64;
         if running.other_memory.saturating_add(memory) > others {
             return Err(Refusal::LaneReserve);
@@ -232,7 +371,7 @@ pub fn admit(c: &Candidate, running: &Running, now: &Now, limits: &Limits) -> Re
         return Err(Refusal::Available);
     }
     let load = effective_load(running, now, limits);
-    if load >= limits.cpu_gate {
+    if load >= limits.cpu_gate || !books_cpu(c, running, load, limits) {
         return Err(Refusal::Cpu);
     }
     if c.sensitive && (load >= limits.sensitive_load || running.sensitive >= limits.sensitive_max) {
@@ -242,6 +381,79 @@ pub fn admit(c: &Candidate, running: &Running, now: &Now, limits: &Limits) -> Re
         return Err(Refusal::Ui);
     }
     Ok(())
+}
+
+/// The host's machine and limits for a decision (mitcad#4906): while a long
+/// entry (`long_entry`) runs on the host, or for a long entry itself, the
+/// CPU gate and the tests at once count the host's whole cores
+/// (`Limits::whole`: one thread on each core) instead of what it runs with
+/// every thread busy, so that the host's busy threads stay within its
+/// cores and the long entry keeps a core of its own for its whole run.
+/// Counted by threads, a node of 16 cores with two threads each took tests
+/// up to 18 busy threads (0.9 of its capacity of 20), and a one-thread
+/// test whose core's other thread was busy did less work per CPU second:
+/// `geometry.fillet_web_pocket_cusps` took 105 to 124 s of CPU alone and
+/// 209 to 284 s on full nodes, `geometry.fillet_pocket_rims` 262 s at a
+/// load of 0.75 and 345 s at 0.92. The long entries start first and run
+/// beside the most other tests, so they lost the most. The measured load
+/// (a share of `cores`) is counted against the whole cores; elsewhere, and
+/// on a host whose cores have one thread each, nothing changes.
+///
+/// On a cluster node the same holds for an entry that is not a UI entry and
+/// is predicted at the node's `Limits::whole_from` or more (by default
+/// `cluster::NODE_WALL`, 75 s; `core_wall`): the four tests of mitcad#4906
+/// are predicted at 87 to 200 s from their calm runs, below `LONG_WALL`.
+/// With the long entries' rule only, on the nodes of 6 performance cores
+/// with two threads and 8 efficiency cores (bundle-dev-1007 to -1060),
+/// they took 1.2 to 1.3 times their calmest run's CPU time at the median
+/// (`geometry.flex_route` 140 to 206 s, more where the node's threads were
+/// busier: 171 to 176 s at 0.39 to 0.44 of its 20 threads, 184 to 206 s at
+/// 0.47 to 0.56). Counted by the 10 whole cores, the gate holds the busy
+/// threads near 9 (0.45). The machine of the run keeps the long entries'
+/// rule only (`whole_core_from` 0): there such entries start only when no
+/// node will take them, and a run without nodes would otherwise run at half
+/// its threads for most of its length.
+pub fn whole_cores(c: &Candidate, running: &Running, now: &Now, limits: &Limits) -> (Now, Limits) {
+    let whole = limits.whole();
+    let from = limits.whole_from();
+    let keeps =
+        running.long > 0 || long_entry(c) || running.core_wall >= from || core_wall(c) >= from;
+    if !keeps || whole >= limits.cores {
+        return (*now, *limits);
+    }
+    let now = Now {
+        load: (now.load * limits.cores / whole).clamp(0.0, 1.0),
+        ..*now
+    };
+    let limits = Limits {
+        cores: whole,
+        full_cores: whole,
+        max_parallel: limits.max_parallel.min((whole.round() as usize).max(1)),
+        ..*limits
+    };
+    (now, limits)
+}
+
+/// CPU booking (mitcad#4803): whether the candidate's own predicted cores
+/// (the p90 of its runs' CPU time over wall time, `profile::predict`) fit
+/// beside the host's load (`effective_load`) under the CPU gate. The gate
+/// alone let a test start whenever the load was just below it, whatever
+/// it would add: a test of several cores started beside a full node and
+/// every test there slowed (`cli.taper_many_edges_reported` and
+/// `ui-rvt-import` ran 220 to 1220 s by what ran beside them). The
+/// candidate books at most the gate's share of the host's cores, so a test
+/// predicted larger than the host still starts there once nothing else of
+/// the run does; and with none of the run's tests on the host it books
+/// nothing (only the gate holds): another job's load must not hold a test
+/// away from an idle host for good, nor a node held for a long entry
+/// (`cluster::place`) once its tests have ended.
+pub fn books_cpu(c: &Candidate, running: &Running, load: f64, limits: &Limits) -> bool {
+    if running.count == 0 {
+        return true;
+    }
+    let cores = limits.cores.max(1.0);
+    let own = c.prediction.cores.max(0.0).min(cores * limits.cpu_gate) / cores;
+    load + own <= limits.cpu_gate + 1e-9
 }
 
 /// How evenly the test would fill what is left of the memory budget and
@@ -254,10 +466,11 @@ pub fn balance(c: &Candidate, running: &Running, now: &Now, limits: &Limits) -> 
     -(free_memory - free_cpu).abs().min(1.0)
 }
 
-/// Which of the candidates (all admissible) starts first: the lane's
-/// highest failure score, else among the longest ranks (within the
-/// pairing window of the longest) the one that best balances memory and
-/// processors. The index into `candidates`.
+/// Which of the candidates (all admissible) starts first: a long entry, in
+/// the lane or not (`long_entry`, mitcad#3963, mitcad#4038), the highest
+/// rank first; else the lane's highest failure score; else among the
+/// longest ranks (within the pairing window of the longest) the one that
+/// best balances memory and processors. The index into `candidates`.
 pub fn pick(
     candidates: &[Candidate],
     running: &Running,
@@ -265,6 +478,15 @@ pub fn pick(
     limits: &Limits,
 ) -> Option<usize> {
     // The best by (value, rank); the first of equals.
+    let mut long: Option<(usize, f64, f64)> = None;
+    for (index, c) in candidates.iter().enumerate() {
+        if long_entry(c) && better(c.rank, c.rank, long) {
+            long = Some((index, c.rank, c.rank));
+        }
+    }
+    if let Some((index, _, _)) = long {
+        return Some(index);
+    }
     let mut lane: Option<(usize, f64, f64)> = None;
     for (index, c) in candidates.iter().enumerate() {
         if c.lane && better(c.score, c.rank, lane) {
@@ -297,6 +519,59 @@ fn better(value: f64, rank: f64, best: Option<(usize, f64, f64)>) -> bool {
         None => true,
         Some((_, v, r)) => value > v || (value >= v && rank > r),
     }
+}
+
+/// The first claim on memory (mitcad#2177): of the ready tests that may
+/// start now or that only memory keeps waiting (`refusals`, `admit`'s
+/// answers in the same order), the one ranked highest, where its
+/// prediction is within `cap` (the most the budget can be: a test larger
+/// than that waits for an empty machine as before). The index into
+/// `candidates`. The tests ranked below it start only where they leave it
+/// its room (`leaves_room`), so that the test at the head of the longest
+/// chain (the cargo test build, which the Rust tests wait for) starts as
+/// soon as the memory comes free instead of smaller tests taking it again
+/// and again (in a bundle check it waited 9 to 12 minutes and then ran
+/// nearly alone for 14).
+pub fn claimant(
+    candidates: &[Candidate],
+    refusals: &[Result<(), Refusal>],
+    cap: u64,
+) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for (index, (c, refusal)) in candidates.iter().zip(refusals).enumerate() {
+        if !matches!(refusal, Ok(()) | Err(Refusal::Memory)) || c.prediction.memory > cap {
+            continue;
+        }
+        match best {
+            Some(b) if candidates[b].rank >= c.rank => {}
+            _ => best = Some(index),
+        }
+    }
+    best
+}
+
+/// Whether a candidate (other than the claimant) may start beside the
+/// claim: when its prediction and the claimant's fit the budget beside the
+/// running tests. A test of the priority lane passes the claim of a test
+/// outside it (the lane goes first, as in `pick`), but not the claim of a
+/// long entry (`long_entry`, which goes ahead of the lane; mitcad#4038: at
+/// a big check's compile gate some twenty lane tests started on the machine
+/// of the run past the claim of the check's longest entry, which waited
+/// minutes for memory and ended the run).
+pub fn leaves_room(
+    c: &Candidate,
+    claimant: &Candidate,
+    running: &Running,
+    limits: &Limits,
+) -> bool {
+    if c.lane && !claimant.lane && !long_entry(claimant) {
+        return true;
+    }
+    running
+        .memory
+        .saturating_add(c.prediction.memory)
+        .saturating_add(claimant.prediction.memory)
+        <= limits.budget
 }
 
 /// Each test's rank: its predicted wall time plus the largest rank of the
@@ -557,6 +832,8 @@ mod tests {
         pair_window: 0.6,
         pair_weight: 0.5,
         memory_floor: 1536 * 1024 * 1024,
+        full_cores: 0.0,
+        whole_core_from: 0.0,
     };
 
     fn gib(n: f64) -> u64 {
@@ -580,6 +857,7 @@ mod tests {
             ui: false,
             ui_room: None,
             alone: false,
+            serial: false,
             locks: &[],
         }
     }
@@ -610,6 +888,144 @@ mod tests {
         };
         let t3 = test(1.0, 1.0, 3.0);
         assert_eq!(admit(&t3, &busy, &low, &LIMITS), Err(Refusal::Available));
+    }
+
+    /// How many tests like `each` start one after another beside `first`.
+    fn starts_beside(first: &Candidate, each: &Candidate, now: &Now, limits: &Limits) -> usize {
+        let mut started = vec![first.clone()];
+        while admit(each, &running(&started), now, limits).is_ok() {
+            started.push(each.clone());
+        }
+        started.len() - 1
+    }
+
+    #[test]
+    fn a_long_entry_keeps_the_gate_on_the_whole_cores() {
+        // mitcad#4906: a machine of 16 cores with two threads each, counted
+        // by its 32 threads. Beside a long entry the gate and the tests at
+        // once count its 16 cores: 0.9 of 16 is 14.4, so 13 one-core tests
+        // beside the long entry; beside a shorter test 0.9 of 32 (27 more).
+        let limits = Limits {
+            cores: 32.0,
+            full_cores: 16.0,
+            max_parallel: 32,
+            budget: 64 * 1024 * 1024 * 1024,
+            ..LIMITS
+        };
+        let now = Now::default();
+        let long = test(LONG_WALL, 1.0, 1.0);
+        let shorter = test(LONG_WALL - 1.0, 1.0, 1.0);
+        let one = test(30.0, 1.0, 0.25);
+        assert_eq!(starts_beside(&long, &one, &now, &limits), 13);
+        assert_eq!(starts_beside(&shorter, &one, &now, &limits), 27);
+        // Tests of a tenth of a core pass the gate long after: beside the
+        // long entry the tests at once are its 16 cores, not 32.
+        let tiny = test(30.0, 0.1, 0.25);
+        assert_eq!(starts_beside(&long, &tiny, &now, &limits), 15);
+        assert_eq!(starts_beside(&shorter, &tiny, &now, &limits), 31);
+        // The measured load counts against the whole cores too: 15 busy
+        // threads of 32 are 0.47 of the threads and 0.94 of the 16 cores.
+        // A one-core test starts beside them, a long entry does not.
+        let busy = Now {
+            load: 15.0 / 32.0,
+            ..Now::default()
+        };
+        let beside = running(std::slice::from_ref(&one));
+        assert_eq!(admit(&one, &beside, &busy, &limits), Ok(()));
+        assert_eq!(admit(&long, &beside, &busy, &limits), Err(Refusal::Cpu));
+        let calmer = Now {
+            load: 12.0 / 32.0,
+            ..Now::default()
+        };
+        assert_eq!(admit(&long, &beside, &calmer, &limits), Ok(()));
+        // Nothing running: a long entry starts whatever the load.
+        assert_eq!(admit(&long, &Running::default(), &busy, &limits), Ok(()));
+        // Whole cores not known (0) or as many as the cores: as before.
+        for full_cores in [0.0, 32.0, 40.0] {
+            let same = Limits {
+                full_cores,
+                ..limits
+            };
+            assert_eq!(same.whole(), 32.0);
+            assert_eq!(starts_beside(&long, &one, &now, &same), 27);
+        }
+        // The running long entries are counted.
+        let with_long = running(&[long.clone(), one.clone(), shorter.clone()]);
+        assert_eq!(with_long.long, 1);
+    }
+
+    #[test]
+    fn an_entry_from_the_hosts_whole_core_wall_keeps_a_core_too() {
+        // mitcad#4906, round 3: the fillet and flex tests are predicted at
+        // 87 to 200 s, below `LONG_WALL`, so the long entries' rule left
+        // them beside a node filled to its capacity. A host whose
+        // `whole_core_from` is 75 s (a cluster node by default) counts its
+        // whole cores beside such an entry, and for it.
+        let node = Limits {
+            cores: 32.0,
+            full_cores: 16.0,
+            max_parallel: 32,
+            budget: 64 * 1024 * 1024 * 1024,
+            whole_core_from: 75.0,
+            ..LIMITS
+        };
+        let now = Now::default();
+        let fillet = test(200.0, 1.0, 1.0);
+        assert!(!long_entry(&fillet));
+        let one = test(30.0, 1.0, 0.25);
+        assert_eq!(starts_beside(&fillet, &one, &now, &node), 13);
+        assert_eq!(starts_beside(&test(75.0, 1.0, 1.0), &one, &now, &node), 13);
+        assert_eq!(starts_beside(&test(74.0, 1.0, 1.0), &one, &now, &node), 27);
+        // The running entries' longest such wall is kept.
+        let beside = running(&[one.clone(), fillet.clone(), one.clone()]);
+        assert_eq!(beside.core_wall, 200.0);
+        assert_eq!(beside.long, 0);
+        // For the entry itself: 15 busy threads of 32 are 0.94 of the 16
+        // whole cores, so it waits where a one-core test of 30 s starts.
+        let busy = Now {
+            load: 15.0 / 32.0,
+            ..Now::default()
+        };
+        let small = running(std::slice::from_ref(&one));
+        assert_eq!(admit(&one, &small, &busy, &node), Ok(()));
+        assert_eq!(admit(&fillet, &small, &busy, &node), Err(Refusal::Cpu));
+        // A UI entry below `LONG_WALL` does not keep one (its room among the
+        // UI entries sets its neighbours), one from `LONG_WALL` does.
+        let ui = Candidate {
+            ui: true,
+            ..test(200.0, 1.0, 1.0)
+        };
+        assert_eq!(core_wall(&ui), 0.0);
+        assert_eq!(starts_beside(&ui, &one, &now, &node), 27);
+        let long_ui = Candidate {
+            ui: true,
+            ..test(LONG_WALL, 1.0, 1.0)
+        };
+        assert_eq!(core_wall(&long_ui), LONG_WALL);
+        // The machine of the run (`whole_core_from` 0): the long entries
+        // only, as before.
+        let here = Limits {
+            whole_core_from: 0.0,
+            ..node
+        };
+        assert_eq!(here.whole_from(), LONG_WALL);
+        assert_eq!(starts_beside(&fillet, &one, &now, &here), 27);
+        assert_eq!(
+            starts_beside(&test(LONG_WALL, 1.0, 1.0), &one, &now, &here),
+            13
+        );
+        // A setting above `LONG_WALL` does not take the long entries' rule
+        // away.
+        let above = Limits {
+            whole_core_from: 600.0,
+            ..node
+        };
+        assert_eq!(above.whole_from(), LONG_WALL);
+        assert_eq!(
+            starts_beside(&test(300.0, 1.0, 1.0), &one, &now, &above),
+            13
+        );
+        assert_eq!(starts_beside(&fillet, &one, &now, &above), 27);
     }
 
     #[test]
@@ -727,6 +1143,39 @@ mod tests {
     }
 
     #[test]
+    fn a_test_books_its_own_cores() {
+        // mitcad#4803: 5 of 8 cores booked (load 0.625, below the 0.9
+        // gate). A one-core test fits under the gate (0.75); a four-core
+        // one (1.125) would overload the host and waits.
+        let five = running(&[test(100.0, 5.0, 1.0)]);
+        let calm = Now::default();
+        assert_eq!(admit(&test(10.0, 1.0, 1.0), &five, &calm, &LIMITS), Ok(()));
+        let heavy = test(10.0, 4.0, 1.0);
+        assert_eq!(admit(&heavy, &five, &calm, &LIMITS), Err(Refusal::Cpu));
+        // Up to the gate exactly: 6 cores booked and 1.2 more is 0.9.
+        let six: Vec<Candidate> = std::iter::repeat_n(test(100.0, 2.0, 1.0), 3).collect();
+        let six = running(&six);
+        assert_eq!(admit(&test(10.0, 1.2, 1.0), &six, &calm, &LIMITS), Ok(()));
+        // The measured load counts where higher than the predictions
+        // (another job on the host).
+        let one = running(&[test(100.0, 1.0, 1.0)]);
+        assert_eq!(admit(&heavy, &one, &calm, &LIMITS), Ok(()));
+        let loaded = Now {
+            load: 0.6,
+            ..Now::default()
+        };
+        assert_eq!(admit(&heavy, &one, &loaded, &LIMITS), Err(Refusal::Cpu));
+        // A test predicted larger than the host books the gate's share: it
+        // waits while other tests of the run are there and starts once none
+        // is, on a node too, whatever another job's load below the gate.
+        let huge = test(10.0, 16.0, 1.0);
+        assert_eq!(admit(&huge, &one, &calm, &LIMITS), Err(Refusal::Cpu));
+        let idle = Running::default();
+        assert_eq!(admit_node(&huge, &idle, &loaded, &LIMITS), Ok(()));
+        assert!(books_cpu(&huge, &idle, 0.6, &LIMITS));
+    }
+
+    #[test]
     fn sensitive_tests_wait_for_a_calm_machine() {
         let mut ui = test(1.0, 1.0, 1.0);
         ui.sensitive = true;
@@ -778,7 +1227,7 @@ mod tests {
     /// for `bound`, with memory, cores and slots to spare.
     fn ui_starts(bound: Option<usize>) -> usize {
         let limits = Limits {
-            ui_max: crate::concurrency::machine_cap(bound),
+            ui_max: crate::concurrency::scheduled_cap(crate::concurrency::machine_cap(bound)),
             max_parallel: 64,
             budget: gib(256.0),
             cores: 64.0,
@@ -795,12 +1244,12 @@ mod tests {
     }
 
     #[test]
-    fn the_scheduler_holds_ui_entries_to_the_reported_cap() {
-        // No --ui-max, no MITCAD_UI_JOBS: the default the report names (4),
-        // not every UI entry the memory budget fits (a follow-up of
-        // mitcad#2124: the Windows VM ran 15 at once under "cap 4").
-        assert_eq!(ui_starts(None), crate::concurrency::DEFAULT_BOUND);
-        assert_eq!(ui_starts(None), 4);
+    fn without_a_bound_ui_entries_start_as_the_memory_budget_allows() {
+        // No --ui-max, no MITCAD_UI_JOBS: no UI count cap, only the memory
+        // budget and the CPU rules (mitcad#2260: 934331a20 held the Windows
+        // VM to 4 where its budget runs about 15).
+        let unbounded = ui_starts(None);
+        assert!(unbounded > 4, "{unbounded}");
         // A bound is the cap.
         assert_eq!(ui_starts(Some(6)), 6);
     }
@@ -874,6 +1323,73 @@ mod tests {
     }
 
     #[test]
+    fn long_entries_go_ahead_of_the_lane() {
+        // mitcad#3963: the lane held most of a big bundle's check; a long
+        // entry outside it waited until the lane drained.
+        let r = Running::default();
+        let now = Now::default();
+        let mut lane = test(20.0, 1.0, 1.0);
+        lane.lane = true;
+        lane.score = 30.0;
+        let long = test(650.0, 1.0, 1.0);
+        let shorter = test(200.0, 1.0, 1.0);
+        assert!(long_entry(&long));
+        assert!(!long_entry(&shorter));
+        assert!(!long_entry(&lane));
+        let tests = [lane.clone(), long.clone(), shorter.clone()];
+        assert_eq!(pick(&tests, &r, &now, &LIMITS), Some(1));
+        // Below `LONG_WALL` the lane still goes first.
+        let tests = [shorter.clone(), lane.clone()];
+        assert_eq!(pick(&tests, &r, &now, &LIMITS), Some(1));
+        // mitcad#4038: in later big checks every entry was in the lane, and
+        // the longest one waited behind the lane's order by failure score.
+        // A long entry of the lane goes ahead of the lane's others too,
+        // whatever their scores.
+        let mut long_lane = long.clone();
+        long_lane.lane = true;
+        long_lane.score = 0.0;
+        assert!(long_entry(&long_lane));
+        let tests = [lane.clone(), long_lane.clone()];
+        assert_eq!(pick(&tests, &r, &now, &LIMITS), Some(1));
+        // A shorter one of the lane keeps the lane's order by score.
+        let mut shorter_lane = shorter.clone();
+        shorter_lane.lane = true;
+        let tests = [shorter_lane, lane.clone()];
+        assert_eq!(pick(&tests, &r, &now, &LIMITS), Some(1));
+        // Of two long entries the higher rank, in the lane or not.
+        let longer = test(1095.0, 1.0, 1.0);
+        let tests = [long.clone(), lane.clone(), longer];
+        assert_eq!(pick(&tests, &r, &now, &LIMITS), Some(2));
+        let mut longer_lane = long_lane.clone();
+        longer_lane.rank = 1095.0;
+        let tests = [long, lane, longer_lane];
+        assert_eq!(pick(&tests, &r, &now, &LIMITS), Some(2));
+        // The lane's reserve of the budget and its slot do not hold a long
+        // entry back; a shorter one outside the lane waits as before.
+        let lw = Now {
+            lane_waiting: true,
+            ..Now::default()
+        };
+        let busy = running(&[test(10.0, 1.0, 12.0)]);
+        let short = test(5.0, 1.0, 2.0);
+        assert_eq!(
+            admit(&short, &busy, &lw, &LIMITS),
+            Err(Refusal::LaneReserve)
+        );
+        let long = test(650.0, 1.0, 2.0);
+        assert_eq!(admit(&long, &busy, &lw, &LIMITS), Ok(()));
+        let small = test(1.0, 0.1, 0.1);
+        let seven: Vec<Candidate> = std::iter::repeat_n(small.clone(), 7).collect();
+        let seven = running(&seven);
+        assert_eq!(admit(&small, &seven, &lw, &LIMITS), Err(Refusal::Parallel));
+        let small_long = test(400.0, 0.1, 0.1);
+        assert_eq!(admit(&small_long, &seven, &lw, &LIMITS), Ok(()));
+        // The budget itself still holds.
+        let full = running(&[test(10.0, 1.0, 15.0)]);
+        assert_eq!(admit(&long, &full, &lw, &LIMITS), Err(Refusal::Memory));
+    }
+
+    #[test]
     fn longest_first() {
         let now = Now::default();
         let tests = [
@@ -903,6 +1419,90 @@ mod tests {
         let long = test(1000.0, 4.0, 1.0);
         let tests = [long, test(95.0, 0.5, 8.0)];
         assert_eq!(pick(&tests, &busy, &now, &LIMITS), Some(0));
+    }
+
+    #[test]
+    fn the_longest_chain_has_the_first_claim_on_memory() {
+        // A 4 GiB test runs; the build at the head of the longest chain
+        // (13 GiB) does not fit the 16 GiB budget beside it, a small test
+        // does.
+        let busy = running(&[test(300.0, 1.0, 4.0)]);
+        let now = Now::default();
+        // Its own time is short; the tests waiting for it make its rank.
+        let mut build = test(200.0, 8.0, 13.0);
+        build.rank = 900.0;
+        let small = test(100.0, 1.0, 0.1);
+        let lock = ["cargo_build".to_owned()];
+        let mut locked = test(5000.0, 1.0, 1.0);
+        locked.locks = &lock;
+        let mut busy_locked = busy.clone();
+        busy_locked.locks = lock.to_vec();
+        let huge = test(9000.0, 1.0, 40.0);
+        let tests = [build.clone(), small.clone(), locked, huge];
+        let refusals: Vec<_> = tests
+            .iter()
+            .map(|c| admit(c, &busy_locked, &now, &LIMITS))
+            .collect();
+        assert_eq!(refusals[0], Err(Refusal::Memory));
+        assert_eq!(refusals[1], Ok(()));
+        assert_eq!(refusals[2], Err(Refusal::Lock));
+        // Not the locked test (not memory keeps it), nor the one larger
+        // than the budget can ever be: the build.
+        assert_eq!(claimant(&tests, &refusals, LIMITS.budget), Some(0));
+        // The small test would take the room the build waits for.
+        assert!(!leaves_room(&small, &build, &busy, &LIMITS));
+        // When the running test ends, both fit.
+        assert!(leaves_room(&small, &build, &Running::default(), &LIMITS));
+        // The priority lane passes the claim of a test outside it, not of
+        // one inside it.
+        let mut urgent = small.clone();
+        urgent.lane = true;
+        assert!(leaves_room(&urgent, &build, &busy, &LIMITS));
+        let mut lane_build = build.clone();
+        lane_build.lane = true;
+        assert!(!leaves_room(&urgent, &lane_build, &busy, &LIMITS));
+        // Of two that may start, the higher rank claims; none without a
+        // candidate memory alone keeps or that fits at all.
+        let refusals = [Ok(()), Ok(())];
+        assert_eq!(
+            claimant(&[small.clone(), build], &refusals, LIMITS.budget),
+            Some(1)
+        );
+        let refusals = [Err(Refusal::Cpu)];
+        assert_eq!(claimant(&[small], &refusals, LIMITS.budget), None);
+    }
+
+    #[test]
+    fn the_lane_leaves_a_long_entry_its_claim_on_memory() {
+        // mitcad#4038: at a big check's compile gate some twenty lane tests
+        // started on the machine of the run past the claim of the check's
+        // longest entry (outside the lane, 4.2 GiB predicted), which waited
+        // minutes for memory and ended the run.
+        let busy = running(&[test(100.0, 1.0, 9.0)]);
+        let now = Now::default();
+        let long = test(700.0, 1.0, 4.2);
+        assert!(long_entry(&long));
+        let mut lane = test(200.0, 1.0, 3.0);
+        lane.lane = true;
+        let tests = [long.clone(), lane.clone()];
+        let refusals: Vec<_> = tests
+            .iter()
+            .map(|c| admit(c, &busy, &now, &LIMITS))
+            .collect();
+        assert_eq!(refusals, [Ok(()), Ok(())]);
+        assert_eq!(claimant(&tests, &refusals, LIMITS.budget), Some(0));
+        // 9 + 3 + 4.2 GiB do not fit the 16 GiB budget: the lane test waits
+        // for the long entry rather than taking its room.
+        assert!(!leaves_room(&lane, &long, &busy, &LIMITS));
+        // One that leaves it room starts beside it.
+        let mut small_lane = test(20.0, 1.0, 1.0);
+        small_lane.lane = true;
+        assert!(leaves_room(&small_lane, &long, &busy, &LIMITS));
+        // A shorter test outside the lane is passed as before.
+        let mut other = long.clone();
+        other.prediction.wall = 200.0;
+        assert!(!long_entry(&other));
+        assert!(leaves_room(&lane, &other, &busy, &LIMITS));
     }
 
     #[test]
@@ -1097,5 +1697,147 @@ mod tests {
         assert!(!in_lane(true, 2.0, 5.0));
         // Measuring has no lane.
         assert!(!in_lane(false, 30.0, 1.0));
+    }
+
+    #[test]
+    fn tests_on_other_hosts_hold_the_rules_across_hosts() {
+        // A cluster node (mitcad#2843): what runs elsewhere does not count
+        // for this host's memory, slots or UI entries...
+        let now = Now::default();
+        let mut here = Running::default();
+        here.add_elsewhere(&test(100.0, 8.0, 15.0));
+        let small = test(10.0, 1.0, 1.0);
+        assert_eq!(admit(&small, &here, &now, &LIMITS), Ok(()));
+        assert_eq!(here.memory, 0);
+        // ...but a RUN_SERIAL test waits for every host to be idle, and
+        // one running anywhere holds the others back.
+        let mut serial = test(10.0, 1.0, 1.0);
+        serial.alone = true;
+        serial.serial = true;
+        assert_eq!(admit(&serial, &here, &now, &LIMITS), Err(Refusal::Alone));
+        assert_eq!(admit(&serial, &Running::default(), &now, &LIMITS), Ok(()));
+        let mut beside_serial = Running::default();
+        beside_serial.add_elsewhere(&serial);
+        assert_eq!(
+            admit(&small, &beside_serial, &now, &LIMITS),
+            Err(Refusal::Alone)
+        );
+        // A rerun alone (mitcad#2870) waits only for its own host: it
+        // starts on an idle host while others run elsewhere, and holds back
+        // nothing on the other hosts.
+        let mut rerun = test(10.0, 1.0, 1.0);
+        rerun.alone = true;
+        assert_eq!(admit(&rerun, &here, &now, &LIMITS), Ok(()));
+        assert_eq!(admit_node(&rerun, &here, &now, &LIMITS), Ok(()));
+        let busy_here = running(std::slice::from_ref(&small));
+        assert_eq!(
+            admit(&rerun, &busy_here, &now, &LIMITS),
+            Err(Refusal::Alone)
+        );
+        let mut beside_rerun = Running::default();
+        beside_rerun.add_elsewhere(&rerun);
+        assert_eq!(admit(&small, &beside_rerun, &now, &LIMITS), Ok(()));
+        // On its own host nothing starts beside it.
+        let alone_here = running(&[rerun.clone()]);
+        assert_eq!(
+            admit(&small, &alone_here, &now, &LIMITS),
+            Err(Refusal::Alone)
+        );
+        // A resource lock holds across the hosts (the build tree is shared).
+        let lock = ["cargo_build".to_owned()];
+        let mut build = test(100.0, 2.0, 6.0);
+        build.locks = &lock;
+        let mut locked = Running::default();
+        locked.add_elsewhere(&build);
+        let mut other = test(10.0, 1.0, 1.0);
+        other.locks = &lock;
+        assert_eq!(admit(&other, &locked, &now, &LIMITS), Err(Refusal::Lock));
+    }
+
+    #[test]
+    fn an_idle_node_takes_only_what_fits_its_budget() {
+        let now = Now::default();
+        let idle = Running::default();
+        // The machine of the run starts a test over its budget when idle;
+        // a node does not.
+        let huge = test(10.0, 1.0, 40.0);
+        assert_eq!(admit(&huge, &idle, &now, &LIMITS), Ok(()));
+        assert_eq!(
+            admit_node(&huge, &idle, &now, &LIMITS),
+            Err(Refusal::Memory)
+        );
+        let fits = test(10.0, 1.0, 6.0);
+        assert_eq!(admit_node(&fits, &idle, &now, &LIMITS), Ok(()));
+        // Its own load and memory available count as on the machine.
+        let loaded = Now {
+            load: 0.95,
+            ..Now::default()
+        };
+        assert_eq!(
+            admit_node(&fits, &idle, &loaded, &LIMITS),
+            Err(Refusal::Cpu)
+        );
+        let low = Now {
+            available: Some(gib(1.0)),
+            ..Now::default()
+        };
+        assert_eq!(
+            admit_node(&fits, &idle, &low, &LIMITS),
+            Err(Refusal::Available)
+        );
+        // The UI entries' cap is the node's own.
+        let mut ui = test(10.0, 1.0, 1.0);
+        ui.ui = true;
+        let three = running(&[ui.clone(), ui.clone(), ui.clone()]);
+        assert_eq!(admit_node(&ui, &three, &now, &LIMITS), Err(Refusal::Ui));
+        let mut elsewhere = Running::default();
+        for _ in 0..3 {
+            elsewhere.add_elsewhere(&ui);
+        }
+        assert_eq!(admit_node(&ui, &elsewhere, &now, &LIMITS), Ok(()));
+    }
+
+    #[test]
+    fn one_slow_run_on_a_full_host_does_not_make_a_long_entry() {
+        // mitcad#4946: cli.f3d_edit_reported ran 116 to 137 s alone, then
+        // 356 s on a full host; that run in the p90 made it a long entry
+        // for good. Read by the runs' loads it stays a short one.
+        use crate::profile::{Defaults, Run, predict};
+        let run = |wall: f64, load: f64| Run {
+            when: 0,
+            result: ResultKind::Passed,
+            wall,
+            cpu: 1.7 * wall,
+            peak: 1 << 30,
+            load,
+            limit: None,
+            beside: None,
+        };
+        let defaults = Defaults {
+            wall: 60.0,
+            cores: 1.0,
+            memory: 512 << 20,
+            margin: 1.25,
+        };
+        let runs = [
+            run(116.0, 0.20),
+            run(137.0, 0.30),
+            run(127.0, 0.25),
+            run(356.0, 0.95),
+        ];
+        let mut c = test(0.0, 1.0, 1.0);
+        c.prediction = predict(&runs, 0.0, &defaults);
+        assert!((c.prediction.wall - 135.0).abs() < 1e-9);
+        assert!(!long_entry(&c));
+        // Without the loads the slow run counted as its length: 290.3 s.
+        let unloaded: Vec<Run> = runs
+            .iter()
+            .map(|r| Run {
+                load: 0.0,
+                ..r.clone()
+            })
+            .collect();
+        c.prediction = predict(&unloaded, 0.0, &defaults);
+        assert!(long_entry(&c));
     }
 }

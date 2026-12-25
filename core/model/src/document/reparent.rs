@@ -10,9 +10,10 @@
 //! cut scopes, Envelopes' sources (mitcad#1276), joints and assembly
 //! constraints, section analyses,
 //! Isolate, the model's annotations and the drawings' views, dimensions
-//! and balloons (mitcad#743), and the point clouds placed in it or below
+//! and balloons (mitcad#743), the point clouds placed in it or below
 //! it (mitcad#2265), which so stay where they are in the design and keep
-//! their Point Cloud Deviations measuring the same points.
+//! their Point Cloud Deviations measuring the same points, and the decals
+//! on faces of bodies placed through it (mitcad#2527).
 //!
 //! The timeline features that place the occurrence (mitcad#301) go with
 //! it in the same step: its joints, as-built joints, assembly constraint
@@ -74,6 +75,7 @@ use super::components::check_transform;
 use super::{DocState, Document, Follow, ModelError, invalid, same_placement};
 use crate::assembly::{Assembly, inverse, matrix_rows};
 use crate::document::AnalysisDef;
+use crate::document::MinimumDistanceAnalysis;
 use crate::drawing::def::Drawing;
 use crate::features::extrude_scope::CutScope;
 use crate::features::moves::MoveSpec;
@@ -177,11 +179,27 @@ struct Rewritten {
     drawings: Vec<(usize, Drawing)>,
     /// Placing features that go into the new parent whole.
     components: Vec<(usize, ComponentUid)>,
+    /// Minimum Distance analyses (mitcad#2519) whose picks' occurrence
+    /// paths follow it: the analysis and its definition with the new paths.
+    minimum_distances: Vec<(usize, MinimumDistanceAnalysis)>,
+    /// Accessibility Analyses (mitcad#2638) whose reference's or
+    /// obstacles' occurrence paths follow it: the analysis and its
+    /// definition with the new paths.
+    accessibility: Vec<(usize, crate::document::AccessibilityAnalysis)>,
+    /// Interference checks (mitcad#2685) whose bodies' occurrence paths
+    /// follow it: the analysis and its definition with the new paths.
+    interferences: Vec<(usize, crate::document::InterferenceAnalysis)>,
     /// New features of the new parent, each right after the feature at
     /// the index it was split from.
     inserted: Vec<(usize, FeatureEntry)>,
     /// Parameters of the parts that went into a new feature.
     owners: Vec<(ParamId, FeatureUid)>,
+    /// Curvature Combs (mitcad#3636) whose curves' occurrence paths follow
+    /// it: the analysis and its definition with the new paths.
+    curvature_combs: Vec<(usize, crate::document::CurvatureCombAnalysis)>,
+    /// Symmetry Checks (mitcad#3867) whose references' occurrence paths
+    /// follow it: the analysis and its definition with the new paths.
+    symmetries: Vec<(usize, crate::document::SymmetryAnalysis)>,
 }
 
 /// How occurrence paths through the moved occurrence follow it.
@@ -323,14 +341,45 @@ impl Rewrite<'_> {
     /// blocker when they cannot follow.
     fn feature(&self, def: &mut FeatureDef) -> Result<bool, String> {
         let o = self.occurrence;
-        let other = crate::joints::referenced_occurrences(def).contains(&o);
+        // The links of sketch profiles of other components (mitcad#3553)
+        // follow it in every feature that takes profiles (mitcad#3585), as
+        // a sketch's plane link does; what else the feature refers to it
+        // by is matched below.
+        let other = crate::joints::referenced_occurrences_but_profiles(def).contains(&o);
         let mut changed = false;
+        for slot in def.profile_slots_mut() {
+            if let Some(link) = slot.link {
+                changed |= self.link(link)?;
+            }
+        }
+        // The curves of other components a path runs along (mitcad#5438)
+        // follow it too.
+        if let Some(links) = def.path_links_mut() {
+            for link in links.values_mut() {
+                changed |= self.link(link)?;
+            }
+        }
+        // A primitive on another component's face (mitcad#4306): its links
+        // are all it refers to other components by.
+        if let Some(links) = def.primitive_links_mut() {
+            for link in links.values_mut() {
+                changed |= self.link(link)?;
+            }
+            return Ok(changed);
+        }
         match def {
             FeatureDef::Sketch(s) => {
                 for link in s
                     .plane_link
                     .iter_mut()
                     .chain(s.projections.iter_mut().filter_map(|p| p.link.as_mut()))
+                    // Remembered sources of Projection Link off
+                    // (mitcad#3836).
+                    .chain(
+                        s.unlinked_projections
+                            .iter_mut()
+                            .filter_map(|p| p.link.as_mut()),
+                    )
                 {
                     changed |= self.link(link)?;
                 }
@@ -348,9 +397,41 @@ impl Rewrite<'_> {
                 for (_, link) in c.links_mut() {
                     changed |= self.link(link)?;
                 }
+                // Its cut scope across components (mitcad#3176), as an
+                // extrusion's.
+                if let Some(scope) = &mut c.cut_scope {
+                    changed |= self.scope(scope)?;
+                }
             }
             FeatureDef::Sweep(s) => {
                 for link in s.body_links.values_mut() {
+                    changed |= self.link(link)?;
+                }
+            }
+            // An Isoparametric Curve on another component's face
+            // (mitcad#2554).
+            FeatureDef::IsoparametricCurve(i) => {
+                for link in i.links.values_mut() {
+                    changed |= self.link(link)?;
+                }
+            }
+            // A Blend Curve from another component's edge (mitcad#3118).
+            FeatureDef::BlendCurve(b) => {
+                for link in b.links.values_mut() {
+                    changed |= self.link(link)?;
+                }
+            }
+            // A Curve on Face on another component's face (mitcad#3532).
+            // And its ends at what other components hold (mitcad#4183).
+            FeatureDef::CurveOnFace(c) => {
+                for link in c.links.values_mut().chain(c.datum_links.values_mut()) {
+                    changed |= self.link(link)?;
+                }
+            }
+            // A Shaft Spline mating another component's spline
+            // (mitcad#2708).
+            FeatureDef::ShaftSpline(s) => {
+                if let Some(link) = s.mate_link.as_mut() {
                     changed |= self.link(link)?;
                 }
             }
@@ -375,7 +456,12 @@ impl Rewrite<'_> {
                 }
             }
             FeatureDef::ConstructionPlane(p) => {
-                for link in p.links.values_mut().chain(p.datum_links.values_mut()) {
+                for link in p
+                    .links
+                    .values_mut()
+                    .chain(p.datum_links.values_mut())
+                    .chain(p.origin_links.values_mut())
+                {
                     changed |= self.link(link)?;
                 }
             }
@@ -421,6 +507,12 @@ impl Rewrite<'_> {
                 changed |= self.unit(&mut b.from.occurrence.0)?;
                 changed |= self.unit(&mut b.to.occurrence.0)?;
             }
+            // A Measured Parameter's picks (mitcad#4708).
+            FeatureDef::MeasuredParameter(m) => {
+                for p in m.all_picks_mut() {
+                    changed |= self.unit(&mut p.occurrence.0)?;
+                }
+            }
             // An edge frame's path (mitcad#1814).
             FeatureDef::EdgeFrame(e) => {
                 changed |= self.unit(&mut e.occurrence.0)?;
@@ -428,7 +520,8 @@ impl Rewrite<'_> {
             FeatureDef::AsBuiltJoint(j) => {
                 changed |= self.unit(&mut j.a.0)?;
                 changed |= self.unit(&mut j.b.0)?;
-                if let Some(origin) = &mut j.origin {
+                // With the slide's line (mitcad#3856).
+                for origin in j.origins_mut() {
                     changed |= self.unit(&mut origin.occurrence.0)?;
                 }
             }
@@ -447,7 +540,20 @@ impl Rewrite<'_> {
             FeatureDef::Envelope(e) => {
                 changed |= self.relative(&mut e.occurrence.0)?;
             }
-            FeatureDef::RigidGroup(g) if g.occurrences.contains(&o) => {
+            // A wood joint's or a mortise and tenon's parts (mitcad#2825),
+            // relative to its component as an Envelope's source.
+            FeatureDef::WoodJoint(w) => {
+                for path in w.paths_mut() {
+                    changed |= self.relative(&mut path.0)?;
+                }
+            }
+            FeatureDef::MortiseTenon(m) => {
+                for path in m.paths_mut() {
+                    changed |= self.relative(&mut path.0)?;
+                }
+            }
+            // Also a member through Flexible placements (mitcad#4009).
+            FeatureDef::RigidGroup(g) if g.occurrences.iter().any(|p| p.0.contains(&o)) => {
                 return Err(format!(
                     "it holds {} rigidly to other occurrences of its component",
                     self.name()
@@ -604,6 +710,100 @@ fn rewrite_references(
             // A cloud by its name and a body by its uid (mitcad#2240): no
             // occurrence path.
             AnalysisDef::PointCloudDeviation(_) => {}
+            // Bodies and faces by uid and name (mitcad#2518): no
+            // occurrence path.
+            AnalysisDef::MinRadius(_) => {}
+            // Each pick's occurrence path (mitcad#2519), a component's or
+            // the one placing a body.
+            AnalysisDef::MinimumDistance(distance) => {
+                let mut moved = distance.clone();
+                let mut changed = false;
+                for pick in moved.first.iter_mut().chain(moved.second.iter_mut()) {
+                    if let Some(path) = &mut pick.occurrence {
+                        changed |= absolute_all(rewrites, &mut path.0);
+                    }
+                }
+                if changed {
+                    out.minimum_distances.push((i, moved));
+                    updates.push(analysis.name.clone());
+                }
+            }
+            // A Zebra's direction's path (mitcad#2517), as Draft
+            // Analysis' pull.
+            AnalysisDef::Zebra(zebra) => {
+                if let Some(path) = &zebra.occurrence {
+                    let mut moved = path.0.clone();
+                    if absolute_all(rewrites, &mut moved) {
+                        out.analyses.push((i, false, OccurrencePath(moved)));
+                        updates.push(analysis.name.clone());
+                    }
+                }
+            }
+            // Bodies and faces by uid and name (mitcad#2517): no
+            // occurrence path.
+            AnalysisDef::Curvature(_) | AnalysisDef::Isocurve(_) | AnalysisDef::Environment(_) => {}
+            // The direction's or plane's path and each obstacle's
+            // (mitcad#2638), rewritten whole.
+            AnalysisDef::Accessibility(access) => {
+                let mut moved = access.clone();
+                let mut changed = false;
+                if let Some(path) = &mut moved.occurrence {
+                    changed |= absolute_all(rewrites, &mut path.0);
+                }
+                for pick in moved.obstacles.iter_mut().flatten() {
+                    if let Some(path) = &mut pick.occurrence {
+                        changed |= absolute_all(rewrites, &mut path.0);
+                    }
+                }
+                if changed {
+                    out.accessibility.push((i, moved));
+                    updates.push(analysis.name.clone());
+                }
+            }
+            // Bodies by uid (mitcad#2664), a picked one with the
+            // occurrence path that places it (mitcad#2685).
+            AnalysisDef::Interference(interference) => {
+                let mut moved = interference.clone();
+                let mut changed = false;
+                for checked in &mut moved.bodies {
+                    if let Some(path) = &mut checked.occurrence {
+                        changed |= absolute_all(rewrites, &mut path.0);
+                    }
+                }
+                if changed {
+                    out.interferences.push((i, moved));
+                    updates.push(analysis.name.clone());
+                }
+            }
+            // Bodies by uid (mitcad#2639): no occurrence path.
+            AnalysisDef::Thickness(_) => {}
+            // Each curve's occurrence path (mitcad#3636), rewritten whole.
+            AnalysisDef::CurvatureComb(comb) => {
+                let mut moved = comb.clone();
+                let mut changed = false;
+                for pick in &mut moved.curves {
+                    if let Some(path) = &mut pick.occurrence {
+                        changed |= absolute_all(rewrites, &mut path.0);
+                    }
+                }
+                if changed {
+                    out.curvature_combs.push((i, moved));
+                    updates.push(analysis.name.clone());
+                }
+            }
+            // Each plane reference's occurrence path (mitcad#3867),
+            // rewritten whole.
+            AnalysisDef::Symmetry(symmetry) => {
+                let mut moved = symmetry.clone();
+                let mut changed = false;
+                for path in moved.occurrences.iter_mut().flatten() {
+                    changed |= absolute_all(rewrites, &mut path.0);
+                }
+                if changed {
+                    out.symmetries.push((i, moved));
+                    updates.push(analysis.name.clone());
+                }
+            }
         }
     }
     for (i, item) in state.display.isolated.iter().enumerate() {
@@ -663,35 +863,40 @@ fn rewrite_references(
             // whose parent is placed once.
             continue;
         };
-        let mut changed = drawing.clone();
-        let mut moved = false;
+        // A copy, kept only when a path moved; its sheets without such a
+        // path stay shared (mitcad#4828).
+        let mut changed = Drawing::clone(drawing);
         let mut stuck = None;
-        for rewrite in rewrites {
-            // A drawing of the moved component or of one inside it keeps
-            // its paths: they are below the occurrence.
-            let Some(old) = rewrite
-                .old
-                .strip_prefix(at.as_slice())
-                .filter(|old| !old.is_empty())
-            else {
-                continue;
-            };
-            let new = rewrite.new.strip_prefix(at.as_slice());
-            for path in changed.occurrence_paths_mut() {
-                if !path.0.starts_with(old) {
+        let moved = changed.change_sheets(|sheet| {
+            let mut moved = false;
+            for rewrite in rewrites {
+                // A drawing of the moved component or of one inside it
+                // keeps its paths: they are below the occurrence.
+                let Some(old) = rewrite
+                    .old
+                    .strip_prefix(at.as_slice())
+                    .filter(|old| !old.is_empty())
+                else {
                     continue;
-                }
-                match new {
-                    Some(new) => {
-                        let rest = path.0.split_off(old.len());
-                        path.0 = new.to_vec();
-                        path.0.extend(rest);
-                        moved = true;
+                };
+                let new = rewrite.new.strip_prefix(at.as_slice());
+                for path in sheet.occurrence_paths_mut() {
+                    if !path.0.starts_with(old) {
+                        continue;
                     }
-                    None => stuck = Some(rewrite.name()),
+                    match new {
+                        Some(new) => {
+                            let rest = path.0.split_off(old.len());
+                            path.0 = new.to_vec();
+                            path.0.extend(rest);
+                            moved = true;
+                        }
+                        None => stuck = Some(rewrite.name()),
+                    }
                 }
             }
-        }
+            moved
+        });
         if let Some(name) = stuck {
             blockers.push(format!(
                 "{} of {}: its views lead through {name}, which would leave {}",
@@ -739,6 +944,17 @@ fn rewrite_references(
             updates.push(cloud.name.clone());
         }
     }
+    // Decals on faces of bodies placed through it (mitcad#2527): their
+    // occurrence paths follow it, also when taken.
+    for decal in &state.decals {
+        if decal
+            .occurrence
+            .as_ref()
+            .is_some_and(|path| through_any(&path.0[..]))
+        {
+            updates.push(decal.name.clone());
+        }
+    }
     // Explode views whose steps lead through it (mitcad#2328): their paths
     // from the views' components follow it when it is taken
     // (`DocState::follow`); one that leaves a view's component is dropped
@@ -777,8 +993,8 @@ fn rewrite_references(
             if pattern.source.0.contains(&o)
                 || pattern
                     .target
-                    .occurrence
                     .as_ref()
+                    .and_then(|t| t.occurrence.as_ref())
                     .is_some_and(|p| p.0.contains(&o))
             {
                 blockers.push(format!(
@@ -802,7 +1018,9 @@ fn places(def: &FeatureDef, uid: OccurrenceUid) -> bool {
         FeatureDef::CapturePosition(c) => c.positions.iter().any(|p| p.occurrence == uid),
         FeatureDef::Joint(j) => first(&j.a.occurrence) || first(&j.b.occurrence),
         FeatureDef::AsBuiltJoint(j) => first(&j.a) || first(&j.b),
-        FeatureDef::RigidGroup(g) => g.occurrences.contains(&uid),
+        // A member through Flexible placements (mitcad#4009) by the first
+        // of its path, as a joint's side.
+        FeatureDef::RigidGroup(g) => g.occurrences.iter().any(first),
         FeatureDef::ConstraintSet(set) => set
             .rows
             .iter()
@@ -1090,6 +1308,15 @@ impl Carry<'_> {
                     matrix: matrix_rows(&turned),
                 })
             }
+            // A free move by values (mitcad#4583): the same values about
+            // its pivot and along its axes placed in the new parent.
+            MoveSpec::FreeValues { .. } => {
+                let mut spec = spec.clone();
+                if let MoveSpec::FreeValues { pivot, axes, .. } = &mut spec {
+                    crate::features::moves::free_values_carried(pivot, axes, r);
+                }
+                Ok(spec)
+            }
             MoveSpec::TranslateXyz { .. } => {
                 let straight = (0..3).all(|i| {
                     (0..3).all(|j| (r.linear[i][j] - f64::from(u8::from(i == j))).abs() <= 1e-9)
@@ -1130,7 +1357,8 @@ impl Carry<'_> {
             FeatureDef::AsBuiltJoint(j) => {
                 let mut j = j.clone();
                 let mut paths = vec![&mut j.a.0, &mut j.b.0];
-                if let Some(origin) = &mut j.origin {
+                // With the slide's line (mitcad#3856): fields of their own.
+                for origin in j.origin.iter_mut().chain(j.slide_direction.iter_mut()) {
                     paths.push(&mut origin.occurrence.0);
                 }
                 self.sides(paths, index)?;
@@ -1164,8 +1392,16 @@ impl Carry<'_> {
                 })
             }
             FeatureDef::RigidGroup(g) => {
-                let (mine, others): (Vec<OccurrenceUid>, Vec<OccurrenceUid>) =
-                    g.occurrences.iter().copied().partition(|x| self.mine(*x));
+                // Each member by the first of its path: the members through
+                // Flexible placements (mitcad#4009) share it, and go whole
+                // with it.
+                let ours = |p: &OccurrencePath| p.0.first().is_some_and(|x| self.mine(*x));
+                let (mine_paths, other_paths): (Vec<OccurrencePath>, Vec<OccurrencePath>) =
+                    g.occurrences.iter().cloned().partition(ours);
+                let firsts = |paths: &[OccurrencePath]| -> Vec<OccurrenceUid> {
+                    paths.iter().filter_map(|p| p.0.first().copied()).collect()
+                };
+                let (mine, others) = (firsts(&mine_paths), firsts(&other_paths));
                 let subject = mine.first().copied().unwrap_or(self.moved[0]);
                 if others.is_empty() {
                     // All its members move (mitcad#1847): it goes whole and
@@ -1208,14 +1444,20 @@ impl Carry<'_> {
                     let members = g
                         .occurrences
                         .iter()
-                        .map(|x| if self.mine(*x) { *x } else { top })
+                        .map(|p| {
+                            if ours(p) {
+                                p.clone()
+                            } else {
+                                OccurrencePath(vec![top])
+                            }
+                        })
                         .collect();
                     return Ok(whole(FeatureDef::RigidGroup(RigidGroupDef::new(members))));
                 }
-                let mut held = mine;
-                held.push(top);
+                let mut held = mine_paths;
+                held.push(OccurrencePath(vec![top]));
                 Ok(CarriedChange {
-                    def: FeatureDef::RigidGroup(RigidGroupDef::new(others)),
+                    def: FeatureDef::RigidGroup(g.of_members(other_paths)),
                     component: None,
                     split: Some(FeatureDef::RigidGroup(RigidGroupDef::new(held))),
                     params: Vec::new(),
@@ -1314,7 +1556,8 @@ fn take(state: &mut DocState, plan: &ReparentPlan) {
     }
     take_changes(state, &plan.changes);
     // Print plate items and comment targets (mitcad#1318), selection set
-    // members and point clouds' occurrences (mitcad#2265).
+    // members, point clouds' occurrences (mitcad#2265) and decals'
+    // (mitcad#2527).
     for moved in &plan.moved {
         let new = plan.path_of(moved);
         state.follow(&Follow::Moved {
@@ -1368,6 +1611,45 @@ fn take_changes(state: &mut DocState, changes: &Rewritten) {
             AnalysisDef::Print(_) => {}
             AnalysisDef::Draft(draft) => draft.occurrence = Some(path.clone()),
             AnalysisDef::PointCloudDeviation(_) => {}
+            AnalysisDef::MinRadius(_) => {}
+            // Rewritten whole below (mitcad#2519).
+            AnalysisDef::MinimumDistance(_) => {}
+            AnalysisDef::Zebra(zebra) => zebra.occurrence = Some(path.clone()),
+            AnalysisDef::Curvature(_) | AnalysisDef::Isocurve(_) | AnalysisDef::Environment(_) => {}
+            // Rewritten whole below (mitcad#2638).
+            AnalysisDef::Accessibility(_) => {}
+            // Rewritten whole below (mitcad#2685).
+            AnalysisDef::Interference(_) => {}
+            AnalysisDef::Thickness(_) => {}
+            // Rewritten whole below (mitcad#3636).
+            AnalysisDef::CurvatureComb(_) => {}
+            // Rewritten whole below (mitcad#3867).
+            AnalysisDef::Symmetry(_) => {}
+        }
+    }
+    for (i, moved) in &changes.minimum_distances {
+        if let AnalysisDef::MinimumDistance(distance) = &mut state.analyses[*i].def {
+            distance.clone_from(moved);
+        }
+    }
+    for (i, moved) in &changes.accessibility {
+        if let AnalysisDef::Accessibility(access) = &mut state.analyses[*i].def {
+            access.clone_from(moved);
+        }
+    }
+    for (i, moved) in &changes.interferences {
+        if let AnalysisDef::Interference(interference) = &mut state.analyses[*i].def {
+            interference.clone_from(moved);
+        }
+    }
+    for (i, moved) in &changes.curvature_combs {
+        if let AnalysisDef::CurvatureComb(comb) = &mut state.analyses[*i].def {
+            comb.clone_from(moved);
+        }
+    }
+    for (i, moved) in &changes.symmetries {
+        if let AnalysisDef::Symmetry(symmetry) = &mut state.analyses[*i].def {
+            symmetry.clone_from(moved);
         }
     }
     for (i, text) in &changes.isolated {
@@ -1391,7 +1673,7 @@ fn take_changes(state: &mut DocState, changes: &Rewritten) {
         }
     }
     for (i, drawing) in &changes.drawings {
-        state.drawings[*i].clone_from(drawing);
+        state.drawings[*i] = drawing.clone().into();
     }
 }
 
@@ -1547,16 +1829,27 @@ impl<K: Kernel> Document<K> {
         loop {
             let mut grew = false;
             for f in &self.state.features {
+                // Each member by the first of its path, the occurrence
+                // placed in the parent, as a carried group takes it: the
+                // parts of a Flexible placement (mitcad#4009) go with
+                // their placement, and a group across levels (mitcad#4012)
+                // offers the placement with the other members.
                 let FeatureDef::RigidGroup(g) = &f.def else {
                     continue;
                 };
+                let mut members: Vec<OccurrenceUid> = Vec::new();
+                for x in g.occurrences.iter().filter_map(|p| p.0.first()) {
+                    if !members.contains(x) {
+                        members.push(*x);
+                    }
+                }
                 if f.component != parent
                     || f.suppressed
-                    || !g.occurrences.iter().any(|x| held.contains(x))
+                    || !members.iter().any(|x| held.contains(x))
                 {
                     continue;
                 }
-                for x in &g.occurrences {
+                for x in &members {
                     if !held.contains(x) {
                         held.push(*x);
                         grew = true;

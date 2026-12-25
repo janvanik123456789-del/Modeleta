@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Commands and queries of joints (mitcad#55, see `commands.md`, "Joints").
+//! Commands and queries of joints (mitcad#55, see `reference/assemblies.md`, "Joints").
 
 use std::collections::BTreeMap;
 
@@ -12,18 +12,19 @@ use super::{ApiError, add_feature_notices};
 use mitcad_model::Document;
 use mitcad_model::FeatureStatus;
 use mitcad_model::assembly::matrix_rows;
-use mitcad_model::constraints::RowReference;
+use mitcad_model::constraints::{RowReference, RowTypeCheck};
 use mitcad_model::datum::Vec3;
 use mitcad_model::features::{
     AsBuiltJointDef, ConstraintRow, ConstraintSetDef, ConstraintType, Coupling, FeatureDef,
     FrameOverride, GeomRef, JointDef, JointOrigin, JointPosition, Limits, LinkedMotion,
-    MotionLinkDef, OccurrencePath, RigidGroupDef, ValueInput,
+    MotionLinkDef, OccurrencePath, OriginDirection, RigidGroupDef, ValueInput,
 };
 use mitcad_model::ids::{ComponentUid, FeatureUid, OccurrenceUid};
 use mitcad_model::internal::document::status_text;
 use mitcad_model::internal::joints::{find_path_from, frame_parts, limit_values, path_component};
 use mitcad_model::joints::{
-    DofUnit, Dragged, JointKind, JointResult, Motion, SlideAxis, joint_holder,
+    DofUnit, DragTarget, Dragged, JointKind, JointResult, Motion, SlideAxis, joint_holder,
+    rigid_group_members,
 };
 use mitcad_model::kernel::Kernel;
 use mitcad_model::transform::Transform;
@@ -36,6 +37,10 @@ pub(crate) struct OriginInput {
     #[serde(default)]
     occurrence: String,
     geometry: GeomRef,
+    /// The z axis of an origin on a point along geometry of the same
+    /// component (mitcad#3185); a joint's origin only.
+    #[serde(default)]
+    direction: Option<OriginDirection>,
     #[serde(default)]
     frame_override: Option<FrameOverride>,
 }
@@ -61,6 +66,11 @@ pub(crate) struct AddJoint {
     slide_axis: SlideAxis,
     a: OriginInput,
     b: OriginInput,
+    /// X Offset and Y Offset (mitcad#4298).
+    #[serde(default)]
+    x_offset: Option<ValueInput>,
+    #[serde(default)]
+    y_offset: Option<ValueInput>,
     #[serde(default)]
     offset: Option<ValueInput>,
     #[serde(default)]
@@ -77,6 +87,9 @@ pub(crate) struct AddJoint {
     name: Option<String>,
     #[serde(default)]
     component: Option<String>,
+    /// Without a `name`: named after its kind (`Revolute1`, mitcad#5485).
+    #[serde(default)]
+    name_by_kind: bool,
 }
 
 /// The fields of `add_as_built_joint`.
@@ -98,6 +111,13 @@ pub(crate) struct AddAsBuiltJoint {
     name: Option<String>,
     #[serde(default)]
     component: Option<String>,
+    /// A slider's line (mitcad#3856): a straight edge, a sketch line or an
+    /// axis by a path from the joint's component, the other way with
+    /// `slide_reverse`.
+    #[serde(default)]
+    slide_direction: Option<OriginInput>,
+    #[serde(default)]
+    slide_reverse: bool,
 }
 
 named_enum! {
@@ -128,7 +148,15 @@ named_enum! {
             occurrence: String,
             #[serde(default)]
             point: Option<Vec3>,
-            target: Vec3,
+            /// Where the contact sets are checked from (mitcad#3048): the
+            /// last preview's `reached`.
+            #[serde(default)]
+            from: Option<Vec3>,
+            /// A point to pull toward, or else `ray` (mitcad#4053).
+            #[serde(default)]
+            target: Option<Vec3>,
+            #[serde(default)]
+            ray: Option<RayInput>,
         },
         /// A constraint set (mitcad#148): rows of `constraint_set`, their
         /// occurrences also by names.
@@ -176,6 +204,10 @@ pub(crate) struct AddMotionLink {
     name: Option<String>,
     #[serde(default)]
     component: Option<String>,
+    /// Without a `name`: named after its coupling (`RackPinion1`,
+    /// mitcad#5485).
+    #[serde(default)]
+    name_by_kind: bool,
 }
 
 /// The `motion_link_offset` query (mitcad#466): the offset that keeps a
@@ -208,7 +240,35 @@ pub(crate) struct JointDragQuery {
     occurrence: String,
     #[serde(default)]
     point: Option<Vec3>,
-    target: Vec3,
+    /// Where the contact sets are checked from (mitcad#3048): the previous
+    /// answer's `reached` of the same drag.
+    #[serde(default)]
+    from: Option<Vec3>,
+    /// A point to pull toward, or else `ray` (mitcad#4053).
+    #[serde(default)]
+    target: Option<Vec3>,
+    #[serde(default)]
+    ray: Option<RayInput>,
+}
+
+/// The pointer's ray of a drag (mitcad#4053), in the dragged occurrence's
+/// parent's coordinates: the grabbed point goes where the joints let it lie
+/// nearest it.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RayInput {
+    origin: Vec3,
+    direction: Vec3,
+}
+
+/// What a drag pulls toward: a `target` point or a `ray`, one of them.
+fn drag_target(target: Option<Vec3>, ray: Option<RayInput>) -> Result<DragTarget, ApiError> {
+    match (target, ray) {
+        (Some(target), None) => Ok(DragTarget::Point(target)),
+        (None, Some(RayInput { origin, direction })) => Ok(DragTarget::Ray { origin, direction }),
+        (Some(_), Some(_)) => Err(ApiError("give target or ray, not both".to_owned())),
+        (None, None) => Err(ApiError("give target or ray".to_owned())),
+    }
 }
 
 /// The `joint_poses` query (mitcad#1701): where a joint's motion driven to
@@ -249,6 +309,10 @@ pub(crate) struct JointFrameQuery {
     #[serde(default)]
     occurrence: String,
     geometry: GeomRef,
+    /// An origin on a point aimed along geometry of the same component
+    /// (mitcad#3185).
+    #[serde(default)]
+    direction: Option<Box<OriginDirection>>,
     #[serde(default)]
     frame_override: Option<FrameOverride>,
     /// The component the path starts in (the root when left out), whose
@@ -271,6 +335,9 @@ pub(crate) struct ConstraintRowQuery {
     /// A type to check the references against.
     #[serde(default, rename = "type")]
     kind: Option<ConstraintType>,
+    /// A center's check holds the sides parallel (mitcad#3495).
+    #[serde(default)]
+    parallel: bool,
     /// The component the paths start in (the active one when left out).
     #[serde(default)]
     component: Option<String>,
@@ -354,6 +421,8 @@ impl<K: Kernel> JointsCrateOps<K> for Document<K> {
                     slide_axis,
                     a,
                     b,
+                    x_offset,
+                    y_offset,
                     offset,
                     angle,
                     flip,
@@ -362,6 +431,7 @@ impl<K: Kernel> JointsCrateOps<K> for Document<K> {
                     start,
                     name,
                     component: c,
+                    name_by_kind,
                 } = *input;
                 let c = component(self, &c)?;
                 let def = JointDef {
@@ -373,6 +443,8 @@ impl<K: Kernel> JointsCrateOps<K> for Document<K> {
                     b: self
                         .origin_from(c, b)
                         .map_err(|e| ApiError(format!("b: {e}")))?,
+                    x_offset,
+                    y_offset,
                     offset,
                     angle,
                     flip,
@@ -380,7 +452,13 @@ impl<K: Kernel> JointsCrateOps<K> for Document<K> {
                     position,
                     start,
                 };
-                self.add_feature_to(&FeatureDef::Joint(def), name.as_deref(), Some(c))?
+                let def = FeatureDef::Joint(def);
+                // Named after its kind when asked (mitcad#5485).
+                let name = match name {
+                    None if name_by_kind => self.kind_name(&def),
+                    name => name,
+                };
+                self.add_feature_to(&def, name.as_deref(), Some(c))?
             }
             JointCommand::AddAsBuiltJoint(input) => {
                 let AddAsBuiltJoint {
@@ -393,6 +471,8 @@ impl<K: Kernel> JointsCrateOps<K> for Document<K> {
                     position,
                     name,
                     component: c,
+                    slide_direction,
+                    slide_reverse,
                 } = *input;
                 let c = component(self, &c)?;
                 let def = AsBuiltJointDef {
@@ -407,6 +487,11 @@ impl<K: Kernel> JointsCrateOps<K> for Document<K> {
                     relative: None,
                     limits,
                     position,
+                    slide_direction: slide_direction
+                        .map(|o| self.origin_from(c, o))
+                        .transpose()
+                        .map_err(|e| ApiError(format!("slide_direction: {e}")))?,
+                    slide_reverse,
                 };
                 self.add_as_built_joint(&def, name.as_deref(), Some(c))?
             }
@@ -416,18 +501,20 @@ impl<K: Kernel> JointsCrateOps<K> for Document<K> {
                 component: c,
             } => {
                 let c = component(self, &c)?;
-                let mut members = Vec::with_capacity(occurrences.len());
+                let mut picks = Vec::with_capacity(occurrences.len());
                 for text in &occurrences {
-                    match self.path_from(c, text)?.as_slice() {
-                        [o] => members.push(*o),
-                        _ => {
-                            return Err(ApiError(format!(
-                                "{text}: a rigid group's occurrences are placed in {}",
-                                self.assembly().name(c)
-                            )));
-                        }
+                    let path = self.path_from(c, text)?;
+                    if path.is_empty() {
+                        return Err(ApiError(format!(
+                            "{text}: a rigid group's occurrences are placed in {}",
+                            self.assembly().name(c)
+                        )));
                     }
+                    picks.push(path);
                 }
+                // Through the Flexible placements the picks lie in
+                // (mitcad#4009), else the occurrences placed in `c`.
+                let members = rigid_group_members(self.assembly(), &picks);
                 let def = FeatureDef::<ValueInput>::RigidGroup(RigidGroupDef::new(members));
                 self.add_feature_to(&def, name.as_deref(), Some(c))?
             }
@@ -474,10 +561,13 @@ impl<K: Kernel> JointsCrateOps<K> for Document<K> {
             JointCommand::DragOccurrence {
                 occurrence,
                 point,
+                from,
                 target,
+                ray,
             } => {
+                let target = drag_target(target, ray)?;
                 let path = self.drag_path(&occurrence)?;
-                let dragged = self.drag_occurrence_at(&path, point, target)?;
+                let dragged = self.drag_occurrence_toward(&path, point, from, target)?;
                 return Ok(self.dragged_json(&dragged));
             }
             JointCommand::AddConstraintSet {
@@ -528,9 +618,15 @@ impl<K: Kernel> JointsCrateOps<K> for Document<K> {
                     as_built,
                     name,
                     component: c,
+                    name_by_kind,
                 } = *input;
                 let c = component(self, &c)?;
                 let def = self.link_def(c, &a, &b, &mut coupling, reverse, offset)?;
+                // Named after its coupling when asked (mitcad#5485).
+                let name = match name {
+                    None if name_by_kind => self.kind_name(&FeatureDef::MotionLink(def.clone())),
+                    name => name,
+                };
                 let added = self.add_motion_link(&def, as_built, name.as_deref(), Some(c))?;
                 let mut result = json!({"uid": added.uid, "name": added.name,
                                         "parameters": added.parameters});
@@ -568,8 +664,9 @@ impl<K: Kernel> JointsCrateOps<K> for Document<K> {
     }
 
     fn joint_drag_json(&self, query: &JointDragQuery) -> Result<Value, ApiError> {
+        let target = drag_target(query.target, query.ray)?;
         let path = self.drag_path(&query.occurrence)?;
-        let dragged = self.joint_drag_at(&path, query.point, query.target)?;
+        let dragged = self.joint_drag_toward(&path, query.point, query.from, target)?;
         Ok(self.dragged_json(&dragged))
     }
 
@@ -623,6 +720,32 @@ impl<K: Kernel> JointsCrateOps<K> for Document<K> {
         if let Some(error) = &holder.error {
             value["error"] = json!(error);
         }
+        // What the holder allows (mitcad#4005): a linked design changes
+        // only with its own file; Flexible placements between the active
+        // component and the holder may let the active component's feature
+        // move the picks itself.
+        let reach = self.joint_holder_reach(&holder, active);
+        value["editable"] = json!(reach.editable);
+        if let Some(linked) = reach.linked {
+            value["linked"] = json!(linked);
+            value["linked_name"] = json!(a.name(linked));
+        }
+        if let Some(route) = &reach.flexible {
+            let names = |list: &[OccurrenceUid]| -> Vec<String> {
+                list.iter().map(|o| a.occurrence_name(*o)).collect()
+            };
+            let mut flexible = json!({
+                "occurrences": route.chain,
+                "names": names(&route.chain),
+                "make": route.make,
+                "make_names": names(&route.make),
+                "free": route.free(),
+            });
+            if let Some(held) = &route.held {
+                flexible["held"] = json!(held);
+            }
+            value["flexible"] = flexible;
+        }
         Ok(value)
     }
 
@@ -632,10 +755,11 @@ impl<K: Kernel> JointsCrateOps<K> for Document<K> {
             None => ComponentUid::ROOT,
         };
         let frame = self
-            .joint_frame(
+            .joint_frame_directed(
                 from,
                 &query.occurrence,
                 &query.geometry,
+                query.direction.as_deref(),
                 query.frame_override.as_ref(),
             )
             .map_err(ApiError)?;
@@ -659,7 +783,10 @@ impl<K: Kernel> JointsCrateOps<K> for Document<K> {
                 &query.b.row_reference(),
                 a2.as_ref(),
                 b2.as_ref(),
-                query.kind,
+                query.kind.map(|kind| RowTypeCheck {
+                    kind,
+                    parallel: query.parallel,
+                }),
             )
             .map_err(ApiError)?;
         let types: Vec<&str> = row
@@ -677,7 +804,10 @@ impl<K: Kernel> JointsCrateOps<K> for Document<K> {
         if let Some(fits) = row.fits {
             value["fits"] = json!(fits.is_ok());
             if let Err(e) = fits {
-                value["error"] = json!(e);
+                value["error"] = json!(e.message);
+                if let Some(reference) = e.reference {
+                    value["reference"] = json!(reference);
+                }
             }
         }
         Ok(value)
@@ -725,15 +855,19 @@ impl<K: Kernel> JointsCrateOps<K> for Document<K> {
                 let FeatureDef::RigidGroup(g) = &f.def else {
                     unreachable!()
                 };
-                let active = self.rigid_groups().iter().any(|(uid, _, _)| *uid == f.uid);
+                let active = self.rigid_group_in_effect(f.uid);
                 let status = self.status(f.uid);
                 let warnings = self.warnings(f.uid);
+                // The members' occurrences, and their paths through
+                // Flexible placements (mitcad#4009).
+                let placed = g.placed();
                 let mut value = json!({
                     "uid": f.uid,
                     "name": f.name,
                     "component": f.component,
-                    "occurrences": g.occurrences,
-                    "names": g.occurrences.iter().map(|o| a.occurrence_name(*o)).collect::<Vec<_>>(),
+                    "occurrences": placed,
+                    "paths": g.occurrences,
+                    "names": placed.iter().map(|o| a.occurrence_name(*o)).collect::<Vec<_>>(),
                     "active": active,
                     "status": status_text(status, warnings),
                     "error": status.and_then(FeatureStatus::error),
@@ -830,6 +964,10 @@ impl<K: Kernel> JointsCrateOps<K> for Document<K> {
             "dof": unit.dof,
             "mobile": unit.mobile,
             "motions": motions,
+            // The free motions as directions: the shift of `centre` and
+            // the turn about it, in the parent component's coordinates.
+            "centre": unit.centre,
+            "free": unit.free,
             "joints": joints,
             // A part BUILD placed does not drag (mitcad#2088).
             "held": self.build_drag_refusal(uid),
@@ -964,6 +1102,7 @@ impl<K: Kernel> JointsLocal<K> for Document<K> {
         Ok(JointOrigin {
             occurrence: OccurrencePath(self.path_from(component, &input.occurrence)?),
             geometry: input.geometry,
+            direction: input.direction,
             frame_override: input.frame_override,
         })
     }
@@ -1166,6 +1305,11 @@ impl<K: Kernel> JointsLocal<K> for Document<K> {
                 contact.remove("fraction");
             }
         }
+        // Where the grabbed point was pulled to (mitcad#3048): the next
+        // preview of the same drag, and its release, go on from there.
+        if let Some(reached) = dragged.reached {
+            value["reached"] = json!(reached);
+        }
         value
     }
 
@@ -1263,6 +1407,13 @@ impl<K: Kernel> JointsLocal<K> for Document<K> {
         if kind == JointKind::Slider {
             value["slide_axis"] = json!(slide);
         }
+        // An as-built slider's picked line (mitcad#3856).
+        if let FeatureDef::AsBuiltJoint(j) = &entry.def
+            && let Some(line) = &j.slide_direction
+        {
+            value["slide_direction"] = self.origin_side_json(entry.component, line);
+            value["slide_reverse"] = json!(j.slide_reverse);
+        }
         let mut limit_map = Map::new();
         for (m, [min, max, rest]) in limit_values(self.parameters(), limits) {
             let mut l = Map::new();
@@ -1270,6 +1421,10 @@ impl<K: Kernel> JointsLocal<K> for Document<K> {
                 if let Some(v) = v {
                     l.insert(key.to_owned(), json!(v));
                 }
+            }
+            // Back to the rest value when a drag lets go (mitcad#2812).
+            if limits.get(&m).is_some_and(|limit| limit.return_on_release) {
+                l.insert("return_on_release".to_owned(), json!(true));
             }
             limit_map.insert(m.as_str().to_owned(), Value::Object(l));
         }
@@ -1320,6 +1475,9 @@ impl<K: Kernel> JointsLocal<K> for Document<K> {
             "geometry": origin.geometry,
             "on": self.geometry_on(&origin.geometry),
         });
+        if let Some(d) = &origin.direction {
+            value["direction"] = json!(d);
+        }
         if let Some(o) = &origin.frame_override {
             value["frame_override"] = json!(o);
         }
@@ -1348,6 +1506,7 @@ impl<K: Kernel> JointsLocal<K> for Document<K> {
             GeomRef::Mount { .. } => "mount",
             GeomRef::CurveEnd { .. } => "point",
             GeomRef::FrameAxis { .. } => "axis",
+            GeomRef::FeatureCurve(_) => "feature_curve",
         }
     }
 
@@ -1370,6 +1529,11 @@ impl<K: Kernel> JointsLocal<K> for Document<K> {
                     "a": self.origin_side_json(entry.component, &row.a),
                     "b": self.origin_side_json(entry.component, &row.b),
                 });
+                for (key, held) in [("offset", row.offset), ("angle", row.angle)] {
+                    if let Some(v) = held.and_then(|id| self.parameters().value(id)) {
+                        value[key] = json!(v);
+                    }
+                }
                 for (key, second) in [("a2", &row.a2), ("b2", &row.b2)] {
                     if let Some(o) = second {
                         value[key] = self.origin_side_json(entry.component, o);
@@ -1379,6 +1543,10 @@ impl<K: Kernel> JointsLocal<K> for Document<K> {
                     value["holds"] = json!(r.holds);
                     if let Some(v) = r.value {
                         value["value"] = json!(v);
+                    }
+                    // The later feature that moved it off (mitcad#3727).
+                    if let Some(by) = r.moved_off_by {
+                        value["moved_off_by"] = json!(by);
                     }
                 }
                 value

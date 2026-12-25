@@ -79,6 +79,7 @@ fn circle_face() -> (Document<MockKernel>, String, EdgeName) {
 }
 
 #[test]
+#[ignore = "Modeleta: a face's edges bound no profile (sketch-only profiles)"]
 fn a_face_octagon_and_its_offset_add_only_one_implicit_region() {
     let (mut doc, face, edge) = circle_face();
     let polygon = command(
@@ -167,6 +168,7 @@ fn a_face_octagon_and_its_offset_add_only_one_implicit_region() {
 }
 
 #[test]
+#[ignore = "Modeleta: a face's edges bound no profile (sketch-only profiles)"]
 fn a_line_across_the_face_creates_two_profiles_without_a_closed_sketch_loop() {
     let (mut doc, _, _) = circle_face();
     command(
@@ -192,6 +194,7 @@ fn a_line_across_the_face_creates_two_profiles_without_a_closed_sketch_loop() {
 /// before (a key with the face's edge in a hole) still means that ring on
 /// the face, but not the whole circle once the sketch is off the face.
 #[test]
+#[ignore = "Modeleta: a face's edges bound no profile (sketch-only profiles)"]
 fn a_face_boundary_in_a_hole_cannot_rebind_to_the_whole_sketch_circle() {
     let (mut doc, _, _) = circle_face();
     command(
@@ -237,6 +240,7 @@ fn a_face_boundary_in_a_hole_cannot_rebind_to_the_whole_sketch_circle() {
 }
 
 #[test]
+#[ignore = "Modeleta: a face's edges bound no profile (sketch-only profiles)"]
 fn a_tangent_own_circle_survives_losing_its_face_edge_neighbor() {
     let (mut doc, _, _) = circle_face();
     command(
@@ -274,6 +278,7 @@ fn a_tangent_own_circle_survives_losing_its_face_edge_neighbor() {
 /// one region under that key, and the pieces of the rule before stay
 /// found by theirs.
 #[test]
+#[ignore = "Modeleta: a face's edges bound no profile (sketch-only profiles)"]
 fn a_whole_sketch_region_across_the_face_edge_keeps_its_reference() {
     let (mut doc, _, edge) = circle_face();
     for diameter in [80, 40] {

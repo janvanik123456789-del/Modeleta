@@ -1,10 +1,18 @@
 // SPDX-License-Identifier: MIT
 
 #include "NgViewer.hpp"
+#include "NgSectionHatch.hpp"
 
 #include "NgDocument.hpp"
 #include "NgDrawing.hpp"
 
+#include <ElCLib.hxx>
+#include <BRepPrimAPI_MakeSphere.hxx>
+#include <gp_Ax3.hxx>
+#include <Graphic3d_SequenceOfHClipPlane.hxx>
+#include <Graphic3d_ClipPlane.hxx>
+#include <BRepPrimAPI_MakeCylinder.hxx>
+#include <BRepPrimAPI_MakeCone.hxx>
 #include <mitcad/geometry/shape.hpp>
 
 #include <AIS_InteractiveContext.hxx>
@@ -22,6 +30,12 @@
 #include <NCollection_HArray1.hxx>
 #include <Prs3d_LineAspect.hxx>
 #include <AIS_TextLabel.hxx>
+#include <BRepGProp_Face.hxx>
+#include <gp_Cylinder.hxx>
+#include <BRepAlgoAPI_Common.hxx>
+#include <cstring>
+#include <Image_PixMap.hxx>
+#include <Graphic3d_AspectMarker3d.hxx>
 #include <TColStd_HArray1OfByte.hxx>
 #include <TCollection_ExtendedString.hxx>
 #include <Aspect_DisplayConnection.hxx>
@@ -65,6 +79,7 @@
 #include <TopExp.hxx>
 #include <StdSelect_ViewerSelector3d.hxx>
 #include <map>
+#include <tuple>
 #include <AIS_Point.hxx>
 #include <Aspect_TypeOfLine.hxx>
 #include <Graphic3d_Vec2.hxx>
@@ -85,6 +100,7 @@
 #include <Graphic3d_MaterialAspect.hxx>
 #include <Graphic3d_ZLayerId.hxx>
 #include <Graphic3d_ZLayerSettings.hxx>
+#include <Graphic3d_TransformPers.hxx>
 #include <OpenGl_GraphicDriver.hxx>
 #include <QCoreApplication>
 #include <Quantity_Color.hxx>
@@ -172,6 +188,16 @@ struct NgViewer::Occt {
     std::vector<std::string> datum_keys;      // "yz", "xz", "xy": the plane of each datum sheet/edge pair
     std::vector<Handle(AIS_Shape)> edge_sets; // the Hidden Lines overlays
     Handle(AIS_Manipulator) mover;                                        // Move or Copy
+    Handle(Graphic3d_ClipPlane) section_clip;                             // Section Analysis: null while nothing is cut
+    Handle(AIS_Shape) section_sheet, section_arrow;
+    gp_Pnt section_origin, section_drag_origin;
+    gp_Dir section_normal{0, 0, 1}, section_drag_normal{0, 0, 1};
+    double section_length = 1;                                            // of the arrow
+    bool section_handles = false;
+    gp_Dir section_axis{1, 0, 0}, section_turn_axis{1, 0, 0};             // the turning axis, and as it was at the press
+    Handle(AIS_InteractiveObject) section_ring, section_caps, section_lines;
+    std::vector<gp_Pnt> section_ring_points;                              // along the ring, its ends first and last
+    std::vector<Handle(AIS_Manipulator)> freedom_marks;                   // the constraint check, all at once
     std::vector<std::pair<Handle(AIS_InteractiveObject), QString>> moving;   // what moves, with its top component
     std::vector<std::size_t> line_owner;                                    // the body each of edge_lines belongs to
     std::vector<Handle(AIS_Shape)> edge_lines; // the edges, the smooth ones apart, and the vertices (View Mode)
@@ -182,6 +208,10 @@ struct NgViewer::Occt {
     std::vector<ConstructionLook> construction_look;             // each one's own look (Graphic Properties), kept over the selection's
     std::vector<Quantity_Color> construction_color;             // the colour each of them is drawn in when not selected
     std::vector<QString> context_names;                         // the name of each body around a part edited in context (what a click names)
+    std::map<const void *, QString> construction_top;           // the placed component each belongs to (ConstructionItem::top)
+    std::vector<std::tuple<Handle(AIS_InteractiveObject), QString, gp_Pnt>> moving_marks;   // held by a move: with their anchors
+    Handle(AIS_Shape) clash_object;                               // the common volume of an interference
+    std::vector<Handle(AIS_InteractiveObject)> constraint_objects;   // the symbols of the constraints
     std::vector<int> construction_part;                         // what each is: 0 point, 1 plane sheet, 2 plane border, 3 axis
     std::vector<Handle(AIS_Shape)> sketch_shapes;   // the sketch's curves and the one being drawn
     std::vector<Handle(AIS_Shape)> sketch_grid;     // the grid of the sketch's plane
@@ -772,8 +802,14 @@ void NgViewer::resizeEvent(QResizeEvent *event) {
 void NgViewer::paintEvent(QPaintEvent *event) {
     Q_UNUSED(event);
     if (initialized_) {
+        QElapsedTimer clock;
+        clock.start();
         sync_datum_planes();
         occt_->view->Redraw();
+        if (nav_ != NgNavAction::None) {
+            ++drag_stats_.paints;
+            drag_stats_.paint_ms += clock.nsecsElapsed() / 1e6;
+        }
     }
 }
 
@@ -806,6 +842,9 @@ void NgViewer::display_context() {
         occt_->context->Display(object, false);
         occt_->context->Deactivate(object);
         occt_->context->Activate(object, 0);   // the whole body is picked (to be selected, not edited)
+        if (hidden_by_kind(body)) {
+            occt_->context->Erase(object, false);
+        }
         occt_->context_shapes.push_back(object);
         occt_->context_names.push_back(QString::fromStdString(body.name));
     }
@@ -991,7 +1030,21 @@ int NgViewer::body_places(const QString &uid) const {
     return places;
 }
 
-void NgViewer::move_begin(const QSet<QString> &bodies, const QSet<QString> &tops) {
+// A wireframe element under a move. A plane's sheet is sized in pixels about an anchor: the anchor moves and only the
+// turn goes into the object's location.
+static void place_mark(const Handle(AIS_InteractiveContext) &context, const Handle(AIS_InteractiveObject) &object,
+                       const gp_Pnt &anchor, const gp_Trsf &motion) {
+    if (object->TransformPersistence().IsNull()) {
+        context->SetLocation(object, TopLoc_Location(motion));
+        return;
+    }
+    object->SetTransformPersistence(new Graphic3d_TransformPers(Graphic3d_TMF_ZoomPers, anchor.Transformed(motion)));
+    gp_Trsf turn = motion;
+    turn.SetTranslationPart(gp_Vec());
+    context->SetLocation(object, TopLoc_Location(turn));
+}
+
+void NgViewer::move_begin(const QSet<QString> &bodies, const QSet<QString> &tops, const MoveLimit *limit) {
     move_end();
     if (!initialized_ || (bodies.isEmpty() && tops.isEmpty())) {
         return;
@@ -1028,6 +1081,14 @@ void NgViewer::move_begin(const QSet<QString> &bodies, const QSet<QString> &tops
         occt_->moving.clear();
         return;
     }
+    // The component's planes, axes and points go with it (a part in a part's own window has none of its own).
+    for (const Handle(AIS_InteractiveObject) &object : occt_->construction) {
+        const auto found = occt_->construction_top.find(object.get());
+        if (found != occt_->construction_top.end() && !found->second.isEmpty() && tops.contains(found->second)) {
+            const gp_Pnt anchor = object->TransformPersistence().IsNull() ? gp_Pnt() : object->TransformPersistence()->AnchorPoint();
+            occt_->moving_marks.emplace_back(object, found->second, anchor);
+        }
+    }
     double x0, y0, z0, x1, y1, z1;
     box.Get(x0, y0, z0, x1, y1, z1);
     move_pivot_ = gp_Pnt((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2);
@@ -1035,14 +1096,23 @@ void NgViewer::move_begin(const QSet<QString> &bodies, const QSet<QString> &tops
     occt_->mover = new AIS_Manipulator();
     occt_->mover->SetPart(AIS_MM_Scaling, false);
     occt_->mover->SetPart(AIS_MM_TranslationPlane, false);
+    if (limit != nullptr) {
+        for (int axis = 0; axis < 3; ++axis) {
+            occt_->mover->SetPart(axis, AIS_MM_Translation, limit->arrows[size_t(axis)]);
+            occt_->mover->SetPart(axis, AIS_MM_Rotation, limit->rings[size_t(axis)]);
+        }
+    }
+    move_frame_ = limit != nullptr ? limit->frame : gp_Ax2(move_pivot_, gp_Dir(0, 0, 1), gp_Dir(1, 0, 0));
+    move_pivot_ = move_frame_.Location();
     occt_->mover->SetModeActivationOnDetection(true);
     occt_->mover->SetZoomPersistence(true);
-    occt_->mover->SetSize(static_cast<float>(90 * devicePixelRatioF()));
+    occt_->mover->SetSize(static_cast<float>(45 * devicePixelRatioF()));
     occt_->mover->Attach(held, AIS_Manipulator::OptionsForAttach().SetAdjustPosition(false).SetAdjustSize(false).SetEnableModes(true));
-    occt_->mover->SetPosition(gp_Ax2(move_pivot_, gp_Dir(0, 0, 1), gp_Dir(1, 0, 0)));
+    occt_->mover->SetPosition(move_frame_);
     occt_->context->SetZLayer(occt_->mover, Graphic3d_ZLayerId_Topmost);
     occt_->context->Redisplay(occt_->mover, false);
     occt_->context->ClearSelected(false);
+    display_constraint_marks();   // they would stay behind while the component moves
     clear_picks();   // the marks of picked faces would stay behind at the old place
     apply_selection_look();
     occt_->view->Redraw();
@@ -1063,10 +1133,49 @@ void NgViewer::move_end() {
         occt_->context->SetLocation(object, TopLoc_Location());
     }
     if (!occt_->moving.empty()) {
+        for (const auto &[object, top, anchor] : occt_->moving_marks) {
+            place_mark(occt_->context, object, anchor, gp_Trsf());
+        }
+        occt_->moving_marks.clear();
         occt_->moving.clear();
+        display_constraint_marks();
         apply_selection_look();
         occt_->view->Redraw();
     }
+}
+
+void NgViewer::clear_freedom_marks() {
+    if (!initialized_ || occt_->freedom_marks.empty()) {
+        return;
+    }
+    for (const Handle(AIS_Manipulator) &mark : occt_->freedom_marks) {
+        occt_->context->Remove(mark, false);
+    }
+    occt_->freedom_marks.clear();
+    occt_->view->Redraw();
+}
+
+void NgViewer::show_freedom_marks(const std::vector<MoveLimit> &limits) {
+    clear_freedom_marks();
+    if (!initialized_) {
+        return;
+    }
+    for (const MoveLimit &limit : limits) {
+        Handle(AIS_Manipulator) mark = new AIS_Manipulator();
+        mark->SetPart(AIS_MM_Scaling, false);
+        mark->SetPart(AIS_MM_TranslationPlane, false);
+        for (int axis = 0; axis < 3; ++axis) {
+            mark->SetPart(axis, AIS_MM_Translation, limit.arrows[size_t(axis)]);
+            mark->SetPart(axis, AIS_MM_Rotation, limit.rings[size_t(axis)]);
+        }
+        mark->SetZoomPersistence(true);
+        mark->SetSize(static_cast<float>(45 * devicePixelRatioF()));
+        mark->SetPosition(limit.frame);
+        occt_->context->Display(mark, AIS_Shaded, -1, false);   // it draws in no other mode
+        occt_->context->SetZLayer(mark, Graphic3d_ZLayerId_Topmost);
+        occt_->freedom_marks.push_back(mark);
+    }
+    occt_->view->Redraw();
 }
 
 void NgViewer::move_handles(bool shown) {
@@ -1088,7 +1197,10 @@ void NgViewer::move_place(const gp_Trsf &motion) {
     for (const auto &[object, top] : occt_->moving) {
         occt_->context->SetLocation(object, TopLoc_Location(motion));
     }
-    occt_->mover->SetPosition(gp_Ax2(move_pivot_.Transformed(motion), gp_Dir(0, 0, 1), gp_Dir(1, 0, 0)));
+    for (const auto &[object, top, anchor] : occt_->moving_marks) {
+        place_mark(occt_->context, object, anchor, motion);
+    }
+    occt_->mover->SetPosition(move_frame_.Transformed(motion));
     occt_->context->Redisplay(occt_->mover, false);
     occt_->view->Redraw();
 }
@@ -1109,6 +1221,9 @@ void NgViewer::move_place_each(const QHash<QString, gp_Trsf> &by_top) {
                 occt_->context->SetLocation(occt_->edge_lines[k], at);
             }
         }
+    }
+    for (const auto &[object, top, anchor] : occt_->moving_marks) {
+        place_mark(occt_->context, object, anchor, by_top.value(top));
     }
     occt_->view->Redraw();
 }
@@ -1136,6 +1251,7 @@ void NgViewer::display_pending(bool fit) {
         move_end();   // what the handles stand on is about to go
         emit move_cancelled();
     }
+    clear_freedom_marks();
     for (const Handle(AIS_Shape) & shape : occt_->shapes) {
         occt_->context->Remove(shape, false);
     }
@@ -1273,6 +1389,14 @@ void NgViewer::display_pending(bool fit) {
         occt_->context->Activate(object, AIS_Shape::SelectionMode(TopAbs_EDGE));
         occt_->context->Activate(object, AIS_Shape::SelectionMode(TopAbs_VERTEX));
         pick_ms += watch.elapsed() - pick_from;
+        if (hidden_by_kind(body)) {
+            occt_->context->Erase(object, false);   // kept in its place among the shown ones, neither drawn nor picked
+            for (std::size_t k = 0; k < occt_->line_owner.size(); ++k) {
+                if (occt_->line_owner[k] == occt_->shapes.size()) {
+                    occt_->context->Erase(occt_->edge_lines[k], false);
+                }
+            }
+        }
         occt_->shapes.push_back(object);
         occt_->shape_uids.push_back(body.uid);
         occt_->shape_paths.push_back(body.path);
@@ -1294,7 +1418,7 @@ void NgViewer::display_pending(bool fit) {
             lines->SetAutoTriangulation(object->Attributes()->IsAutoTriangulation());
         }
         occt_->edge_sets.push_back(wire);
-        if (style_ == Style::HiddenLines) {
+        if (style_ == Style::HiddenLines && !hidden_by_kind(body)) {
             occt_->context->Display(wire, false);
             occt_->context->Deactivate(wire);   // lines are not picked, the body under them is
         }
@@ -1317,6 +1441,10 @@ void NgViewer::display_pending(bool fit) {
         log_line(QStringLiteral("display: %1 bodies in %2 ms (mesh %3, face names %4, edge split %5, shading %6, placing %7, picking %8, after %9)")
                      .arg(shown_.size()).arg(watch.elapsed()).arg(mesh_ms).arg(names_ms).arg(edges_ms).arg(show_ms).arg(place_ms).arg(pick_ms)
                      .arg(watch.elapsed() - bodies_ms));
+    }
+    if (!occt_->section_clip.IsNull()) {
+        draw_section();
+        hatch_section();
     }
 }
 
@@ -1440,6 +1568,9 @@ void NgViewer::set_held(const QJsonValue &definition) {
             return;
         }
         const QJsonObject object = value.toObject();
+        if (const QString light = object.value(QStringLiteral("light")).toString(); !light.isEmpty()) {
+            wire << light;
+        }
         const NgBody *body = body_of(object.value(QStringLiteral("body")).toString());
         if (body != nullptr) {
             const mitcad::geometry::Shape &shape = *body->shape;
@@ -1898,7 +2029,7 @@ void NgViewer::apply_selection_look() {
     for (size_t i = 0; occt_->moving.empty() && i < occt_->shapes.size(); ++i) {
         const QString shape_uid = QString::fromStdString(occt_->shape_uids[i]);
         if (shape_uid.isEmpty() || (shape_uid != selected_uid_ && !selected_more_.contains(shape_uid))
-            || !runs_through(occt_->shape_paths[i], selected_within_)) {
+            || !runs_through(occt_->shape_paths[i], selected_within_) || !occt_->context->IsDisplayed(occt_->shapes[i])) {
             continue;
         }
         const Handle(AIS_Shape) marker = new AIS_Shape(occt_->shapes[i]->Shape());
@@ -1997,7 +2128,7 @@ void NgViewer::set_analysis(std::vector<Handle(AIS_InteractiveObject)> objects, 
         }
     }
     for (const Handle(AIS_InteractiveObject) &object : occt_->analysis_objects) {
-        occt_->context->Display(object, 0, -1, false);
+        occt_->context->Display(object, object->HasDisplayMode() ? object->DisplayMode() : 0, -1, false);
         occt_->context->Deactivate(object);   // clicks go through to the model
         // a little in front of the faces it lies on; an object over everything says so itself (its own Z layer)
         occt_->context->SetPolygonOffsets(object, Aspect_POM_Fill, -1.0, -2.0, false);
@@ -2048,6 +2179,68 @@ std::vector<std::array<double, 3>> NgViewer::picked_vertices() const {
         }
     }
     return out;
+}
+
+bool NgViewer::toward_eye(std::array<double, 3> &eye) const {
+    if (!initialized_) {
+        return false;
+    }
+    const gp_Dir into = occt_->view->Camera()->Direction();
+    eye = {-into.X(), -into.Y(), -into.Z()};
+    return true;
+}
+
+bool NgViewer::screen_up(std::array<double, 3> &up) const {
+    if (!initialized_) {
+        return false;
+    }
+    const gp_Dir dir = occt_->view->Camera()->Up();
+    up = {dir.X(), dir.Y(), dir.Z()};
+    return true;
+}
+
+bool NgViewer::facing_normal(const std::array<double, 3> &eye, const std::array<double, 3> &from, const std::array<double, 3> &to,
+                             std::array<double, 3> &normal) const {
+    const gp_Vec line(gp_Pnt(from[0], from[1], from[2]), gp_Pnt(to[0], to[1], to[2]));
+    const gp_Vec toward(eye[0], eye[1], eye[2]);
+    if (line.Magnitude() < 1e-9 || toward.Magnitude() < 1e-9) {
+        return false;
+    }
+    const double nearly = std::cos(15.0 * 3.14159265358979323846 / 180.0);
+    double largest = 0;
+    for (const auto &pick : occt_->picks) {
+        if (pick.shape.ShapeType() != TopAbs_EDGE) {
+            continue;
+        }
+        for (const Handle(AIS_Shape) &shown : occt_->shapes) {
+            if (shown.IsNull()) {
+                continue;
+            }
+            TopTools_IndexedMapOfShape edges;
+            TopExp::MapShapes(shown->Shape(), TopAbs_EDGE, edges);
+            if (!edges.Contains(pick.shape)) {
+                continue;
+            }
+            for (TopExp_Explorer it(shown->Shape(), TopAbs_FACE); it.More(); it.Next()) {
+                const TopoDS_Face face = TopoDS::Face(it.Current());
+                const BRepAdaptor_Surface surface(face);
+                if (surface.GetType() != GeomAbs_Plane) {
+                    continue;
+                }
+                const gp_Dir n = surface.Plane().Axis().Direction();
+                if (std::abs(gp_Vec(n).Dot(line.Normalized())) > 0.01 || std::abs(gp_Vec(n).Dot(toward.Normalized())) < nearly) {
+                    continue;
+                }
+                GProp_GProps props;
+                BRepGProp::SurfaceProperties(face, props);
+                if (props.Mass() > largest) {
+                    largest = props.Mass();
+                    normal = {n.X(), n.Y(), n.Z()};
+                }
+            }
+        }
+    }
+    return largest > 0;
 }
 
 bool NgViewer::shown_center(const QStringList &uids, std::array<double, 3> &center) const {
@@ -2245,7 +2438,7 @@ QString NgViewer::construction_at(const QPoint &pos) const {
     double best_score = 1e18;
     int best_frame_axis = -1;
     for (const ConstructionItem &item : construction_) {
-        if (!unpickable_.isEmpty() && item.uid.section(QLatin1Char(':'), 0, 0) == unpickable_) {
+        if (hidden_by_kind(item) || (!unpickable_.isEmpty() && item.uid.section(QLatin1Char(':'), 0, 0) == unpickable_)) {
             continue;
         }
         double score = 1e18;
@@ -2354,6 +2547,7 @@ QString NgViewer::construction_at(const QPoint &pos) const {
         if (score < best_score) {
             best_score = score;
             best = item.uid;
+            construction_occurrence_ = item.occurrence;
             best_frame_axis = axis_here;
         }
     }
@@ -3168,6 +3362,280 @@ void NgViewer::display_measure() {
     occt_->context->UpdateCurrentViewer();
 }
 
+void NgViewer::clear_clash() {
+    if (initialized_ && !occt_->clash_object.IsNull()) {
+        occt_->context->Remove(occt_->clash_object, true);
+        occt_->clash_object.Nullify();
+    }
+}
+
+TopoDS_Shape NgViewer::clash_shape(const QString &uid_a, const QString &path_a, const QString &uid_b, const QString &path_b) const {
+    const auto placed = [this](const QString &uid, const QString &path) {
+        for (const NgBody &body : shown_) {
+            if (QString::fromStdString(body.uid) == uid && (path.isEmpty() || QString::fromStdString(body.path) == path)) {
+                TopoDS_Shape shape = body.shape->occt();
+                if (const std::optional<gp_Trsf> trsf = placement(body)) {
+                    shape = BRepBuilderAPI_Transform(shape, *trsf, false);
+                }
+                return shape;
+            }
+        }
+        return TopoDS_Shape();
+    };
+    const TopoDS_Shape a = placed(uid_a, path_a), b = placed(uid_b, path_b);
+    if (a.IsNull() || b.IsNull()) {
+        return TopoDS_Shape();
+    }
+    BRepAlgoAPI_Common common(a, b);
+    return common.IsDone() ? common.Shape() : TopoDS_Shape();
+}
+
+std::vector<NgViewer::Contact> NgViewer::find_contacts() const {
+    struct Face { TopoDS_Face face; Bnd_Box box; GeomAbs_SurfaceType type; };
+    struct Part { QString name, key; Bnd_Box box; std::vector<Face> faces; };
+    std::vector<Part> parts;
+    for (const NgBody &body : shown_) {
+        TopoDS_Shape shape = body.shape->occt();
+        if (const std::optional<gp_Trsf> trsf = placement(body)) {
+            shape = BRepBuilderAPI_Transform(shape, *trsf, false);
+        }
+        Part part;
+        part.name = QString::fromStdString(body.occurrence.empty() ? body.name : body.occurrence).replace(QLatin1Char(':'), QLatin1Char('.'));
+        part.key = body.path.empty() ? QString::fromStdString(body.uid) : QString::fromStdString(body.path);
+        for (TopExp_Explorer it(shape, TopAbs_FACE); it.More(); it.Next()) {
+            Face face;
+            face.face = TopoDS::Face(it.Current());
+            face.type = BRepAdaptor_Surface(face.face).GetType();
+            if (face.type != GeomAbs_Plane && face.type != GeomAbs_Cylinder) {
+                continue;
+            }
+            BRepBndLib::Add(face.face, face.box);
+            face.box.Enlarge(0.001);
+            part.box.Add(face.box);
+            part.faces.push_back(face);
+        }
+        parts.push_back(std::move(part));
+    }
+    std::vector<Contact> contacts;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        for (size_t j = i + 1; j < parts.size(); ++j) {
+            const Part &a = parts[i], &b = parts[j];
+            if (a.key == b.key || a.box.IsOut(b.box)) {
+                continue;   // the bodies of one part do not count
+            }
+            TopoDS_Compound found;
+            BRep_Builder builder;
+            builder.MakeCompound(found);
+            double area = 0;
+            for (const Face &first : a.faces) {
+                if (first.box.IsOut(b.box)) {
+                    continue;
+                }
+                for (const Face &second : b.faces) {
+                    if (first.type != second.type || first.box.IsOut(second.box)) {
+                        continue;
+                    }
+                    // the same plane or cylinder: without this every crossing pair would be cut
+                    const BRepAdaptor_Surface one(first.face), two(second.face);
+                    if (first.type == GeomAbs_Plane) {
+                        const gp_Pln p = one.Plane(), q = two.Plane();
+                        if (!p.Axis().Direction().IsParallel(q.Axis().Direction(), 1e-6) || p.Distance(q.Location()) > 1e-4) {
+                            continue;
+                        }
+                    } else {
+                        const gp_Cylinder p = one.Cylinder(), q = two.Cylinder();
+                        if (std::abs(p.Radius() - q.Radius()) > 1e-4 || !p.Axis().IsCoaxial(q.Axis(), 1e-6, 1e-4)) {
+                            continue;
+                        }
+                    }
+                    // they touch only when the material lies on opposite sides of the surface
+                    const auto side = [&first](const TopoDS_Face &face) {
+                        double u0 = 0, u1 = 0, v0 = 0, v1 = 0;
+                        BRepTools::UVBounds(face, u0, u1, v0, v1);
+                        gp_Pnt at;
+                        gp_Vec normal;
+                        BRepGProp_Face(face).Normal(0.5 * (u0 + u1), 0.5 * (v0 + v1), at, normal);
+                        if (first.type == GeomAbs_Plane) {
+                            return gp_Dir(normal);
+                        }
+                        // a cylinder: out of the axis, or towards it
+                        const gp_Cylinder cylinder = BRepAdaptor_Surface(first.face).Cylinder();
+                        const gp_Vec from(cylinder.Location(), at);
+                        const gp_Vec radial = from - gp_Vec(cylinder.Axis().Direction()) * from.Dot(gp_Vec(cylinder.Axis().Direction()));
+                        return normal.Dot(radial) > 0 ? gp::DZ() : -gp::DZ();   // only the sign is compared
+                    };
+                    if (side(first.face).Dot(side(second.face)) > -0.99) {
+                        continue;
+                    }
+                    BRepAlgoAPI_Common common(first.face, second.face);
+                    if (!common.IsDone()) {
+                        continue;
+                    }
+                    for (TopExp_Explorer it(common.Shape(), TopAbs_FACE); it.More(); it.Next()) {
+                        GProp_GProps props;
+                        BRepGProp::SurfaceProperties(it.Current(), props);
+                        if (props.Mass() > 1e-4) {
+                            area += props.Mass();
+                            builder.Add(found, it.Current());
+                        }
+                    }
+                }
+            }
+            if (area > 0) {
+                contacts.push_back({a.name, b.name, area, found});
+            }
+        }
+    }
+    return contacts;
+}
+
+void NgViewer::show_interference(const TopoDS_Shape &shape, bool contact) {
+    clear_clash();
+    if (!initialized_ || shape.IsNull()) {
+        return;
+    }
+    const Quantity_Color colour = contact ? Quantity_Color(0.00, 0.75, 0.25, Quantity_TOC_sRGB) : Quantity_Color(0.90, 0.10, 0.10, Quantity_TOC_sRGB);
+    occt_->clash_object = new AIS_Shape(shape);
+    occt_->clash_object->SetColor(colour);
+    occt_->clash_object->Attributes()->SetFaceBoundaryDraw(true);
+    occt_->clash_object->Attributes()->SetFaceBoundaryAspect(new Prs3d_LineAspect(colour, Aspect_TOL_SOLID, 2.5));
+    occt_->context->Display(occt_->clash_object, AIS_Shaded, -1, false);
+    occt_->context->Deactivate(occt_->clash_object);
+    occt_->context->SetZLayer(occt_->clash_object, Graphic3d_ZLayerId_Topmost);
+    occt_->context->UpdateCurrentViewer();
+}
+
+void NgViewer::set_constraint_marks(std::vector<ConstraintMark> marks) {
+    constraint_marks_ = std::move(marks);
+    display_constraint_marks();
+}
+
+void NgViewer::display_constraint_marks() {
+    if (!initialized_) {
+        return;
+    }
+    for (const Handle(AIS_InteractiveObject) &object : occt_->constraint_objects) {
+        occt_->context->Remove(object, false);
+    }
+    occt_->constraint_objects.clear();
+    if ((hidden_kinds_ & HideConstraintMarks) != 0 || !occt_->moving.empty()) {
+        occt_->context->UpdateCurrentViewer();
+        return;
+    }
+    const auto show = [this](const Handle(AIS_InteractiveObject) &object, int mode) {
+        occt_->context->Display(object, mode, -1, false);
+        occt_->context->Deactivate(object);
+        occt_->context->SetZLayer(object, Graphic3d_ZLayerId_Topmost);
+        occt_->constraint_objects.push_back(object);
+    };
+    // Where an element stands: the middle of the face or edge, or the vertex, moved with its placement.
+    const auto middle_of = [this](const QString &occurrence, const QJsonObject &geometry, gp_Pnt &at) {
+        const std::string uid = geometry.value(QStringLiteral("body")).toString().toStdString();
+        for (const NgBody &body : shown_) {
+            if (body.uid != uid || (!occurrence.isEmpty() && QString::fromStdString(body.occurrence) != occurrence)) {
+                continue;
+            }
+            const mitcad::geometry::Shape &shape = *body.shape;
+            TopoDS_Shape found;
+            const QString face = geometry.value(QStringLiteral("face")).toString();
+            const QString edge = geometry.value(QStringLiteral("edge")).toString();
+            if (!face.isEmpty()) {
+                for (const int i : shape.find_faces(face.toStdString())) {
+                    found = shape.face(i);
+                    break;
+                }
+            } else if (!edge.isEmpty()) {
+                for (const int i : shape.find_edges(edge.toStdString())) {
+                    found = shape.edge(i);
+                    break;
+                }
+            }
+            Bnd_Box box;
+            BRepBndLib::Add(found.IsNull() ? shape.occt() : found, box);
+            if (box.IsVoid()) {
+                return false;
+            }
+            double x0 = 0, y0 = 0, z0 = 0, x1 = 0, y1 = 0, z1 = 0;
+            box.Get(x0, y0, z0, x1, y1, z1);
+            at = gp_Pnt(0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.5 * (z0 + z1));
+            if (const std::optional<gp_Trsf> trsf = placement(body)) {
+                at.Transform(*trsf);
+            }
+            return true;
+        }
+        return false;
+    };
+    const Quantity_Color violet(0.427, 0.157, 0.851, Quantity_TOC_sRGB), red(0.86, 0.15, 0.15, Quantity_TOC_sRGB);
+    for (const ConstraintMark &mark : constraint_marks_) {
+        std::vector<gp_Pnt> places;
+        for (const auto &[occurrence, geometry] : mark.elements) {
+            gp_Pnt at;
+            if (middle_of(occurrence, geometry, at)) {
+                places.push_back(at);
+            }
+        }
+        if (!mark.whole.isEmpty()) {
+            Bnd_Box box;
+            for (const NgBody &body : shown_) {
+                if (QString::fromStdString(body.path).section(QLatin1Char('/'), 0, 0) != mark.whole) {
+                    continue;
+                }
+                Bnd_Box own;
+                BRepBndLib::Add(body.shape->occt(), own);
+                const std::optional<gp_Trsf> trsf = placement(body);
+                if (!own.IsVoid()) {
+                    box.Add(trsf ? own.Transformed(*trsf) : own);
+                }
+            }
+            if (!box.IsVoid()) {
+                double x0 = 0, y0 = 0, z0 = 0, x1 = 0, y1 = 0, z1 = 0;
+                box.Get(x0, y0, z0, x1, y1, z1);
+                places.emplace_back(0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.5 * (z0 + z1));
+            }
+        }
+        if (places.empty() || mark.symbol.isNull()) {
+            continue;
+        }
+        if (places.size() > 1 && places[0].Distance(places[1]) > 1e-6) {
+            const Handle(AIS_Shape) line = new AIS_Shape(BRepBuilderAPI_MakeEdge(places[0], places[1]).Edge());
+            line->SetColor(mark.broken ? red : violet);
+            line->Attributes()->WireAspect()->SetTypeOfLine(Aspect_TOL_DASH);
+            show(line, AIS_WireFrame);
+        }
+        // the marker is drawn from its last row up: the picture goes in upside down
+        const QImage picture = mark.symbol.mirrored(false, true).convertToFormat(QImage::Format_RGBA8888);
+        const Handle(Image_PixMap) pixels = new Image_PixMap();
+        if (!pixels->InitZero(Image_Format_RGBA, picture.width(), picture.height())) {
+            continue;
+        }
+        pixels->SetTopDown(true);
+        for (int row = 0; row < picture.height(); ++row) {
+            std::memcpy(pixels->ChangeRow(row), picture.constScanLine(row), static_cast<size_t>(picture.width()) * 4);
+        }
+        for (const gp_Pnt &at : places) {
+            const Handle(AIS_Point) point = new AIS_Point(new Geom_CartesianPoint(at));
+            point->Attributes()->SetPointAspect(new Prs3d_PointAspect(new Graphic3d_AspectMarker3d(pixels)));
+            show(point, 0);
+        }
+        if (!mark.text.isEmpty()) {
+            const Handle(AIS_TextLabel) text = new AIS_TextLabel();
+            text->SetText(TCollection_ExtendedString(mark.text.toUtf8().constData(), true));
+            gp_Pnt middle = places[0];
+            if (places.size() > 1) {
+                middle = gp_Pnt((places[0].XYZ() + places[1].XYZ()) / 2.0);
+            }
+            text->SetPosition(middle);
+            text->SetColor(Quantity_NOC_WHITE);
+            text->SetDisplayType(Aspect_TODT_SUBTITLE);
+            text->SetColorSubTitle(mark.broken ? red : violet);
+            text->SetHeight(14);
+            text->SetFont("Segoe UI");
+            show(text, 0);
+        }
+    }
+    occt_->context->UpdateCurrentViewer();
+}
+
 void NgViewer::set_end_marks(std::vector<std::array<double, 3>> places, std::vector<bool> hollow) {
     end_marks_ = std::move(places);
     if (!initialized_) {
@@ -3208,21 +3676,25 @@ void NgViewer::display_construction(bool keep_curves) {
         }
     }
     QSet<QString> kept_uids;
+    QSet<QString> kept_planes;
     {
         struct {
             std::vector<Handle(AIS_InteractiveObject)> construction;
             std::vector<QString> uid;
             std::vector<Quantity_Color> color;
             std::vector<Occt::ConstructionLook> look;
+            std::vector<int> part;
         } kept;
         for (size_t k = 0; k < occt_->construction.size(); ++k) {
-            const bool keep = k < occt_->construction_part.size() && occt_->construction_part[k] == 3 && k < occt_->construction_uid.size()
-                              && curve_uids.contains(occt_->construction_uid[k]);
+            const int part = k < occt_->construction_part.size() ? occt_->construction_part[k] : -1;
+            const bool plane = keep_curves && (part == 1 || part == 2);
+            const bool keep = k < occt_->construction_uid.size() && (plane || (part == 3 && curve_uids.contains(occt_->construction_uid[k])));
             if (!keep) {
                 occt_->context->Remove(occt_->construction[k], false);
                 continue;
             }
-            kept_uids.insert(occt_->construction_uid[k]);
+            (plane ? kept_planes : kept_uids).insert(occt_->construction_uid[k]);
+            kept.part.push_back(part);
             kept.construction.push_back(occt_->construction[k]);
             kept.uid.push_back(occt_->construction_uid[k]);
             kept.color.push_back(occt_->construction_color[k]);
@@ -3230,7 +3702,7 @@ void NgViewer::display_construction(bool keep_curves) {
         }
         occt_->construction = std::move(kept.construction);
         occt_->construction_uid = std::move(kept.uid);
-        occt_->construction_part.assign(occt_->construction.size(), 3);
+        occt_->construction_part = std::move(kept.part);
         occt_->construction_color = std::move(kept.color);
         occt_->construction_look = std::move(kept.look);
     }
@@ -3244,6 +3716,20 @@ void NgViewer::display_construction(bool keep_curves) {
     const double half = per_unit > 0.0 ? kDatumHalfPixels / per_unit : 10.0;
     const Quantity_Color ink(0.95, 0.62, 0.10, Quantity_TOC_RGB);
     for (const ConstructionItem &item : construction_) {
+        if (hidden_by_kind(item)) {
+            continue;
+        }
+        // Whose each object made below is; a kept one has its note already.
+        struct Note {
+            Occt &occt;
+            const QString &top;
+            size_t from;
+            ~Note() {
+                for (size_t k = from; k < occt.construction.size(); ++k) {
+                    occt.construction_top[occt.construction[k].get()] = top;
+                }
+            }
+        } note{*occt_, item.top, occt_->construction.size()};
         const Quantity_Color item_color = item.colored ? Quantity_Color(item.rgb[0], item.rgb[1], item.rgb[2], Quantity_TOC_RGB) : ink;
         Occt::ConstructionLook look_of_item;
         look_of_item.symbol = item.symbol;
@@ -3265,14 +3751,20 @@ void NgViewer::display_construction(bool keep_curves) {
             occt_->construction_color.push_back(item_color);
             occt_->construction_look.push_back(look_of_item);
         } else if (item.kind == QLatin1String("plane")) {
+            if (kept_planes.contains(item.uid)) {
+                continue;
+            }
             const gp_Vec x(item.b[0], item.b[1], item.b[2]);
             const gp_Vec y(item.c[0], item.c[1], item.c[2]);
             if (x.Magnitude() < 1e-9 || y.Magnitude() < 1e-9 || x.Crossed(y).Magnitude() < 1e-9) {
                 continue;
             }
-            const gp_Pln plane(gp_Ax3(gp_Pnt(item.a[0], item.a[1], item.a[2]), gp_Dir(x.Crossed(y)), gp_Dir(x)));
-            const TopoDS_Shape face = BRepBuilderAPI_MakeFace(plane, -half, half, -half, half);
+            // In pixels about its own middle, which the view anchors at the plane: the same size at any zoom, made once.
+            const gp_Pnt middle(item.a[0], item.a[1], item.a[2]);
+            const gp_Pln plane(gp_Ax3(gp_Pnt(0, 0, 0), gp_Dir(x.Crossed(y)), gp_Dir(x)));
+            const TopoDS_Shape face = BRepBuilderAPI_MakeFace(plane, -kDatumHalfPixels, kDatumHalfPixels, -kDatumHalfPixels, kDatumHalfPixels);
             const Handle(AIS_Shape) sheet = new AIS_Shape(face);
+            sheet->SetTransformPersistence(new Graphic3d_TransformPers(Graphic3d_TMF_ZoomPers, middle));
             sheet->SetDisplayMode(AIS_Shaded);
             sheet->SetColor(item.colored ? item_color : Quantity_Color(0.98, 0.84, 0.30, Quantity_TOC_RGB));
             sheet->SetTransparency(look_of_item.transparency);
@@ -3285,6 +3777,7 @@ void NgViewer::display_construction(bool keep_curves) {
             occt_->construction_color.push_back(item_color);
             occt_->construction_look.push_back(look_of_item);
             const Handle(AIS_Shape) border = new AIS_Shape(face);
+            border->SetTransformPersistence(new Graphic3d_TransformPers(Graphic3d_TMF_ZoomPers, middle));
             border->SetDisplayMode(AIS_WireFrame);
             border->SetColor(item_color);
             if (item.width > 0) {
@@ -3383,8 +3876,9 @@ void NgViewer::display_construction(bool keep_curves) {
     for (size_t k = 0; k < occt_->construction.size() && k < occt_->construction_uid.size(); ++k) {
         if (!unpickable_.isEmpty() && occt_->construction_uid[k].section(QLatin1Char(':'), 0, 0) == unpickable_) {
             occt_->context->Deactivate(occt_->construction[k]);
-        } else if (kept_uids.contains(occt_->construction_uid[k])) {
-            occt_->context->Activate(occt_->construction[k]);   // a kept curve may have been unpickable before
+        } else if (kept_uids.contains(occt_->construction_uid[k])
+                   || (kept_planes.contains(occt_->construction_uid[k]) && occt_->construction_part[k] == 1)) {   // (a border is never picked)
+            occt_->context->Activate(occt_->construction[k]);   // a kept one may have been unpickable before
         }
     }
     apply_selection_look();   // a selected element stays lit when the elements are drawn again
@@ -3410,7 +3904,7 @@ void NgViewer::display_datum_planes() {
         return;   // nothing measured to size the squares by
     }
     datum_scale_ = per_unit;
-    const double half = kDatumHalfPixels / per_unit;
+    const double half = kDatumHalfPixels;   // in pixels: the view holds the squares at this size at any zoom
 
     // The classic three origin datums, named and framed as the kernel
     // names its plane references: xy, yz and the kernel's xz for what
@@ -3424,6 +3918,9 @@ void NgViewer::display_datum_planes() {
                    {gp_Dir(0, 1, 0), Quantity_Color(0.27, 0.69, 0.33, Quantity_TOC_RGB), "xz"},
                    {gp_Dir(0, 0, 1), Quantity_Color(0.27, 0.51, 0.92, Quantity_TOC_RGB), "xy"}};
     for (const auto &entry : planes) {
+        if ((hidden_kinds_ & HideOriginPlanes) != 0) {
+            break;
+        }
         const gp_Pln plane(gp_Pnt(0, 0, 0), entry.normal);
         const TopoDS_Shape face = BRepBuilderAPI_MakeFace(plane, -half, half, -half, half);
 
@@ -3432,6 +3929,7 @@ void NgViewer::display_datum_planes() {
         sheet->SetDisplayMode(AIS_Shaded);
         sheet->SetColor(entry.color);
         sheet->SetTransparency(0.85);
+        sheet->SetTransformPersistence(new Graphic3d_TransformPers(Graphic3d_TMF_ZoomPers, gp_Pnt(0, 0, 0)));
         occt_->context->Display(sheet, false);
         occt_->context->SetZLayer(sheet, Graphic3d_ZLayerId_Topmost);   // seen in the solid and behind it
         occt_->datums.push_back(sheet);   // stays pickable: a click on a plane selects it
@@ -3442,6 +3940,7 @@ void NgViewer::display_datum_planes() {
         edge->SetDisplayMode(AIS_WireFrame);
         edge->SetColor(entry.color);
         edge->SetZLayer(Graphic3d_ZLayerId_Top);
+        edge->SetTransformPersistence(new Graphic3d_TransformPers(Graphic3d_TMF_ZoomPers, gp_Pnt(0, 0, 0)));
         occt_->context->Display(edge, false);
         occt_->context->Deactivate(edge);
         occt_->datums.push_back(edge);
@@ -3451,23 +3950,11 @@ void NgViewer::display_datum_planes() {
 }
 
 double NgViewer::pixels_per_model_unit() const {
-    // Measured off the view's own projection, where the origin stands:
-    // the origin and a point a probe away, both projected to the screen.
-    // The longest of the three model axes wins - looking straight down
-    // an axis, that one projects to a point.
-    constexpr double kProbe = 10.0;
-    const gp_Dir axes[3] = {gp_Dir(1, 0, 0), gp_Dir(0, 1, 0), gp_Dir(0, 0, 1)};
-    int origin_x = 0;
-    int origin_y = 0;
-    occt_->view->Convert(0.0, 0.0, 0.0, origin_x, origin_y);
-    double widest = 0.0;
-    for (const gp_Dir &axis : axes) {
-        int x = 0;
-        int y = 0;
-        occt_->view->Convert(kProbe * axis.X(), kProbe * axis.Y(), kProbe * axis.Z(), x, y);
-        widest = std::max(widest, std::hypot(double(x - origin_x), double(y - origin_y)) / kProbe);
-    }
-    return widest;
+    // The view's own zoom: how far in the model a run of pixels reaches. The same however the picture is turned - measured
+    // along the model's axes it changed with every turn, and the planes sized by it pulsed while the part was rotated.
+    constexpr Standard_Integer kProbe = 1000;
+    const double model = occt_->view->Convert(kProbe);
+    return model > 0.0 ? kProbe / model : 0.0;
 }
 
 void NgViewer::sync_datum_planes() {
@@ -3485,14 +3972,13 @@ void NgViewer::sync_datum_planes() {
     if (datum_scale_ > 0.0 && std::abs(per_unit - datum_scale_) <= 0.01 * datum_scale_) {
         return;
     }
-    if (!datum_planes_) {
-        // An assembly shows the planes of its parts only: they keep their size in pixels as well.
+    if (datum_planes_ && datum_scale_ <= 0.0) {
+        display_datum_planes();   // not measured yet
+    } else {
+        // The planes keep their size in pixels by themselves; the points, axes and frames are drawn again.
         datum_scale_ = per_unit;
         display_construction(true);
-        occt_->view->Redraw();
-        return;
     }
-    display_datum_planes();
     occt_->view->Redraw();
 }
 
@@ -3523,6 +4009,15 @@ void NgViewer::clear_bodies() {
     occt_->edge_lines.clear();
     display_datum_planes();
     occt_->view->Redraw();
+}
+
+void NgViewer::carry_camera(const std::array<double, 16> &motion) {
+    if (!initialized_) {
+        return;
+    }
+    gp_Trsf trsf;
+    trsf.SetValues(motion[0], motion[1], motion[2], motion[3], motion[4], motion[5], motion[6], motion[7], motion[8], motion[9], motion[10], motion[11]);
+    occt_->view->Camera()->Transform(trsf);
 }
 
 void NgViewer::fit_all() {
@@ -3589,6 +4084,81 @@ void NgViewer::view_along(double x, double y, double z) {
         occt_->view->ZFitAll();
     }
     sync_datum_planes();
+}
+
+void NgViewer::set_hidden_kinds(int kinds) {
+    if (kinds == hidden_kinds_) {
+        return;
+    }
+    hidden_kinds_ = kinds;
+    if (!initialized_) {
+        return;
+    }
+    pending_ = shown_;   // drawn again, as when the graphics options change
+    display_pending(false);
+    if (!datum_planes_) {
+        display_construction();
+    }
+    display_constraint_marks();
+    apply_selection_look();
+    occt_->view->Redraw();
+}
+
+QSet<QString> NgViewer::names_hidden_by_kind() const {
+    QSet<QString> names;
+    if (hidden_kinds_ == 0) {
+        return names;
+    }
+    for (const ConstructionItem &item : construction_) {
+        if (hidden_by_kind(item)) {
+            names.insert(item.uid);
+        }
+    }
+    // A feature, and a name, is hidden when every body of it is.
+    QHash<QString, bool> all_hidden;
+    const auto take = [this, &all_hidden](const QString &key, const NgBody &body) {
+        all_hidden.insert(key, all_hidden.value(key, true) && hidden_by_kind(body));
+    };
+    for (const NgBody &body : pending_.empty() ? shown_ : pending_) {
+        const QString uid = QString::fromStdString(body.uid);
+        take(uid, body);
+        take(uid.section(QLatin1Char('.'), 0, 0), body);
+        take(QStringLiteral("ctxbody:") + QString::fromStdString(body.name), body);
+    }
+    for (const NgBody &body : context_) {
+        take(QStringLiteral("ctxbody:") + QString::fromStdString(body.name), body);
+    }
+    for (auto it = all_hidden.cbegin(); it != all_hidden.cend(); ++it) {
+        if (it.value() && !it.key().isEmpty()) {
+            names.insert(it.key());
+        }
+    }
+    return names;
+}
+
+bool NgViewer::hidden_by_kind(const NgBody &body) const {
+    if ((hidden_kinds_ & (HideWireframe | HideSurfaces)) == 0) {
+        return false;
+    }
+    const TopoDS_Shape shape = body.shape->occt();
+    if (TopExp_Explorer(shape, TopAbs_SOLID).More()) {
+        return false;
+    }
+    const TopExp_Explorer face(shape, TopAbs_FACE);
+    if (!face.More()) {
+        return (hidden_kinds_ & HideWireframe) != 0;
+    }
+    // A mesh (an STL: triangles with no surface under them) is not surface geometry.
+    return (hidden_kinds_ & HideSurfaces) != 0 && !BRep_Tool::Surface(TopoDS::Face(face.Current())).IsNull();
+}
+
+bool NgViewer::hidden_by_kind(const ConstructionItem &item) const {
+    if (item.kind == QLatin1String("plane")) {
+        // (the origin planes of an assembly's parts come as "ctx:file|datum:xy")
+        return (hidden_kinds_ & (item.uid.contains(QLatin1String("datum:")) ? HideOriginPlanes : HidePlanes)) != 0;
+    }
+    return (hidden_kinds_ & HideWireframe) != 0
+           && (item.kind == QLatin1String("point") || item.kind == QLatin1String("axis") || item.kind == QLatin1String("curve"));
 }
 
 void NgViewer::set_frames_shown(bool shown) {
@@ -4088,8 +4658,9 @@ void NgViewer::set_style(Style style) {
         return;
     }
     occt_->context->SetDisplayMode(shaded() ? AIS_Shaded : AIS_WireFrame, false);
-    for (const Handle(AIS_Shape) & wire : occt_->edge_sets) {
-        if (style_ == Style::HiddenLines) {
+    for (std::size_t i = 0; i < occt_->edge_sets.size(); ++i) {
+        const Handle(AIS_Shape) &wire = occt_->edge_sets[i];
+        if (style_ == Style::HiddenLines && !(i < shown_.size() && hidden_by_kind(shown_[i]))) {
             occt_->context->Display(wire, false);
             occt_->context->Deactivate(wire);
         } else if (occt_->context->IsDisplayed(wire)) {
@@ -4253,7 +4824,7 @@ bool NgViewer::centre_of_element_at(const QPoint &pos, std::array<double, 3> &ou
                     return true;
                 }
                 const Handle(AIS_Shape) drawn = Handle(AIS_Shape)::DownCast(occt_->construction[k]);
-                if (!drawn.IsNull()) {
+                if (!drawn.IsNull() && drawn->TransformPersistence().IsNull()) {
                     const gp_Pnt at = centre_of_gravity(drawn->Shape());
                     out = {at.X(), at.Y(), at.Z()};
                     return true;
@@ -4283,6 +4854,22 @@ bool NgViewer::centre_of_element_at(const QPoint &pos, std::array<double, 3> &ou
 }
 
 void NgViewer::mousePressEvent(QMouseEvent *event) {
+    if (initialized_ && event->button() == Qt::LeftButton && event->buttons() == Qt::LeftButton && on_section_arrow(event->pos())) {
+        occt_->section_drag_origin = occt_->section_origin;
+        occt_->section_drag_normal = occt_->section_normal;
+        section_drag_start_ = section_parameter(event->pos());
+        section_dragging_ = true;
+        emit section_drag_started();
+        return;   // the press is the arrow's
+    }
+    if (initialized_ && event->button() == Qt::LeftButton && event->buttons() == Qt::LeftButton && on_section_ring(event->pos())) {
+        occt_->section_drag_origin = occt_->section_origin;
+        occt_->section_turn_axis = occt_->section_axis;
+        section_drag_start_ = section_bearing(event->pos());
+        section_turning_ = true;
+        emit section_turn_started();
+        return;   // the press is the ring's
+    }
     if (initialized_ && !occt_->mover.IsNull() && event->button() == Qt::LeftButton && event->buttons() == Qt::LeftButton
         && occt_->context->IsDisplayed(occt_->mover)) {
         const int x = qRound(event->pos().x() * devicePixelRatioF()), y = qRound(event->pos().y() * devicePixelRatioF());
@@ -4357,6 +4944,14 @@ void NgViewer::leaveEvent(QEvent *event) {
 }
 
 void NgViewer::mouseMoveEvent(QMouseEvent *event) {
+    if (section_dragging_) {
+        emit section_dragged(section_parameter(event->pos()) - section_drag_start_);
+        return;
+    }
+    if (section_turning_) {
+        emit section_turned(std::remainder(section_bearing(event->pos()) - section_drag_start_, 360.0));
+        return;
+    }
     if (move_dragging_handle_ && !occt_->mover.IsNull()) {
         const gp_Trsf motion = occt_->mover->Transform(qRound(event->pos().x() * devicePixelRatioF()),
                                                        qRound(event->pos().y() * devicePixelRatioF()), occt_->view);
@@ -4481,6 +5076,11 @@ void NgViewer::mouseMoveEvent(QMouseEvent *event) {
             }
         }
         if (nav_ != NgNavAction::None) {
+            if (drag_stats_.steps == 0) {
+                drag_stats_.since.start();
+            }
+            QElapsedTimer step;
+            step.start();
             switch (nav_) {
             case NgNavAction::Pan: {
                 const double k = devicePixelRatioF() * chords_.scheme().pan_speed;
@@ -4504,6 +5104,10 @@ void NgViewer::mouseMoveEvent(QMouseEvent *event) {
                 break;
             }
             sync_datum_planes();
+            const double took = step.nsecsElapsed() / 1e6;
+            ++drag_stats_.steps;
+            drag_stats_.total_ms += took;
+            drag_stats_.worst_ms = std::max(drag_stats_.worst_ms, took);
             last_pos_ = pos;
             return;   // OCCT repaints through its own GL context
         }
@@ -4593,7 +5197,25 @@ void NgViewer::mouseDoubleClickEvent(QMouseEvent *event) {
     QWidget::mouseDoubleClickEvent(event);
 }
 
+void NgViewer::log_drag() {
+    if (drag_stats_.steps >= 5) {
+        const double lasted = drag_stats_.since.nsecsElapsed() / 1e6;
+        log_line(QStringLiteral("viewer: drag %1: %2 steps in %3 ms, a step %4 ms (worst %5), %6 repaints beside them (%7 ms)")
+                     .arg(int(nav_)).arg(drag_stats_.steps).arg(qRound(lasted)).arg(drag_stats_.total_ms / drag_stats_.steps, 0, 'f', 1)
+                     .arg(drag_stats_.worst_ms, 0, 'f', 1).arg(drag_stats_.paints).arg(qRound(drag_stats_.paint_ms)));
+    }
+    drag_stats_ = {};
+}
+
 void NgViewer::mouseReleaseEvent(QMouseEvent *event) {
+    if (section_dragging_ || section_turning_) {
+        section_dragging_ = section_turning_ = false;
+        hatch_section();
+        return;
+    }
+    if (nav_ != NgNavAction::None) {
+        log_drag();
+    }
     if (move_dragging_handle_ && event->button() == Qt::LeftButton) {
         move_dragging_handle_ = false;
         if (!occt_->mover.IsNull()) {
@@ -4623,6 +5245,11 @@ void NgViewer::mouseReleaseEvent(QMouseEvent *event) {
         return;
     }
     if (!sketching_ && initialized_ && event->button() == Qt::RightButton && nav_ == NgNavAction::None) {
+        // While a view's direction is picked the menu is about what is picked already: the click picks nothing.
+        if (mixed_picking_) {
+            emit context_menu_requested(event->globalPosition().toPoint());
+            return;
+        }
         // The element under the cursor is picked as a left click picks it, then its menu is asked for.
         click_candidate_ = true;
         press_pos_ = event->pos();
@@ -4638,6 +5265,26 @@ void NgViewer::mouseReleaseEvent(QMouseEvent *event) {
         if (sketch_point_at(event->pos(), u, v)) {
             emit sketch_clicked(u, v);
         }
+        return;
+    }
+    if (placing_ && event->button() == Qt::LeftButton && click_candidate_ && initialized_) {
+        // The point of the surface clicked, else where the ray meets the plane through the middle of the view.
+        click_candidate_ = false;
+        const int x = qRound(event->pos().x() * devicePixelRatioF());
+        const int y = qRound(event->pos().y() * devicePixelRatioF());
+        occt_->context->MoveTo(x, y, occt_->view, false);
+        const Handle(StdSelect_ViewerSelector3d) &selector = occt_->context->MainSelector();
+        gp_Pnt at;
+        if (selector->NbPicked() > 0) {
+            at = selector->PickedPoint(1);
+        } else {
+            Standard_Real px = 0, py = 0, pz = 0, vx = 0, vy = 0, vz = 1;
+            occt_->view->ConvertWithProj(x, y, px, py, pz, vx, vy, vz);
+            const gp_XYZ from(px, py, pz), along(vx, vy, vz), middle = occt_->view->Camera()->Center().XYZ();
+            at = gp_Pnt(from + along * ((middle - from).Dot(along) / along.SquareModulus()));
+        }
+        occt_->context->ClearDetected(false);
+        emit place_clicked(at.X(), at.Y(), at.Z());
         return;
     }
     if (event->button() == Qt::LeftButton && click_candidate_ && initialized_) {
@@ -4910,6 +5557,9 @@ void NgViewer::mouseReleaseEvent(QMouseEvent *event) {
                         shape->SetWidth(4.0);
                         shape->SetZLayer(Graphic3d_ZLayerId_Top);
                     }
+                    if (datum >= 0) {
+                        shape->SetTransformPersistence(occt_->datums[2 * datum]->TransformPersistence());
+                    }
                     marker = shape;
                 }
                 if (datum >= 0) {
@@ -5011,7 +5661,8 @@ void NgViewer::wheelEvent(QWheelEvent *event) {
         event->accept();
         return;
     }
-    if (sketching_) {
+    // In a sketch, and in the classic scheme without Ctrl, the wheel scrolls the tree and leaves the view as it is.
+    if (sketching_ || (chords_.scheme().classic() && (event->modifiers() & Qt::ControlModifier) == 0)) {
         emit sketch_wheel(event->angleDelta().y());
         event->accept();
         return;
@@ -5030,5 +5681,367 @@ void NgViewer::wheelEvent(QWheelEvent *event) {
     event->accept();
 }
 
+
+// ---- Section Analysis ------------------------------------------------------------------------------------------------
+
+bool NgViewer::model_box(gp_Pnt &low, gp_Pnt &high) const {
+    Bnd_Box box;
+    for (const Handle(AIS_Shape) &body : occt_->shapes) {
+        if (!body.IsNull()) {
+            BRepBndLib::Add(body->Shape().Moved(TopLoc_Location(body->LocalTransformation())), box);
+        }
+    }
+    if (box.IsVoid()) {
+        return false;
+    }
+    low = box.CornerMin();
+    high = box.CornerMax();
+    return true;
+}
+
+// A hole: a cylinder face whose matter lies outside it, going half round at least (a hole of two halves, not a fillet).
+std::vector<gp_Ax1> NgViewer::hole_axes() const {
+    std::vector<gp_Ax1> axes;
+    for (const Handle(AIS_Shape) &body : occt_->shapes) {
+        if (body.IsNull()) {
+            continue;
+        }
+        const TopoDS_Shape shape = body->Shape().Moved(TopLoc_Location(body->LocalTransformation()));
+        for (TopExp_Explorer face(shape, TopAbs_FACE); face.More(); face.Next()) {
+            const BRepAdaptor_Surface surface(TopoDS::Face(face.Current()));
+            if (surface.GetType() != GeomAbs_Cylinder || surface.LastUParameter() - surface.FirstUParameter() < 0.9 * M_PI) {
+                continue;
+            }
+            const gp_Cylinder cylinder = surface.Cylinder();
+            if ((face.Current().Orientation() == TopAbs_REVERSED) == cylinder.Direct()) {
+                axes.push_back(cylinder.Axis());
+            }
+        }
+    }
+    return axes;
+}
+
+double NgViewer::model_length(int pixels) const {
+    return initialized_ ? occt_->view->Convert(qRound(pixels * devicePixelRatioF())) : 0.0;
+}
+
+bool NgViewer::section_plane(gp_Pnt &origin, gp_Dir &normal) const {
+    if (occt_->section_clip.IsNull()) {
+        return false;
+    }
+    origin = occt_->section_origin;
+    normal = occt_->section_normal;
+    return true;
+}
+
+void NgViewer::set_section(const gp_Pnt &origin, const gp_Dir &normal, const gp_Dir &turn_axis, bool handles) {
+    occt_->section_handles = handles;
+    occt_->section_origin = origin;
+    occt_->section_normal = normal;
+    occt_->section_axis = turn_axis;
+    // the clip plane keeps the side its normal points to
+    const gp_Pln keep(origin, normal.Reversed());
+    if (occt_->section_clip.IsNull()) {
+        occt_->section_clip = new Graphic3d_ClipPlane(keep);
+        occt_->section_clip->SetCapping(true);
+        occt_->section_clip->SetUseObjectMaterial(false);
+        occt_->section_clip->SetCappingColor(Quantity_Color(0.96, 0.62, 0.04, Quantity_TOC_sRGB));
+    } else {
+        occt_->section_clip->SetEquation(keep);
+    }
+    if (initialized_) {
+        draw_section();   // else when the bodies are first shown
+    }
+}
+
+void NgViewer::draw_section() {
+    // the bodies and everything drawn along with them: their edges and the copies lit over chosen ones
+    for (const std::vector<Handle(AIS_Shape)> *set : {&occt_->shapes, &occt_->edge_lines, &occt_->edge_sets, &occt_->body_markers}) {
+        for (const Handle(AIS_Shape) &body : *set) {
+            if (body.IsNull()) {
+                continue;
+            }
+            const Handle(Graphic3d_SequenceOfHClipPlane) &planes = body->ClipPlanes();
+            bool has = false;
+            if (!planes.IsNull()) {
+                for (Graphic3d_SequenceOfHClipPlane::Iterator it(*planes); it.More(); it.Next()) {
+                    has = has || it.Value() == occt_->section_clip;
+                }
+            }
+            if (!has) {
+                body->AddClipPlane(occt_->section_clip);
+            }
+        }
+    }
+    drop_section_marks(false);
+    gp_Pnt low, high;
+    if (occt_->section_handles && model_box(low, high)) {
+        const gp_Ax3 frame(occt_->section_origin, occt_->section_normal);
+        const gp_Vec x(frame.XDirection()), y(frame.YDirection());
+        double u0 = 1e100, u1 = -1e100, v0 = 1e100, v1 = -1e100;
+        for (int k = 0; k < 8; ++k) {
+            const gp_Vec at(occt_->section_origin, gp_Pnt(k & 1 ? high.X() : low.X(), k & 2 ? high.Y() : low.Y(), k & 4 ? high.Z() : low.Z()));
+            u0 = std::min(u0, at.Dot(x));
+            u1 = std::max(u1, at.Dot(x));
+            v0 = std::min(v0, at.Dot(y));
+            v1 = std::max(v1, at.Dot(y));
+        }
+        const double diagonal = low.Distance(high);
+        const double margin = 0.04 * diagonal;
+        occt_->section_length = std::max(0.14 * diagonal, 1e-3);
+        // a hair behind the cut, so that the hatched faces in the same plane stay in front of it
+        const gp_Ax3 behind(occt_->section_origin.Translated(gp_Vec(occt_->section_normal) * (-5e-4 * diagonal)), occt_->section_normal, frame.XDirection());
+        const BRepBuilderAPI_MakeFace face(gp_Pln(behind), u0 - margin, u1 + margin, v0 - margin, v1 + margin);
+        occt_->section_sheet = new AIS_Shape(face.Face());
+        occt_->section_sheet->SetColor(Quantity_Color(0.23, 0.51, 0.96, Quantity_TOC_sRGB));
+        occt_->section_sheet->SetTransparency(0.9);
+        occt_->section_sheet->Attributes()->SetFaceBoundaryDraw(true);
+        occt_->section_sheet->Attributes()->SetFaceBoundaryAspect(
+            new Prs3d_LineAspect(Quantity_Color(0.12, 0.45, 1.0, Quantity_TOC_sRGB), Aspect_TOL_SOLID, 2.0));
+        occt_->context->Display(occt_->section_sheet, AIS_Shaded, -1, false);
+
+        const double length = occt_->section_length;
+        const gp_Ax2 along(occt_->section_origin, occt_->section_normal);
+        const gp_Ax2 tip(occt_->section_origin.Translated(gp_Vec(occt_->section_normal) * (0.7 * length)), occt_->section_normal);
+        BRep_Builder builder;
+        TopoDS_Compound arrow;
+        builder.MakeCompound(arrow);
+        builder.Add(arrow, BRepPrimAPI_MakeCylinder(along, 0.025 * length, 0.7 * length).Shape());
+        builder.Add(arrow, BRepPrimAPI_MakeCone(tip, 0.09 * length, 0.0, 0.3 * length).Shape());
+        occt_->section_arrow = new AIS_Shape(arrow);
+        occt_->section_arrow->SetColor(Quantity_Color(0.96, 0.55, 0.04, Quantity_TOC_sRGB));
+        occt_->context->Display(occt_->section_arrow, AIS_Shaded, -1, false);
+        occt_->context->SetZLayer(occt_->section_arrow, Graphic3d_ZLayerId_Topmost);
+
+        // the turning ring: an arc about the axis around the arrow's direction, a ball at each end
+        const gp_Vec axis(occt_->section_axis);
+        gp_Vec toward(occt_->section_normal);
+        toward -= axis * toward.Dot(axis);
+        occt_->section_ring_points.clear();
+        if (toward.Magnitude() > 1e-6) {
+            const double radius = 1.2 * length, half = 40.0 * M_PI / 180.0;
+            const gp_Circ circle(gp_Ax2(occt_->section_origin, occt_->section_axis, gp_Dir(toward)), radius);
+            TopoDS_Compound ring;
+            builder.MakeCompound(ring);
+            builder.Add(ring, BRepBuilderAPI_MakeEdge(circle, -half, half).Edge());
+            for (int k = 0; k <= 16; ++k) {
+                occt_->section_ring_points.push_back(ElCLib::Value(-half + 2 * half * k / 16.0, circle));
+            }
+            builder.Add(ring, BRepPrimAPI_MakeSphere(occt_->section_ring_points.front(), 0.06 * length).Shape());
+            builder.Add(ring, BRepPrimAPI_MakeSphere(occt_->section_ring_points.back(), 0.06 * length).Shape());
+            const Handle(AIS_Shape) turning = new AIS_Shape(ring);
+            turning->SetColor(Quantity_Color(0.96, 0.55, 0.04, Quantity_TOC_sRGB));
+            turning->Attributes()->SetWireAspect(
+                new Prs3d_LineAspect(Quantity_Color(0.96, 0.55, 0.04, Quantity_TOC_sRGB), Aspect_TOL_SOLID, 4.0));
+            turning->Attributes()->SetFreeBoundaryAspect(turning->Attributes()->WireAspect());
+            occt_->section_ring = turning;
+            occt_->context->Display(occt_->section_ring, AIS_Shaded, -1, false);
+            occt_->context->SetZLayer(occt_->section_ring, Graphic3d_ZLayerId_Topmost);
+        }
+    }
+    occt_->context->UpdateCurrentViewer();
+}
+
+void NgViewer::clear_section() {
+    if (occt_->section_clip.IsNull()) {
+        return;
+    }
+    for (const std::vector<Handle(AIS_Shape)> *set : {&occt_->shapes, &occt_->edge_lines, &occt_->edge_sets, &occt_->body_markers}) {
+        for (const Handle(AIS_Shape) &body : *set) {
+            if (!body.IsNull()) {
+                body->RemoveClipPlane(occt_->section_clip);
+            }
+        }
+    }
+    drop_section_marks(false);
+    occt_->section_clip.Nullify();
+    section_dragging_ = section_turning_ = false;
+    occt_->context->UpdateCurrentViewer();
+}
+
+QPoint NgViewer::section_arrow_middle() const {
+    if (occt_->section_clip.IsNull()) {
+        return {};
+    }
+    const gp_Pnt at = occt_->section_origin.Translated(gp_Vec(occt_->section_normal) * (0.5 * occt_->section_length));
+    int x = 0, y = 0;
+    occt_->view->Convert(at.X(), at.Y(), at.Z(), x, y);
+    return QPoint(qRound(x / devicePixelRatioF()), qRound(y / devicePixelRatioF()));
+}
+
+void NgViewer::drop_section_marks(bool fill_only) {
+    const auto drop = [this](Handle(AIS_InteractiveObject) &mark) {
+        if (!mark.IsNull()) {
+            occt_->context->Remove(mark, false);
+            mark.Nullify();
+        }
+    };
+    drop(occt_->section_caps);
+    drop(occt_->section_lines);
+    if (fill_only) {
+        return;
+    }
+    drop(occt_->section_ring);
+    occt_->section_ring_points.clear();
+    for (Handle(AIS_Shape) *mark : {&occt_->section_sheet, &occt_->section_arrow}) {
+        if (!mark->IsNull()) {
+            occt_->context->Remove(*mark, false);
+            mark->Nullify();
+        }
+    }
+}
+
+// The faces where the plane cuts the solids shown, filled flat and hatched as Mitcad hatches its sections: lines a 150th of
+// the model's diagonal apart.
+void NgViewer::hatch_section() {
+    if (occt_->section_clip.IsNull() || section_dragging_ || section_turning_) {
+        return;
+    }
+    drop_section_marks(true);
+    gp_Pnt low, high;
+    if (!model_box(low, high)) {
+        return;
+    }
+    const double diagonal = low.Distance(high);
+    const gp_Ax3 frame(occt_->section_origin, occt_->section_normal);
+    const gp_Pln plane(frame);
+    BRep_Builder builder;
+    TopoDS_Compound caps;
+    builder.MakeCompound(caps);
+    bool any = false;
+    for (const Handle(AIS_Shape) &body : occt_->shapes) {
+        if (body.IsNull()) {
+            continue;
+        }
+        const TopoDS_Shape shape = body->Shape().Moved(TopLoc_Location(body->LocalTransformation()));
+        Bnd_Box box;
+        BRepBndLib::Add(shape, box);
+        if (box.IsVoid() || box.IsOut(plane)) {
+            continue;
+        }
+        const gp_Pnt middle((box.CornerMin().XYZ() + box.CornerMax().XYZ()) / 2.0);
+        const double reach = box.CornerMin().Distance(box.CornerMax());
+        const gp_Vec x(frame.XDirection()), y(frame.YDirection()), to(occt_->section_origin, middle);
+        const double u = to.Dot(x), v = to.Dot(y);
+        const TopoDS_Face sheet = BRepBuilderAPI_MakeFace(plane, u - reach, u + reach, v - reach, v + reach).Face();
+        for (TopExp_Explorer solid(shape, TopAbs_SOLID); solid.More(); solid.Next()) {
+            BRepAlgoAPI_Common common(solid.Current(), sheet);
+            if (!common.IsDone()) {
+                continue;
+            }
+            for (TopExp_Explorer face(common.Shape(), TopAbs_FACE); face.More(); face.Next()) {
+                builder.Add(caps, face.Current());
+                any = true;
+            }
+        }
+    }
+    if (any) {
+        BRepMesh_IncrementalMesh(caps, diagonal * 2e-4, false, 0.3);
+        // slanted as the part is first seen (from front, right, above): the lines fall to the right whatever the plane
+        const gp_Vec right = gp_Vec(1, 1, 0).Normalized(), up = gp_Vec(-1, 1, 2).Normalized();
+        gp_Vec run = gp_Vec(occt_->section_normal) ^ (right + up);
+        if (run.Magnitude() < 1e-3) {
+            run = gp_Vec(occt_->section_normal) ^ gp_Vec(0, 0, 1);
+        }
+        const gp_Ax3 lie(occt_->section_origin, occt_->section_normal,
+                         gp_Dir(run).Rotated(gp_Ax1(occt_->section_origin, occt_->section_normal), -M_PI / 4.0));
+        const TopoDS_Shape lines = section_hatch(caps, lie, diagonal / 150.0);
+        // a hair toward the removed side, so that the fill stands over the clip's own capping and the lines over the fill
+        const auto lifted = [this, diagonal](const TopoDS_Shape &shape, double part) {
+            gp_Trsf up;
+            up.SetTranslation(gp_Vec(occt_->section_normal) * (part * diagonal));
+            return shape.Moved(TopLoc_Location(up));
+        };
+        const Handle(AIS_Shape) fill = new AIS_Shape(lifted(caps, 5e-5));
+        fill->SetColor(Quantity_Color(0.96, 0.62, 0.04, Quantity_TOC_sRGB));
+        fill->Attributes()->ShadingAspect()->Aspect()->SetShadingModel(Graphic3d_TypeOfShadingModel_Unlit);
+        fill->Attributes()->SetFaceBoundaryDraw(true);
+        fill->Attributes()->SetFaceBoundaryAspect(
+            new Prs3d_LineAspect(Quantity_Color(0.10, 0.07, 0.02, Quantity_TOC_sRGB), Aspect_TOL_SOLID, 1.5));
+        occt_->section_caps = fill;
+        occt_->context->Display(occt_->section_caps, AIS_Shaded, -1, false);
+        occt_->context->Deactivate(occt_->section_caps);
+        if (!lines.IsNull()) {
+            const Handle(AIS_Shape) hatch = new AIS_Shape(lifted(lines, 1e-4));
+            const Handle(Prs3d_LineAspect) thin =
+                new Prs3d_LineAspect(Quantity_Color(0.35, 0.22, 0.02, Quantity_TOC_sRGB), Aspect_TOL_SOLID, 1.0);
+            hatch->Attributes()->SetWireAspect(thin);
+            hatch->Attributes()->SetFreeBoundaryAspect(thin);
+            hatch->Attributes()->SetUnFreeBoundaryAspect(thin);
+            occt_->section_lines = hatch;
+            occt_->context->Display(occt_->section_lines, AIS_WireFrame, -1, false);
+            occt_->context->Deactivate(occt_->section_lines);
+        }
+    }
+    occt_->context->UpdateCurrentViewer();
+}
+
+// The cursor's direction about the turning axis, in degrees: where its ray meets the plane across the axis.
+double NgViewer::section_bearing(const QPoint &pos) const {
+    double x = 0, y = 0, z = 0, dx = 0, dy = 0, dz = 0;
+    occt_->view->ConvertWithProj(qRound(pos.x() * devicePixelRatioF()), qRound(pos.y() * devicePixelRatioF()), x, y, z, dx, dy, dz);
+    const gp_Ax2 across(occt_->section_drag_origin, occt_->section_turn_axis);
+    const gp_Vec ray = gp_Vec(gp_Dir(dx, dy, dz)), axis(occt_->section_turn_axis);
+    const double lean = ray.Dot(axis);
+    if (std::abs(lean) < 0.1) {
+        return 0.4 * pos.x();   // the ring seen edge on: the cursor's sideways way turns
+    }
+    const double t = gp_Vec(gp_Pnt(x, y, z), occt_->section_drag_origin).Dot(axis) / lean;
+    const gp_Vec at(occt_->section_drag_origin, gp_Pnt(x, y, z).Translated(ray * t));
+    return std::atan2(at.Dot(gp_Vec(across.YDirection())), at.Dot(gp_Vec(across.XDirection()))) * 180.0 / M_PI;
+}
+
+bool NgViewer::on_section_ring(const QPoint &pos) const {
+    if (occt_->section_ring.IsNull()) {
+        return false;
+    }
+    const double ratio = devicePixelRatioF();
+    const QPointF p(pos.x() * ratio, pos.y() * ratio);
+    for (const gp_Pnt &at : occt_->section_ring_points) {
+        int x = 0, y = 0;
+        occt_->view->Convert(at.X(), at.Y(), at.Z(), x, y);
+        if (std::hypot(p.x() - x, p.y() - y) <= 12.0 * ratio) {
+            return true;
+        }
+    }
+    return false;
+}
+
+QPoint NgViewer::section_ring_handle() const {
+    if (occt_->section_ring_points.empty()) {
+        return {};
+    }
+    const gp_Pnt &at = occt_->section_ring_points.back();
+    int x = 0, y = 0;
+    occt_->view->Convert(at.X(), at.Y(), at.Z(), x, y);
+    return QPoint(qRound(x / devicePixelRatioF()), qRound(y / devicePixelRatioF()));
+}
+
+bool NgViewer::on_section_arrow(const QPoint &pos) const {
+    if (occt_->section_arrow.IsNull()) {
+        return false;
+    }
+    const gp_Pnt a = occt_->section_origin;
+    const gp_Pnt b = a.Translated(gp_Vec(occt_->section_normal) * occt_->section_length);
+    int ax = 0, ay = 0, bx = 0, by = 0;
+    occt_->view->Convert(a.X(), a.Y(), a.Z(), ax, ay);
+    occt_->view->Convert(b.X(), b.Y(), b.Z(), bx, by);
+    const double ratio = devicePixelRatioF();
+    const QPointF p(pos.x() * ratio, pos.y() * ratio), from(ax, ay), to(bx, by), line = to - from;
+    const double square = QPointF::dotProduct(line, line);
+    const double t = square > 0 ? std::clamp(QPointF::dotProduct(p - from, line) / square, 0.0, 1.0) : 0.0;
+    const QPointF off = p - (from + line * t);
+    return std::hypot(off.x(), off.y()) <= 10.0 * ratio;
+}
+
+// Where along the line of the drag (the arrow as it stood at the press) the cursor's ray passes nearest.
+double NgViewer::section_parameter(const QPoint &pos) const {
+    double x = 0, y = 0, z = 0, dx = 0, dy = 0, dz = 0;
+    occt_->view->ConvertWithProj(qRound(pos.x() * devicePixelRatioF()), qRound(pos.y() * devicePixelRatioF()), x, y, z, dx, dy, dz);
+    const gp_Vec ray = gp_Vec(gp_Dir(dx, dy, dz)), along(occt_->section_drag_normal);
+    const gp_Vec from(gp_Pnt(x, y, z), occt_->section_drag_origin);
+    const double b = along.Dot(ray), rest = 1.0 - b * b;
+    return rest < 1e-6 ? 0.0 : (b * ray.Dot(from) - along.Dot(from)) / rest;   // seen end on it cannot be dragged
+}
 
 } // namespace cadcat

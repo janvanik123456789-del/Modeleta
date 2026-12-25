@@ -617,6 +617,58 @@ fn reference_dumps_are_compared() {
     );
 }
 
+#[test]
+fn reference_compares_which_way_a_surface_faces() {
+    // mitcad#3448: a surface's area and centre do not tell which way its
+    // faces face; FreeCAD's volume of it, the faces' signed volume about
+    // the mean of its stored shape's vertices, does.
+    let xml = document(&[("Part::Feature", "Wall", shape("Wall.brp"))]);
+    let file = fcstd(&xml, None, &[("Wall.brp", b"6 wall")]);
+    let (_, mut report) = import(file, Vec::new());
+    // Without a reference, nothing is measured for it.
+    assert!(report.placed[0].sheet.is_none() && report.placed[0].sheet_reference.is_none());
+    // A unit square at z = 5 facing +z, its stored shape's vertices about
+    // (0, 0, 2) on average: its signed volume about that point is a third
+    // of the height 3 times the area 1.
+    let place = &mut report.placed[0];
+    place.area = 1.0;
+    place.center = [0.5, 0.5, 5.0];
+    let sheet = report::SheetMeasures {
+        about: [0.5, 0.5, 5.0],
+        volume: 0.0,
+        vector_area: [0.0, 0.0, 1.0],
+    };
+    assert!((sheet.volume_about([0.0; 3]) - 5.0 / 3.0).abs() < 1e-12);
+    place.sheet = Some(sheet);
+    place.sheet_reference = Some([0.0, 0.0, 2.0]);
+    let dump = |volume: f64, valid: bool| {
+        json!({"format": "mitcad-freecad-dump", "objects": [{"name": "Wall",
+            "shape": {"solids": 0, "faces": 1, "volume": volume, "area": 1.0, "valid": valid,
+                      "world_center": [0.5, 0.5, 5.0],
+                      "bound_box": [0.0, 0.0, 5.0, 1.0, 1.0, 5.0]}}]})
+    };
+    let r = reference::check(&report, &dump(1.0, true));
+    assert!(r.pass && r.checked == 3, "{r:?}");
+    // The faces turned over: a difference, named so.
+    let r = reference::check(&report, &dump(-1.0, true));
+    assert!(!r.pass && r.checked == 3, "{r:?}");
+    assert!(r.differences[0].contains("face the other way"), "{r:?}");
+    // Another signed volume: a difference of its own.
+    let r = reference::check(&report, &dump(0.5, true));
+    assert!(
+        !r.pass && r.differences[0].contains("signed volume"),
+        "{r:?}"
+    );
+    // FreeCAD's invalid shape is no reference for it.
+    let r = reference::check(&report, &dump(-1.0, false));
+    assert!(r.pass && r.not_compared.len() == 1, "{r:?}");
+    // No point to compare about (a part's compound): not compared, not
+    // counted.
+    report.placed[0].sheet_reference = None;
+    let r = reference::check(&report, &dump(-1.0, true));
+    assert!(r.pass && r.checked == 2, "{r:?}");
+}
+
 // Sketches (stage 2).
 
 /// A `Geometry` property of the geometries' XML.
@@ -3187,6 +3239,9 @@ fn multi_transforms_of_the_whole_body_and_scaled_ones_become_features() {
     assert_eq!(defs[0]["objects"]["features"], json!([boss]));
     assert_eq!(value(&defs[0]["quantity"]), 3.0);
     assert_eq!(value(&defs[0]["scale"]), 1.5);
+    // About the boss's centre of mass, as FreeCAD scales (mitcad#5630): no
+    // `scale_about`, whose contact would move the copies.
+    assert!(defs[0].get("scale_about").is_none(), "{}", defs[0]);
     assert_eq!(defs[1]["type"], "rectangular_pattern");
     assert_eq!(defs[1]["objects"]["features"], json!([first.features[0]]));
     // Two runs of the pattern's four copies.
@@ -3196,6 +3251,7 @@ fn multi_transforms_of_the_whole_body_and_scaled_ones_become_features() {
     assert_eq!(def["type"], "rectangular_pattern");
     assert_eq!(value(&def["scale"]), 2.0);
     assert_eq!(value(&def["scale_groups"]), 2.0);
+    assert!(def.get("scale_about").is_none(), "{def}");
     // A 1.0 document: first the reading without the first run's copy,
     // which FreeCAD 1.0 and 1.1 leave out (mitcad#542).
     assert_eq!(def["skipped_copies"], json!([1]), "{def}");
@@ -4279,6 +4335,386 @@ fn fixed_curves_and_the_wires_of_sweep_sections() {
         closed: true,
     });
     assert_eq!(sweep_inputs::wires_of(&two), [true, true]);
+}
+
+#[test]
+fn a_spline_in_no_plane_is_extruded_where_it_lies() {
+    // (mitcad#2829) A Part extrusion's spline in no plane: a 3D sketch of
+    // the spline through control points fixed at its poles, with its
+    // degree and full knot vector, and a surface extrusion of it along
+    // FreeCAD's direction, also one in the sketch plane.
+    use mitcad_model::Curve3;
+    let poles = vec![
+        [60.0, 0.0, 0.0],
+        [67.0, -3.5, 3.5],
+        [71.5, -1.5, 4.0],
+        [68.5, 11.5, -1.0],
+        [72.5, 14.0, -0.5],
+        [80.0, 10.0, 4.0],
+    ];
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 10.5, 21.0, 31.5, 31.5, 31.5, 31.5];
+    let spline = Curve3::BSpline {
+        degree: 3,
+        poles: poles.clone(),
+        weights: Vec::new(),
+        knots: knots.clone(),
+    };
+    let (sketch_def, ids) = part::spatial_splines(std::slice::from_ref(&spline)).unwrap();
+    assert_eq!(sketch_def["type"], "spatial_sketch", "{sketch_def}");
+    assert_eq!(ids, ["c7"], "{sketch_def}");
+    let curve = &sketch_def["curves"][0];
+    assert_eq!(curve["type"], "spline", "{curve}");
+    assert_eq!(curve["degree"], 3, "{curve}");
+    assert_eq!(curve["knots"], json!(knots), "{curve}");
+    assert!(curve.get("weights").is_none(), "{curve}");
+    let control = curve["control"].as_array().unwrap();
+    assert_eq!(control.len(), poles.len(), "{curve}");
+    let fixes = sketch_def["constraints"].as_array().unwrap();
+    for ((point, fix), pole) in sketch_def["points"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(fixes)
+        .zip(&poles)
+    {
+        assert_eq!(point["at"], json!(pole), "{point}");
+        assert_eq!(fix["type"], "fix", "{fix}");
+        assert_eq!(fix["point"], point["id"], "{fix}");
+        assert_eq!(fix["at"], json!(pole), "{fix}");
+    }
+
+    let mut doc = Document::new(MockKernel::default());
+    let def = |v: serde_json::Value| -> FeatureDef<mitcad_model::ValueInput> {
+        serde_json::from_value(v).unwrap()
+    };
+    let sketch = doc.add_feature(&def(sketch_def), None).unwrap().uid;
+    assert!(doc.status(sketch).and_then(|s| s.error()).is_none());
+    // As the import makes it, the curves as drawn too (mitcad#3448: FreeCAD's
+    // prism faces face as its edge runs).
+    for (direction, as_drawn) in [
+        ([0.0, 0.0, 1.0], false),
+        ([1.0, 0.0, 0.0], false),
+        ([0.0, 0.0, 1.0], true),
+    ] {
+        let extruded = doc
+            .add_feature(
+                &def(json!({"type": "extrude", "surface": true,
+                            "curves": {"sketch": sketch.to_string(), "curves": ids},
+                            "curves_as_drawn": as_drawn,
+                            "extent": {"type": "distance", "distance": 3.0},
+                            "direction": direction, "operation": "new_body"})),
+                None,
+            )
+            .unwrap()
+            .uid;
+        assert!(
+            doc.status(extruded).and_then(|s| s.error()).is_none(),
+            "{:?}",
+            doc.status(extruded)
+        );
+    }
+
+    // A spline whose ends are not its end poles: refused in words.
+    let unclamped = Curve3::BSpline {
+        degree: 2,
+        poles: poles[..4].to_vec(),
+        weights: Vec::new(),
+        knots: vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+    };
+    let error = part::spatial_splines(&[unclamped]).unwrap_err();
+    assert!(error.contains("not its end poles"), "{error}");
+}
+
+#[test]
+fn a_part_extrusion_of_a_helix_is_freecads_prism_of_it() {
+    // (mitcad#2856) A Part extrusion of a left-handed Part helix, 4 turns
+    // of 5 at radius 10 about Z through (5, 0, 0), 2 up: a Helix Curve of
+    // its sizes, a 3D sketch that takes its curve in, and a surface
+    // extrusion of that curve along FreeCAD's direction where it lies.
+    let xml = document(&[
+        (
+            "Part::Helix",
+            "Coil",
+            format!(
+                "{}{}{}{}{}{}{}",
+                float("Pitch", 5.0),
+                float("Height", 20.0),
+                float("Radius", 10.0),
+                float("Angle", 0.0),
+                enumeration("LocalCoord", 1),
+                placement([5.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.0),
+                shape("Coil.brp")
+            ),
+        ),
+        (
+            "Part::Extrusion",
+            "Ribbon",
+            part_extrusion("Coil", false, 0, [0.0, 0.0, 1.0], &float("LengthFwd", 2.0)),
+        ),
+    ]);
+    let file = fcstd(
+        &xml,
+        None,
+        &[
+            ("Coil.brp", b"0 coil"),
+            ("CoilExtrusion.brp", b"1 ribbon,sheet"),
+        ],
+    );
+    let (doc, report) = import_with(file, Vec::new(), MockKernel::default(), false);
+    let ribbon = feature(&report, "Ribbon");
+    // (mitcad#2896) The Helix Curve has the Part helix's sizes: nothing of
+    // FreeCAD's definition is left out.
+    assert_eq!(ribbon.outcome, ObjectOutcome::Parametric, "{ribbon:?}");
+    assert_eq!(ribbon.mitcad, "extrude", "{ribbon:?}");
+    assert!(
+        ribbon.notes.iter().any(|n| n
+            == "walls of one helix, a surface extrusion of a 3D sketch's curves along the \
+                direction"),
+        "{ribbon:?}"
+    );
+    let defs = defs_of(&doc, &report, "Ribbon");
+    let types: Vec<&str> = defs.iter().map(|d| d["type"].as_str().unwrap()).collect();
+    assert_eq!(
+        types,
+        ["helix_curve", "spatial_sketch", "extrude"],
+        "{defs:?}"
+    );
+    let near = |v: &serde_json::Value, want: [f64; 3]| {
+        let got: Vec<f64> = v
+            .as_array()
+            .unwrap_or_else(|| panic!("no vector: {v}"))
+            .iter()
+            .map(|x| number(&doc, x))
+            .collect();
+        got.len() == 3 && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-12)
+    };
+    let helix = &defs[0];
+    assert!(near(&helix["axis"]["origin"], [5.0, 0.0, 0.0]), "{helix}");
+    assert!(
+        near(&helix["axis"]["direction"], [0.0, 0.0, 1.0]),
+        "{helix}"
+    );
+    assert_eq!(number(&doc, &helix["radius"]), 10.0, "{helix}");
+    assert_eq!(number(&doc, &helix["pitch"]), 5.0, "{helix}");
+    assert!(
+        (number(&doc, &helix["revolutions"]) - 4.0).abs() < 1e-12,
+        "{helix}"
+    );
+    assert_eq!(helix["left_handed"], true, "{helix}");
+    assert!(helix.get("start_angle").is_none(), "{helix}");
+    let curve = &defs[1]["curves"][0];
+    assert_eq!(curve["type"], "reference", "{curve}");
+    let helix_uid = &ribbon.features[0];
+    assert_eq!(curve["source"]["feature"], json!(helix_uid), "{curve}");
+    let extrude = &defs[2];
+    assert_eq!(extrude["surface"], true, "{extrude}");
+    assert_eq!(
+        extrude["curves"]["curves"],
+        json!([curve["id"]]),
+        "{extrude}"
+    );
+    assert!(near(&extrude["direction"], [0.0, 0.0, 1.0]), "{extrude}");
+    assert_eq!(
+        number(&doc, &extrude["extent"]["distance"]),
+        2.0,
+        "{extrude}"
+    );
+    for uid in &ribbon.features {
+        let status = doc.status(feature_uid(uid));
+        assert!(
+            status.and_then(|s| s.error()).is_none(),
+            "{uid}: {status:?}"
+        );
+    }
+}
+
+#[test]
+fn a_part_helix_extrusion_s_helix_curve_follows_the_helix_s_expressions() {
+    // (mitcad#2896) A Part helix whose Pitch and Height VarSet values
+    // drive (5 and 20), at radius 10, extruded 2 up: its Helix Curve's
+    // pitch is the pitch parameter, its turns Height / Pitch, its radius
+    // FreeCAD's number; a change of the pitch parameter changes the
+    // helix the extrusion is made of.
+    let xml = document(&[
+        (
+            "App::VarSet",
+            "VarSet",
+            format!(
+                "{}{}",
+                variable("P", "Length", "<Float value=\"5\"/>"),
+                variable("H", "Length", "<Float value=\"20\"/>")
+            ),
+        ),
+        (
+            "Part::Helix",
+            "Coil",
+            format!(
+                "{}{}{}{}{}{}",
+                float("Pitch", 5.0),
+                float("Height", 20.0),
+                float("Radius", 10.0),
+                placement([0.0; 3], [0.0, 0.0, 1.0], 0.0),
+                expressions(&[(".Pitch", "VarSet.P"), (".Height", "VarSet.H")]),
+                shape("Coil.brp")
+            ),
+        ),
+        (
+            "Part::Extrusion",
+            "Ribbon",
+            part_extrusion("Coil", false, 0, [0.0, 0.0, 1.0], &float("LengthFwd", 2.0)),
+        ),
+    ]);
+    let file = fcstd(
+        &xml,
+        None,
+        &[
+            ("Coil.brp", b"0 coil"),
+            ("CoilExtrusion.brp", b"1 ribbon,sheet"),
+        ],
+    );
+    let (mut doc, report) = import_with(file, Vec::new(), MockKernel::default(), false);
+    let ribbon = feature(&report, "Ribbon");
+    assert_eq!(ribbon.outcome, ObjectOutcome::Parametric, "{ribbon:?}");
+    for (path, name) in [(".Pitch", "P"), (".Height", "H")] {
+        let row = expression_row(&report, "Coil", path);
+        assert_eq!(row.outcome, ExpressionOutcome::Expression, "{row:?}");
+        assert_eq!(row.mitcad.as_deref(), Some(name), "{row:?}");
+    }
+    let defs = defs_of(&doc, &report, "Ribbon");
+    let helix = &defs[0];
+    assert_eq!(helix["type"], "helix_curve", "{helix}");
+    // The parameter itself, or a value whose expression is it.
+    let follows = |v: &serde_json::Value, want: &str| {
+        v.as_str() == Some(want) || expression_of(&doc, v) == want
+    };
+    assert!(follows(&helix["pitch"], "P"), "{helix}");
+    assert!(follows(&helix["revolutions"], "H / P"), "{helix}");
+    assert_eq!(number(&doc, &helix["pitch"]), 5.0, "{helix}");
+    assert_eq!(number(&doc, &helix["revolutions"]), 4.0, "{helix}");
+    assert_eq!(number(&doc, &helix["radius"]), 10.0, "{helix}");
+    // The pitch parameter changed: 5 turns of 4 at radius 10.
+    doc.set_parameter_expression("P", "4 mm", None).unwrap();
+    let helix_uid = feature_uid(&ribbon.features[0]);
+    let made = doc.feature_curve(helix_uid).expect("a curve");
+    let [piece] = made.as_slice() else {
+        panic!("one piece: {made:?}");
+    };
+    let mitcad_model::Curve3::Helix {
+        radius,
+        pitch,
+        start,
+        end,
+        ..
+    } = &piece.curve
+    else {
+        panic!("an exact helix: {:?}", piece.curve);
+    };
+    assert!((radius - 10.0).abs() < 1e-12, "{piece:?}");
+    assert!((pitch.abs() - 4.0).abs() < 1e-12, "{piece:?}");
+    assert!(
+        ((end - start).abs() - 5.0 * std::f64::consts::TAU).abs() < 1e-9,
+        "{piece:?}"
+    );
+    for uid in &ribbon.features {
+        let status = doc.status(feature_uid(uid));
+        assert!(
+            status.and_then(|s| s.error()).is_none(),
+            "{uid}: {status:?}"
+        );
+    }
+}
+
+#[test]
+fn a_helix_curve_of_a_helix_is_the_helix_exactly() {
+    // (mitcad#2856) A helix's Helix Curve about a fixed axis gives the
+    // helix back: right-handed and left-handed, starting part of a turn
+    // round from its x axis, about a tilted axis.
+    use mitcad_model::Curve3;
+    let tilt = 0.6_f64;
+    let axis = [0.0, tilt.sin(), tilt.cos()];
+    let x_axis = [1.0, 0.0, 0.0];
+    let at = |c: &Curve3, t: f64| -> [f64; 3] {
+        let Curve3::Helix {
+            center,
+            axis,
+            x_axis,
+            radius,
+            pitch,
+            ..
+        } = c
+        else {
+            panic!("not a helix: {c:?}");
+        };
+        let y = mitcad_import_base::geom::cross(*axis, *x_axis);
+        std::array::from_fn(|i| {
+            center[i]
+                + radius * (t.cos() * x_axis[i] + t.sin() * y[i])
+                + pitch * t / std::f64::consts::TAU * axis[i]
+        })
+    };
+    for pitch in [4.0, -4.0] {
+        let helix = Curve3::Helix {
+            center: [1.0, 2.0, 3.0],
+            axis,
+            x_axis,
+            radius: 6.0,
+            pitch,
+            start: 0.7,
+            end: 0.7 + 2.5 * std::f64::consts::TAU,
+        };
+        let def = part::helix_curve(&helix).unwrap();
+        assert_eq!(def["type"], "helix_curve", "{def}");
+        assert_eq!(def.get("left_handed").is_some(), pitch < 0.0, "{def}");
+        let mut doc = Document::new(MockKernel::default());
+        let def: FeatureDef<mitcad_model::ValueInput> = serde_json::from_value(def).unwrap();
+        let uid = doc.add_feature(&def, None).unwrap().uid;
+        let made = doc.feature_curve(uid).expect("a curve");
+        let [piece] = made.as_slice() else {
+            panic!("one piece: {made:?}");
+        };
+        let (start, end) = match &piece.curve {
+            Curve3::Helix { start, end, .. } => (*start, *end),
+            other => panic!("an exact helix: {other:?}"),
+        };
+        for k in 0..=10 {
+            let f = f64::from(k) / 10.0;
+            let theirs = at(&helix, 0.7 + f * 2.5 * std::f64::consts::TAU);
+            let ours = at(&piece.curve, start + f * (end - start));
+            for i in 0..3 {
+                assert!((theirs[i] - ours[i]).abs() < 1e-9, "{theirs:?} {ours:?}");
+            }
+        }
+    }
+    // Not a helix: refused in words.
+    let line = Curve3::Line {
+        start: [0.0; 3],
+        end: [1.0, 0.0, 0.0],
+    };
+    assert!(part::helix_curve(&line).is_err());
+}
+
+#[test]
+fn the_walls_note_counts_in_words() {
+    // (mitcad#2856) One reads as one, none is left out.
+    assert_eq!(
+        part::walls_note(0, 0, 1),
+        "walls of one helix, a surface extrusion of a 3D sketch's curves along the direction"
+    );
+    assert_eq!(
+        part::walls_note(1, 2, 0),
+        "walls of edges in one plane, a surface extrusion along the direction, and of 2 \
+         splines in no plane, a surface extrusion of a 3D sketch's curves along the direction"
+    );
+    assert_eq!(
+        part::walls_note(3, 1, 2),
+        "walls of edges in 3 planes, each a surface extrusion along the direction, and of one \
+         spline in no plane and 2 helices, a surface extrusion of a 3D sketch's curves along \
+         the direction"
+    );
+    assert_eq!(
+        part::walls_note(2, 0, 0),
+        "walls of edges in 2 planes, each a surface extrusion along the direction"
+    );
 }
 
 // Inactive constraints and dimensions (mitcad#721).
@@ -9200,4 +9636,195 @@ fn a_coordinate_system_nothing_uses_is_skipped_its_planes_are_not() {
         let it = item(&report, name);
         assert_eq!(it.outcome, ObjectOutcome::Included, "{it:?}");
     }
+}
+
+#[test]
+fn freecad_0_21_growing_helices_take_its_construction() {
+    // mitcad#2818: FreeCAD 0.21 builds a growing helix along another path
+    // and frame than 1.0 and 1.1, so a file it saved gets its construction:
+    // a reversed helix narrowing at 8 degrees and a left-handed one growing
+    // 0.5 a turn (Mode height-turns-growth), as in the files that fell back.
+    let body = |name: &str, profile: &str, helix: &str| {
+        (
+            "PartDesign::Body",
+            name.to_owned(),
+            format!(
+                "{}{}{}",
+                shape(&format!("{name}.brp")),
+                links("Group", "App::PropertyLinkList", &[profile, helix]),
+                link("Tip", helix)
+            ),
+        )
+    };
+    let objects = [
+        body("Narrowing", "NarrowingProfile", "NarrowingHelix"),
+        (
+            "Sketcher::SketchObject",
+            "NarrowingProfile".to_owned(),
+            geometry(&[round([10.0, 80.0], 1.0)]),
+        ),
+        (
+            "PartDesign::AdditiveHelix",
+            "NarrowingHelix".to_owned(),
+            format!(
+                "{}{}{}{}{}{}{}{}",
+                link_sub("Profile", "NarrowingProfile", &[]),
+                link_sub("ReferenceAxis", "NarrowingProfile", &["V_Axis"]),
+                float("Pitch", 4.0),
+                float("Height", 12.0),
+                float("Angle", -8.0),
+                flag("Reversed", true),
+                enumeration("Mode", 0),
+                shape("NarrowingHelix.brp")
+            ),
+        ),
+        body("GrowingLeft", "GrowingLeftProfile", "GrowingLeftHelix"),
+        (
+            "Sketcher::SketchObject",
+            "GrowingLeftProfile".to_owned(),
+            geometry(&[round([8.0, 120.0], 1.0)]),
+        ),
+        (
+            "PartDesign::AdditiveHelix",
+            "GrowingLeftHelix".to_owned(),
+            format!(
+                "{}{}{}{}{}{}{}{}",
+                link_sub("Profile", "GrowingLeftProfile", &[]),
+                link_sub("ReferenceAxis", "GrowingLeftProfile", &["V_Axis"]),
+                float("Height", 15.0),
+                float("Turns", 3.0),
+                float("Growth", 0.5),
+                flag("LeftHanded", true),
+                enumeration("Mode", 3),
+                shape("GrowingLeftHelix.brp")
+            ),
+        ),
+    ];
+    let objects: Vec<(&str, &str, String)> = objects
+        .iter()
+        .map(|(t, n, p)| (*t, n.as_str(), p.clone()))
+        .collect();
+    let files: &[(&str, &[u8])] = &[
+        ("Narrowing.brp", b"5 narrowing"),
+        ("NarrowingHelix.brp", b"5 narrowing helix"),
+        ("GrowingLeft.brp", b"5 growing"),
+        ("GrowingLeftHelix.brp", b"5 growing helix"),
+    ];
+    let saved_by = |version: &str| {
+        let xml = document(&objects).replace("1.0R39319 (Git)", version);
+        let (doc, report) = import_with(
+            fcstd(&xml, None, files),
+            Vec::new(),
+            MockKernel::default(),
+            false,
+        );
+        let def = |name: &str| {
+            let it = feature(&report, name);
+            assert_eq!(it.outcome, ObjectOutcome::Parametric, "{it:?}");
+            defs_of(&doc, &report, name).pop().unwrap()
+        };
+        (def("NarrowingHelix"), def("GrowingLeftHelix"))
+    };
+    let (narrowing, left) = saved_by("0.21R33771 (Git)");
+    // Reversed: down the axis; narrowing: the pitch times the tangent of
+    // the angle; left-handed, growing by the file's growth.
+    assert_eq!(narrowing["type"], "helix", "{narrowing}");
+    assert_eq!(narrowing["flip"], true, "{narrowing}");
+    assert_eq!(narrowing["construction"], "freecad_0_21", "{narrowing}");
+    assert_eq!(left["left_handed"], true, "{left}");
+    assert_eq!(left["construction"], "freecad_0_21", "{left}");
+    // The same helices saved by 1.0 (and 1.1) take 1.0's construction.
+    let (narrowing, left) = saved_by("1.0R39319 (Git)");
+    assert_eq!(narrowing["construction"], "freecad", "{narrowing}");
+    assert_eq!(left["construction"], "freecad", "{left}");
+    // The rule: before 1.0 (a known version) 0.21's.
+    use mitcad_freecad::version::Version;
+    for (text, construction) in [
+        ("0.21R33771 (Git)", "freecad_0_21"),
+        ("0.20.2R29603 (Git)", "freecad_0_21"),
+        ("1.0.2R39319 (Git)", "freecad"),
+        ("1.1.4R44000 (Git)", "freecad"),
+        ("", "freecad"),
+    ] {
+        assert_eq!(
+            features::helix_construction(&Version::parse(text)),
+            construction,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_symmetry_about_a_point_is_the_symmetry_about_a_center() {
+    // (mitcad#3455) FreeCAD's Symmetric of two points about a third point
+    // is MitCad's Symmetry about a center: no construction line, no
+    // Midpoint. Two lines' ends a half turn apart about the origin, and two
+    // points about a sketch point.
+    let sketch = format!(
+        "{}{}{}",
+        placement([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.0),
+        geometry(&[
+            segment([2.0, 1.0], [6.0, 4.0], false),
+            segment([-6.0, -4.0], [-2.0, -1.0], false),
+            sketch_point([10.0, 0.0], false),
+            sketch_point([14.0, 2.0], false),
+            sketch_point([6.0, -2.0], false),
+        ]),
+        constraints(&[
+            constrain(14, 0.0, &[(0, 1), (1, 2), (-1, 1)], "", true),
+            constrain(14, 0.0, &[(0, 2), (1, 1), (-1, 1)], "", true),
+            constrain(14, 0.0, &[(3, 1), (4, 1), (2, 1)], "", true),
+        ])
+    );
+    let xml = document(&[("Sketcher::SketchObject", "Turned", sketch)]);
+    let (doc, report) = import_with(
+        fcstd(&xml, None, &[]),
+        Vec::new(),
+        MockKernel::default(),
+        false,
+    );
+    let s = &report.sketches[0];
+    assert_eq!(s.outcome, ObjectOutcome::Parametric, "{s:?}");
+    assert!(s.dropped.is_empty(), "{:?}", s.dropped);
+    let def = sketch_def(&doc, &report, "Turned");
+    let entities = def["entities"].as_array().unwrap();
+    assert!(
+        entities.iter().all(|e| e["construction"] != true),
+        "no helper line: {entities:?}"
+    );
+    let id_at = |at: [f64; 2]| -> serde_json::Value {
+        let close = |e: &serde_json::Value, key: &str| {
+            e[key].as_array().is_some_and(|v| {
+                (v[0].as_f64().unwrap() - at[0]).abs() < 1e-9
+                    && (v[1].as_f64().unwrap() - at[1]).abs() < 1e-9
+            })
+        };
+        entities
+            .iter()
+            .find(|e| e["type"] == "point" && close(e, "at"))
+            .map(|e| e["id"].clone())
+            .unwrap_or_else(|| panic!("no point at {at:?}: {entities:?}"))
+    };
+    let root = id_at([0.0, 0.0]);
+    let constraints = def["constraints"].as_array().unwrap();
+    assert!(
+        constraints.iter().all(|c| c["type"] != "midpoint"),
+        "{constraints:?}"
+    );
+    let symmetric: Vec<&serde_json::Value> = constraints
+        .iter()
+        .filter(|c| c["type"] == "symmetric")
+        .collect();
+    assert_eq!(symmetric.len(), 3, "{constraints:?}");
+    // About the origin's point, then about the sketch point.
+    assert_eq!(symmetric[0]["axis"], root, "{:?}", symmetric[0]);
+    assert_eq!(symmetric[1]["axis"], root, "{:?}", symmetric[1]);
+    assert_eq!(
+        symmetric[2]["axis"],
+        id_at([10.0, 0.0]),
+        "{:?}",
+        symmetric[2]
+    );
+    assert_eq!(symmetric[2]["a"], id_at([14.0, 2.0]), "{:?}", symmetric[2]);
+    assert_eq!(symmetric[2]["b"], id_at([6.0, -2.0]), "{:?}", symmetric[2]);
 }

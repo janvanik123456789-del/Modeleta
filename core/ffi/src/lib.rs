@@ -4,7 +4,7 @@
 //! library (`kernel`).
 //!
 //! The application talks to the document with JSON commands and queries
-//! (`core/model-api/src/commands.md`) and gets geometry as shared `Shape`
+//! (`core/model-api/src/reference/README.md`) and gets geometry as shared `Shape`
 //! handles, so a new command needs no change here.
 
 pub mod kernel;
@@ -113,6 +113,10 @@ use mcp::{
 use mcp::{mcp_check_refs, mcp_resolve_entry};
 // Live MCP's print libraries with the user's preference (mitcad#2224).
 use mcp::mcp_uses_print_library;
+// Live MCP's long queries as model jobs (mitcad#2540).
+use mcp::mcp_query_job;
+// Live MCP's model_import, by path or inline (mitcad#4405).
+use mcp::{mcp_import_done, mcp_import_plan};
 // The rolled-back features evaluated in the background (mitcad#1267).
 mod background;
 use background::BackgroundRun;
@@ -123,15 +127,40 @@ use command_memory::guard_command_memory;
 use mcp::run_mcp_raytraced;
 // The component browser's zip downloads (mitcad#1579).
 mod web_downloads;
-use web_downloads::{zip_extract, zip_list};
+use web_downloads::{copy_web_gltf_resources, zip_extract, zip_list, zip_web_extract};
 // Kernel calls given up by a Cancel or the time limit (mitcad#1917).
 use kernel::abandon::bridge::{kernel_time_limit, set_kernel_time_limit, set_test_kernel_hang};
+// MitCad Cloud projects (mitcad#1957).
+mod cloud;
+use cloud::{cloud_command, cloud_set_app_version, cloud_test_server};
 // Edit in Place: a linked component edited inside its holder (mitcad#2321).
 mod edit_in_place;
-use edit_in_place::{begin_edit_in_place, finish_edit_in_place, linked_saved_in_place};
+use edit_in_place::{begin_edit_in_place, finish_edit_in_place};
 // What a tutorial's page reads of its design (mitcad#2371).
 mod tutorial_bridge;
 use tutorial_bridge::tutorial_query;
+// The view's display normals of mesh bodies (mitcad#2795; a bridge of its
+// own, mitcad_bridge/mesh_shading.h).
+mod mesh_shading;
+// The .sldprt and .sldasm import (mitcad#2929): bodies and assembly
+// structure.
+mod sldprt_import;
+use sldprt_import::{sldprt_report_passes, sldprt_report_text, sldprt_write_test_files};
+// A .sldprt part's feature history replayed (mitcad#2930).
+mod sldprt_history;
+// A .sldasm assembly's mates as joints (mitcad#2930) are
+// `mitcad_import_sldprt::mates`, where their tests run (mitcad#4444).
+// The conversation saved with a design (mitcad#3289).
+mod conversation;
+// Export Drawing Pack: a project's deliverables in one run (mitcad#3493).
+mod pack;
+use pack::pack_file_names;
+// The command line tool's saves draw a design's missing preview
+// (mitcad#5009).
+mod drawn_preview;
+// The assembly imports' walk on a thread with a stack of its own
+// (mitcad#4325).
+mod assembly_stack;
 
 #[cxx::bridge(namespace = "mitcad")]
 mod ffi {
@@ -258,6 +287,9 @@ mod ffi {
         fn set_mcp_print_library_policy(self: &mut LiveMcpSession, allowed: bool);
         /// Whether a command uses the print libraries (mitcad#2224).
         fn mcp_uses_print_library(request: &str) -> bool;
+        /// The name of a live query that runs as a model job (mitcad#2540),
+        /// empty for one read inline.
+        fn mcp_query_job(request: &str) -> String;
         /// Guided tutorials (mitcad#2012): the live guide step resource (the
         /// notification to send, or empty).
         fn set_mcp_guide(self: &mut LiveMcpSession, state: &str) -> Result<String>;
@@ -265,6 +297,26 @@ mod ffi {
         /// ui_dialog listed and accepted, only in a run started with
         /// --mcp-folder and never for the chat's own connection.
         fn set_mcp_input_tools(self: &mut LiveMcpSession, allowed: bool);
+        /// MitCad Cloud available (mitcad#3221): off, the tools that exist
+        /// only for it (cloud_publish_suggest) are neither listed nor
+        /// accepted, as unknown tools.
+        fn set_mcp_cloud_tools(self: &mut LiveMcpSession, available: bool);
+        /// Scene-aware navigation (mitcad#3224): the live camera resource,
+        /// given at most once per drawn frame (the notification to send, or
+        /// empty).
+        fn set_mcp_camera(self: &mut LiveMcpSession, state: &str) -> Result<String>;
+        /// The working context for controllers (mitcad#4989): the live
+        /// resource mitcad://ui-context, the tab and the sketch editing of
+        /// the design the client uses (the notification to send, or empty).
+        fn set_mcp_ui_context(self: &mut LiveMcpSession, state: &str) -> Result<String>;
+        /// Live model_import (mitcad#4405): the call checked; for a path
+        /// `{"path", "extensions", "command"}` (the application checks the
+        /// path against its folders for designs and puts it into the
+        /// import_file `command`), for bytes sent inline
+        /// `{"temporary", "filename", "command"}`: the bytes written to a
+        /// private file, which mcp_import_done removes after the import.
+        fn mcp_import_plan(arguments: &str) -> Result<String>;
+        fn mcp_import_done(temporary: &str);
 
         fn new_document() -> Box<Document>;
         /// A new, empty design: Root and an empty component Component1,
@@ -274,19 +326,53 @@ mod ffi {
         /// named (`mm`, `cm`, `m`, `in`, `ft`, as set_units reads it;
         /// mitcad#1036): no undo step, not modified.
         fn new_design_document_in(unit: &str) -> Result<Box<Document>>;
+        fn new_design_document_from_preset(unit: &str, preset: &str) -> Result<Box<Document>>;
+        /// A new, empty design as new_design_document_from_preset (an
+        /// empty `preset` is hybrid) with `sketch_display` as its sketch
+        /// display (mitcad#3618: the preferences for new designs, a JSON
+        /// object of the file's fields `sketch_length_decimals`,
+        /// `sketch_length_trim`, `sketch_angle_decimals`,
+        /// `sketch_angle_trim`; empty: as before): no undo step, not
+        /// modified.
+        fn new_design_document_with(
+            unit: &str,
+            preset: &str,
+            sketch_display: &str,
+        ) -> Result<Box<Document>>;
+        /// The preset of the design in the file at `path` (mitcad#3547:
+        /// the design lists' icons), read from its saved policies and
+        /// structure without loading it: `hybrid`, `assembly`, `part`, or
+        /// empty for a custom layout; an error when the file cannot be read
+        /// or is no design file. Nothing is computed; for any thread.
+        fn design_preset_of_file(path: &str) -> Result<String>;
+        /// The user's own design presets (mitcad#4973): a JSON list of
+        /// {`name`, `policy`}, which every document and project command of
+        /// the process then knows by name (set_policy's and new_design's
+        /// `preset`, the new designs' presets). An error, nothing changed,
+        /// when the list is not valid.
+        fn set_own_design_presets(json: &str) -> Result<()>;
+        /// Gives the document the design policy of the project the file or
+        /// folder at `path` is in, none outside a project (mitcad#4973):
+        /// after Save As, a new design in a project and a change of the
+        /// project's settings (opening a design file does it by itself).
+        /// Returns the project_policy query's answer.
+        fn use_project_policy(self: &mut Document, path: &str) -> Result<String>;
         /// The temperature unit the user prefers, `C` or `F` (mitcad#1213):
         /// every temperature of materials shown follows it (parts lists and
         /// bills of materials too, and the queries that are given none).
         fn set_temperature_unit(unit: &str) -> Result<()>;
         /// Preferences › Sketch › Hide a sketch when a feature uses it
-        /// (mitcad#2393), on by default: off, every document's `command`
+        /// (mitcad#2393, mitcad#3414): `none`, `all` (at start) or
+        /// `non_construction`. With `none` every document's `command`
         /// keeps a shown planar sketch shown when a feature first uses
-        /// it (its light bulb set in the command's undo step); a file's
-        /// import is not affected. For the whole process, at start and
-        /// when the preference changes.
-        fn set_hide_used_sketches(hide: bool);
-        /// The value set_hide_used_sketches set last (true at start).
-        fn hide_used_sketches() -> bool;
+        /// it (its light bulb set in the command's undo step), with
+        /// `non_construction` while construction features are all that
+        /// use it; a file's import is not affected. For the whole
+        /// process, at start and when the preference changes; another
+        /// value is taken as `all`, the default.
+        fn set_used_sketch_hiding(mode: &str);
+        /// The value set_used_sketch_hiding set last (`all` at start).
+        fn used_sketch_hiding() -> String;
         /// A 60 x 40 x 20 mm block (Sketch1, Extrude1), used by tests.
         fn new_demo_document() -> Box<Document>;
         /// Reads a design file (.mitcad JSON, version 1, 2 or 3; the
@@ -318,6 +404,16 @@ mod ffi {
         /// took, a line "Timing steps[i] <name>: <ms> ms" per step
         /// (mitcad-cli run --timings), then run_script's lines.
         fn run_script_timings(self: &mut Document, json: &str) -> Result<String>;
+        /// Runs a script as run_script (with `timings`, run_script_timings)
+        /// does and returns two texts (mitcad-cli run --answers,
+        /// mitcad#4331): what that function returns, and each step's
+        /// answer in the order of the steps as a JSON array (a command's
+        /// or a preview's result, null for a comment or an expectation).
+        fn run_script_answers(
+            self: &mut Document,
+            json: &str,
+            timings: bool,
+        ) -> Result<Vec<String>>;
         /// The design's timeline as a script (mitcad-cli export-script,
         /// mitcad#2245), up to `upto` ("marker", a feature's uid or name;
         /// empty: every feature). Without `path` the script itself; with
@@ -341,6 +437,11 @@ mod ffi {
         /// reference with the key means (the best match when the key changed
         /// with the sketch, as features find it).
         fn profile_shape(self: &Document, sketch: &str, region: &str) -> SharedPtr<Shape>;
+        /// What profile_shape builds its face from (the sketch's frame and
+        /// the region's pieces), hashed: the same while the face would be,
+        /// empty when there is no such region. The app keeps the faces it
+        /// built by it (mitcad#2719).
+        fn profile_stamp(self: &Document, sketch: &str, region: &str) -> String;
         /// A body after the previewed command, or null.
         fn preview_body_shape(self: &Document, uid: &str) -> SharedPtr<Shape>;
         /// The tool body of the previewed feature, or null.
@@ -351,10 +452,10 @@ mod ffi {
         /// section, compare_step, datums) as text or pretty JSON.
         fn analysis(self: &Document, query: &str, json: bool) -> Result<String>;
         /// A shape for display: a datum, a section, a clipped body or the
-        /// overlap of two bodies (commands.md); null when there is none.
+        /// overlap of two bodies (reference/assemblies.md); null when there is none.
         fn analysis_shape(self: &Document, request: &str) -> Result<SharedPtr<Shape>>;
         /// Several bodies clipped at one plane, as the `clip` shape clips
-        /// each, worked out together on all cores (commands.md,
+        /// each, worked out together on all cores (reference/assemblies.md,
         /// `analysis_clips`; mitcad#438).
         fn analysis_clips(self: &Document, request: &str) -> Result<Box<ClippedBodies>>;
         /// `analysis_clips`' results, one per body in the request's order.
@@ -394,38 +495,38 @@ mod ffi {
 
         /// Adds a base feature holding the shapes as bodies; `json` may give
         /// its name, source, operation, participants and the bodies' names
-        /// and colours (commands.md). Returns the feature and its bodies.
+        /// and colours (reference/README.md). Returns the feature and its bodies.
         fn add_base_feature(self: &mut Document, shapes: &ShapeList, json: &str) -> Result<String>;
         /// Imports the bodies of an .f3d or .f3z file without
         /// history, one base feature per body; returns a JSON report.
         fn import_f3d(self: &mut Document, path: &str, json: &str) -> Result<String>;
         /// Imports an .f3d design with its timeline replayed as Mitcad
-        /// features (T1; options in commands.md, `import_f3d`); returns the
+        /// features (T1; options in reference/import-export.md, `import_f3d`); returns the
         /// import report as JSON, or text with `{"text": true}`.
         fn import_f3d_timeline(self: &mut Document, path: &str, json: &str) -> Result<String>;
         /// Imports a FreeCAD .FCStd document: its stored bodies in its
-        /// structure (options in commands.md, `import_fcstd`); returns the
+        /// structure (options in reference/import-export.md, `import_fcstd`); returns the
         /// import report as JSON, or text with `{"text": true}`.
         fn import_fcstd(self: &mut Document, path: &str, json: &str) -> Result<String>;
         /// Imports the bodies stored in an .ipt part file as base features
-        /// (options in commands.md, `import_ipt`); returns the import
+        /// (options in reference/import-export.md, `import_ipt`); returns the import
         /// report as JSON, or text with `{"text": true}`.
         fn import_ipt(self: &mut Document, path: &str, json: &str) -> Result<String>;
         /// Imports an .iam assembly: its occurrences as components and
         /// occurrences, each part with the .ipt import (options in
-        /// commands.md, `import_iam`); returns the import report as JSON,
+        /// reference/import-export.md, `import_iam`); returns the import report as JSON,
         /// or text with `{"text": true}`.
         fn import_iam(self: &mut Document, path: &str, json: &str) -> Result<String>;
         /// Imports an IFC file (.ifc, .ifczip): its spatial structure as
         /// components and its elements' shapes as features and bodies
-        /// (options in commands.md, `import_ifc`); returns the import report
+        /// (options in reference/import-export.md, `import_ifc`); returns the import report
         /// as JSON, or text with `{"text": true}`.
         fn import_ifc(self: &mut Document, path: &str, json: &str) -> Result<String>;
         /// The IFC reader's test building (`mitcad_ifc::testdata`), for
         /// `mitcad-cli import-ifc --write-test`.
         fn ifc_test_building() -> String;
         /// Imports an .rvt project's elements, one component per level,
-        /// or reads an .rfa family's metadata (options in commands.md,
+        /// or reads an .rfa family's metadata (options in reference/import-export.md,
         /// `import_rvt`); returns the import report as JSON, or text with
         /// `{"text": true}`.
         fn import_rvt(self: &mut Document, path: &str, json: &str) -> Result<String>;
@@ -437,7 +538,7 @@ mod ffi {
         /// (mitcad#275).
         fn rvt_write_building_test(dir: &str) -> Result<()>;
         /// Imports a .solidcraft design with its history (mitcad#450; options in
-        /// commands.md, `import_solidcraft`); returns the import report as
+        /// reference/import-export.md, `import_solidcraft`); returns the import report as
         /// JSON, or text with `{"text": true}`.
         fn import_solidcraft(self: &mut Document, path: &str, json: &str) -> Result<String>;
         /// "Not a SolidCraft design: …" for a .sc file whose format key is
@@ -446,7 +547,7 @@ mod ffi {
         fn solidcraft_file_check(path: &str) -> String;
         /// Imports a .dwg drawing's 3D content: its solids and meshes as
         /// bodies, its blocks as components with their occurrences
-        /// (options in commands.md, `import_dwg`); returns the import
+        /// (options in reference/import-export.md, `import_dwg`); returns the import
         /// report as JSON, or text with `{"text": true}`.
         fn import_dwg(self: &mut Document, path: &str, json: &str) -> Result<String>;
         /// Writes the .dwg reader's test drawing in a version (`R2000`,
@@ -459,7 +560,7 @@ mod ffi {
         fn dwg_report_passes(json: &str) -> bool;
         /// Imports a .3dm model: its B-reps, extrusions, surfaces and
         /// meshes as bodies by layer, its blocks as components with their
-        /// occurrences (options in commands.md, `import_3dm`); returns the
+        /// occurrences (options in reference/import-export.md, `import_3dm`); returns the
         /// import report as JSON, or text with `{"text": true}`.
         fn import_3dm(self: &mut Document, path: &str, json: &str) -> Result<String>;
         /// Writes the .3dm reader's sample model, or a test case of its
@@ -473,6 +574,20 @@ mod ffi {
         /// sample scene around B-reps OCCT wrote, or a test case (`newer`:
         /// a format version newer than the reader knows; empty for none).
         fn serp_write_test_file(path: &str, test_case: &str) -> Result<()>;
+        /// Imports a .sldprt part's bodies (its active configuration, or
+        /// `configuration`) or a .sldasm assembly's components with their
+        /// parts' bodies (options in reference/import-export.md, `import_sldprt`,
+        /// mitcad#2929); returns the import report as JSON, or text with
+        /// `{"text": true}`.
+        fn import_sldprt(self: &mut Document, path: &str, json: &str) -> Result<String>;
+        /// Writes the .sldprt/.sldasm reader's test files into a folder
+        /// (`Block.SLDPRT`, `Pin.sldprt`, `Imported.sldprt`, `Sub.SLDASM`,
+        /// `Top.SLDASM`; tests).
+        fn sldprt_write_test_files(dir: &str) -> Result<()>;
+        /// The text form of an `import_sldprt` report given as JSON.
+        fn sldprt_report_text(json: &str) -> String;
+        /// Whether an `import_sldprt` report given as JSON passes its checks.
+        fn sldprt_report_passes(json: &str) -> bool;
     }
 
     // Background computation (P7, jobs.rs): the application computes a
@@ -627,6 +742,12 @@ mod ffi {
         /// Reads the design file at `path`, a version 3 file's B-rep data
         /// from the store of the project it is in. Nothing is computed.
         fn load_design(path: &str) -> Result<Box<Document>>;
+        /// A model with drawings kept in a file of their own (Modeleta).
+        fn load_design_with_drawings(path: &str, drawings: &str) -> Result<Box<Document>>;
+        fn drawings_json(self: &Document) -> String;
+        fn model_changed(self: &Document) -> bool;
+        fn rebase_model(self: &mut Document);
+        fn merge_drawings(self: &mut Document, drawings: &str) -> Result<usize>;
         /// The same with the file's text read by the caller.
         fn load_document_at(json: &str, path: &str) -> Result<Box<Document>>;
         /// Writes the design file to `path`, whole or not at all, in
@@ -643,6 +764,15 @@ mod ffi {
         /// one it has.
         fn save_design_stamped(
             self: &Document,
+            path: &str,
+            format: &str,
+            preview: &[u8],
+        ) -> Result<String>;
+        /// Save As for an already named design, keeping relative links at
+        /// their original targets if its folder changes.
+        fn save_design_as_stamped(
+            self: &mut Document,
+            previous: &str,
             path: &str,
             format: &str,
             preview: &[u8],
@@ -673,7 +803,7 @@ mod ffi {
         /// by `author` ("Name <email>", or "" for git's configured author).
         /// Returns JSON {"root", "branch", "commit", "written", ...}.
         fn init_project_history(dir: &str, author: &str) -> Result<String>;
-        /// Runs a version history command (JSON, commands.md "Version
+        /// Runs a version history command (JSON, reference/documents.md "Version
         /// history": commit, history, read_version, restore, changes,
         /// status, identity, resolve, info; "Comparison of versions":
         /// diff); returns its result.
@@ -695,7 +825,7 @@ mod ffi {
     }
 
     // Comparison of versions (P12c, diff.rs): what differs between two
-    // designs in the model's terms (commands.md "Comparison of versions").
+    // designs in the model's terms (reference/documents.md "Comparison of versions").
 
     extern "Rust" {
         /// What differs from document `from` to document `to` (their
@@ -708,7 +838,7 @@ mod ffi {
 
     // Remote repositories (P12 remote, remote.rs): the version history
     // shared through a git server or a folder, with the system's git
-    // program for the network (commands.md "Remote repositories").
+    // program for the network (reference/documents.md "Remote repositories").
 
     /// A snapshot of a remote operation's progress.
     struct SyncProgress {
@@ -757,8 +887,8 @@ mod ffi {
     }
 
     // Component libraries (mitcad#64, mitcad#63, libraries.rs): libraries
-    // and community indexes in git repositories, fetched into a cache;
-    // documents read library parts from it (commands.md "Component
+    // in git repositories, fetched into a cache;
+    // documents read library parts from it (reference/linked-designs.md "Component
     // libraries").
 
     extern "Rust" {
@@ -772,8 +902,8 @@ mod ffi {
         fn configure_libraries(json: &str) -> Result<String>;
         /// Runs a library command (library_fetch, library_list,
         /// library_show, library_search, library_preview, library_diff,
-        /// library_check, library_init, library_add, index_entry,
-        /// licenses); a fetch reports its progress to `control`.
+        /// library_check, library_init, library_add, licenses); a fetch
+        /// reports its progress to `control`.
         fn library_command(json: &str, control: &SyncControl) -> Result<String>;
         /// A library command's JSON answer as text for people.
         fn describe_library(command: &str, answer: &str) -> Result<String>;
@@ -796,7 +926,7 @@ mod ffi {
 
     // Local and Cloud projects (mitcad#89, projects.rs): what a folder is,
     // what a remote holds, projects made and opened from a remote, shared
-    // folders and SSH host keys (commands.md "Projects"). A project's own
+    // folders and SSH host keys (reference/documents.md "Projects"). A project's own
     // commands (project_settings, set_project_settings, set_identity,
     // remember_design) are Project commands.
 
@@ -814,7 +944,7 @@ mod ffi {
 
     // Live updates (mitcad#89, live.rs): the MQTT client of Cloud
     // projects, all in Rust (core/vcs/src/remote/mqtt); the application
-    // gets checked events as JSON (commands.md "Live updates").
+    // gets checked events as JSON (reference/documents.md "Live updates").
 
     extern "Rust" {
         /// The application's live updates: one connection per broker, user
@@ -921,6 +1051,11 @@ mod ffi {
         /// `target`, its folders made; refused for an encrypted entry or
         /// one over the reader's limits.
         fn zip_extract(zip: &str, name: &str, target: &str) -> Result<()>;
+        /// Unpacks selected web models (a JSON array of names) with their
+        /// glTF sidecars, into a new directory under the download folder.
+        fn zip_web_extract(zip: &str, chosen: &str, root: &str) -> Result<()>;
+        /// Keeps a waiting glTF web model's sidecars beside its copy.
+        fn copy_web_gltf_resources(source: &str, target: &str) -> Result<()>;
     }
 
     // Kernel calls given up by a Cancel or the time limit (mitcad#1917,
@@ -929,7 +1064,9 @@ mod ffi {
     extern "Rust" {
         /// The kernel's time limit in seconds (0: none): a kernel call of
         /// those that may not return (fillets, chamfers, shells and
-        /// offsets, sweeps, lofts, healing: kernel/abandon.rs, mitcad#1922)
+        /// offsets, sweeps, lofts, healing: kernel/abandon.rs,
+        /// mitcad#1922; tapered extrusions are given up on a cancel only,
+        /// mitcad#4673)
         /// that runs longer is given up and the feature fails "the
         /// geometry kernel did not finish within N s".
         /// From MITCAD_KERNEL_TIME_LIMIT, 300 s by default.
@@ -942,14 +1079,39 @@ mod ffi {
         fn set_test_kernel_hang(seconds: f64);
     }
 
+    // MitCad Cloud projects (mitcad#1957, cloud.rs): sign-in, browsing,
+    // working copies, uploads, edit locks, rights and live events
+    // (reference/documents.md "MitCad Cloud").
+
+    extern "Rust" {
+        /// Runs a MitCad Cloud command; one that uses the network reports
+        /// its progress to `control` and stops when it is cancelled.
+        /// JSON with "error" (null on success) and "session" (a rotated
+        /// refresh token for the keychain, or null).
+        fn cloud_command(json: &str, control: &SyncControl) -> String;
+        /// The app's release version for every request to the service
+        /// (`X-MitCad-App`, the User-Agent; mitcad#2354): once, at
+        /// start-up, before the first request; false when already fixed.
+        fn cloud_set_app_version(version: &str) -> bool;
+        /// For the UI tests only: serves the in-process stand-in for the
+        /// service (core/cloud's `fake`, its seeded accounts and projects;
+        /// `scenario` "journeys" or "troubles" adds the other account's and
+        /// the service's reactions of the shared UI scripts, "feedback" a
+        /// known public issue and the team's reply to each new report, ""
+        /// none) on 127.0.0.1 at `port` (0: a free
+        /// one), writes its address to `address_file` and serves until the
+        /// process ends.
+        fn cloud_test_server(port: u16, address_file: &str, scenario: &str) -> Result<()>;
+    }
+
     // Edit in Place (mitcad#2321, edit_in_place.rs;
     // app/files/MainWindowEditInPlace.cpp): a linked component's design
     // edited inside the assembly that holds it. The JSON of each is
-    // commands.md's "Edit in Place".
+    // reference/linked-designs.md's "Edit in Place".
 
     extern "Rust" {
         /// `linked` (the design of the holder's linked component) shows the
-        /// assembly around it, its root active, without an undo step;
+        /// assembly around it without an undo step;
         /// `request`: `component`, `holder` (its name). JSON answer.
         fn begin_edit_in_place(
             linked: &mut Document,
@@ -957,16 +1119,13 @@ mod ffi {
             request: &str,
         ) -> Result<String>;
         /// Ends it: the assembly goes from `linked`, and the holder takes
-        /// its bodies as one undo step when it changed; `request`:
-        /// `component`, `base` (the holder's folder). JSON answer.
+        /// its saved bodies as one undo step; `request`: `component`,
+        /// `base` (the holder's folder), `discard`, `keep_pending`. JSON answer.
         fn finish_edit_in_place(
             holder: &mut Document,
             linked: &mut Document,
             request: &str,
         ) -> Result<String>;
-        /// The holder's Save wrote the design it took: its link records the
-        /// file's digest, without an undo step. JSON answer.
-        fn linked_saved_in_place(holder: &mut Document, request: &str) -> Result<String>;
     }
 
     // The tutorials' bridge (mitcad#2371, tutorial_bridge.rs;
@@ -984,7 +1143,157 @@ mod ffi {
             design: &str,
         ) -> Result<String>;
     }
+
+    // Circuit boards' 3D model folders (mitcad#3110; app/files/
+    // BoardModelFolders.cpp): Preferences' folders for the variables of
+    // boards' model paths, which Insert Board, Update Link, opening a
+    // design and the links' check read (reference/manufacturing.md "Circuit boards: 3D
+    // model folders for variables").
+
+    extern "Rust" {
+        /// Sets MitCad's folders for the variables of boards' 3D model
+        /// paths for the whole process: a JSON object of a variable's name
+        /// and its folder each (`{"KICAD9_3DMODEL_DIR": "/opt/kicad/3d"}`;
+        /// "" or `{}`: none). At start and when the preference changes.
+        fn set_board_model_folders(json: &str) -> Result<()>;
+    }
+
+    // The conversation saved with a design (mitcad#3289, conversation.rs;
+    // app/agent/MainWindowChat.cpp): Save Conversation to Model sets a
+    // single-file design's own, which its saves keep, or writes a design in
+    // a project into a single-file copy outside the project with it.
+
+    extern "Rust" {
+        /// The conversation the design's single file saves with it, as
+        /// JSON; empty: none.
+        fn design_conversation(self: &Document) -> String;
+        /// Sets it (the chat logic's `history_snapshot`); "": none. A
+        /// snapshot of the wrong form is an error.
+        fn set_design_conversation(self: &Document, json: &str) -> Result<()>;
+        /// Writes a single-file copy of the design with the conversation
+        /// `json` to `path` (outside projects; relative links rebased from
+        /// `previous`, the design's own file); the document stays as it
+        /// is. Returns the text written.
+        fn save_design_copy_with_conversation(
+            self: &Document,
+            previous: &str,
+            path: &str,
+            json: &str,
+        ) -> Result<String>;
+    }
+
+    // Point data files of unsaved full imports (mitcad#3434; app/
+    // MainWindowPointClouds.cpp): the files of the point data folder that
+    // no design needs any more, removed (reference/import-export.md "Point data files no
+    // design needs").
+
+    extern "Rust" {
+        /// Sweeps the point data folder (`point_cloud_store::sweep`):
+        /// `recovery_dir` is the autosave's recovery folder (empty: none),
+        /// whose designs keep the files they name. The answer: `{"removed":
+        /// [names], "bytes", "in_use", "recoverable", "recent"}`.
+        fn sweep_point_data(recovery_dir: &str) -> String;
+    }
+
+    // Export Drawing Pack (mitcad#3493, pack.rs; app/files/DrawingPack.cpp,
+    // tools/cli/pack.cpp): the deliverables of several designs of a project
+    // written into one folder in one run, on designs read without a window
+    // (reference/import-export.md "Export Drawing Pack").
+
+    extern "Rust" {
+        /// What the computed design offers a pack (`{"name"}`: its file's
+        /// name): its rows (the design, its components, its bodies) with
+        /// their export items and the stems of their files. JSON answer.
+        fn pack_items(self: &Document, request: &str) -> Result<String>;
+        /// Writes the design's pack items (`items` with their paths, and
+        /// the pack's options), each by its single export's command; one
+        /// that fails is that item's `error`. Nothing is added to the
+        /// design. JSON answer.
+        fn export_pack_items(self: &mut Document, request: &str) -> Result<String>;
+        /// The pack's file names (prefix, stamp, the items' stems) and the
+        /// names that are taken, with the choices made for them. JSON
+        /// answer.
+        fn pack_file_names(request: &str) -> Result<String>;
+    }
+
+    // A project's design file that held a saved conversation (mitcad#3472,
+    // conversation.rs; app/MainWindow.cpp's save): a save keeps it in a
+    // single-file copy outside the project before writing the file
+    // without it.
+
+    extern "Rust" {
+        /// Where the last save kept the conversation the project's file
+        /// held, once; empty: none since it was asked.
+        fn take_conversation_copy(self: &Document) -> String;
+    }
+
+    // The command line tool's saves (mitcad#5009, drawn_preview.rs;
+    // tools/cli/import.cpp's save_document and main.cpp's convert): a
+    // design without a preview gets one drawn by the model's software
+    // renderer, so that file managers show a thumbnail.
+
+    /// What `save_design_drawing_preview` wrote.
+    struct PreviewedSave {
+        /// The text written, as `save_design` returns it.
+        text: String,
+        /// Why the design was saved without a preview (no body to draw, a
+        /// picture that failed); empty when it has one.
+        warning: String,
+    }
+
+    extern "Rust" {
+        /// `save_design` for a program without a 3D view: a design that
+        /// has a preview keeps it, one without is computed and gets the
+        /// bodies it shows drawn from the isometric view (256 x 192 pixels)
+        /// as its preview before it is written.
+        fn save_design_drawing_preview(
+            self: &mut Document,
+            path: &str,
+            format: &str,
+        ) -> Result<PreviewedSave>;
+    }
+
+    // A profile's face built off the document (mitcad#5257): the view's
+    // refresh prepares the regions whose faces it has not kept while the
+    // document is idle, and builds them on all cores, each from its own
+    // copy of the numbers.
+    extern "Rust" {
+        /// What `profile_shape` builds its face from (the sketch's frame
+        /// and the region's pieces), copied; empty when there is no such
+        /// region.
+        fn prepare_profile(self: &Document, sketch: &str, region: &str) -> Box<PreparedProfile>;
+        type PreparedProfile;
+        /// The face `profile_shape` gives for the same region, or null; it
+        /// reads only the prepared copy, so several may be built at once
+        /// on other threads.
+        fn build(self: &PreparedProfile) -> SharedPtr<Shape>;
+    }
+
+    // The check before mitcad-cli replaces a design file (mitcad#5703,
+    // write_guard.rs): the owner file of a design open in a running MitCad
+    // (the command line's guard) and a project's edit locks.
+    unsafe extern "C++" {
+        include!("bridge/design_write_guard.hpp");
+        type DesignWriteGuard;
+        /// Empty when the design file may be replaced; else why not.
+        /// `project_refusal`: why the design's edit lock in its project
+        /// refuses the write, empty when it does not.
+        fn check(self: &DesignWriteGuard, path: &str, project_refusal: &str) -> String;
+    }
+
+    extern "Rust" {
+        /// Every design file this process writes from now on is checked
+        /// right before it is replaced by `guard`, which is told whether
+        /// a design in a project is refused by its edit lock on the
+        /// project's remote (none: only the edit locks are respected). A
+        /// refusal is the write's error.
+        fn guard_design_writes(guard: UniquePtr<DesignWriteGuard>);
+    }
 }
+
+// The check before mitcad-cli replaces a design file (mitcad#5703).
+mod write_guard;
+use write_guard::guard_design_writes;
 
 /// The document of the application and `mitcad-cli`.
 ///
@@ -1025,7 +1334,59 @@ fn new_design_document_in(unit: &str) -> Result<Box<Document>, String> {
     ))))
 }
 
+fn new_design_document_from_preset(unit: &str, preset: &str) -> Result<Box<Document>, String> {
+    let length = mitcad_model::file::parse_length_unit(unit)?;
+    let preset = mitcad_model::policy::DesignPreset::from_id(preset)
+        .ok_or_else(|| format!("{preset} is not a design preset"))?;
+    Ok(Box::new(Document(
+        mitcad_model::Document::new_design_from_preset(OcctKernel, length, preset),
+    )))
+}
+
+fn new_design_document_with(
+    unit: &str,
+    preset: &str,
+    sketch_display: &str,
+) -> Result<Box<Document>, String> {
+    let length = mitcad_model::file::parse_length_unit(unit)?;
+    // A built-in preset or the user's own one (mitcad#4973).
+    let start = if preset.is_empty() {
+        mitcad_model::project_policy::StartPreset::BuiltIn(
+            mitcad_model::policy::DesignPreset::Hybrid,
+        )
+    } else {
+        mitcad_model::project_policy::start_preset(preset, None)
+            .ok_or_else(|| format!("{preset} is not a design preset"))?
+    };
+    let display = mitcad_model::SketchDisplay::from_json_text(sketch_display)?;
+    Ok(Box::new(Document(match start {
+        mitcad_model::project_policy::StartPreset::BuiltIn(preset) => {
+            mitcad_model::Document::new_design_with(OcctKernel, length, preset, &display)
+        }
+        start => mitcad_model::Document::new_design_for(OcctKernel, length, start, &display),
+    })))
+}
+
+fn design_preset_of_file(path: &str) -> Result<String, String> {
+    let preset = mitcad_model::file::design_preset_of_file(std::path::Path::new(path))?;
+    Ok(preset.map_or_else(String::new, |p| p.id().to_owned()))
+}
+
 /// The temperature unit the user prefers (mitcad#1213).
+/// Preferences' folders for the variables of boards' 3D model paths
+/// (mitcad#3110): a JSON object of names and folders.
+fn set_board_model_folders(json: &str) -> Result<(), String> {
+    let folders: std::collections::BTreeMap<String, String> = if json.trim().is_empty() {
+        std::collections::BTreeMap::new()
+    } else {
+        serde_json::from_str(json).map_err(|e| {
+            format!("the 3D model folders are not an object of names and folders: {e}")
+        })?
+    };
+    mitcad_model::set_board_model_folders(folders);
+    Ok(())
+}
+
 fn set_temperature_unit(unit: &str) -> Result<(), String> {
     let unit = mitcad_model::material_units::TemperatureUnit::from_id(unit)
         .ok_or_else(|| format!("{unit} is no temperature unit: C or F"))?;
@@ -1034,15 +1395,31 @@ fn set_temperature_unit(unit: &str) -> Result<(), String> {
 }
 
 /// Preferences › Sketch › Hide a sketch when a feature uses it
-/// (mitcad#2393): on unless the application turned it off.
-static HIDE_USED_SKETCHES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// (mitcad#2393, mitcad#3414): the index of the mode in
+/// `UsedSketchHiding::ALL`; All features unless the application set
+/// another.
+static USED_SKETCH_HIDING: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
 
-fn set_hide_used_sketches(hide: bool) {
-    HIDE_USED_SKETCHES.store(hide, std::sync::atomic::Ordering::Relaxed);
+fn set_used_sketch_hiding(mode: &str) {
+    use mitcad_model::UsedSketchHiding;
+    let mode = UsedSketchHiding::from_id(mode).unwrap_or_default();
+    let index = UsedSketchHiding::ALL
+        .iter()
+        .position(|m| *m == mode)
+        .unwrap_or_default();
+    USED_SKETCH_HIDING.store(index as u8, std::sync::atomic::Ordering::Relaxed);
 }
 
-fn hide_used_sketches() -> bool {
-    HIDE_USED_SKETCHES.load(std::sync::atomic::Ordering::Relaxed)
+fn current_used_sketch_hiding() -> mitcad_model::UsedSketchHiding {
+    let index = USED_SKETCH_HIDING.load(std::sync::atomic::Ordering::Relaxed);
+    mitcad_model::UsedSketchHiding::ALL
+        .get(usize::from(index))
+        .copied()
+        .unwrap_or_default()
+}
+
+fn used_sketch_hiding() -> String {
+    current_used_sketch_hiding().id().to_owned()
 }
 
 fn new_demo_document() -> Box<Document> {
@@ -1070,6 +1447,24 @@ fn load_document(json: &str) -> Result<Box<Document>, mitcad_model::FileError> {
 fn load_design(path: &str) -> Result<Box<Document>, mitcad_model::DesignError> {
     mitcad_model::Document::load_design(std::path::Path::new(path), OcctKernel)
         .map(|doc| Box::new(Document(doc)))
+}
+
+fn load_design_with_drawings(
+    path: &str,
+    drawings: &str,
+) -> Result<Box<Document>, mitcad_model::DesignError> {
+    // No path: a drawing without a model, on an empty design.
+    if path.is_empty() {
+        let empty = mitcad_model::Document::new(OcctKernel).to_json_with_marker(0);
+        return mitcad_model::Document::with_drawings(&empty, None, drawings, OcctKernel)
+            .map(|doc| Box::new(Document(doc)));
+    }
+    mitcad_model::Document::load_design_with_drawings(
+        std::path::Path::new(path),
+        drawings,
+        OcctKernel,
+    )
+    .map(|doc| Box::new(Document(doc)))
 }
 
 fn load_document_at(json: &str, path: &str) -> Result<Box<Document>, mitcad_model::FileError> {
@@ -1128,13 +1523,50 @@ fn shared(shape: Option<&SharedPtr<Shape>>) -> SharedPtr<Shape> {
     shape.cloned().unwrap_or_else(SharedPtr::null)
 }
 
+/// The user's own design presets (mitcad#4973).
+fn set_own_design_presets(json: &str) -> Result<(), String> {
+    let value: serde_json::Value = if json.trim().is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_str(json).map_err(|e| format!("own presets are not JSON: {e}"))?
+    };
+    let presets = mitcad_model::project_policy::presets_from_any(&value)?;
+    mitcad_model::project_policy::set_own_presets(presets);
+    Ok(())
+}
+
 impl Document {
+    /// The design policy of the project `path` is in (mitcad#4973).
+    fn use_project_policy(&mut self, path: &str) -> Result<String, ApiError> {
+        let policy = mitcad_model::project_policy::of_file(std::path::Path::new(path));
+        self.0.set_project_policy(policy);
+        self.0.query(r#"{"query": "project_policy"}"#)
+    }
+
     fn to_json(&self) -> String {
         self.0.to_json()
     }
 
     fn to_json_with_marker(&self, marker: usize) -> String {
         self.0.to_json_with_marker(marker)
+    }
+
+    fn drawings_json(&self) -> String {
+        self.0.drawing_definitions_json()
+    }
+
+    fn model_changed(&self) -> bool {
+        self.0.model_changed()
+    }
+
+    fn rebase_model(&mut self) {
+        self.0.rebase_model();
+    }
+
+    fn merge_drawings(&mut self, drawings: &str) -> Result<usize, ApiError> {
+        self.0
+            .merge_drawings(drawings)
+            .map_err(|e| ApiError(e.to_string()))
     }
 
     fn save_design(&self, path: &str, format: &str) -> Result<String, ApiError> {
@@ -1154,6 +1586,25 @@ impl Document {
         let preview = mitcad_model::file::DesignPreview::from_png(preview).ok();
         self.0
             .save_file_previewed(
+                std::path::Path::new(path),
+                design_format(format)?,
+                &mitcad_model::SaveStamp::now(),
+                preview,
+            )
+            .map_err(|e| ApiError(e.to_string()))
+    }
+
+    fn save_design_as_stamped(
+        &mut self,
+        previous: &str,
+        path: &str,
+        format: &str,
+        preview: &[u8],
+    ) -> Result<String, ApiError> {
+        let preview = mitcad_model::file::DesignPreview::from_png(preview).ok();
+        self.0
+            .save_file_as_previewed(
+                std::path::Path::new(previous),
                 std::path::Path::new(path),
                 design_format(format)?,
                 &mitcad_model::SaveStamp::now(),
@@ -1188,17 +1639,24 @@ impl Document {
                         | "import_solidcraft"
                         | "import_dwg"
                         | "import_3dm"
+                        | "import_sldprt"
+                        // A missing file of an .iam import located later
+                        // (mitcad#2658): imported into its component.
+                        | "locate_missing_file"
                 )
             )
         };
         // Undo and redo take back states whose results the cache mostly
         // keeps, and they put back what a refused command array changed
-        // (mitcad#689): not stopped by the memory guard (mitcad#1480).
-        let step = value
+        // (mitcad#689): not stopped by the memory guard (mitcad#1480); nor
+        // the file's bookkeeping after a save and the commands that take
+        // work back or free memory (mitcad#4281: a refused `mark_saved`
+        // after Save ended the application).
+        let unguarded = value
             .as_ref()
             .and_then(|v| v.get("cmd"))
             .and_then(|c| c.as_str())
-            .is_some_and(|c| matches!(c, "undo" | "redo"));
+            .is_some_and(mitcad_model::monitor::memory_guard::unguarded);
         // A file's import says so when the memory guard stops it
         // (mitcad#2032); a sketch edit's error advises freeing memory
         // (mitcad#2437).
@@ -1213,8 +1671,8 @@ impl Document {
             }
             _ => GuardedWork::Command,
         };
-        // The user's preference whether a sketch hides when a feature
-        // first uses it (mitcad#2393), for the commands a person or an
+        // The user's preference which features hide a sketch when they
+        // first use it (mitcad#2393, mitcad#3414), for the commands a person or an
         // agent gives; a file's import replays its design as the file
         // has it, with the model's default.
         let imports = match &value {
@@ -1222,8 +1680,16 @@ impl Document {
             Some(serde_json::Value::Array(commands)) => commands.iter().any(is_import),
             _ => false,
         };
-        self.0
-            .set_hide_used_sketches(imports || hide_used_sketches());
+        self.0.set_used_sketch_hiding(if imports {
+            mitcad_model::UsedSketchHiding::default()
+        } else {
+            current_used_sketch_hiding()
+        });
+        // A live agent's print import (mitcad#4404): read only from the
+        // folders for designs the application gave it.
+        if let Some(command) = value.as_ref().filter(|v| mcp::is_folder_print_import(v)) {
+            return self.folder_print_import(command.clone());
+        }
         match value {
             Some(v) if is_import(&v) => {
                 let mut result = self.import_command(v)?;
@@ -1251,7 +1717,7 @@ impl Document {
                 }
                 Ok(serde_json::Value::Array(results).to_string())
             }
-            _ if step => self.0.command(json),
+            _ if unguarded => self.0.command(json),
             // Under the memory guard where the process turned it on
             // (mitcad#1480).
             _ => self.guarded_command(json, work),
@@ -1272,6 +1738,8 @@ impl Document {
             Some("import_solidcraft") => self.import_solidcraft_command(command),
             Some("import_dwg") => self.import_dwg_command(command),
             Some("import_3dm") => self.import_3dm_command(command),
+            Some("import_sldprt") => self.import_sldprt_command(command),
+            Some("locate_missing_file") => self.locate_missing_file_command(command),
             _ => self.import_f3d_command(command),
         }?;
         // Every import's warnings as notices too (mitcad#1040), beside
@@ -1307,6 +1775,20 @@ impl Document {
         let results = self.0.run_script_timed(json, Some(&mut times))?;
         times.push_str(&mitcad_model_api::script_notes(&results));
         Ok(times)
+    }
+
+    fn run_script_answers(&mut self, json: &str, timings: bool) -> Result<Vec<String>, ApiError> {
+        let mut times = String::new();
+        let answers = self
+            .0
+            .run_script_steps(json, timings.then_some(&mut times))?;
+        let results = serde_json::Value::Array(answers.iter().flatten().cloned().collect());
+        times.push_str(&mitcad_model_api::script_notes(&results.to_string()));
+        let answers = answers
+            .into_iter()
+            .map(|a| a.unwrap_or(serde_json::Value::Null))
+            .collect();
+        Ok(vec![times, serde_json::Value::Array(answers).to_string()])
     }
 
     fn export_script(&self, upto: &str, path: &str) -> Result<String, ApiError> {
@@ -1361,6 +1843,41 @@ impl Document {
                 OcctKernel.profile(&frame, &regions).ok()
             })
             .unwrap_or_else(SharedPtr::null)
+    }
+
+    fn profile_stamp(&self, sketch: &str, region: &str) -> String {
+        let (Ok(sketch), Ok(region)) = (sketch.parse::<FeatureUid>(), region.parse::<RegionKey>())
+        else {
+            return String::new();
+        };
+        // Each piece's hash (with the frame), as profile_shape takes them;
+        // kept per sketch evaluation (mitcad#5714: asked on the window's
+        // thread for every profile shape a panel's arrow or highlight takes).
+        use mitcad_model::ProfileHashKind;
+        self.0
+            .kept_profile_hash(sketch, &region, ProfileHashKind::Pieces, || {
+                let (frame, regions, _) = self.0.profile_pieces(sketch, &region)?;
+                // A reference that means one region: that region's hash,
+                // the `profiles` query's for the key (the region it
+                // resolves to is the same), which a roll of the timeline's
+                // job keeps as it reads the profiles.
+                if let [only] = regions.as_slice() {
+                    return self.0.kept_profile_hash(
+                        sketch,
+                        &region,
+                        ProfileHashKind::Region,
+                        || Some(mitcad_model_api::profile_hash(&frame, only)),
+                    );
+                }
+                Some(
+                    regions
+                        .into_iter()
+                        .map(|piece| mitcad_model_api::profile_hash(&frame, piece))
+                        .collect::<Vec<_>>()
+                        .join("|"),
+                )
+            })
+            .unwrap_or_default()
     }
 
     fn preview_body_shape(&self, uid: &str) -> SharedPtr<Shape> {
@@ -1445,4 +1962,61 @@ impl ClippedBodies {
             _ => String::new(),
         }
     }
+}
+
+/// `Document::prepare_profile` (mitcad#5257): a region's frame and pieces
+/// as the geometry library takes them, owned (plain numbers and names), so
+/// that its face is built without the document, on any thread.
+pub struct PreparedProfile(
+    Option<(
+        kernel::profile::ffi::Frame,
+        Vec<kernel::profile::ffi::Region>,
+    )>,
+);
+
+impl Document {
+    fn prepare_profile(&self, sketch: &str, region: &str) -> Box<PreparedProfile> {
+        let (Ok(sketch), Ok(region)) = (sketch.parse::<FeatureUid>(), region.parse::<RegionKey>())
+        else {
+            return Box::new(PreparedProfile(None));
+        };
+        // Every piece of a region a sketch change split (mitcad#407), as
+        // profile_shape takes them.
+        Box::new(PreparedProfile(self.0.profile_pieces(sketch, &region).map(
+            |(frame, regions, _)| {
+                (
+                    kernel::profile::frame(&frame),
+                    regions.into_iter().map(kernel::profile::region).collect(),
+                )
+            },
+        )))
+    }
+}
+
+impl PreparedProfile {
+    fn build(&self) -> SharedPtr<Shape> {
+        // The call OcctKernel::profile makes for profile_shape.
+        self.0
+            .as_ref()
+            .and_then(|(frame, regions)| kernel::profile::ffi::profile_shape(frame, regions).ok())
+            .unwrap_or_else(SharedPtr::null)
+    }
+}
+
+/// The point data folder swept (mitcad#3434, `sweep_point_data` of the
+/// bridge), its answer as JSON.
+fn sweep_point_data(recovery_dir: &str) -> String {
+    let recovery = (!recovery_dir.is_empty()).then(|| std::path::Path::new(recovery_dir));
+    let swept = mitcad_model::point_cloud_store::sweep(
+        recovery,
+        mitcad_model::point_cloud_store::SWEEP_GRACE,
+    );
+    serde_json::json!({
+        "removed": swept.removed,
+        "bytes": swept.bytes,
+        "in_use": swept.in_use,
+        "recoverable": swept.recoverable,
+        "recent": swept.recent,
+    })
+    .to_string()
 }

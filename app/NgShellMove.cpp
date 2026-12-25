@@ -166,6 +166,8 @@ void NgShell::open_move() {
     hold_pictures();
     close_measure();
     close_appearance();
+    close_insert();
+    close_constraint();   // the other panels of the right side go with it
     if (move_dock_ == nullptr) {
         move_panel_ = new NgMovePanel(this);
         move_dock_ = new QDockWidget(this);
@@ -358,6 +360,33 @@ void NgShell::move_retarget() {
                 constrained = constrained || tied;
                 names << name;
                 move_tops_ << uid;
+            }
+            // A rigid group moves whole: its other members come along, and one that is fixed holds them all.
+            const QJsonArray groups = ask(*doc->document, {{QStringLiteral("query"), QStringLiteral("joints")}}).object().value(QStringLiteral("rigid_groups")).toArray();
+            for (const QJsonValue &group_value : groups) {
+                QStringList members;
+                for (const QJsonValue &member : group_value.toObject().value(QStringLiteral("occurrences")).toArray()) {
+                    members << member.toString();
+                }
+                if (!group_value.toObject().value(QStringLiteral("active")).toBool(true)
+                    || std::none_of(members.cbegin(), members.cend(), [this](const QString &m) { return move_tops_.contains(m); })) {
+                    continue;
+                }
+                for (const QJsonValue &value : components.value(QStringLiteral("occurrences")).toArray()) {
+                    const QJsonObject other = value.toObject();
+                    const QString uid = other.value(QStringLiteral("uid")).toString();
+                    if (!members.contains(uid) || move_tops_.contains(uid)) {
+                        continue;
+                    }
+                    if (other.value(QStringLiteral("grounded")).toBool()) {
+                        note = say("%1 is fixed: it has no free degree of freedom").arg(other.value(QStringLiteral("name")).toString());
+                        move_tops_.clear();
+                        names.clear();
+                        break;
+                    }
+                    move_tops_ << uid;
+                    names << other.value(QStringLiteral("name")).toString();
+                }
             }
             if (constrained && move_tops_.size() > 1) {
                 note = say("A constrained component moves alone");

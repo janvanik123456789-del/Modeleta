@@ -39,13 +39,23 @@ void write_step(const std::string& path, const std::vector<Body>& bodies,
 
 // Reads the parts of a STEP file, with assembly placements applied, as
 // bodies in millimetres. A part made of several solids gives one body per
-// solid; the bodies take names from the solids when the file names them,
-// otherwise from the part (with " (2)", " (3)", ... for the further solids).
+// solid; a part whose sheets (shells outside its solids, faces outside any
+// shell) each carry a name of their own gives one body per sheet as well,
+// beside its solids (mitcad#2897; otherwise a part of one solid or none
+// is one body, and the sheets beside several solids are left out). Items
+// that are the pieces of one body as write_step_tree names them
+// (mitcad#2958: the sheets of one name, and the solids whose item and
+// shell both carry that name) are one body; other solids are a body each.
+// The bodies take names from the solids and sheets when the file names
+// them (a lone solid also through its shell), otherwise from the part
+// (with " (2)", " (3)", ... for the further items); a part whose items are
+// all one body takes the part's name.
 // Colours of instances, solids and parts are read in that priority; a body
 // without one takes the colour most of its faces have.
 // Names written as raw bytes that are not UTF-8 are decoded with one code
-// page for the file, the first of GBK, Shift-JIS and CP1252 that decodes
-// them all (else the one that decodes the most); names in UTF-8 and STEP's
+// page for the file (detail::recode_step_names: GBK, Shift-JIS, CP1252,
+// CP1250, ISO-8859-2, CP1251, CP1253, CP1254 or CP1257, the user's
+// language's first, set_step_name_language); names in UTF-8 and STEP's
 // escapes are read as they are. The choice goes to stderr
 // ("STEP names: GBK (12 of 40 names not ASCII)") when a name is not ASCII.
 // The read parses the file, which nothing can stop (OCCT gives the parsing
@@ -112,6 +122,12 @@ struct StepTree {
     // once as it is).
     std::vector<Body> bodies;
     std::vector<Instance> instances;
+    // Its one body, when it has a name, is a part of its own named after
+    // the body, placed once in the definition's assembly, rather than the
+    // definition's part taking the definition's name (a Reference Geometry
+    // body alone in a component, mitcad#3441). Without it the structure
+    // is as described below.
+    bool body_product = false;
   };
   // definitions[0] is the design: the file's top assembly, named after
   // the file.
@@ -127,8 +143,35 @@ struct StepTree {
 // solids of one part, each solid named and coloured as its body (so that
 // read_step gives the bodies back apart, with their names). Any other is
 // an assembly: its instances first, then a part per body (named after the
-// body) at each of the body's placements. Throws Error for an instance of
-// a definition that does not exist or one placed inside itself.
+// body) at each of the body's placements. A design that places no
+// definition (its own bodies only, mitcad#2861) is no assembly: one body,
+// or bodies made of solids and sheets (shells or faces), one each
+// (mitcad#2897) or several (mitcad#2958), each at most once, are one
+// top-level part holding every solid and sheet directly, each moved to
+// its placement (a coordinate system's frame) within the part, each solid
+// and sheet named and coloured as its body (a face outside any shell
+// written as an open shell holding it; a body of several pieces has each
+// named so, also alone, so that read_step makes one body of them), the
+// part named after its one body or else the file. Bodies that cannot
+// share the part that way (two of the same name, one without a name
+// other than one solid, one with edges outside its faces), each once as they
+// are, are a top-level part each. Throws Error for an instance of a
+// definition that does not exist or one placed inside itself.
 void write_step_tree(const std::string& path, const StepTree& tree, const StepWriteOptions& options = {});
+
+// The user's language for reading names written as raw bytes (mitcad#5274),
+// for every STEP read of the process: a locale name such as "hu_HU",
+// "hu-HU", "sr-Latn-RS", "sr_RS@latin" or "zh_CN" (the app passes the
+// system's locale at its start). The legacy code page of its language
+// (CP1250 for hu, cs, pl, sk, sl, hr, ro and Serbian in Latin letters,
+// CP1251 for ru, uk, bg and the other Cyrillic ones, CP1252 for de, fr, en
+// and the other Western ones, CP1253 for el, CP1254 for tr, CP1257 for lt,
+// lv and et, GBK for zh in simplified characters, Shift-JIS for ja) is
+// tried first and wins ties. Empty: no language. Until it is set, the
+// language of the environment's locale (LC_ALL, LC_CTYPE or LANG, the first
+// set) is used.
+void set_step_name_language(const std::string& language);
+// The language set_step_name_language set, or the environment's.
+std::string step_name_language();
 
 } // namespace mitcad::io

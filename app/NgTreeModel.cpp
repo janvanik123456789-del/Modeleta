@@ -560,6 +560,40 @@ void append_drawings(NgTreeNode &root, const NgTreeAnswers &answers) {
     root.children.append(folder);
 }
 
+// The section analyses kept in the document, as Mitcad lists them; the one shown cuts the view.
+void append_analyses(NgTreeNode &root, const NgTreeAnswers &answers) {
+    NgTreeNode folder;
+    folder.kind = NgNodeKind::AnalysisFolder;
+    folder.label = QCoreApplication::translate("cadcat", "Analysis");
+    folder.icon = QStringLiteral("modeleta_section");
+    folder.uid = QStringLiteral("analyses");
+    for (const QJsonValue &value : answers.analyses) {
+        const QJsonObject row = value.toObject();
+        if (text(row, "type") != QLatin1String("section")) {
+            continue;
+        }
+        NgTreeNode node;
+        node.kind = NgNodeKind::Analysis;
+        node.label = text(row, "name");
+        node.uid = text(row, "name");
+        node.icon = QStringLiteral("modeleta_section");
+        if (!row.value(QStringLiteral("visible")).toBool()) {
+            node.state = NgNodeState::Hidden;
+        }
+        folder.children.append(node);
+    }
+    // the measures kept on request are results of analysis too: they stand in the same node
+    for (int i = 0; i < root.children.size(); ++i) {
+        if (root.children.at(i).kind == NgNodeKind::MeasureFolder) {
+            folder.children.prepend(root.children.takeAt(i));
+            break;
+        }
+    }
+    if (!folder.children.isEmpty()) {
+        root.children.append(folder);
+    }
+}
+
 } // namespace
 
 QHash<QString, QString> classic_labels(const QJsonArray &features, const std::function<QString(const QJsonObject &)> &operation_of) {
@@ -1056,6 +1090,7 @@ NgTreeNode build_part_tree(const QString &title, const NgTreeAnswers &answers) {
     }
     append_measures(root, answers);
     append_drawings(root, answers);
+    append_analyses(root, answers);
     return root;
 }
 
@@ -1073,6 +1108,7 @@ struct ProductContext {
     const QHash<QString, NgLinkedAnswers> *linked = nullptr;   // linked files read on the side
     int depth = 0;                   // how many linked files deep this context stands
     bool inner = false;              // the answers of a linked file: its ids mean nothing to the product
+    mutable QHash<QString, int> solids;   // imported part with no file yet -> the number of its "Solid.N"
 };
 
 ProductContext context_of(const QJsonObject &components, const QJsonArray &bodies,
@@ -1157,6 +1193,56 @@ QVector<NgTreeNode> bodies_on(const ProductContext &context, const QString &comp
     return nodes;
 }
 
+// A part of an imported assembly that has no file yet (a big one is not split at import): the tree shows the same rows as
+// after saving - the origin planes, the body and its "Solid.N" - made of what the assembly holds, nothing read.
+QVector<NgTreeNode> imported_part(const ProductContext &context, const QString &component, const QString &name) {
+    QJsonArray own;
+    QStringList uids;
+    QString feature;
+    for (const QJsonValue &value : context.bodies) {
+        const QJsonObject body = value.toObject();
+        if (body.value(QStringLiteral("component")).toString(kRoot) != component) {
+            continue;
+        }
+        const QString birth = text(body, "uid").section(QLatin1Char('.'), 0, 0);
+        if (!context.ready.contains(birth) || (!feature.isEmpty() && birth != feature)) {
+            return {};   // made or changed here: not a part as it came
+        }
+        feature = birth;
+        uids << text(body, "uid");
+        own.append(body);
+    }
+    if (own.isEmpty()) {
+        return {};
+    }
+    if (!context.solids.contains(component)) {
+        context.solids.insert(component, context.solids.size() + 1);
+    }
+    NgTreeAnswers part;
+    part.timeline = QJsonObject{{QStringLiteral("features"), QJsonArray{QJsonObject{{QStringLiteral("uid"), feature},
+                                {QStringLiteral("type"), QStringLiteral("base")}, {QStringLiteral("name"), QStringLiteral("Solid.%1").arg(context.solids.value(component))}}}}};
+    part.bodies = own;
+    QVector<NgTreeNode> rows = build_part_tree(name, part).children;
+    int next = 0;
+    const std::function<void(NgTreeNode &)> mark = [&](NgTreeNode &node) {
+        if (node.kind == NgNodeKind::Datum) {
+            node.context_key = QStringLiteral("ctx:comp:%1|datum:%2").arg(component, node.plane);
+        } else if ((node.kind == NgNodeKind::PartBody || node.kind == NgNodeKind::Body) && next < uids.size()) {
+            node.uid = uids.at(next++);   // the body as the assembly knows it
+        } else if (node.kind == NgNodeKind::Feature) {
+            node.uid.clear();
+        }
+        node.current = false;
+        for (NgTreeNode &child : node.children) {
+            mark(child);
+        }
+    };
+    for (NgTreeNode &row : rows) {
+        mark(row);
+    }
+    return rows;
+}
+
 // Classic CAD writes a placement `Name (Name.1)`; the kernel names it `Name:1`.
 QVector<NgTreeNode> placements(const ProductContext &context, const QJsonArray &occurrences) {
     QVector<NgTreeNode> nodes;
@@ -1220,6 +1306,12 @@ QVector<NgTreeNode> placements(const ProductContext &context, const QJsonArray &
                     tag_context(child, file, sub.bodies);   // what the picture calls each row, before the ids are taken off
                     make_read_only(child);
                 }
+            }
+        }
+        if (nested.isEmpty() && file.isEmpty() && !context.inner) {
+            const QVector<NgTreeNode> rows = imported_part(context, component, definition_name);
+            if (!rows.isEmpty()) {
+                definition.children = rows;
             }
         }
         for (const NgTreeNode &child : nested) {
@@ -1326,6 +1418,25 @@ NgTreeNode build_product_tree(const QString &title, const NgTreeAnswers &answers
         }
     };
     fixed(answers.components.value(QStringLiteral("occurrences")).toArray(), kRoot);
+    for (const QJsonValue &group_value : answers.joints.value(QStringLiteral("rigid_groups")).toArray()) {
+        const QJsonObject group = group_value.toObject();
+        const QString holder = text(group, "component").isEmpty() ? kRoot : text(group, "component");
+        QStringList names;
+        for (const QJsonValue &name : group.value(QStringLiteral("names")).toArray()) {
+            names << name.toString().replace(QLatin1Char(':'), QLatin1Char('.'));
+        }
+        NgTreeNode node;
+        node.kind = NgNodeKind::Constraint;
+        node.icon = QStringLiteral("asm_fix_together");
+        node.uid = text(group, "uid");
+        node.item_id = QStringLiteral("rigid:") + text(group, "uid");
+        node.label = QStringLiteral("Rigid Group.%1 (%2)").arg(++counters[holder + QStringLiteral("#rigid")]).arg(names.join(QStringLiteral(", ")));
+        node.tooltip = text(group, "error").isEmpty() ? QStringLiteral("The components move as one") : text(group, "error");
+        if (!text(group, "error").isEmpty()) {
+            node.state = NgNodeState::Error;
+        }
+        folder_of(holder).children.append(node);
+    }
     for (const QJsonValue &set_value : answers.joints.value(QStringLiteral("constraints")).toArray()) {
         const QJsonObject set = set_value.toObject();
         const QString holder = text(set, "component").isEmpty() ? kRoot : text(set, "component");
@@ -1334,7 +1445,10 @@ NgTreeNode build_product_tree(const QString &title, const NgTreeAnswers &answers
             const QJsonObject row = row_value.toObject();
             NgTreeNode node;
             node.kind = NgNodeKind::Constraint;
-            const QString kind = classic_constraint_kind(text(row, "type"));
+            QString kind = classic_constraint_kind(text(row, "type"));
+            if (kind == QLatin1String("Coincidence") && row.contains(QStringLiteral("offset"))) {
+                kind = QStringLiteral("Offset");   // an align that holds a distance
+            }
             node.icon = kind == QLatin1String("Constraint")
                             ? QStringLiteral("constraint")
                             : QStringLiteral("constraint_") + kind.toLower();
@@ -1350,6 +1464,8 @@ NgTreeNode build_product_tree(const QString &title, const NgTreeAnswers &answers
                 node.state = NgNodeState::Error;
             } else if (text(timeline_of.value(text(set, "uid")), "status") == QLatin1String("rolled_back")) {
                 node.state = NgNodeState::RolledBack;
+            } else if (!timeline_of.value(text(set, "uid")).value(QStringLiteral("visible")).toBool(true)) {
+                node.state = NgNodeState::Hidden;   // its mark is hidden
             } else if (!row.value(QStringLiteral("holds")).toBool(true)) {
                 node.state = NgNodeState::Warning;
             }
@@ -1385,6 +1501,7 @@ NgTreeNode build_product_tree(const QString &title, const NgTreeAnswers &answers
     }
     append_measures(root, answers);
     append_drawings(root, answers);
+    append_analyses(root, answers);
     return root;
 }
 
@@ -1406,6 +1523,8 @@ const char *kind_name(NgNodeKind kind) {
     case NgNodeKind::Measure: return "measure";
     case NgNodeKind::DrawingFolder: return "drawing_folder";
     case NgNodeKind::Drawing: return "drawing";
+    case NgNodeKind::AnalysisFolder: return "analysis_folder";
+    case NgNodeKind::Analysis: return "analysis";
     case NgNodeKind::SketchFolder: return "sketch_folder";
     case NgNodeKind::SketchItem: return "sketch_item";
     case NgNodeKind::ConstraintFolder: return "constraints_folder";

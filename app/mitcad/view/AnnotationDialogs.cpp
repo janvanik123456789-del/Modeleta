@@ -951,6 +951,35 @@ constexpr SignRow kSigns[] = {
 
 }  // namespace
 
+QIcon textAlignIcon(int kind, const QColor& color) {
+  return alignIcon(kind, color);
+}
+
+void fillSignMenu(QMenu* signMenu, QObject* owner, const std::function<void(const QString&)>& insert) {
+  for (const SignRow& row : kSigns) {
+    signMenu->addSection(QCoreApplication::translate("QObject", row.name));
+    const QStringList list = QString::fromUtf8(row.signs).split(QLatin1Char(' '), Qt::SkipEmptyParts);
+    auto* cell = new QWidget(signMenu);
+    auto* grid = new QGridLayout(cell);
+    grid->setContentsMargins(4, 0, 4, 0);
+    grid->setSpacing(2);
+    for (qsizetype i = 0; i < list.size(); ++i) {
+      auto* sign = new QToolButton(cell);
+      sign->setText(list.at(i));
+      sign->setAutoRaise(true);
+      sign->setMinimumSize(28, 26);
+      QObject::connect(sign, &QToolButton::clicked, owner, [insert, signMenu, character = list.at(i)] {
+        insert(character);
+        signMenu->close();
+      });
+      grid->addWidget(sign, static_cast<int>(i / 8), static_cast<int>(i % 8));
+    }
+    auto* action = new QWidgetAction(signMenu);
+    action->setDefaultWidget(cell);
+    signMenu->addAction(action);
+  }
+}
+
 std::optional<FormattedText> askFormattedText(QWidget* parent, const QString& title, const QString& what,
                                               const FormattedText& current, double usualHeight, bool allowEmpty, bool box) {
   // The fonts beside the program, which the sheet shows in too.
@@ -1213,29 +1242,10 @@ std::optional<FormattedText> askFormattedText(QWidget* parent, const QString& ti
       }
     });
   }
-  for (const SignRow& row : kSigns) {
-    signMenu->addSection(QCoreApplication::translate("QObject", row.name));
-    const QStringList list = QString::fromUtf8(row.signs).split(QLatin1Char(' '), Qt::SkipEmptyParts);
-    auto* cell = new QWidget(signMenu);
-    auto* grid = new QGridLayout(cell);
-    grid->setContentsMargins(4, 0, 4, 0);
-    grid->setSpacing(2);
-    for (qsizetype i = 0; i < list.size(); ++i) {
-      auto* sign = new QToolButton(cell);
-      sign->setText(list.at(i));
-      sign->setAutoRaise(true);
-      sign->setMinimumSize(28, 26);
-      QObject::connect(sign, &QToolButton::clicked, &dialog, [text, signMenu, character = list.at(i)] {
-        text->insertPlainText(character);
-        signMenu->close();
-        text->setFocus();
-      });
-      grid->addWidget(sign, static_cast<int>(i / 8), static_cast<int>(i % 8));
-    }
-    auto* action = new QWidgetAction(signMenu);
-    action->setDefaultWidget(cell);
-    signMenu->addAction(action);
-  }
+  fillSignMenu(signMenu, &dialog, [text](const QString& sign) {
+    text->insertPlainText(sign);
+    text->setFocus();
+  });
 
   const Buttons buttons = addButtons(dialog, layout);
   text->setFocus();

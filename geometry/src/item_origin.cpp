@@ -2,6 +2,7 @@
 #include "mitcad/geometry/item_origin.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <limits>
 #include <optional>
@@ -21,6 +22,7 @@
 #include <Precision.hxx>
 #include <Standard_ErrorHandler.hxx>
 #include <Standard_Failure.hxx>
+#include <TopoDS_Edge.hxx>
 #include <TopoDS_Vertex.hxx>
 #include <gp_Pnt.hxx>
 #include <gp_Pnt2d.hxx>
@@ -218,6 +220,47 @@ ItemOrigin face_origin(const Shape& before, const Shape* after, const std::strin
   return found_as(name, names.empty() ? std::string() : names.front());
 }
 
+// Of the edges of the body before that bound one of `faces` (face
+// indices there), the one `edge` (an edge of the result) lies on, at its
+// ends, quarters and middle, within the edges' tolerances; -1 for none or
+// where two are as near. The feature left the edge in place but renamed a
+// face beside it: a face joined with another on the same surface carries
+// one of their names (mitcad#3827: a plate's end face flush with a side of
+// the body it was joined to), so its edges are named between other faces
+// than on the body before.
+// With `every_face`, every edge of the body before is a candidate
+// (edge_origin, mitcad#5463).
+int edge_lying_on(const Shape& before, const std::vector<int>& faces, const TopoDS_Edge& edge,
+                  const bool every_face = false) {
+  std::vector<std::pair<int, TopoDS_Shape>> candidates;
+  for (int e = 0; e < before.edge_count(); ++e) {
+    const std::array<int, 2> sides = before.edge_faces(e);
+    if (every_face ||
+        std::any_of(faces.begin(), faces.end(), [&sides](int f) { return f == sides[0] || f == sides[1]; })) {
+      candidates.emplace_back(e, before.edge(e));
+    }
+  }
+  if (candidates.empty()) {
+    return -1;
+  }
+  const BRepAdaptor_Curve curve(edge);
+  const int found = nearest(candidates, middle(edge));
+  if (found < 0) {
+    return -1;
+  }
+  const TopoDS_Edge& there = before.edge(found);
+  const double tolerance =
+      std::max({10.0 * Precision::Confusion(), BRep_Tool::Tolerance(edge), BRep_Tool::Tolerance(there)});
+  for (const double at : {0.0, 0.25, 0.5, 0.75, 1.0}) {
+    const gp_Pnt point = curve.Value(curve.FirstParameter() + (curve.LastParameter() - curve.FirstParameter()) * at);
+    BRepExtrema_DistShapeShape distance(BRepBuilderAPI_MakeVertex(point).Vertex(), there);
+    if (!distance.IsDone() || distance.Value() > tolerance) {
+      return -1;
+    }
+  }
+  return found;
+}
+
 ItemOrigin edge_origin(const Shape& before, const Shape* after, const std::string& name) {
   const std::optional<CompositeName> parsed = parse_composite_name(name);
   if (!parsed || parsed->kind != 'E' || parsed->faces.size() != 2) {
@@ -234,6 +277,22 @@ ItemOrigin edge_origin(const Shape& before, const Shape* after, const std::strin
   const FaceBefore a = face_before(before, parsed->faces[0]);
   const FaceBefore b = face_before(before, parsed->faces[1]);
   if (a.narrow.empty() || b.narrow.empty()) {
+    // A face beside it the body before does not have by name: the feature
+    // made it, or it named the body's faces anew. A sheet body's result
+    // names its walls by the sheet's curves (`F3:sheet_side0(F67:sheet_curve(0))`)
+    // where the body before has the cut's own names (`F67:side(c9[c12,c10])`),
+    // so over a Chamfer's preview every edge of the walls was taken as the
+    // preview's own and the next item the input takes, a face, was picked
+    // (mitcad#5463). An edge lying on an edge of the body before, at its
+    // ends, quarters and middle (edge_lying_on), is that edge, left in place
+    // or cut short; one the feature made (a chamfer's or a rounding's edge)
+    // lies on none.
+    if (mine.size() == 1) {
+      const int found = edge_lying_on(before, {}, after->edge(mine.front()), true);
+      if (found >= 0) {
+        return found_as(name, before.edge_name(found));
+      }
+    }
     return origin_of(Kind::Made);
   }
   // (Which edges, not their order: matching_edges.)
@@ -251,8 +310,18 @@ ItemOrigin edge_origin(const Shape& before, const Shape* after, const std::strin
     const std::vector<int> narrow = before.find_edges(make_edge_name(a.narrow, b.narrow, parsed->index));
     found = narrow.size() == 1 ? narrow.front() : -1;
   }
+  const bool resolves = !before.find_edges(name).empty();
+  if (found < 0 && wide.empty() && !resolves && mine.size() == 1) {
+    // No edge between its faces before: one of them is a face joined
+    // with another (edge_lying_on), the edge one of the body before's
+    // edges of either face.
+    std::vector<int> faces = before.matching_faces(a.wide);
+    const std::vector<int> other = before.matching_faces(b.wide);
+    faces.insert(faces.end(), other.begin(), other.end());
+    found = edge_lying_on(before, faces, after->edge(mine.front()));
+  }
   if (found < 0) {
-    return as_named(!before.find_edges(name).empty(), name);
+    return as_named(resolves, name);
   }
   return found_as(name, before.edge_name(found));
 }

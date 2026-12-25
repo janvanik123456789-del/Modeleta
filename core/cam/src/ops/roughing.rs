@@ -349,10 +349,15 @@ pub fn roughing(op: &Roughing3dOp, surface: &Surface, tool: &Tool) -> Result<Too
                 cutting: op.cutting,
                 entry: op.entry,
                 adaptive: op.adaptive,
+                finish: Default::default(),
             };
+            // The loops are spaced for the tool's diameter: the levels are
+            // rough, the tool taken as its cylinder (a bull nose's floor
+            // ridges are left for the finishing, mitcad#2591).
             let room = Room {
                 region: &region,
                 clear: margin,
+                width: tool.diameter,
             };
             path.moves.extend(pocket_in(&level, tool, room)?.moves);
         }
@@ -466,6 +471,7 @@ mod tests {
             heights: Heights {
                 clearance: 10.0,
                 retract: 2.0,
+                feed: None,
             },
             stock_to_leave: stock,
             cutting: Cutting {
@@ -541,6 +547,7 @@ mod tests {
             heights: Heights {
                 clearance: 10.0,
                 retract: 2.0,
+                feed: None,
             },
             stock_to_leave: 0.0,
             cutting: Cutting {
@@ -574,6 +581,7 @@ mod tests {
             heights: Heights {
                 clearance: 10.0,
                 retract: 2.0,
+                feed: None,
             },
             stock_to_leave: 0.0,
             cutting: Cutting {
@@ -634,6 +642,47 @@ mod tests {
         }
     }
 
+    /// A boundary whose islands overlap, a cross given as its two bars
+    /// (mitcad#5747): at every level the tool's center keeps off both bars,
+    /// with the loops of non-adaptive roughing, and the stock round the
+    /// cross is cleared.
+    #[test]
+    fn roughing_keeps_the_center_off_islands_that_overlap() {
+        let mut mesh = TriMesh::default();
+        cuboid(&mut mesh, [0.0, 0.0, -20.0], [8.0, 8.0, -10.0]);
+        let surface = Surface::new(&mesh).unwrap();
+        let tool = Tool::flat_end_mill(1, 4.0);
+        let bars = [([12.0, 10.0], [32.0, 14.0]), ([20.0, 2.0], [24.0, 22.0])];
+        let boundary = Region::new(
+            Contour::rectangle([-5.0, -5.0], [40.0, 30.0]),
+            bars.iter()
+                .map(|(lo, hi)| Contour::rectangle(*lo, *hi))
+                .collect(),
+        );
+        let path = roughing(&rough_in(boundary, -6.0), &surface, &tool).unwrap();
+        let points = cut_points(&path);
+        assert!(points.len() > 100);
+        for p in &points {
+            for (lo, hi) in &bars {
+                assert!(
+                    !(p[0] > lo[0] + 1e-6
+                        && p[0] < hi[0] - 1e-6
+                        && p[1] > lo[1] + 1e-6
+                        && p[1] < hi[1] - 1e-6),
+                    "the center on the cross at {p:?}"
+                );
+            }
+        }
+        let floor = -6.0;
+        let near = |x: f64, y: f64| {
+            points
+                .iter()
+                .any(|p| (p[2] - floor).abs() < 1e-9 && (p[0] - x).hypot(p[1] - y) < 3.0)
+        };
+        // Round the cross: left, right, below and above it.
+        assert!(near(5.0, 12.0) && near(36.0, 12.0) && near(22.0, -1.0) && near(22.0, 26.0));
+    }
+
     /// An L-shaped boundary round a block (mitcad#1829): the tool's center
     /// never leaves the boundary, not at its inward corner either, and keeps
     /// off the block.
@@ -672,5 +721,31 @@ mod tests {
         }
         // The inward corner is cleared up to the tolerance and a half.
         assert!(nearest < 0.1, "the center keeps {nearest} off the corner");
+    }
+
+    /// 3D roughing shares the pocket's loops but takes the tool as its
+    /// cylinder (mitcad#2591): a bull nose roughs as the flat end mill of
+    /// its diameter, a stepover wider than its flat and one whose corner
+    /// radius is its whole radius too.
+    #[test]
+    fn roughing_spaces_a_bull_nose_for_its_diameter() {
+        // The stepped block of roughing_a_stepped_block_keeps_the_stock_to_leave.
+        let mut mesh = TriMesh::default();
+        cuboid(&mut mesh, [0.0, 0.0, -20.0], [40.0, 30.0, -12.0]);
+        cuboid(&mut mesh, [0.0, 0.0, -12.0], [20.0, 30.0, -4.0]);
+        let surface = Surface::new(&mesh).unwrap();
+        let boundary = Region::new(Contour::rectangle([-10.0, -10.0], [50.0, 40.0]), Vec::new());
+        let flat = Tool::flat_end_mill(1, 6.0);
+        for stepover in [None, Some(5.0)] {
+            let mut op = rough_in(boundary.clone(), -20.0);
+            op.stepover = stepover;
+            let want = roughing(&op, &surface, &flat).unwrap();
+            for corner_radius in [1.0, 3.0] {
+                let mut bull = flat.clone();
+                bull.shape = crate::tool::ToolShape::BullNose { corner_radius };
+                let got = roughing(&op, &surface, &bull).unwrap();
+                assert_eq!(got, want, "{stepover:?}, corner radius {corner_radius}");
+            }
+        }
     }
 }

@@ -26,10 +26,24 @@ pub(super) const COMMANDS: &[&str] = &[
     "cam_tool_put",
     "cam_tool_delete",
     "cam_generate",
+    // Posts of the user's own and the program last posted (mitcad#2838).
+    "cam_my_post_put",
+    "cam_my_post_delete",
+    "cam_post_record",
+    // Several machines in one undo step (mitcad#2839).
+    "cam_machines_put",
+    // A copy of an operation right after it (mitcad#3019).
+    "cam_operation_duplicate",
+    "cam_setup_sort_by_tool",
 ];
+
+/// Where posts of the user's own are described (mitcad#2838).
+const MY_POST: &str = "model_reference {\"section\": \"CAM: posts of your own\"}";
 
 /// Where the nested fields are described in full.
 const SECTION: &str = "model_reference {\"section\": \"CAM: setups, operations and machines\"}";
+/// Where the tool tables and the libraries are described (mitcad#2839).
+const TOOLS: &str = "model_reference {\"section\": \"CAM: machine and tool libraries\"}";
 /// Where a lathe, its tools and turning are described (mitcad#1869).
 const TURNING: &str = "model_reference {\"section\": \"CAM: turning on a lathe\"}";
 
@@ -72,17 +86,21 @@ fn setup_fields(description: &str) -> Value {
         "description": format!("{description}; each field optional, those given are set ({SECTION})"),
         "properties": {
             "name": text("Its name; default Setup <n>"),
-            "bodies": {"type": "array", "description": "The bodies it machines: a body id (\"F2.b0\") or {\"body\", \"occurrence\"}; empty: every body but the stock body"},
+            "bodies": {"type": "array", "description": "The bodies it machines: a body id (\"F2.b0\") or {\"body\", \"occurrence\"}; empty: every body but the stock body and the fixtures"},
+            "fixtures": {"type": "array", "description": "The bodies that hold the stock (a vise, clamps, a plate), each as in bodies; never machined, and cam_generate and cam_playback tell where the cutter, shank, holder or spindle runs into one; [] clears them; not on a lathe"},
             "stock": object("{\"kind\": \"around_bodies\", \"side\", \"top\", \"bottom\"} (margins) or {\"kind\": \"body\", \"body\", \"occurrence\"}"),
-            "wcs": object("The work coordinates: origin ({\"kind\": \"stock\", \"corner\"} or {\"kind\": \"point\", \"at\"}), z (a face, plane or axis reference), x (an axis reference), z_occurrence, x_occurrence"),
+            "wcs": object("The work coordinates: origin ({\"kind\": \"stock\", \"corner\"} or {\"kind\": \"point\", \"at\"}), z (a face, plane or axis reference), x (an axis reference), z_occurrence, x_occurrence; on a mill orientation (z_and_x, the default; z_and_y; x_and_y: the two axes given, the third follows), y (an axis reference), y_occurrence, flip_x, flip_y, flip_z (a given axis turned the other way, the axis that follows with it)"),
             "work_offset": {"type": "integer", "minimum": 1, "maximum": 6, "description": "The work offset, 1-6 (G54-G59); default 1"},
             "safe_height": cam_value("The safe height above the stock; default 15 mm"),
             "machine": {"type": ["string", "null"], "description": "One of the design's machines by its id; null clears it; default the design's only machine"},
             "dialect": {"type": ["string", "null"], "description": "The post-processor's dialect instead of the machine's; null clears it"},
-            "post": object("The post settings (units: millimetres or inches, canned_cycles, comments, ...)"),
+            "post": object("The post settings (units: millimetres or inches, canned_cycles, comments, preload_next_tool, ...)"),
             "probe_work_zero": {"type": "boolean", "description": "Probe the work zero before cutting"},
             "placement": {"type": ["array", "null"], "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "Where the work zero is in machine coordinates [x, y, z] (mm), for the machine check; null clears it"},
-            "visible": {"type": "boolean", "description": "Its toolpaths shown (the Browser's eye); default true"}
+            "visible": {"type": "boolean", "description": "Its toolpaths shown (the Browser's eye); default true"},
+            "manual_code": {"type": "array", "maxItems": 64, "items": {"type": "object", "properties": {"name": {"type": "string"}, "after": {"type": "integer", "description": "The operation's id it follows; left out: the program's start"}, "text": {"type": "string", "description": "Its lines (at most 500)"}}, "required": ["text"], "additionalProperties": false}, "description": "A mill setup's manual G-code blocks, all of them (a lathe setup's are lathe.manual_code); [] clears them"},
+            "patterns": {"type": "array", "maxItems": 100, "description": "Toolpath patterns (PT1, mill setups): runs of the setup's operations (standing together in its list) cut again at more places; all of them, [] clears them", "items": {"type": "object", "properties": {"name": {"type": "string"}, "operations": {"type": "array", "items": {"type": "integer"}, "description": "The operations' ids"}, "kind": {"type": "object", "description": "{\"type\": \"linear\", \"direction\": [x, y] (work XY, default [1, 0]), \"count\" (default 2), \"spacing\" (left out: the stock along the direction + 10 mm)} or {\"type\": \"grid\", the same and \"direction2\" (default [0, 1]), \"count2\", \"spacing2\"}"}, "order": {"type": "string", "enum": ["by_operation", "preserve_order", "by_tool"], "description": "by_operation (default): each operation on every copy before the next; preserve_order: every operation on one copy before the next copy; by_tool: as by_operation, the operations sorted by tool first (as cam_setup_sort_by_tool, never one ahead of what it depends on)"}, "skipped": {"type": "array", "items": {"type": "integer"}, "description": "Copy numbers left out (1: the operations as they are)"}, "suppressed": {"type": "boolean"}, "work_offsets": {"type": "boolean", "description": "A work offset per copy (G55 for copy 2 of a setup in G54 ...) instead of shifted moves"}}, "required": ["operations"]}},
+            "stock_material": {"type": ["string", "null"], "enum": ["steel_1040", "steel_4140", "stainless_304", "stainless_316", "aluminium_6061", "aluminium_7075", "brass_c360", "copper_c110", "plastic", "softwood", "hardwood", "mdf", "plywood", null], "description": "What the stock is made of: the operations' empty speeds take their tool's cutting_data row for it; null clears it"}
         },
         "additionalProperties": false
     })
@@ -96,19 +114,20 @@ fn operation_fields(description: &str) -> Value {
         "description": format!("{description}; the optional values null to clear ({SECTION})"),
         "properties": {
             "name": text("Its name; default the kind's next (Pocket 2)"),
-            "kind": {"type": "object", "description": "{\"type\": \"facing\"}, {\"type\": \"contour\", \"side\": \"outside\" | \"inside\" | \"on\"}, {\"type\": \"pocket\"}, {\"type\": \"drill\", \"peck\", \"chip_break\", \"canned_cycle\"}, {\"type\": \"adaptive\"} or {\"type\": \"rest\", \"from_tool\"}", "properties": {"type": {"type": "string", "enum": ["facing", "contour", "pocket", "drill", "adaptive", "rest"]}}, "required": ["type"]},
+            "kind": {"type": "object", "description": "{\"type\": \"facing\"}, {\"type\": \"contour\", \"side\": \"outside\" | \"inside\" | \"on\"}, {\"type\": \"pocket\"}, {\"type\": \"drill\", \"peck\", \"chip_break\", \"canned_cycle\", \"cycle\": \"auto\" | \"drill\" | \"spot\" | \"dwell\" | \"peck\" | \"chip_break\", \"dwell\" (seconds), \"peck_reduction\", \"min_peck\", \"tip_through\", \"break_through\", \"holes\": {\"mode\": \"same_diameter\" | \"diameter_range\", \"min\", \"max\", \"same_depth\", \"same_top\", \"partial\"} (Hole Selection: more holes of the setup's bodies drilled after the picked ones)}, {\"type\": \"adaptive\", \"max_engagement\"} (degrees, more than 0 and less than 180; 45 when left out) or {\"type\": \"rest\", \"from_tool\", \"source\"} (source {\"kind\": \"bigger_tool\"} by default, {\"kind\": \"previous_operations\"} or {\"kind\": \"operation\", \"operation\"}: the stock as earlier operations of the setup cut it)", "properties": {"type": {"type": "string", "enum": ["facing", "contour", "pocket", "drill", "adaptive", "rest"]}}, "required": ["type"]},
             "tool": {"type": "integer", "minimum": 1, "description": "The tool's number in the setup's machine's library"},
             "inputs": {"type": "array", "description": "What it cuts: {\"kind\": \"stock\"}, {\"kind\": \"face\", \"body\", \"face\"}, {\"kind\": \"region\", \"sketch\", \"region\"}, {\"kind\": \"edges\", \"body\", \"edges\"}, {\"kind\": \"curves\", \"sketch\", \"curves\"} or {\"kind\": \"point\", \"at\"}, each but the stock with its occurrence"},
             "depths": object("{top, bottom, step_down}, values"),
+            "auto_bottom_from_selection": {"type": "boolean", "description": "On a mill, resolve an empty Bottom for Contour and Drill from the selected geometry. Default true when adding these operations; edits preserve the saved choice unless given, and older operations preserve stock-bottom behavior until opted in."},
             "heights": object("{clearance, retract}, values"),
             "cutting": object("{spindle_rpm, feed, plunge_feed}, values; the tool's where left out"),
-            "stepover": cam_value("The stepover (null clears it)"),
+            "stepover": cam_value("The stepover of facing, pocket offset loops and the 3-axis operations; adaptive clearing and rest machining have none (null clears it)"),
             "stock_to_leave": cam_value("The stock to leave (null clears it)"),
             "direction": choice(&["climb", "conventional"], "The cutting direction"),
             "spindle": choice(&["cw", "ccw"], "The spindle's direction"),
             "coolant": choice(&["off", "flood", "mist", "air"], "The coolant"),
             "entry": {"type": ["object", "null"], "description": "{\"kind\": \"plunge\"}, {\"kind\": \"ramp\", \"angle\"} or {\"kind\": \"helix\", \"radius\", \"angle\"}; null clears it"},
-            "tabs": {"type": ["object", "null"], "description": "Holding tabs of a contour, {count, width, height}; null clears them"},
+            "tabs": {"type": ["object", "null"], "description": "Holding tabs of a contour, {count, width, height} (count tabs on each outline, 1 to 64) or {spacing, width, height} (a tab about every spacing mm along each outline, at least one; a value more than 0); null clears them"},
             "lead": {"type": ["object", "null"], "description": "Arcs into and out of a wall, {radius}; null clears it"},
             "suppressed": {"type": "boolean", "description": "Suppressed"}
         },
@@ -168,7 +187,8 @@ pub(super) fn spec(name: &str) -> Option<Value> {
                 "changes": operation_fields("The fields to set")
             },
             "required": ["operation", "changes"],
-            "examples": [{"cmd": "cam_operation_edit", "operation": 4, "changes": {"tool": 2, "tabs": null}}]
+            "examples": [{"cmd": "cam_operation_edit", "operation": 4, "changes": {"tool": 2, "tabs": null}},
+                         {"cmd": "cam_operation_edit", "operation": 4, "changes": {"tabs": {"spacing": "100 mm", "width": "6 mm", "height": "2 mm"}}}]
         }),
         "cam_operation_delete" => json!({
             "description": "Deletes a CAM operation.",
@@ -191,7 +211,7 @@ pub(super) fn spec(name: &str) -> Option<Value> {
             "properties": {
                 "machine": {
                     "type": "object",
-                    "description": format!("The machine: id (letters, digits, _ and -), machine {{name, controller (grbl, grblhal, reprapfirmware, millenniumos, mach3, mach4, linuxcnc, carvera, carvera_air), travel {{min, max}} (mm, machine coordinates), spindle {{min_rpm, max_rpm, spin_up_seconds, nose_diameter, nose_length}}, max_feed, rapid_feed (mm/min), zones, tool_changer, park, lathe}}, tools {{tools}} ({SECTION}). A lathe has lathe {{turret_stations (1 to 99), chuck_diameter, chuck_length (mm), axes}} and a turning controller (fanuc_turning, linuxcnc_turning; cam_dialects lists them with lathe true); its travel and zones are in the lathe's axes: X the distance from the spindle axis (a radius, Y unused), Z along the spindle ({TURNING})"),
+                    "description": format!("The machine: id (letters, digits, _ and -), machine {{name, controller (grbl, grblhal, reprapfirmware, millenniumos, mach3, mach4, linuxcnc, carvera, carvera_air, estlcam, haas_pre_ngc, masso), travel {{min, max}} (mm, machine coordinates), spindle {{min_rpm, max_rpm, spin_up_seconds, nose_diameter, nose_length, power_kw}}, max_feed, rapid_feed (mm/min), rigidity (router, small, medium, heavy: the speeds and feeds calculator's cut sizes), zones, tool_changer, park, table (optional, drawn in the simulation only: {{kind t_slot with slots, pitch, width; or grid_plate with pitch, first [x, y], hole_diameter, counterbore [diameter, depth]; or bed; size [x, y, thickness], position [x, y, z] of its top front left corner in machine coordinates}}), lathe}}, tools {{tools}} ({SECTION}). A lathe has lathe {{turret_stations (1 to 99), chuck_diameter, chuck_length (mm), axes}} and a turning controller (fanuc_turning, linuxcnc_turning, linuxcnc_turning_t_station_offset, linuxcnc_turning_t_offset_station; cam_dialects lists them with lathe true); its travel and zones are in the lathe's axes: X the distance from the spindle axis (a radius, Y unused), Z along the spindle ({TURNING})"),
                     "properties": {
                         "id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$"},
                         "machine": {"type": "object"},
@@ -230,14 +250,17 @@ pub(super) fn spec(name: &str) -> Option<Value> {
                     "properties": {
                         "number": {"type": "integer", "minimum": 1, "maximum": 999, "description": "Its number"},
                         "name": text("Its name"),
-                        "shape": {"type": "object", "description": "{\"kind\": \"flat\"}, {\"kind\": \"ball\"}, {\"kind\": \"bull\", \"corner_radius\"}, {\"kind\": \"drill\", \"point_angle\"}, {\"kind\": \"chamfer\", \"angle\", \"tip_diameter\"} or {\"kind\": \"engraver\", \"angle\", \"tip_diameter\"} on a mill; {\"kind\": \"turning\", \"nose_radius\"}, {\"kind\": \"boring\", \"nose_radius\"}, {\"kind\": \"grooving\", \"width\", \"nose_radius\", \"inside\"}, {\"kind\": \"parting\", \"width\"} or {\"kind\": \"threading\", \"angle\" (60), \"inside\"} on a lathe", "properties": {"kind": {"type": "string", "enum": ["flat", "ball", "bull", "drill", "chamfer", "engraver", "turning", "boring", "grooving", "parting", "threading"]}}, "required": ["kind"]},
+                        "shape": {"type": "object", "description": "{\"kind\": \"flat\"}, {\"kind\": \"ball\"}, {\"kind\": \"bull\", \"corner_radius\"}, {\"kind\": \"drill\", \"point_angle\"}, {\"kind\": \"chamfer\", \"angle\", \"tip_diameter\"}, {\"kind\": \"engraver\", \"angle\", \"tip_diameter\"} or a router bit {\"kind\": \"router\", \"profile\" (straight, dovetail, chamfer, roundover, cove, ogee, bead or custom), \"radius\", \"angle\", \"quirk\", \"tip_diameter\" (cutting tip), \"bearing\" (guide diameter), \"points\" ([r, h] in mm of a custom profile)} on a mill; {\"kind\": \"turning\", \"nose_radius\"}, {\"kind\": \"boring\", \"nose_radius\"}, {\"kind\": \"grooving\", \"width\", \"nose_radius\", \"inside\"}, {\"kind\": \"parting\", \"width\"} or {\"kind\": \"threading\", \"angle\" (60), \"inside\"} on a lathe", "properties": {"kind": {"type": "string", "enum": ["flat", "ball", "bull", "drill", "chamfer", "engraver", "router", "turning", "boring", "grooving", "parting", "threading"]}}, "required": ["kind"]},
                         "diameter": cam_value("Its cutting diameter"),
                         "shank_diameter": cam_value("Its shank's diameter"),
                         "flute_length": cam_value("Its flute length; three diameters when left out"),
                         "length": cam_value("Its stick-out; the flute length and 5 mm when left out"),
                         "flutes": {"type": "integer", "minimum": 1, "description": "Its number of flutes"},
                         "holder": text("Its holder"),
-                        "cutting": object("Its default {spindle_rpm, feed, plunge_feed}, values (a feed is a length per minute)")
+                        "cutting": object("Its default {spindle_rpm, feed, plunge_feed}, values (a feed is a length per minute)"),
+                        "cutting_data": {"type": "array", "description": "Its speeds per work material, [{material, spindle_rpm, feed, plunge_feed}] in rpm and mm/min (cam_cutting_calculate's row); left out, the tool it replaces keeps its own", "items": {"type": "object"}},
+                        "insert": object("A turning tool's or boring bar's insert and holder: {insert (an ISO insert code, \"CNMG 120408\"), holder (an ISO holder code, \"PCLNR 2525 M12\", or a boring bar's, \"S25S-PCLNR 12\"), tip_angle, approach_angle (degrees), hand (right, left, neutral)}, each optional; a typed value wins over the code's, and the insert code's corner radius is the nose radius when none is given (model_reference {\"section\": \"CAM: a turning tool's insert and holder\"})"),
+                        "offset": {"type": "integer", "minimum": 1, "maximum": 99, "description": "A lathe tool's offset number on the controller (its geometry and wear offsets: station 3 with offset 13 posts T0313); its station's number when left out (model_reference {\"section\": \"CAM: a lathe tool's own offset number\"})"}
                     },
                     "required": ["number", "shape", "diameter"],
                     "additionalProperties": false
@@ -257,13 +280,130 @@ pub(super) fn spec(name: &str) -> Option<Value> {
             "examples": [{"cmd": "cam_tool_delete", "machine": "router", "number": 1}]
         }),
         "cam_generate" => json!({
-            "description": "Computes the toolpaths of a setup (every setup when left out) and records each operation's fingerprint. Result: setups (each with its operations' state, cut_length, duration, moves and error, and the machine check's findings).",
+            "description": "Computes the toolpaths of a setup (every setup when left out) and records each operation's fingerprint. Result: setups (each with its operations' state, cut_length, duration, moves and error, resolved_bottom and bottom_source for milling contours and drilling, optional warnings, and the machine check's findings).",
             "properties": {
-                "setup": setup_ref("The setup; every setup when left out")
+                "setup": setup_ref("The setup; every setup when left out, the one the operations are in when they are given"),
+                "operations": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1, "description": "Only these operations of one milling setup (their ids), each with every earlier operation of it; the later ones are not computed. Refused on a lathe setup or with an unknown operation"}
             },
             "required": [],
-            "examples": [{"cmd": "cam_generate"}, {"cmd": "cam_generate", "setup": 1}],
+            "examples": [{"cmd": "cam_generate"}, {"cmd": "cam_generate", "setup": 1}, {"cmd": "cam_generate", "operations": [4]}],
             "restrictions": ["Toolpaths are not saved; the cam_toolpaths and cam_post queries compute them again."]
+        }),
+        "cam_my_post_put" => json!({
+            "description": format!("Puts a post of your own into the design as id, replacing the post of that id (its version one up when it changed); a machine's controller my:<id> then writes with it. Result: controller (my:<id>) and version ({MY_POST})."),
+            "properties": {
+                "id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$", "description": "The post's id in the design"},
+                "post": {
+                    "type": "object",
+                    "description": "The post as cam_my_post_template gives it: format mitcad-cam-post, revision, name, base and milling or turning with its lines",
+                    "properties": {
+                        "format": {"type": "string", "const": "mitcad-cam-post"},
+                        "revision": {"type": "integer", "minimum": 1},
+                        "version": {"type": "integer", "minimum": 0},
+                        "name": text("Its name"),
+                        "base": text("The built-in dialect it was copied from"),
+                        "milling": {"type": "object"},
+                        "turning": {"type": "object"}
+                    },
+                    "required": ["format", "revision", "name"]
+                }
+            },
+            "required": ["id", "post"],
+            "examples": [{"cmd": "cam_my_post_put", "id": "shop-grbl", "post": {"format": "mitcad-cam-post", "revision": 1, "name": "Shop grbl", "base": "grbl", "milling": {"extension": "nc"}}}]
+        }),
+        "cam_my_post_delete" => json!({
+            "description": "Deletes one of the design's posts of your own; refused while a machine or a setup writes with it.",
+            "properties": {"id": {"type": "string", "minLength": 1, "description": "The post's id"}},
+            "required": ["id"],
+            "examples": [{"cmd": "cam_my_post_delete", "id": "shop-grbl"}]
+        }),
+        "cam_post_record" => json!({
+            "description": format!("Records the program a setup was posted to a file as: the next cam_post compares with it before writing ({MY_POST})."),
+            "properties": {
+                "setup": setup_ref("The setup"),
+                "record": {
+                    "type": "object",
+                    "description": "cam_post's record (dialect, units, program, choices, mitcad) with the text written and the date (2026-12-01)",
+                    "properties": {
+                        "dialect": text("The dialect or post it was written in"),
+                        "units": choice(&["millimetres", "inches"], "Its units"),
+                        "program": text("cam_post's program fingerprint"),
+                        "choices": text("cam_post's choices fingerprint"),
+                        "mitcad": text("The MitCad that wrote it"),
+                        "text": text("The program written"),
+                        "date": text("The day it was written")
+                    },
+                    "required": ["dialect", "units", "program", "choices", "text"],
+                    "additionalProperties": false
+                }
+            },
+            "required": ["setup", "record"],
+            "examples": [{"cmd": "cam_post_record", "setup": 1, "record": {"dialect": "grbl", "units": "millimetres", "program": "5d1c", "choices": "77a0", "text": "G21\nM30\n", "date": "2026-12-01"}}],
+            "restrictions": ["It replaces the setup's earlier record; it does not write the file."]
+        }),
+        "cam_machines_put" => json!({
+            "description": format!("Puts several machines with their tool libraries into the design as one undo step, each replacing the machine of its id, or none when one is refused; the operations on a machine that cut with a renumbered tool follow it to its new number. Result: machines (their ids). A renumber is refused when an operation that does not follow uses its new number, unless that number is in take_waiting ({TOOLS})"),
+            "properties": {
+                "machines": {
+                    "type": "array",
+                    "minItems": 1,
+                    "description": "The machines, each as cam_machine_put takes it: id, machine, tools",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$"},
+                            "machine": {"type": "object"},
+                            "tools": {"type": "object"},
+                            "origin": {"type": "object"}
+                        },
+                        "required": ["id", "machine"]
+                    }
+                },
+                "renumbered": {
+                    "type": "array",
+                    "description": "Tools given another number: {machine (its id), from, to}; the operations that cut with the tool follow it",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "machine": {"type": "string", "minLength": 1},
+                            "from": {"type": "integer", "minimum": 0},
+                            "to": {"type": "integer", "minimum": 1}
+                        },
+                        "required": ["machine", "from", "to"],
+                        "additionalProperties": false
+                    }
+                },
+                "take_waiting": {
+                    "type": "array",
+                    "items": {"type": "integer", "minimum": 1},
+                    "description": "Numbers whose operations wait for a tool (none has the number) and take the tool renumbered to it"
+                }
+            },
+            "required": ["machines"],
+            "examples": [{"cmd": "cam_machines_put", "machines": [{"id": "router", "machine": {
+                "name": "Router", "controller": "grbl",
+                "travel": {"min": [0, 0, -80], "max": [800, 600, 0]},
+                "spindle": {"min_rpm": 8000, "max_rpm": 24000, "nose_diameter": 52, "nose_length": 60},
+                "max_feed": 5000, "rapid_feed": 8000},
+                "tools": {"tools": [{"number": 5, "name": "6 mm flat", "shape": {"kind": "flat"}, "diameter": 6,
+                    "flute_length": 18, "length": 25}]}}],
+                "renumbered": [{"machine": "router", "from": 1, "to": 5}]}]
+        }),
+        "cam_operation_duplicate" => json!({
+            "description": "Copies a CAM operation with its values and references right after it in its setup (or into another setup at index, checked as a move into it is: its tool on that machine, the flips), named with the next free number (\" (2)\", \" (3)\"…) and not generated yet. Result: operation (the copy's id).",
+            "properties": {
+                "operation": operation_id("The operation's id"),
+                "setup": setup_ref("Another setup to put the copy in; right after the operation when left out"),
+                "index": index("The copy's place in that setup's order, from 0; last when past the end")
+            },
+            "required": ["operation"],
+            "examples": [{"cmd": "cam_operation_duplicate", "operation": 4}, {"cmd": "cam_operation_duplicate", "operation": 4, "setup": 2, "index": 0}]
+        }),
+        "cam_setup_sort_by_tool" => json!({
+            "description": "Sorts a mill setup's operations by tool, as one undo step, so the program changes tools fewer times: never one ahead of an operation it depends on (an earlier one cutting where it cuts with another tool, the one a rest machining follows, an earlier one of its tool). Nothing moves past an operation with manual G-code after it, a suppressed one or a rest machining of the previous operations; a pattern's operations move together. Needs the setup's toolpaths (refused when one fails). Result: changed, tool_changes, tool_changes_before, kept (each operation left apart from the others of its tool: operation, after (the operation it stays after) and why: cuts_there, rest, manual_code, suppressed or rest_previous).",
+            "properties": {"setup": setup_ref("The setup")},
+            "required": ["setup"],
+            "examples": [{"cmd": "cam_setup_sort_by_tool", "setup": 1}]
         }),
         _ => return None,
     };

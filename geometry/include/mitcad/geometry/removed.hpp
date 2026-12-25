@@ -33,7 +33,9 @@ namespace mitcad::geometry {
 // tool `after` (the result of boolean(Cut, {&before}, after) where the
 // bodies differ by more than `slack`, mm). Material within `slack` of the
 // faces both have (thinner than about twice `slack`) is left out, as are
-// the slivers along near-coincident faces where the bodies differ.
+// the slivers along near-coincident faces where the bodies differ. The
+// pieces' faces keep their names from both bodies, as in that cut (also
+// where it runs within the boxes, mitcad#2888).
 // Pieces that count are larger than 1e-3 of the largest piece and 1e-9
 // mm^3 (smaller ones are slivers along shared faces).
 BooleanResult removed_material(const Shape& before, const Shape& after, double slack);
@@ -52,5 +54,11 @@ BooleanResult removed_material(const Shape& before, const Shape& after, double s
 // does not apply (removed_material's limits): the caller joins the whole
 // shapes. The result is a join's (boolean.hpp) of the one target `body`.
 std::optional<BooleanResult> join_near_copy(const Shape& body, const Shape& copy, double slack);
+
+// The faces of `of` (indices of its face order) with a point farther than
+// `slack` from every face of `from`, at points spread over each face: the
+// faces `removed_material` works around (mitcad#3815: the faces features
+// made, face_copy.cpp).
+std::vector<int> faces_apart(const Shape& of, const Shape& from, double slack);
 
 } // namespace mitcad::geometry

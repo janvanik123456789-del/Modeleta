@@ -45,7 +45,7 @@ use crate::parameters::Parameters;
 use crate::spatial::{
     SpatialAxis, SpatialConstraintDef, SpatialConstraintKind, SpatialCurve, SpatialCurveKind,
     SpatialDimension, SpatialDimensionKind, SpatialDirection, SpatialPoint, SpatialSense,
-    SpatialSketchDef, SpatialSource, SpatialSplineEnd, SpatialText,
+    SpatialSketchDef, SpatialSource, SpatialText,
 };
 use crate::spatial_edit::SpatialEdit;
 use crate::values::ValueInput;
@@ -183,6 +183,8 @@ pub fn copy(
                     base = Some(at);
                 }
             }
+            // An entity id names no midpoint (mitcad#3356).
+            Ref::Mid(_) => continue,
             Ref::Curve(id) => {
                 let curve = def.curve(id).ok_or_else(|| {
                     said(
@@ -436,12 +438,31 @@ pub fn from_planar(
                 weights: weights.clone(),
                 knots: knots.clone(),
             },
-            EntityKind::FittedSpline { points, closed } => SpatialCurveKind::FittedSpline {
-                points: points.clone(),
-                closed: *closed,
-                ends: [SpatialSplineEnd::Natural; 2],
-                tangents: [None, None],
-            },
+            EntityKind::FittedSpline {
+                points,
+                closed,
+                tangents,
+            } => {
+                // Own end tangents as free ends (mitcad#2627).
+                let (ends, tangents) = crate::spline_tangents::spatial_ends(
+                    points,
+                    *closed,
+                    tangents,
+                    |p| {
+                        fragment.entities.iter().find_map(|e| match e.kind {
+                            EntityKind::Point { at } if e.id == p => Some(at),
+                            _ => None,
+                        })
+                    },
+                    place,
+                );
+                SpatialCurveKind::FittedSpline {
+                    points: points.clone(),
+                    closed: *closed,
+                    ends,
+                    tangents,
+                }
+            }
             // A 3D sketch has no conics (mitcad#2236): the same curve as a
             // rational quadratic spline of its points.
             EntityKind::Conic {
@@ -479,13 +500,21 @@ pub fn from_planar(
     }
     let on_reference = |refs: &[Ref]| refs.iter().any(|r| references.contains_key(&r.uid()));
     for c in &fragment.constraints {
-        if !c.active || on_reference(&c.kind.refs()) {
+        // Nor a constraint on a curve's midpoint (mitcad#3356), which a 3D
+        // sketch does not take, nor one on a control polygon segment
+        // (mitcad#4706), which the 3D sketch's in-plane relations do not
+        // take.
+        if !c.active
+            || on_reference(&c.kind.refs())
+            || c.kind.names_mid()
+            || !c.kind.segments().is_empty()
+        {
             out.left_out += 1;
             continue;
         }
         let kind = match &c.kind {
             ConstraintKind::Coincident {
-                point,
+                point: Ref::Point(point),
                 entity: Ref::Point(b),
             } => SpatialConstraintKind::Coincident { a: *point, b: *b },
             relation => SpatialConstraintKind::InPlane {
@@ -497,10 +526,14 @@ pub fn from_planar(
             .push(SpatialConstraintDef { id: c.id, kind });
     }
     for d in &fragment.dimensions {
-        // A common spacing names its equal spacing by id: left out.
+        // A common spacing names its equal spacing by id: left out; so is
+        // a dimension from a curve's midpoint (mitcad#4587), which a 3D
+        // sketch does not take.
         if !d.active
             || matches!(d.kind, DimensionKind::Spacing { .. })
             || on_reference(&d.kind.refs())
+            || d.kind.names_mid()
+            || !d.kind.segments().is_empty()
         {
             out.left_out += 1;
             continue;
@@ -554,6 +587,8 @@ pub fn from_planar(
                     }
                 }
             }
+            // Only entities are fixed (mitcad#3356).
+            Ref::Mid(_) => {}
         }
     }
     for kind in fixes {
@@ -606,6 +641,16 @@ fn renamed<T: Serialize + DeserializeOwned>(
             Value::String(text) => {
                 if let Some(name) = names.get(text.as_str()) {
                     *text = name.clone();
+                } else if let Ok(s) = text.parse::<crate::polygon_segments::SegmentRef>() {
+                    // A control polygon segment (mitcad#4706): its spline's
+                    // and points' new names.
+                    let part = |name: String| names.get(&name).cloned().unwrap_or(name);
+                    *text = format!(
+                        "{}:{}-{}",
+                        part(curve_name(s.curve)),
+                        part(point_name(s.a)),
+                        part(point_name(s.b))
+                    );
                 }
             }
             Value::Array(items) => {

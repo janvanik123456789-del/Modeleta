@@ -31,13 +31,14 @@
 //! shows the design in full; a component switched to its envelope keeps the
 //! frames they had in full (`ExternalLink::frames`) and they use those.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
 use super::components::{digest, file_label, resolve_path};
 use super::mounts::SourceMount;
-use super::{DocState, Document, ModelError, invalid};
-use crate::assembly::{EnvelopeFrame, ExternalLink};
+use super::{DocState, Document, ModelError, PurchasedRow, invalid};
+use crate::assembly::{EnvelopeFrame, ExternalLink, LinkPart, LinkTop, LinkTree, TreeEnvelope};
 use crate::exchange::ImportBody;
 use crate::features::envelope::{Sources, build, check_detail};
 use crate::features::{BaseBody, BaseDef, FeatureDef, ValueInput};
@@ -84,12 +85,10 @@ impl<K: Kernel> Document<K> {
         };
         // The source's own bodies first, each group in its order.
         sources.sort_by_key(|(nested, _)| *nested);
-        sources.iter().find_map(|(_, uid)| {
-            self.state
-                .body_attributes
-                .get(uid)
-                .and_then(|a| a.appearance.clone())
-        })
+        // A copy's appearance is its source's too (mitcad#3103).
+        sources
+            .iter()
+            .find_map(|(_, uid)| self.body_appearance(*uid).map(str::to_owned))
     }
 
     /// The envelope of another design's visible bodies, placed in its
@@ -199,12 +198,6 @@ impl<K: Kernel> Document<K> {
         let component = placed.component;
         let name = self.state.assembly.occurrence_name(occurrence);
         let link = self.plain_link(component, &name)?;
-        // Kept with its components (mitcad#2209): shown in full.
-        if show && link.tree.is_some() {
-            return Err(invalid(format!(
-                "{name} keeps the components of its design, so it is not shown by its envelope"
-            )));
-        }
         match (show, detail) {
             (true, Some(detail)) => check_detail(detail).map_err(invalid)?,
             (false, Some(_)) => {
@@ -214,6 +207,35 @@ impl<K: Kernel> Document<K> {
                 ));
             }
             _ => {}
+        }
+        // Linked with its sketches and construction geometry (mitcad#3537,
+        // mitcad#3800): shown in full, as they are.
+        if show && link.references.is_some() {
+            return Err(invalid(
+                "a design linked with its sketches and construction geometry is shown in full; \
+                 insert it again to show it by its envelope",
+            ));
+        }
+        if let Some(tree) = link.tree.clone() {
+            let occurrences = if all {
+                self.state
+                    .assembly
+                    .occurrences_of(component)
+                    .map(|o| o.uid)
+                    .collect()
+            } else {
+                BTreeSet::from([occurrence])
+            };
+            return self.set_tree_envelope(
+                component,
+                &name,
+                &link,
+                tree,
+                occurrences,
+                show,
+                detail,
+                base,
+            );
         }
         // Shown so already: its own detail size or the component's.
         if (!show && link.envelope.is_none())
@@ -289,7 +311,8 @@ impl<K: Kernel> Document<K> {
                     let (bodies, mounts) = self.design_full(&source, &link)?;
                     (bodies, mounts, None)
                 };
-                (Some((parts, digest(&text))), None)
+                let rows = file_rows(&link, &source);
+                (Some((parts, digest(&text), rows)), None)
             }
             Plan::Twin => {
                 let (text, source) = self.read_link(&link, base)?;
@@ -299,7 +322,11 @@ impl<K: Kernel> Document<K> {
                     wanted,
                     link.parts.as_deref(),
                 )?;
-                (None, Some(((bodies, mounts, Some(used)), digest(&text))))
+                let rows = file_rows(&link, &source);
+                (
+                    None,
+                    Some(((bodies, mounts, Some(used)), digest(&text), rows)),
+                )
             }
             Plan::Split { to } => {
                 let (text, source) = self.read_link(&link, base)?;
@@ -313,10 +340,12 @@ impl<K: Kernel> Document<K> {
                             link.envelope,
                             link.parts.as_deref(),
                         )?;
-                        Some(((bodies, mounts, Some(used)), digest(&text)))
+                        let rows = file_rows(&link, &source);
+                        Some(((bodies, mounts, Some(used)), digest(&text), rows))
                     }
                 };
-                (Some(((bodies, mounts, None), digest(&text))), made)
+                let rows = file_rows(&link, &source);
+                (Some(((bodies, mounts, None), digest(&text), rows)), made)
             }
         };
         self.apply(|state| {
@@ -402,6 +431,190 @@ impl<K: Kernel> Document<K> {
         })
     }
 
+    /// A linked tree's display changes without moving occurrences to
+    /// different components. Parent relationships and flexible values
+    /// still use the same occurrence paths and joint IDs.
+    #[allow(clippy::too_many_arguments)]
+    fn set_tree_envelope(
+        &mut self,
+        component: ComponentUid,
+        name: &str,
+        link: &ExternalLink,
+        mut tree: LinkTree,
+        occurrences: BTreeSet<OccurrenceUid>,
+        show: bool,
+        detail: Option<f64>,
+        base: Option<&Path>,
+    ) -> Result<LinkEnvelope, ModelError> {
+        let currently = |uid| tree.envelope(uid).map(|e| e.detail);
+        let wanted = if show {
+            detail
+                .or_else(|| occurrences.iter().find_map(|uid| currently(*uid)))
+                .or_else(|| tree.envelopes.first().map(|e| e.detail))
+        } else {
+            None
+        };
+        if (!show || wanted.is_some()) && occurrences.iter().all(|uid| currently(*uid) == wanted) {
+            return Ok(LinkEnvelope {
+                component,
+                detail: wanted,
+                changed: false,
+            });
+        }
+        let reuse =
+            wanted.and_then(|detail| tree.envelopes.iter().position(|e| e.detail == detail));
+        let prepared = if show && reuse.is_none() {
+            let (_, source) = self.read_link(link, base)?;
+            // In its options when it has them (mitcad#2695).
+            let source = self.tree_design_in_options(&tree, source);
+            let (bodies, detail) = self.tree_envelope(
+                &source,
+                &link.path,
+                wanted,
+                link.parts.as_deref(),
+                tree.top.as_ref(),
+            )?;
+            Some((bodies, detail))
+        } else {
+            None
+        };
+        let label = if show {
+            format!("Show {name} as Envelope")
+        } else {
+            format!("Show {name} in Full")
+        };
+        self.apply(|state| {
+            for envelope in &mut tree.envelopes {
+                envelope.occurrences.retain(|id| {
+                    !occurrences.contains(id) && state.assembly.occurrence(*id).is_some()
+                });
+            }
+            let detail = if let Some(index) = reuse {
+                let envelope = &mut tree.envelopes[index];
+                envelope.occurrences.extend(occurrences);
+                Some(envelope.detail)
+            } else if let Some((bodies, detail)) = prepared {
+                let feature = state
+                    .add_feature_in(
+                        &FeatureDef::Base(BaseDef {
+                            source: Some(file_label(&link.path)),
+                            ..BaseDef::new(bodies)
+                        }),
+                        None,
+                        component,
+                    )?
+                    .uid;
+                tree.envelopes.push(TreeEnvelope {
+                    detail,
+                    feature,
+                    occurrences,
+                });
+                Some(detail)
+            } else {
+                None
+            };
+            // Keep referenced envelope bodies for relations made while an
+            // envelope was shown. Without references, they are disposable.
+            let unused: BTreeSet<_> = tree
+                .envelopes
+                .iter()
+                .filter(|e| {
+                    e.occurrences.is_empty()
+                        && state.dependents(&BTreeSet::from([e.feature])).is_empty()
+                })
+                .map(|e| e.feature)
+                .collect();
+            tree.envelopes.retain(|e| !unused.contains(&e.feature));
+            if !unused.is_empty() {
+                state.remove_features(&unused);
+            }
+            if let Some(link) = state
+                .assembly
+                .component_mut(component)
+                .and_then(|c| c.link.as_mut())
+            {
+                link.tree = Some(tree);
+            }
+            Ok((
+                label,
+                LinkEnvelope {
+                    component,
+                    detail,
+                    changed: true,
+                },
+            ))
+        })
+    }
+
+    /// Refreshes existing tree envelopes in place with the newly read
+    /// source or a different choice of linked parts; `top`: the design's
+    /// one component the link stands for as it is read now (mitcad#2429).
+    pub(super) fn read_tree_envelopes(
+        &self,
+        source: &DocState,
+        path: &str,
+        parts: Option<&[LinkPart]>,
+        tree: &LinkTree,
+        top: Option<&LinkTop>,
+    ) -> Result<Vec<(FeatureUid, Vec<BaseBody>)>, ModelError> {
+        tree.envelopes
+            .iter()
+            .map(|envelope| {
+                let (bodies, _) =
+                    self.tree_envelope(source, path, Some(envelope.detail), parts, top)?;
+                Ok((envelope.feature, bodies))
+            })
+            .collect()
+    }
+
+    /// [`Document::design_envelope_chosen`] of a design linked with its
+    /// components: its body and the detail size used, in the coordinates
+    /// of the design's one component when the link stands for that
+    /// (mitcad#2429), else of its root.
+    fn tree_envelope(
+        &self,
+        source: &DocState,
+        path: &str,
+        detail: Option<f64>,
+        parts: Option<&[LinkPart]>,
+        top: Option<&LinkTop>,
+    ) -> Result<(Vec<BaseBody>, f64), ModelError> {
+        // At rest, as the tree is read (mitcad#2695, mitcad#2902).
+        let (posed, _, _) = super::link_tree::rest_pose(
+            &self.kernel,
+            source,
+            &mut crate::recompute::Cache::default(),
+            self.monitor.as_ref(),
+            path,
+        )?;
+        let source = &posed;
+        let Some(top) = top.filter(|t| !t.placement.is_identity()) else {
+            let (bodies, _, used) = self.design_envelope_chosen(source, path, detail, parts)?;
+            return Ok((bodies, used));
+        };
+        let shapes = self.design_shapes_chosen(source, path, None, parts)?;
+        if shapes.bodies.is_empty() {
+            return Err(invalid(format!(
+                "{} has no bodies to show",
+                file_label(path)
+            )));
+        }
+        let into = crate::assembly::inverse(&top.placement);
+        let bodies = shapes
+            .bodies
+            .into_iter()
+            .map(|mut body| {
+                body.shape = self
+                    .kernel
+                    .transform_shape(&body.shape, &into, None)
+                    .map_err(|e| invalid(format!("{path}: {e}")))?;
+                Ok(body)
+            })
+            .collect::<Result<Vec<_>, ModelError>>()?;
+        let (bodies, _, used) = self.envelope_of(bodies, Vec::new(), path, detail)?;
+        Ok((bodies, used))
+    }
+
     /// The other components that link the same file as it is, each with
     /// the detail size it is shown at (None: in full), in the order they
     /// were made.
@@ -420,6 +633,7 @@ impl<K: Kernel> Document<K> {
                 let other = c.link.as_ref()?;
                 // The same parts of it (mitcad#2130).
                 (other.path == link.path
+                    && other.tree.is_none()
                     && crate::assembly::same_parts(other.parts.as_deref(), link.parts.as_deref()))
                 .then_some((c.uid, other.envelope))
             })
@@ -446,18 +660,28 @@ impl<K: Kernel> Document<K> {
 
     /// The linked design's text and state, read again from its path
     /// against `base` (a directory; None: the design file's).
-    fn read_link(
+    pub(super) fn read_link(
         &self,
         link: &ExternalLink,
         base: Option<&Path>,
     ) -> Result<(String, DocState), ModelError> {
+        // A design not saved yet: the folder its insert read it from
+        // (mitcad#2691).
         let base = base
             .map(Path::to_path_buf)
-            .or_else(|| self.source_directory());
+            .or_else(|| self.source_directory())
+            .or_else(|| self.link_folder(&link.path));
         let resolved = std::path::absolute(resolve_path(&link.path, base.as_deref()))
             .map_err(|e| invalid(format!("cannot resolve {}: {e}", link.path)))?;
         let text = std::fs::read_to_string(&resolved)
             .map_err(|e| invalid(format!("cannot read {}: {e}", link.path)))?;
+        // A board's design is built from its file (mitcad#2648).
+        if let Some(options) = &link.board {
+            let read = self
+                .read_board(&resolved, options)
+                .map_err(|e| invalid(format!("{}: {e}", link.path)))?;
+            return Ok((text, read.design.state));
+        }
         let (source, _) = crate::file::load_state_at(&text, &resolved)
             .map_err(|e| invalid(format!("{}: {e}", link.path)))?;
         Ok((text, source))
@@ -482,8 +706,24 @@ enum Plan {
 }
 
 /// What the file gives a component: its bodies, mount frames and detail
-/// size (None: in full), with the file's digest.
-type LinkParts = ((Vec<BaseBody>, Vec<SourceMount>, Option<f64>), String);
+/// size (None: in full), with the file's digest and the purchased items
+/// the component lists (mitcad#2950).
+type LinkParts = (
+    (Vec<BaseBody>, Vec<SourceMount>, Option<f64>),
+    String,
+    Vec<PurchasedRow>,
+);
+
+/// The purchased items a design linked as one base feature lists, as its
+/// file gives them (mitcad#2941): every one of the design's, chosen parts
+/// none. An envelope stands for the same design, so a component shown by
+/// it, or made for occurrences shown by it, lists them too (mitcad#2950).
+fn file_rows(link: &ExternalLink, source: &DocState) -> Vec<PurchasedRow> {
+    match link.parts {
+        Some(_) => Vec::new(),
+        None => source.all_purchased_rows(),
+    }
+}
 
 /// The end of the name of a component made for occurrences shown by their
 /// envelope (`Machine Envelope`).
@@ -538,7 +778,7 @@ impl DocState {
         parts: LinkParts,
         frames: Vec<EnvelopeFrame>,
     ) -> Result<(), ModelError> {
-        let ((bodies, mounts, envelope), digest) = parts;
+        let ((bodies, mounts, envelope), digest, rows) = parts;
         super::mounts::update_linked_mounts(self, component, &mounts)?;
         let position = self.require(link.feature)?;
         let mut entry = (*self.features[position]).clone();
@@ -546,6 +786,10 @@ impl DocState {
             base.bodies = bodies;
         }
         self.features[position] = Arc::new(entry);
+        // The file read again: its purchased items now (mitcad#2950).
+        if let Some(c) = self.assembly.component_mut(component) {
+            c.purchased = rows;
+        }
         if let Some(l) = self
             .assembly
             .component_mut(component)
@@ -569,7 +813,7 @@ impl DocState {
         link: &ExternalLink,
         parts: LinkParts,
     ) -> Result<ComponentUid, ModelError> {
-        let ((bodies, mounts, envelope), digest) = parts;
+        let ((bodies, mounts, envelope), digest, rows) = parts;
         let name = self.free_component_name(&format!(
             "{} {TWIN_SUFFIX}",
             plain_name(&self.assembly.name(of))
@@ -603,7 +847,11 @@ impl DocState {
             parts: link.parts.clone(),
             unlinked: Vec::new(),
             tree: None,
+            board: None,
+            references: None,
         });
+        // The design's purchased items, as `of` lists them (mitcad#2950).
+        self.assembly.component_mut(made).expect("made").purchased = rows;
         Ok(made)
     }
 

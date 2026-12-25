@@ -14,18 +14,25 @@
 //!
 //! MitCad's tools are the conversation's MCP server through the thread's
 //! configuration overrides (`config` of `thread/start` and `thread/resume`):
-//! `mcp_servers` given as the window's bridge alone, so that the user's
-//! other MCP servers stay out (Codex layers the overrides over the user's
-//! `config.toml`; whether a layer's table replaces the user's or merges with
-//! it is for a real run to show, so another server's start is logged), the
+//! `mcp_servers` given as the window's bridge, and each MCP server of the
+//! user's `config.toml` (its text given with `start` as `codex_config`)
+//! turned off with `enabled = false` (mitcad#5208: Codex merges the
+//! thread's table with the user's, as a reported run of Codex 0.177.4
+//! showed, so naming the bridge alone started every server of the user's
+//! beside it; a server started all the same is said with its name, and the
+//! panel names those once per conversation), the
 //! built-in shell, picture and web search tools off and a read-only sandbox
 //! (which also keeps `apply_patch` from writing: no key of the current Codex
 //! removes that tool). Nothing is written into the user's `config.toml`.
 //! Codex itself asks nothing (`approvalPolicy` `never`): MitCad's approvals
 //! are enforced by the live server for the chat's bridge connection, as for
-//! Claude Code. A request Codex still sends is answered here: a confirmation
-//! of a call of MitCad's own server is accepted (the live server decides),
-//! every other approval is declined.
+//! Claude Code. The bridge's `default_tools_approval_mode` is `approve`
+//! (mitcad#2757), so that Codex passes every call of MitCad's tools on
+//! instead of declining a destructive one it would have to ask for under
+//! `never`; older versions ignore the key (an unknown key of a server's
+//! table is not an error). A request Codex still sends is answered here: a
+//! confirmation of a call of MitCad's own server is accepted (the live
+//! server decides), every other approval is declined.
 //!
 //! The stream is driven from both sides: [`CodexStream::control`] (start, a
 //! message, an interrupt) and [`CodexStream::feed`] (a line Codex wrote)
@@ -33,12 +40,30 @@
 //! `write` (a line for Codex's stdin) and `end` (the conversation cannot go
 //! on: the process is ended, `text` says why). `models` lists the models
 //! Codex offers (`model/list`).
+//!
+//! A thread that cannot be resumed (`thread/resume` refused) is replaced by
+//! a new one (`resume_failed`); the earlier conversation the application
+//! gave with `start` (`handoff`, mitcad#2927) then goes as the first input
+//! of its first turn, before the waiting message, once.
+//!
+//! The reasoning effort chosen in the panel (mitcad#3311) goes with each
+//! message's `turn/start` as `effort`, a level `model/list` names in the
+//! model's `supportedReasoningEfforts`, unchanged. A turn's `effort` holds
+//! for the thread's later turns, so Default after an override sends the
+//! thread's own level explicitly: the one a new thread reported
+//! (`reasoningEffort`, from the user's configuration), else the model's
+//! `defaultReasoningEffort`. A failed turn that carried a level and whose
+//! error is about it ends with `effort_refused`.
 
 use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
 
+use super::effort::{refusal, valid_effort};
 use super::{MAX_RESULT_CHARS, MAX_TEXT_CHARS, cut, pictures, text_field, valid_model};
+
+/// The most effort levels kept of one model.
+const MAX_EFFORTS: usize = 16;
 
 /// The oldest Codex the chat starts: the app server's thread and turn
 /// requests (`thread/start` with its `config` overrides, `thread/resume`,
@@ -53,16 +78,32 @@ const SERVER: &str = "mitcad";
 /// user first waits for the card's answer.
 const TOOL_TIMEOUT_SECONDS: u64 = 900;
 const STARTUP_TIMEOUT_SECONDS: u64 = 60;
+/// How Codex treats the calls of MitCad's bridge (mitcad#2757): `approve`
+/// passes every call on to MitCad without asking. Without it Codex asks
+/// itself for a tool marked destructive (`model_command`, the saves), and
+/// under `approval_policy` `never` it declines that call before MitCad
+/// sees it. MitCad's listener applies the chat's approvals to the calls it
+/// receives.
+const BRIDGE_APPROVAL_MODE: &str = "approve";
 /// Why a command or a file change of Codex's own was declined.
 const REFUSAL: &str = "MitCad's chat does not run commands or change files.";
+/// The most of the user's own MCP servers turned off in the chat's thread
+/// (mitcad#5208), and the most of their `config.toml` read for them.
+const MAX_OTHER_SERVERS: usize = 64;
+const MAX_USER_CONFIG_BYTES: usize = 1024 * 1024;
+/// The words of MitCad's bridge when MitCad's listener takes no more
+/// assistants (mitcad#5208, `kTooManyAssistants` of
+/// tools/cli/mcp-connect.cpp), in the error Codex reports for the bridge.
+const TOO_MANY_ASSISTANTS: &str = "too many assistants connected";
 
 /// What a request of ours was, to read its answer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Asked {
     Initialize,
     ThreadStart,
     ThreadResume,
     Turn,
+    Steer { id: String, turn: String },
     Interrupt,
     Models,
 }
@@ -78,17 +119,43 @@ pub struct CodexStream {
     model: String,
     resume: Option<String>,
     resume_failed: bool,
+    // The earlier conversation (mitcad#2927): before the first turn of a
+    // new thread that replaces one that could not be resumed, then gone.
+    handoff: String,
     thread: Option<String>,
     // Messages given before the thread was there, as turn/start params.
-    waiting: Vec<Value>,
+    waiting: Vec<Waiting>,
+    // The reasoning effort (mitcad#3311). The thread's own, as a new
+    // thread reports it (the user's configuration): what Default restores.
+    // Each model's default level as `model/list` names it, and the default
+    // model's id, for a resumed thread, whose reported level may be an
+    // earlier override. Whether a turn of this process set a level that
+    // later turns would keep; whether the running turn carried one.
+    thread_effort: String,
+    fresh_thread: bool,
+    thread_model: String,
+    model_efforts: HashMap<String, String>,
+    default_model: String,
+    overridden: bool,
+    effort_in_turn: bool,
     // The running turn: its id once known, whether one was asked for.
     turn: Option<String>,
     turn_asked: bool,
+    waiting_steer: Option<(String, Vec<Value>)>,
     interrupt: bool,
     last_error: String,
     // Agent messages whose deltas streamed, tool items already shown.
     streamed: Vec<String>,
     tools: Vec<String>,
+}
+
+/// A message waiting for its turn: its `turn/start` params, and the effort
+/// level chosen for it (empty: Default) and whether Default is to restore
+/// the thread's own level explicitly (an earlier override may still hold).
+struct Waiting {
+    params: Value,
+    effort: String,
+    restore: bool,
 }
 
 fn plain_id(value: &str, limit: usize) -> bool {
@@ -148,21 +215,99 @@ pub fn auth(exit_code: i64, output: &str) -> Value {
     json!({"signed_in": exit_code == 0 && !not, "method": method})
 }
 
+/// A TOML value of the user's configuration as JSON, for the thread's
+/// overrides (a date and time as its text).
+fn toml_value_json(value: &toml_edit::Value) -> Value {
+    match value {
+        toml_edit::Value::String(text) => Value::String(text.value().clone()),
+        toml_edit::Value::Integer(number) => json!(*number.value()),
+        toml_edit::Value::Float(number) => json!(*number.value()),
+        toml_edit::Value::Boolean(flag) => Value::Bool(*flag.value()),
+        toml_edit::Value::Datetime(moment) => Value::String(moment.value().to_string()),
+        toml_edit::Value::Array(items) => Value::Array(items.iter().map(toml_value_json).collect()),
+        toml_edit::Value::InlineTable(table) => toml_table_json(table),
+    }
+}
+
+fn toml_item_json(item: &toml_edit::Item) -> Option<Value> {
+    match item {
+        toml_edit::Item::None => None,
+        toml_edit::Item::Value(value) => Some(toml_value_json(value)),
+        toml_edit::Item::Table(table) => Some(toml_table_json(table)),
+        toml_edit::Item::ArrayOfTables(tables) => Some(Value::Array(
+            tables.iter().map(|table| toml_table_json(table)).collect(),
+        )),
+    }
+}
+
+fn toml_table_json(table: &dyn toml_edit::TableLike) -> Value {
+    Value::Object(
+        table
+            .iter()
+            .filter_map(|(key, item)| toml_item_json(item).map(|value| (key.to_owned(), value)))
+            .collect(),
+    )
+}
+
+/// The MCP servers of the user's own Codex configuration (`mcp_servers` of
+/// their `config.toml`, mitcad#5208), each turned off for the chat's
+/// thread: its table as it is, with `enabled = false`, which Codex reads as
+/// "do not start this server". Codex merges the thread's `mcp_servers`
+/// with the user's table (Codex 0.177.4 started every server of
+/// `config.toml` beside the bridge), so naming the bridge alone did not
+/// keep them out; the whole table is given so that the entry is complete
+/// whether Codex merges a server's own table or replaces it. A
+/// configuration that cannot be read gives none (Codex would not start with
+/// it either); MitCad's own name is the bridge's.
+fn disabled_servers(user_config: &str) -> Map<String, Value> {
+    if user_config.len() > MAX_USER_CONFIG_BYTES {
+        return Map::new();
+    }
+    let Ok(document) = user_config.parse::<toml_edit::DocumentMut>() else {
+        return Map::new();
+    };
+    let Some(servers) = document
+        .get("mcp_servers")
+        .and_then(toml_edit::Item::as_table_like)
+    else {
+        return Map::new();
+    };
+    servers
+        .iter()
+        .filter(|(name, _)| *name != SERVER && !name.is_empty())
+        .filter_map(|(name, item)| match toml_item_json(item) {
+            Some(Value::Object(mut table)) => {
+                table.insert("enabled".to_owned(), Value::Bool(false));
+                Some((name.to_owned(), Value::Object(table)))
+            }
+            _ => None,
+        })
+        .take(MAX_OTHER_SERVERS)
+        .collect()
+}
+
 /// The thread's configuration overrides: MitCad's bridge as the only MCP
-/// server, Codex's own tools off, nothing written to the sandbox. Only keys
+/// server that starts (the user's own turned off, [`disabled_servers`]),
+/// Codex's own tools off, nothing written to the sandbox. Only keys
 /// the current Codex knows: the picture tool is `features.view_image` (not
 /// `tools.view_image`), web search the `web_search` mode (`tools.web_search`
 /// is a table of search settings now), and `include_apply_patch_tool` is
 /// gone. `features.web_search_request` is the web search switch of older
 /// versions, which the current one still reads as a deprecated feature.
-fn thread_config(bridge: &str, instance: &str, chat: &str) -> Value {
-    json!({
-        "mcp_servers": {SERVER: {
+fn thread_config(bridge: &str, instance: &str, chat: &str, user_config: &str) -> Value {
+    let mut servers = disabled_servers(user_config);
+    servers.insert(
+        SERVER.to_owned(),
+        json!({
             "command": bridge,
             "args": ["mcp", "--connect", "--instance", instance, "--chat-session", chat],
             "startup_timeout_sec": STARTUP_TIMEOUT_SECONDS,
             "tool_timeout_sec": TOOL_TIMEOUT_SECONDS,
-        }},
+            "default_tools_approval_mode": BRIDGE_APPROVAL_MODE,
+        }),
+    );
+    json!({
+        "mcp_servers": Value::Object(servers),
         "developer_instructions": super::guidance(),
         "approval_policy": "never",
         "sandbox_mode": "read-only",
@@ -216,6 +361,36 @@ fn result_text(result: &Value) -> String {
     }
 }
 
+/// A model's effort levels as `model/list` gives them
+/// (`supportedReasoningEfforts`: objects with `reasoningEffort`, or plain
+/// names), unchanged and in their order.
+fn model_efforts(model: &Value) -> Vec<String> {
+    let mut efforts: Vec<String> = Vec::new();
+    for entry in model
+        .get("supportedReasoningEfforts")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        let effort = match entry {
+            Value::String(name) => name.as_str(),
+            Value::Object(_) => entry
+                .get("reasoningEffort")
+                .or_else(|| entry.get("effort"))
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            _ => "",
+        };
+        if valid_effort(effort) && !efforts.iter().any(|known| known == effort) {
+            efforts.push(effort.to_owned());
+        }
+        if efforts.len() >= MAX_EFFORTS {
+            break;
+        }
+    }
+    efforts
+}
+
 /// An error's message: `{message}` or a plain string.
 fn error_message(error: &Value) -> String {
     match error {
@@ -234,13 +409,22 @@ impl CodexStream {
     }
 
     /// A control of the application: `start` (`session` to resume or
-    /// empty, `resume`, `bridge`, `instance`, `chat`, `model`, `cwd`),
-    /// `message` (`text`, `context`, `images`) or `interrupt`.
+    /// empty, `resume`, `bridge`, `instance`, `chat`, `model`, `cwd`,
+    /// `handoff`: the earlier conversation for a new thread should the
+    /// resume fail), `message` (`text`, `context`, `images`, `effort`: the
+    /// level chosen in the panel, empty for Default, and `restore_effort`:
+    /// Default is to restore the thread's own level, mitcad#3311) or
+    /// `interrupt`.
     pub fn control(&mut self, request: &Value) -> Result<Vec<Value>, String> {
         match text_field(request, "op") {
             "start" => self.start(request),
             "message" => self.message(request),
-            "interrupt" => Ok(self.interrupt()),
+            "steer" => self.steer(request),
+            "interrupt" => {
+                let mut events = self.unsent_steer("paused");
+                events.extend(self.interrupt());
+                Ok(events)
+            }
             other => Err(format!("unknown Codex control “{}”", crate::echoed(other))),
         }
     }
@@ -272,10 +456,15 @@ impl CodexStream {
             return Err("the chat's working folder is not a path".to_owned());
         }
         *self = CodexStream {
-            config: thread_config(bridge, instance, chat),
+            config: thread_config(bridge, instance, chat, text_field(request, "codex_config")),
             cwd: cwd.to_owned(),
             model: model.to_owned(),
             resume: resume.then(|| session.to_owned()),
+            handoff: if resume {
+                cut(text_field(request, "handoff").trim(), MAX_TEXT_CHARS)
+            } else {
+                String::new()
+            },
             ..CodexStream::default()
         };
         let initialize = self.request(
@@ -305,12 +494,19 @@ impl CodexStream {
         self.request(Asked::ThreadStart, "thread/start", params)
     }
 
-    fn message(&mut self, request: &Value) -> Result<Vec<Value>, String> {
+    fn input(request: &Value) -> Result<Vec<Value>, String> {
         let text = text_field(request, "text").trim();
         if text.is_empty() {
             return Err("a message needs its text".to_owned());
         }
-        let mut input = vec![json!({"type": "text", "text": cut(text, MAX_TEXT_CHARS)})];
+        let mut input = Vec::new();
+        // A restored conversation for the new thread (mitcad#3289), before
+        // the message.
+        let handoff = text_field(request, "handoff").trim();
+        if !handoff.is_empty() {
+            input.push(json!({"type": "text", "text": cut(handoff, MAX_TEXT_CHARS)}));
+        }
+        input.push(json!({"type": "text", "text": cut(text, MAX_TEXT_CHARS)}));
         let context = text_field(request, "context").trim();
         if !context.is_empty() {
             input.push(json!({"type": "text", "text": cut(context, MAX_TEXT_CHARS)}));
@@ -318,17 +514,117 @@ impl CodexStream {
         for (media, data) in pictures(request)? {
             input.push(json!({"type": "image", "url": format!("data:{media};base64,{data}")}));
         }
+        Ok(input)
+    }
+
+    fn message(&mut self, request: &Value) -> Result<Vec<Value>, String> {
+        let input = Self::input(request)?;
+        // The effort level chosen in the panel (mitcad#3311), passed on
+        // unchanged; empty: Default.
+        let effort = text_field(request, "effort");
+        if !effort.is_empty() && !valid_effort(effort) {
+            return Err(
+                "the effort level's name has characters an effort level has not".to_owned(),
+            );
+        }
+        let restore = request
+            .get("restore_effort")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let mut params = Map::new();
         params.insert("input".to_owned(), Value::Array(input));
         if !self.model.is_empty() {
             params.insert("model".to_owned(), json!(self.model));
         }
-        self.waiting.push(Value::Object(params));
+        self.waiting.push(Waiting {
+            params: Value::Object(params),
+            effort: effort.to_owned(),
+            restore,
+        });
         Ok(self.next_turn())
     }
 
+    fn steer(&mut self, request: &Value) -> Result<Vec<Value>, String> {
+        let id = text_field(request, "id").to_owned();
+        if id.is_empty() || self.waiting_steer.is_some() {
+            return Err("a correction is already waiting for the active turn".to_owned());
+        }
+        let input = Self::input(request)?;
+        if let (Some(thread), Some(turn)) = (self.thread.clone(), self.turn.clone()) {
+            return Ok(vec![self.steer_turn(id, input, thread, turn)]);
+        }
+        if self.turn_asked || !self.waiting.is_empty() {
+            self.waiting_steer = Some((id, input));
+            return Ok(Vec::new());
+        }
+        Ok(vec![super::steering_event(&id, "next", "")])
+    }
+
+    fn steer_turn(&mut self, id: String, input: Vec<Value>, thread: String, turn: String) -> Value {
+        let mut write = self.request(
+            Asked::Steer {
+                id: id.clone(),
+                turn: turn.clone(),
+            },
+            "turn/steer",
+            json!({"threadId": thread, "expectedTurnId": turn, "input": input}),
+        );
+        write["steeringId"] = json!(id);
+        write
+    }
+
+    fn unsent_steer(&mut self, state: &str) -> Vec<Value> {
+        self.waiting_steer
+            .take()
+            .map(|(id, _)| vec![super::steering_event(&id, state, "")])
+            .unwrap_or_default()
+    }
+
+    /// The level Default restores (mitcad#3311): the one a new thread of
+    /// this process reported (from the user's configuration), else the
+    /// model's default as `model/list` names it. Empty: not known yet.
+    fn inherited_effort(&self) -> String {
+        if self.fresh_thread && !self.thread_effort.is_empty() {
+            return self.thread_effort.clone();
+        }
+        [&self.model, &self.thread_model, &self.default_model]
+            .into_iter()
+            .filter(|model| !model.is_empty())
+            .find_map(|model| self.model_efforts.get(model.as_str()))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The turn's `effort` (mitcad#3311): the chosen level; at Default
+    /// nothing, unless an earlier turn's override may still hold (one of
+    /// this process, or one the application says may hold in a resumed
+    /// thread): then the inherited level explicitly, because a turn without
+    /// `effort` keeps the thread's last one.
+    fn turn_effort(&mut self, effort: &str, restore: bool) -> (Option<String>, Vec<Value>) {
+        if !effort.is_empty() {
+            self.overridden = true;
+            return (Some(effort.to_owned()), Vec::new());
+        }
+        if !restore && !self.overridden {
+            return (None, Vec::new());
+        }
+        let inherited = self.inherited_effort();
+        if inherited.is_empty() {
+            return (
+                None,
+                vec![
+                    json!({"kind": "status", "subtype": "effort_default_unknown",
+                            "text": "the thread's own effort level is not known; the earlier one may still hold"}),
+                ],
+            );
+        }
+        self.overridden = false;
+        (Some(inherited), Vec::new())
+    }
+
     /// The next waiting message as a turn, once the thread is there and no
-    /// turn runs.
+    /// turn runs. The first one of a thread that replaces one that could
+    /// not be resumed carries the earlier conversation before the message.
     fn next_turn(&mut self) -> Vec<Value> {
         let Some(thread) = self.thread.clone() else {
             return Vec::new();
@@ -336,13 +632,30 @@ impl CodexStream {
         if self.turn_asked || self.turn.is_some() || self.waiting.is_empty() {
             return Vec::new();
         }
-        let mut params = self.waiting.remove(0);
+        let Waiting {
+            mut params,
+            effort,
+            restore,
+        } = self.waiting.remove(0);
+        let (effort, mut events) = self.turn_effort(&effort, restore);
+        self.effort_in_turn = effort.is_some();
+        let handoff = std::mem::take(&mut self.handoff);
         if let Some(object) = params.as_object_mut() {
             object.insert("threadId".to_owned(), json!(thread));
+            if let Some(effort) = effort {
+                object.insert("effort".to_owned(), json!(effort));
+            }
+            if self.resume_failed
+                && !handoff.is_empty()
+                && let Some(Value::Array(input)) = object.get_mut("input")
+            {
+                input.insert(0, json!({"type": "text", "text": handoff}));
+            }
         }
         self.turn_asked = true;
         self.last_error.clear();
-        vec![self.request(Asked::Turn, "turn/start", params)]
+        events.push(self.request(Asked::Turn, "turn/start", params));
+        events
     }
 
     fn interrupt(&mut self) -> Vec<Value> {
@@ -376,14 +689,28 @@ impl CodexStream {
         })
     }
 
+    /// A failed turn that carried an effort level and whose error is about
+    /// it (mitcad#3311): the panel offers to go on at Default, keeping the
+    /// conversation.
+    fn mark_effort_refusal(&mut self, end: &mut Value, text: &str) {
+        if std::mem::take(&mut self.effort_in_turn) && refusal(text) {
+            end["effort_refused"] = json!(true);
+        }
+    }
+
     /// The turn's id is known: an interrupt asked meanwhile goes now.
-    fn turn_known(&mut self, id: &str) -> Vec<Value> {
-        if id.is_empty() || self.turn.is_some() {
+    fn turn_known(&mut self, turn_id: &str) -> Vec<Value> {
+        if turn_id.is_empty() || self.turn.is_some() {
             return Vec::new();
         }
-        self.turn = Some(id.to_owned());
+        self.turn = Some(turn_id.to_owned());
         if std::mem::take(&mut self.interrupt) {
             return self.interrupt();
+        }
+        if let Some((id, input)) = self.waiting_steer.take()
+            && let Some(thread) = self.thread.clone()
+        {
+            return vec![self.steer_turn(id, input, thread, turn_id.to_owned())];
         }
         Vec::new()
     }
@@ -414,6 +741,17 @@ impl CodexStream {
         };
         let result = message.get("result").unwrap_or(&Value::Null);
         let failure = message.get("error").filter(|error| !error.is_null());
+        if let Asked::Steer { id, turn } = asked {
+            let error = failure.map(error_message).unwrap_or_default();
+            let state = match failure {
+                None if result["turnId"] == turn => "accepted",
+                Some(value) if value["code"] == -32601 => "next",
+                Some(_) if error.to_ascii_lowercase().starts_with("no active turn") => "next",
+                Some(_) => "uncertain",
+                None => "uncertain",
+            };
+            return vec![super::steering_event(&id, state, &error)];
+        }
         if let Some(error) = failure {
             return self.refused(asked, &error_message(error));
         }
@@ -448,14 +786,32 @@ impl CodexStream {
                     .find_map(Value::as_str)
                     .map(|model| cut(model, 100))
                     .unwrap_or_else(|| self.model.clone());
-                let mut events = vec![json!({
+                // The thread's reasoning effort as Codex reports it
+                // (mitcad#3311): shown dimmed as reported; a new thread's is
+                // the user's own, which Default restores.
+                let effort = [result.get("reasoningEffort"), thread.get("reasoningEffort")]
+                    .into_iter()
+                    .flatten()
+                    .find_map(Value::as_str)
+                    .filter(|effort| valid_effort(effort))
+                    .unwrap_or_default()
+                    .to_owned();
+                self.fresh_thread = asked == Asked::ThreadStart;
+                self.thread_effort = effort.clone();
+                self.thread_model = model.clone();
+                let mut init = json!({
                     "kind": "init",
                     "session": id,
                     "model": model,
                     "bridge": "pending",
                     "bridge_error": null,
                     "resume_failed": self.resume_failed,
-                })];
+                    "handoff": self.resume_failed && !self.handoff.is_empty(),
+                });
+                if !effort.is_empty() {
+                    init["effort"] = json!(effort);
+                }
+                let mut events = vec![init];
                 events.extend(self.next_turn());
                 events
             }
@@ -463,35 +819,65 @@ impl CodexStream {
                 let turn = string_of(result.get("turn").unwrap_or(&Value::Null), "id", 200);
                 self.turn_known(&turn)
             }
-            Asked::Interrupt => Vec::new(),
-            Asked::Models => {
-                let models: Vec<Value> = result
-                    .get("data")
-                    .and_then(Value::as_array)
-                    .map(Vec::as_slice)
-                    .unwrap_or_default()
-                    .iter()
-                    .filter(|model| !model.get("hidden").and_then(Value::as_bool).unwrap_or(false))
-                    .filter_map(|model| {
-                        let id = [model.get("model"), model.get("id")]
-                            .into_iter()
-                            .flatten()
-                            .find_map(Value::as_str)?;
-                        if !valid_model(id) {
-                            return None;
-                        }
-                        let name = model
-                            .get("displayName")
-                            .and_then(Value::as_str)
-                            .unwrap_or(id);
-                        Some(json!({"id": id, "name": cut(name, 100),
-                                    "default": model.get("isDefault").and_then(Value::as_bool).unwrap_or(false)}))
-                    })
-                    .take(50)
-                    .collect();
-                vec![json!({"kind": "models", "models": models})]
-            }
+            Asked::Steer { .. } | Asked::Interrupt => Vec::new(),
+            Asked::Models => self.models(result),
         }
+    }
+
+    /// `model/list`'s models for the panel: id, name, whether it is the
+    /// default, and its effort levels (`supportedReasoningEfforts`, passed
+    /// on unchanged, mitcad#3311) with its default level, which is kept for
+    /// Default's restore.
+    fn models(&mut self, result: &Value) -> Vec<Value> {
+        let mut models = Vec::new();
+        for model in result
+            .get("data")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
+            if model
+                .get("hidden")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let Some(id) = [model.get("model"), model.get("id")]
+                .into_iter()
+                .flatten()
+                .find_map(Value::as_str)
+            else {
+                continue;
+            };
+            if !valid_model(id) || models.len() >= 50 {
+                continue;
+            }
+            let name = model
+                .get("displayName")
+                .and_then(Value::as_str)
+                .unwrap_or(id);
+            let default = model
+                .get("isDefault")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let efforts = model_efforts(model);
+            let default_effort = model
+                .get("defaultReasoningEffort")
+                .and_then(Value::as_str)
+                .filter(|effort| valid_effort(effort))
+                .unwrap_or_default();
+            if !default_effort.is_empty() {
+                self.model_efforts
+                    .insert(id.to_owned(), default_effort.to_owned());
+            }
+            if default {
+                self.default_model = id.to_owned();
+            }
+            models.push(json!({"id": id, "name": cut(name, 100), "default": default,
+                               "efforts": efforts, "default_effort": default_effort}));
+        }
+        vec![json!({"kind": "models", "models": models})]
     }
 
     fn refused(&mut self, asked: Asked, message: &str) -> Vec<Value> {
@@ -512,10 +898,14 @@ impl CodexStream {
             Asked::Turn => {
                 self.turn_asked = false;
                 self.interrupt = false;
-                let mut events = vec![self.turn_end("error", true, cut(message, MAX_TEXT_CHARS))];
+                let mut end = self.turn_end("error", true, cut(message, MAX_TEXT_CHARS));
+                self.mark_effort_refusal(&mut end, message);
+                let mut events = self.unsent_steer("paused");
+                events.push(end);
                 events.extend(self.next_turn());
                 events
             }
+            Asked::Steer { .. } => Vec::new(),
             Asked::Interrupt | Asked::Models => {
                 let subtype = if asked == Asked::Models {
                     "models_failed"
@@ -569,7 +959,13 @@ impl CodexStream {
                 } else {
                     status
                 };
-                let mut events = vec![self.turn_end(&status, status != "completed", text)];
+                let failed = status == "failed";
+                let mut end = self.turn_end(&status, status != "completed", text.clone());
+                if failed {
+                    self.mark_effort_refusal(&mut end, &text);
+                }
+                let mut events = self.unsent_steer(if failed { "paused" } else { "next" });
+                events.push(end);
                 events.extend(self.next_turn());
                 events
             }
@@ -602,14 +998,19 @@ impl CodexStream {
 
     /// An MCP server's start (`mcpServer/startupStatus/updated`: `name`,
     /// `status` `starting`, `ready`, `failed` or `cancelled`, `error`):
-    /// MitCad's bridge connected or failed. Another server's start is only
-    /// said for the log: the thread should have no other.
+    /// MitCad's bridge connected or failed; `bridge_full` when it failed
+    /// because MitCad took no more assistants (mitcad#5208). Another
+    /// server's start (one the user's configuration did not name, or a
+    /// Codex that does not know `enabled`) is said with its name and state,
+    /// for the log and for the panel, which names the servers that run
+    /// beside MitCad's tools once per conversation.
     fn bridge_status(&self, params: &Value) -> Vec<Value> {
         let name = string_of(params, "name", 100);
         let status = string_of(params, "status", 40);
         if name != SERVER {
             return vec![json!({"kind": "status", "subtype": "other_mcp_server",
-                               "text": format!("{name} {status}")})];
+                               "text": format!("{name} {status}"),
+                               "server": name, "state": status})];
         }
         let bridge = match status.as_str() {
             "ready" => "connected",
@@ -620,8 +1021,15 @@ impl CodexStream {
             .get("error")
             .map(error_message)
             .filter(|text| !text.is_empty());
-        vec![json!({"kind": "bridge", "bridge": bridge,
-                    "bridge_error": error.map(|text| cut(&text, 500))})]
+        let full = error
+            .as_deref()
+            .is_some_and(|text| text.to_lowercase().contains(TOO_MANY_ASSISTANTS));
+        let mut event = json!({"kind": "bridge", "bridge": bridge,
+                               "bridge_error": error.map(|text| cut(&text, 500))});
+        if full {
+            event["bridge_full"] = Value::Bool(true);
+        }
+        vec![event]
     }
 
     fn item_started(&mut self, item: &Value) -> Vec<Value> {

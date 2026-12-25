@@ -21,6 +21,7 @@ fn station(number: u32, name: &str) -> TurningTool {
         kind: TurningToolKind::Live,
         nose_radius: 0.0,
         max_depth: 10.0,
+        back_angle: None,
     }
 }
 
@@ -67,8 +68,9 @@ fn round_at(radius: f64, degrees: f64) -> f64 {
 /// 20 mm circle), a slot on the face ending in a quarter circle, a cross
 /// hole at 90 degrees on the diameter, a slot on the 24 mm diameter with
 /// a half circle, and a finishing cut.
-fn flange_program() -> TurningProgram {
+pub(super) fn flange_program() -> TurningProgram {
     let holes = Toolpath {
+        dwells: Vec::new(),
         moves: vec![
             rapid([10.0, 0.0, 5.0]),
             rapid([10.0, 0.0, 1.0]),
@@ -80,6 +82,7 @@ fn flange_program() -> TurningProgram {
             rapid([0.0, 10.0, 5.0]),
         ],
         cycles: vec![DrillCycle {
+            dwell: 0.0,
             first: 1,
             count: 7,
             kind: CycleKind::Drill,
@@ -92,6 +95,7 @@ fn flange_program() -> TurningProgram {
         }],
     };
     let slot = Toolpath {
+        dwells: Vec::new(),
         moves: vec![
             rapid([10.0, 0.0, 5.0]),
             rapid([10.0, 0.0, 1.0]),
@@ -109,6 +113,7 @@ fn flange_program() -> TurningProgram {
     };
     let s = round_at(15.0, 90.0);
     let cross = Toolpath {
+        dwells: Vec::new(),
         moves: vec![
             rapid([s, -10.0, 20.0]),
             rapid([s, -10.0, 16.0]),
@@ -116,6 +121,7 @@ fn flange_program() -> TurningProgram {
             rapid([s, -10.0, 20.0]),
         ],
         cycles: vec![DrillCycle {
+            dwell: 0.0,
             first: 1,
             count: 3,
             kind: CycleKind::Peck,
@@ -128,6 +134,7 @@ fn flange_program() -> TurningProgram {
         }],
     };
     let wrapped = Toolpath {
+        dwells: Vec::new(),
         moves: vec![
             rapid([0.0, -5.0, 17.0]),
             rapid([0.0, -5.0, 13.0]),
@@ -161,6 +168,7 @@ fn flange_program() -> TurningProgram {
         kind: TurningToolKind::Turning,
         nose_radius: 0.0,
         max_depth: 4.0,
+        back_angle: None,
     };
     let mut program = TurningProgram::new("Flange", [50.0, 50.0]);
     program.operations = vec![
@@ -414,12 +422,15 @@ fn mill_turn_lathe(mills: bool) -> Machine {
             spin_up_seconds: 0.0,
             nose_diameter: 0.0,
             nose_length: 0.0,
+            power_kw: None,
         },
         max_feed: 5000.0,
         rapid_feed: 20000.0,
+        rigidity: None,
         zones: vec![],
         tool_changer: ToolChanger::Controller,
         park: None,
+        table: None,
         lathe: Some(Lathe {
             axes: LatheAxes {
                 c: mills,
@@ -430,6 +441,7 @@ fn mill_turn_lathe(mills: bool) -> Machine {
             chuck_length: 50.0,
             ..Lathe::default()
         }),
+        tool_change_z: None,
     }
 }
 
@@ -553,4 +565,66 @@ fn live_tools_cut_the_turned_stock() {
     let r = wrapped.simulation.stock.height_at(5.0, -5.0).unwrap();
     assert!((r - 12.0).abs() < 1e-6, "{r}");
     assert_eq!(wrapped.operations, vec![3]);
+}
+
+/// With the lathe's tool change position by G30 (mitcad#2765) a live
+/// tool's change goes there by `G30 U0. W0.` too, as the turning tool's
+/// and the end do: the program is the one without it but for those
+/// blocks. It reads back: each live tool's approach comes from the G30
+/// position one rapid leg at a time with the spindle standing, as it came
+/// from the change position; its cuts and the turning moves are read as
+/// before, without the change position's rapids.
+#[test]
+fn live_tools_go_to_the_tool_change_position_by_g30() {
+    let mut program = flange_program();
+    let plain = turning_post(&program, &FanucTurning, &PostSettings::default()).unwrap();
+    program.change_g30 = true;
+    let text = turning_post(&program, &FanucTurning, &PostSettings::default()).unwrap();
+    let expected: String = plain
+        .lines()
+        .map(|l| match l {
+            "G0 X100. Z50." | "X100. Z50." => "G30 U0. W0.\n".to_owned(),
+            other => format!("{other}\n"),
+        })
+        .collect();
+    assert_eq!(text, expected);
+    // Each of the five tool changes and the end.
+    assert_eq!(text.matches("\nG30 U0. W0.\n").count(), 6, "{text}");
+    assert!(
+        text.contains("(FACE HOLES)\nG30 U0. W0.\nT0505\n"),
+        "{text}"
+    );
+    assert!(text.ends_with("M9\nG30 U0. W0.\nM5\nM30\n%\n"), "{text}");
+
+    let before = check_program(&plain).unwrap();
+    let read = check_program(&text).unwrap();
+    // The turning moves as before (the lines are the same); those missing
+    // are the change position's rapids and the live approach's legs that
+    // took an axis from it.
+    for m in &read.moves {
+        assert!(before.moves.contains(m), "{m:?} in {:?}", before.moves);
+    }
+    for m in &before.moves {
+        if read.moves.contains(m) {
+            continue;
+        }
+        let TurnMove::Rapid { to } = m.motion else {
+            panic!("{m:?} is not read: {:?}", read.moves);
+        };
+        assert!(to[0] == 50.0 || to[1] == 50.0, "{m:?} is not read");
+    }
+    assert!(read.moves.iter().any(|m| m.motion
+        == TurnMove::Line {
+            to: [12.0, -20.0],
+            feed: 0.1
+        }));
+    let cuts = |r: &ProgramCheck| -> Vec<check::LiveRead> {
+        r.live_moves
+            .iter()
+            .filter(|m| m.feed.is_some())
+            .copied()
+            .collect()
+    };
+    assert_eq!(cuts(&read), cuts(&before));
+    assert!(!cuts(&read).is_empty());
 }

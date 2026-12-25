@@ -11,6 +11,7 @@
 // kernel means editing this file and its .cpp, never the shell, the
 // workbenches or the dialogs.
 
+#include <QDateTime>
 #include <QHash>
 #include <QJsonObject>
 #include <QFileInfo>
@@ -41,9 +42,13 @@ inline bool is_assembly_file(const QString &path) {
     const QString suffix = QFileInfo(path).suffix().toLower();
     return suffix == QLatin1String("mlasm") || suffix == QLatin1String("mitproduct");
 }
+// A drawing kept in a file of its own, which names the part or assembly it shows.
+inline bool is_drawing_file(const QString &path) {
+    return QFileInfo(path).suffix().compare(QLatin1String("mldrw"), Qt::CaseInsensitive) == 0;
+}
 inline bool is_design_file(const QString &path) {
     const QString suffix = QFileInfo(path).suffix().toLower();
-    return suffix == QLatin1String("mlpart") || suffix == QLatin1String("mitpart") || suffix == QLatin1String("mitcad") || is_assembly_file(path);
+    return suffix == QLatin1String("mlpart") || suffix == QLatin1String("mitpart") || suffix == QLatin1String("mitcad") || is_assembly_file(path) || is_drawing_file(path);
 }
 // A design of another CAD system that the kernel replays with its history (File > Import): Fusion 360 (.f3d, .f3z),
 // Inventor (.ipt, .iam), FreeCAD (.FCStd), SolidCraft (.solidcraft, .solvecraft, and .sc, which other programs use too: the
@@ -209,6 +214,26 @@ public:
     // the kernel wrote (its save report).
     std::string save_as(const std::string &path);
 
+    // A drawing in a file of its own (*.mldrw): the model it was opened on, "" for any other document. Saving such a
+    // document writes the drawings only; the model's file is left as it is.
+    // A drawing without a model has an empty model_path(): drawing_file() tells the two apart.
+    const std::string &model_path() const { return model_; }
+    // A drawing file without a model takes one: its drawings stay, the file is written with the link.
+    bool attach_model(const QString &model, QString *error);
+    // A drawing file reads its model when it opens. Whether the model's files were written since, and reading them again
+    // (the drawings stay as they are now; the undo history starts anew).
+    bool model_stale() const;
+    bool reload_model(QString *error);
+    bool drawing_file() const { return is_drawing_file(QString::fromStdString(file_)); }
+    bool model_changed() const;
+    // The drawings of this document as a JSON array, and drawings of such a text added to this document's own.
+    std::string drawings_json() const;
+    int merge_drawings(const std::string &json);
+    // Writes a drawing file: `drawings` (a JSON array) of the model at `model`; false with `error` set when it cannot.
+    static bool write_drawing_file(const QString &path, const QString &model, const std::string &drawings, QString *error);
+    // What a drawing file holds; false with `error` set when it is none. `model` comes back absolute.
+    static bool read_drawing_file(const QString &path, QString *model, std::string *drawings, QString *error);
+
     // The file the document was last read from or saved to, "" before.
     // Gives the bodies of an imported STEP product the names the file gives its solids (NgStepNames.hpp).
     void apply_step_names(const QString &path);
@@ -244,6 +269,10 @@ private:
 
     std::unique_ptr<Impl> impl_;
     std::string file_;
+    std::string model_;
+    QHash<QString, QDateTime> model_stamps_;   // the model's file and its parts' files, as read
+    bool dirty_ = false;                       // unsaved changes a reload would have forgotten
+    void stamp_model();
     QString workbench_;
 };
 

@@ -44,8 +44,9 @@ struct AnalysisResult {
     std::vector<MeasureRow> rows;
 };
 
-// Zebra: stripes of equal light from `direction` (`stripes` over the half turn, dark half of each); they jump where faces
-// meet at an angle, kink where they are only tangent and run on smoothly where the curvature continues.
+// Zebra: stripes of equal light from `direction` (`stripes` over the half turn, dark half of each), the surface between
+// them polished to a mirror's gloss; they jump where faces meet at an angle, kink where they are only tangent and run on
+// smoothly where the curvature continues.
 AnalysisResult zebra_analysis(const std::vector<TopoDS_Shape> &shapes, const gp_Dir &direction, int stripes);
 
 // Curvature Map: the faces coloured by their curvature, blue hollow, grey flat, magenta bulging, out to `limit`

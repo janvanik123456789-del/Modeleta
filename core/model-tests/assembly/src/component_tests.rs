@@ -505,7 +505,9 @@ fn paste_new_copies_the_component_with_its_history() {
     assert_eq!(doc.assembly().name(copy), "Part (1)");
     let copied: Vec<_> = doc.features().filter(|f| f.component == copy).collect();
     assert_eq!(copied.len(), 2);
-    assert_eq!(copied[0].name, "Sketch2");
+    // The copy's features keep their source's names (mitcad#3831).
+    assert_eq!(copied[0].name, "Sketch1");
+    assert_eq!(copied[1].name, "Extrude1");
     // The copy's extrude uses the copied sketch and its own parameters.
     let extrude_copy = copied[1].uid;
     let copy_body = BodyUid::new(extrude_copy, 0);
@@ -856,7 +858,7 @@ fn only_links_in_the_design_project_are_followed() {
         messages[1],
         "far: the file is outside the project, so the link is not followed and it keeps the \
          bodies saved with the project; to follow it, move the file into the project, or make \
-         the folder that holds both a project (File › Project › New Project…), then Update Link"
+         the folder that holds both a project (File › New Project…), then Update Link"
     );
     assert!(!messages[1].contains(far.to_str().unwrap()), "{messages:?}");
     reopened.recompute();
@@ -1816,4 +1818,42 @@ fn a_move_without_occurrences_takes_its_points_in_its_component_as_before() {
         matches!(status, FeatureStatus::Failed(m) if m.contains("belongs to A")),
         "{status:?}"
     );
+}
+
+#[test]
+fn renaming_a_placed_component_relabels_every_occurrence() {
+    // mitcad#2692: the Browser's Rename on Bracket:2 sends the component's
+    // stored name, edited; the occurrence numbers stay the model's.
+    let mut doc = Document::new(MockKernel::default());
+    let (_, first) = doc
+        .create_component(Some("Bracket"), Transform::IDENTITY, true)
+        .unwrap();
+    small_block(&mut doc);
+    doc.activate_component(ComponentUid::ROOT).unwrap();
+    let second = doc
+        .copy_occurrence(first, Some(shift(0.0, 50.0, 0.0)))
+        .unwrap();
+    let labels =
+        |doc: &Document<MockKernel>| [first, second].map(|o| doc.assembly().occurrence_name(o));
+    assert_eq!(labels(&doc), ["Bracket:1", "Bracket:2"]);
+    command(
+        &mut doc,
+        json!({"cmd": "rename_component", "component": "Bracket", "name": "Mount"}),
+    );
+    assert_eq!(labels(&doc), ["Mount:1", "Mount:2"]);
+    // The same name again: no change and no undo step.
+    let depth = doc.undo_depth();
+    command(
+        &mut doc,
+        json!({"cmd": "rename_component", "component": "Mount", "name": "Mount"}),
+    );
+    assert_eq!(doc.undo_depth(), depth);
+    assert_eq!(labels(&doc), ["Mount:1", "Mount:2"]);
+    // A stored name that ends like an occurrence number stays whole.
+    command(
+        &mut doc,
+        json!({"cmd": "rename_component", "component": "Mount", "name": "Mount:2"}),
+    );
+    assert_eq!(doc.assembly().name(ComponentUid(1)), "Mount:2");
+    assert_eq!(labels(&doc), ["Mount:2:1", "Mount:2:2"]);
 }

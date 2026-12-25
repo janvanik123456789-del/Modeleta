@@ -18,9 +18,14 @@
 //! - The design's own bodies and its top occurrences go into the top
 //!   assembly, in a coordinate system's frame when one is asked for
 //!   (mitcad#1775).
-//! - A file of bodies that no occurrence places is written as before
-//!   ([`Kernel::write_file`]), and so is every file when the kernel has no
-//!   component trees.
+//! - A file of the design's own bodies only (no occurrence places one) is a
+//!   tree of the design alone (mitcad#2861): the kernel writes it as one
+//!   top-level part holding the bodies directly when it can (one body, or
+//!   bodies that are each one solid or one sheet, mitcad#2897, or several,
+//!   mitcad#2958, under names that keep them apart), in the coordinate
+//!   system's frame when one is asked for.
+//! - Every file is written as before ([`Kernel::write_file`]) when the
+//!   kernel has no component trees.
 
 use std::collections::BTreeMap;
 
@@ -62,23 +67,24 @@ fn transform_bits(t: &Transform) -> [u64; 12] {
 
 impl<K: Kernel> Document<K> {
     /// Writes `bodies` to a STEP file as the design's component tree (see
-    /// the module documentation) when an occurrence places one of them.
-    /// `paths` holds each body's occurrence paths (in `bodies` order),
-    /// none for a body written once as the design has it; `frame` maps the
-    /// design's coordinates into a coordinate system's. False when no tree
-    /// was written: no occurrence places a body, or the kernel has no
-    /// component trees ([`Kernel::write_file`] writes the file then).
+    /// the module documentation), the design alone when no occurrence
+    /// places a body (mitcad#2861). `paths` holds each body's occurrence
+    /// paths (in `bodies` order), none or the empty path for a body
+    /// written once as the design has it; `frame` maps the design's
+    /// coordinates into a coordinate system's. False when no tree was
+    /// written: the kernel has no component trees ([`Kernel::write_file`]
+    /// writes the file then). `own_products` tells, in `bodies` order, the
+    /// bodies that alone in a component are a part of their own named
+    /// after them ([`ExportDefinition::body_product`], mitcad#3441).
     pub(super) fn write_step_tree(
         &self,
         path: &str,
         bodies: &[ExportBody<'_, K::Shape>],
+        own_products: &[bool],
         paths: &[Vec<Vec<OccurrenceUid>>],
         frame: Option<Transform>,
         options: &ExportOptions,
     ) -> Result<bool, ModelError> {
-        if paths.iter().flatten().all(Vec::is_empty) {
-            return Ok(false);
-        }
         // What each occurrence path places.
         let mut nodes: BTreeMap<Vec<OccurrenceUid>, PathNode> = BTreeMap::new();
         nodes.insert(Vec::new(), PathNode::default());
@@ -123,6 +129,7 @@ impl<K: Kernel> Document<K> {
             name: String::new(),
             bodies: Vec::new(),
             instances: Vec::new(),
+            body_product: false,
         }];
         let mut known: BTreeMap<DefinitionKey, usize> = BTreeMap::new();
         let mut of_path: BTreeMap<Vec<OccurrenceUid>, usize> = BTreeMap::new();
@@ -178,6 +185,16 @@ impl<K: Kernel> Document<K> {
                         name: assembly.occurrence_name(child),
                     })
                     .collect(),
+                // A named Reference Geometry body alone in a component
+                // (mitcad#3441).
+                body_product: !design
+                    && match node.bodies.as_slice() {
+                        [only] => {
+                            own_products.get(*only).copied().unwrap_or(false)
+                                && !bodies[*only].name.trim().is_empty()
+                        }
+                        _ => false,
+                    },
             };
             if design {
                 definitions[0] = made;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Commands and queries of components and occurrences (F6, see
-//! `commands.md`).
+//! `reference/assemblies.md`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -19,27 +19,238 @@ use mitcad_model::kernel::Kernel;
 use mitcad_model::transform::Transform;
 use mitcad_model::{Document, InsertOptions};
 
+/// `replace_component`'s `mount_setup` (mitcad#4374): a mounted
+/// component's replacement without a mount setup set up later, or by these
+/// picks on it.
+enum ReplaceMountSetup {
+    Later,
+    Picks(Box<ReplaceMountPicks>),
+}
+
+/// The mount setup's picks on a replacement, as `build_mount_setup`'s.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplaceMountPicks {
+    face: mitcad_model::features::GeomRef,
+    holes: Vec<mitcad_model::features::GeomRef>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
 /// A placement in a command: rows of a rotation and a translation (3 or 4
 /// rows of 4 numbers), or a translation with an optional rotation about an
 /// axis through the origin (applied first).
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug)]
 pub(crate) enum TransformInput {
     Rows(Vec<Vec<f64>>),
     Parts(Parts),
 }
 
+/// Read by hand and not as an untagged enum, whose one error for every
+/// refused value says nothing of what is wrong with it (mitcad#4403, as
+/// mitcad#1732's `Refinement`): an array is the rows form and an object the
+/// parts form, each refusal naming its field and the form it takes.
+impl<'de> Deserialize<'de> for TransformInput {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        read_placement(deserializer, "transform")
+    }
+}
+
+/// `pose_occurrence`'s `by` ([`TransformInput`]), whose refusals name `by`.
+pub(crate) fn placement_by<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<TransformInput, D::Error> {
+    read_placement(deserializer, "by")
+}
+
+fn read_placement<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+    field: &str,
+) -> Result<TransformInput, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    TransformInput::from_value(&value, field).map_err(serde::de::Error::custom)
+}
+
+/// The forms of a placement, as its refusals name them.
+const PLACEMENT_FORMS: &str =
+    "3 or 4 rows of 4 numbers, or an object with translation and rotation";
+const ROWS_FORM: &str = "3 or 4 rows of 4 numbers";
+const TRANSLATION_FORM: &str = "3 numbers in millimetres";
+const ROTATION_FORM: &str = "an object with axis and angle";
+const AXIS_FORM: &str = "3 numbers, not all zero";
+const ANGLE_FORM: &str = "a number in radians or an angle with its unit (\"90 deg\")";
+
+impl TransformInput {
+    /// The placement in `value`; a refusal names the field (`field`, then
+    /// `field.rotation.angle` and so on) and the form it takes.
+    fn from_value(value: &Value, field: &str) -> Result<Self, String> {
+        match value {
+            Value::Array(rows) => placement_rows(rows)
+                .map(Self::Rows)
+                .ok_or_else(|| format!("{field}: {ROWS_FORM}")),
+            Value::Object(parts) => placement_parts(parts, field).map(Self::Parts),
+            _ => Err(format!("{field}: {PLACEMENT_FORMS}")),
+        }
+    }
+}
+
+/// 3 or 4 rows of 4 numbers (what they make is checked by
+/// [`TransformInput::transform`]).
+fn placement_rows(rows: &[Value]) -> Option<Vec<Vec<f64>>> {
+    if !(3..=4).contains(&rows.len()) {
+        return None;
+    }
+    rows.iter()
+        .map(|row| match row {
+            Value::Array(numbers) if numbers.len() == 4 => {
+                numbers.iter().map(Value::as_f64).collect()
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Exactly three numbers.
+fn three_numbers(value: &Value) -> Option<[f64; 3]> {
+    match value.as_array()?.as_slice() {
+        [x, y, z] => Some([x.as_f64()?, y.as_f64()?, z.as_f64()?]),
+        _ => None,
+    }
+}
+
+fn placement_parts(parts: &Map<String, Value>, field: &str) -> Result<Parts, String> {
+    let mut read = Parts {
+        translation: [0.0; 3],
+        rotation: None,
+    };
+    for (key, value) in parts {
+        match key.as_str() {
+            "translation" => {
+                read.translation = three_numbers(value)
+                    .ok_or_else(|| format!("{field}.translation: {TRANSLATION_FORM}"))?;
+            }
+            "rotation" => read.rotation = placement_rotation(value, &format!("{field}.rotation"))?,
+            other => {
+                return Err(format!(
+                    "{field}: unknown field `{other}`; a placement is {PLACEMENT_FORMS}"
+                ));
+            }
+        }
+    }
+    Ok(read)
+}
+
+/// A rotation's axis and angle; null is none.
+fn placement_rotation(value: &Value, field: &str) -> Result<Option<Rotation>, String> {
+    let fields = match value {
+        Value::Null => return Ok(None),
+        Value::Object(fields) => fields,
+        _ => return Err(format!("{field}: {ROTATION_FORM}")),
+    };
+    if let Some(other) = fields.keys().find(|key| *key != "axis" && *key != "angle") {
+        return Err(format!(
+            "{field}: unknown field `{other}`; a rotation is {ROTATION_FORM}"
+        ));
+    }
+    let axis = fields
+        .get("axis")
+        .and_then(three_numbers)
+        .filter(|axis| Transform::rotation([0.0; 3], *axis, 0.0).is_some())
+        .ok_or_else(|| format!("{field}.axis: {AXIS_FORM}"))?;
+    let angle = match fields.get("angle") {
+        Some(Value::Number(radians)) => radians.as_f64(),
+        Some(Value::String(text)) => {
+            Some(angle_text(text).map_err(|why| format!("{field}.angle: {why}; {ANGLE_FORM}"))?)
+        }
+        _ => None,
+    }
+    .ok_or_else(|| format!("{field}.angle: {ANGLE_FORM}"))?;
+    Ok(Some(Rotation { axis, angle }))
+}
+
+/// An angle written with its unit (`"90 deg"`, `"1.5 rad"`, `"45 deg * 2"`)
+/// in radians, evaluated once as a value field reads an angle with its
+/// unit; it is not kept as a parameter, so it names none. A text without an
+/// angle unit, or of another quantity, is refused.
+fn angle_text(text: &str) -> Result<f64, String> {
+    use mitcad_model::expr::{Dims, EvalContext, Expr};
+    let shown = text.trim();
+    let expression = Expr::parse(shown)
+        .map_err(|e| format!("\u{201c}{shown}\u{201d} cannot be read: {}", e.message()))?;
+    let quantity = expression.eval(&(), &EvalContext::default()).map_err(|e| {
+        format!(
+            "\u{201c}{shown}\u{201d} is not a value here: {}",
+            e.message()
+        )
+    })?;
+    if quantity.dims != Dims::ANGLE {
+        return Err(if quantity.is_dimensionless() {
+            format!("\u{201c}{shown}\u{201d} has no angle unit")
+        } else {
+            format!("\u{201c}{shown}\u{201d} is not an angle")
+        });
+    }
+    if !quantity.value.is_finite() {
+        return Err(format!("\u{201c}{shown}\u{201d} is not a finite angle"));
+    }
+    Ok(quantity.value)
+}
+
+/// An option's value in `insert_component`'s and
+/// `set_component_parameters`' `parameters`: a number or an expression, or
+/// a boolean option's true or false, written 1 or 0 as `configure` writes
+/// it (mitcad#2691).
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(untagged)]
+enum OptionInput {
+    Flag(bool),
+    Value(ValueInput),
+}
+
+impl From<OptionInput> for ValueInput {
+    fn from(input: OptionInput) -> Self {
+        match input {
+            OptionInput::Flag(on) => ValueInput::Name(if on { "1" } else { "0" }.to_owned()),
+            OptionInput::Value(value) => value,
+        }
+    }
+}
+
+/// `insert_component`'s `parameters` ([`OptionInput`]); also the `form`
+/// query's `values` (mitcad#2691).
+pub(crate) fn option_values<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<String, ValueInput>>, D::Error> {
+    let given: Option<BTreeMap<String, OptionInput>> = Option::deserialize(deserializer)?;
+    Ok(given.map(|values| {
+        values
+            .into_iter()
+            .map(|(option, value)| (option, value.into()))
+            .collect()
+    }))
+}
+
+/// `set_component_parameters`' `parameters` ([`OptionInput`]; null
+/// removes a value); also the `form` query's with `component`.
+pub(crate) fn changed_option_values<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, Option<ValueInput>>, D::Error> {
+    let given: BTreeMap<String, Option<OptionInput>> = BTreeMap::deserialize(deserializer)?;
+    Ok(given
+        .into_iter()
+        .map(|(option, value)| (option, value.map(ValueInput::from)))
+        .collect())
+}
+
+/// The parts form of a [`TransformInput`]: a translation (default 0) and an
+/// optional rotation.
+#[derive(Debug)]
 pub(crate) struct Parts {
-    #[serde(default)]
     translation: [f64; 3],
-    #[serde(default)]
     rotation: Option<Rotation>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 pub(crate) struct Rotation {
     axis: [f64; 3],
     /// Radians, right-handed.
@@ -77,8 +288,10 @@ named_enum! {
             transform: Option<TransformInput>,
             #[serde(default = "yes")]
             activate: bool,
-            /// Its design policy (mitcad#220): a preset name or settings over
-            /// the general defaults; the general defaults when left out.
+            /// Its design policy (mitcad#220): a preset name (a built-in
+            /// preset, one the project's design policy stores, or the user's
+            /// own, mitcad#5176) or settings over the general defaults; the
+            /// general defaults when left out.
             #[serde(default)]
             policy: Option<Value>,
         },
@@ -93,7 +306,12 @@ named_enum! {
         },
         "rename_component" => RenameComponent {
             component: String,
+            #[serde(default)]
             name: String,
+            /// A text formula whose value is the name, which follows it
+            /// (mitcad#3861), instead of `name`.
+            #[serde(default)]
+            formula: Option<String>,
         },
         // The kind of the design file (CAD_CAT): "part", "product" or "mixed".
         "set_design_kind" => SetDesignKind {
@@ -151,9 +369,14 @@ named_enum! {
             #[serde(default)]
             mount: Option<Box<mitcad_model::MountInput>>,
             /// Linked with options (mitcad#801): values of the source's
-            /// user parameters, expressions of this design's parameters.
-            #[serde(default)]
+            /// user parameters, expressions of this design's parameters;
+            /// a boolean option's true or false is 1 or 0 (mitcad#2691).
+            #[serde(default, deserialize_with = "option_values")]
             parameters: Option<BTreeMap<String, ValueInput>>,
+            /// Linked in a configuration row of the design (mitcad#2695),
+            /// with `parameters` or alone.
+            #[serde(default)]
+            config: Option<String>,
             /// Linked from outside the project (mitcad#1719): the file,
             /// and the designs it links outside too, are copied into the
             /// project's `parts/` folder first and the copy is linked.
@@ -163,6 +386,11 @@ named_enum! {
             /// paths from its root and body uids of its root.
             #[serde(default)]
             parts: Option<mitcad_model::LinkPartsInput>,
+            /// The new component's origin and joint origins shown
+            /// (mitcad#3997); left out: hidden for a library component,
+            /// shown for a design file's.
+            #[serde(default)]
+            show_origins: Option<bool>,
         },
         "update_links" => UpdateLinks {
             #[serde(default)]
@@ -182,13 +410,19 @@ named_enum! {
         },
         // Options of an inserted component (mitcad#801).
         "set_component_parameters" => SetComponentParameters {
-            component: String,
-            /// {option: expression or number}; null removes the
-            /// component's own value.
+            /// Left out with `occurrence`: its component.
             #[serde(default)]
+            component: Option<String>,
+            /// {option: expression or number, or true or false for 1 or
+            /// 0 (mitcad#2691)}; null removes the component's own value.
+            #[serde(default, deserialize_with = "changed_option_values")]
             parameters: BTreeMap<String, Option<ValueInput>>,
             #[serde(default)]
             config: Option<String>,
+            /// One occurrence of the component only (mitcad#2691): it
+            /// moves to a component of the source in the new values.
+            #[serde(default)]
+            occurrence: Option<String>,
         },
         // Save Component as Design (mitcad#1057): the component written as
         // a design of its own, optionally replaced by a link to it.
@@ -251,7 +485,14 @@ named_enum! {
             /// file's.
             #[serde(default)]
             base: Option<String>,
+            /// Not made when it would leave items broken (mitcad#3643):
+            /// the answer lists them with `held`, nothing changes.
+            #[serde(default)]
+            hold_if_breaking: bool,
         },
+        // Re-attach's Use Proposed (mitcad#3643): a feature takes the faces
+        // proposed for those a linked design read again could not find.
+        "reattach_feature" => ReattachFeature { uid: FeatureUid },
         // An occurrence whose component's joints move in its parent
         // (mitcad#1793).
         "set_occurrence_flexible" => SetOccurrenceFlexible {
@@ -303,7 +544,114 @@ named_enum! {
             #[serde(default)]
             base: Option<String>,
         },
+        // Replace Component (mitcad#2640): a component swapped for a
+        // design file, a library part or another component, its joints
+        // re-pointed; one undo step.
+        "replace_component" => ReplaceComponent {
+            /// The occurrence picked (uid or path); or `component`.
+            #[serde(default)]
+            occurrence: Option<String>,
+            /// The component (uid or name): its first occurrence.
+            #[serde(default)]
+            component: Option<String>,
+            /// A design file, a STEP or IGES file or a `.kicad_pcb` board
+            /// (mitcad#4113); or `library`, or `with`.
+            #[serde(default)]
+            path: Option<String>,
+            #[serde(default)]
+            library: Option<Box<super::libraries::LibraryInput>>,
+            /// Another component of the design (uid or name).
+            #[serde(default)]
+            with: Option<String>,
+            /// A design file or library part linked (default) or copied; a
+            /// STEP or IGES file is always copied, a board always linked
+            /// (mitcad#4113).
+            #[serde(default)]
+            link: Option<bool>,
+            /// A STEP assembly as components (the default) or one base
+            /// feature, as `import_file`'s (mitcad#4113); only with a STEP
+            /// or IGES `path`.
+            #[serde(default)]
+            structure: Option<mitcad_model::exchange::ImportStructure>,
+            /// Every occurrence of the component (All Instances, the
+            /// default); false: the one picked (This One).
+            #[serde(default = "yes")]
+            all: bool,
+            /// The folder of relative paths; left out: the design file's.
+            #[serde(default)]
+            base: Option<String>,
+            /// The replacement's name when it is inserted.
+            #[serde(default)]
+            name: Option<String>,
+            /// A file or library part inserted with options (mitcad#2677,
+            /// as `insert_component`'s: an open table's options).
+            #[serde(default)]
+            parameters: Option<BTreeMap<String, ValueInput>>,
+            /// A mounted component's replacement without a mount setup
+            /// (mitcad#4374): `"later"` replaces it and leaves the mount
+            /// to be set up (the answer's `mount_setup_needed`), or the
+            /// setup's picks on the replacement (`face`, `holes`, `name`,
+            /// as `build_mount_setup`'s) made before it is mounted again.
+            #[serde(default)]
+            mount_setup: Option<Value>,
+        },
+        // Values an occurrence keeps of its own (mitcad#2691): its
+        // component's source's per-occurrence options.
+        "set_occurrence_parameters" => SetOccurrenceParameters {
+            occurrence: String,
+            /// {option: expression or number, or true or false}; null
+            /// gives the occurrence the component's row's value again.
+            #[serde(deserialize_with = "changed_option_values")]
+            parameters: BTreeMap<String, Option<ValueInput>>,
+        },
+        // The color chosen for a component (mitcad#3134, the Browser's
+        // Color ▸): a slot of the application's component palette.
+        "set_component_color" => SetComponentColor {
+            component: String,
+            /// 0 to 7; null or left out: the automatic color again.
+            #[serde(default)]
+            color: Option<u8>,
+        },
+        // Update Assembly Projections and their repair (mitcad#3496,
+        // `assembly_projections.rs`): the entities of the projections
+        // linked to `assembly` moved to the curves its document gave
+        // (`assembly_projection_sources`), one undo step.
+        "update_assembly_projections" => UpdateAssemblyProjections {
+            /// The assembly's path as the projections record it.
+            assembly: String,
+            /// The file the assembly's document was read from; with
+            /// `repair`, the file that takes its place.
+            file: String,
+            #[serde(default)]
+            repair: bool,
+            sources: Vec<mitcad_model::AssemblyProjectionSource>,
+            /// The design's folder; left out: the design file's.
+            #[serde(default)]
+            base: Option<String>,
+        },
     }
+}
+
+/// What `replace_component` did (mitcad#2640): the replacement, the
+/// component replaced, the occurrences, and each reference to the replaced
+/// component's geometry with how it matched (`name`, `geometry`, or null:
+/// unmatched, the feature stays and is marked broken); a drawing's row
+/// (mitcad#4178) has its `drawing` and a null `feature`.
+fn replaced_json(done: &mitcad_model::ReplacedComponent) -> Value {
+    let references: Vec<Value> = done
+        .references
+        .iter()
+        .map(|r| {
+            json!({"feature": r.feature, "drawing": r.drawing,
+                   "feature_name": r.feature_name, "slot": r.slot,
+                   "matched": r.matched.map(mitcad_model::ReplaceMatch::as_str),
+                   "message": r.message})
+        })
+        .collect();
+    json!({"component": done.component, "name": done.name, "replaced": done.replaced,
+           "removed": done.removed, "occurrences": done.occurrences,
+           "references": references, "unmatched": done.unmatched(),
+           "inserted_name": done.inserted_name})
 }
 
 /// A link's chosen parts as the API shows them (mitcad#2130): occurrence
@@ -333,6 +681,21 @@ pub(crate) fn link_parts_value(parts: Option<&[mitcad_model::assembly::LinkPart]
 
 /// The `link_parts` query (mitcad#2130): a design's occurrences and root
 /// bodies to choose from, and the parts a linked component holds.
+/// The `link_update_preview` query (mitcad#3643): what `update_link` would
+/// do now, nothing changed, in its answer's form.
+pub(crate) fn link_update_preview_json<K: Kernel>(
+    doc: &Document<K>,
+    component: Option<&str>,
+    base: Option<&str>,
+) -> Result<Value, ApiError> {
+    let component = component.map(|c| doc.component_ref(c)).transpose()?;
+    let base = base.map(PathBuf::from);
+    let done = doc.link_update_preview(component, base.as_deref())?;
+    Ok(json!({"updated": done.updated, "messages": done.messages,
+              "layers_left_out": layers_left_out_json(doc, &done.layers_left_out),
+              "broken": broken_by_link_json(&done.broken)}))
+}
+
 pub(crate) fn link_parts_json<K: Kernel>(
     doc: &Document<K>,
     component: Option<&str>,
@@ -357,7 +720,35 @@ pub(crate) fn link_parts_json<K: Kernel>(
         "occurrences": tree.occurrences.iter().map(node).collect::<Vec<_>>(),
         "bodies": bodies,
         "chosen": link_parts_value(tree.chosen.as_deref()),
+        // Its configuration rows, which an insert offers (mitcad#2695).
+        "rows": tree.rows,
+        "default_row": tree.default_row,
+        // Only these rows: else the rows are presets (mitcad#2691).
+        "closed": tree.closed,
+        // The row a component's chosen parts are read in (mitcad#3958).
+        "config": tree.config,
     }))
+}
+
+/// The `link_part_rows` query (mitcad#3958): the rows of a design file to
+/// offer for chosen parts of it, each with the chosen parts it changes,
+/// takes out and hides, by their names.
+pub(crate) fn link_part_rows_json<K: Kernel>(
+    doc: &Document<K>,
+    path: &str,
+    base: Option<&str>,
+    parts: &mitcad_model::LinkPartsInput,
+) -> Result<Value, ApiError> {
+    let base = base.map(PathBuf::from);
+    let rows = doc.link_part_rows(path, base.as_deref(), parts)?;
+    let rows: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            json!({"name": row.name, "default": row.default, "affected": row.affected,
+                   "removed": row.removed, "hidden": row.hidden})
+        })
+        .collect();
+    Ok(json!({ "rows": rows }))
 }
 
 /// The `links` query (mitcad#1416): the linked designs, the files they
@@ -463,6 +854,48 @@ pub(crate) fn repeated_parts_json(found: &mitcad_model::RepeatedParts) -> Value 
     json!({"components": parts, "kept": found.kept, "combines": found.combines})
 }
 
+/// The linked boards read again without layers that could not be built,
+/// as `update_link` and `update_links` answer them (mitcad#3161): each
+/// board's component, its name and the layers' keys.
+fn layers_left_out_json<K: Kernel>(
+    doc: &Document<K>,
+    left_out: &[mitcad_model::BoardLayersLeftOut],
+) -> Value {
+    let a = doc.assembly();
+    Value::Array(
+        left_out
+            .iter()
+            .map(|l| {
+                json!({"component": l.component, "name": a.name(l.component),
+                       "layers": l.layers})
+            })
+            .collect(),
+    )
+}
+
+/// The items an Update Link leaves broken, as its answer lists them
+/// (mitcad#3643): each with its kind and name; a feature's uid, a drawing's
+/// annotation with its drawing, sheet, number and type.
+fn broken_by_link_json(broken: &[mitcad_model::BrokenByLink]) -> Value {
+    Value::Array(
+        broken
+            .iter()
+            .map(|b| {
+                let mut item = json!({"kind": b.kind, "name": b.name});
+                if b.kind == "drawing_annotation" {
+                    item["drawing"] = json!(b.id);
+                    item["sheet"] = json!(b.sheet);
+                    item["annotation"] = json!(b.annotation);
+                    item["type"] = json!(b.annotation_type);
+                } else if let Some(id) = &b.id {
+                    item["feature"] = json!(id);
+                }
+                item
+            })
+            .collect(),
+    )
+}
+
 fn yes() -> bool {
     true
 }
@@ -513,6 +946,16 @@ pub(crate) struct InstancesQuery {
     /// Hidden ones too.
     #[serde(default)]
     hidden: bool,
+    /// Only the ones the view shows (mitcad#4280): visible and, while
+    /// something is isolated, in the isolation
+    /// ([`Document::shown_instances`]); not with `hidden`.
+    #[serde(default)]
+    shown: bool,
+    /// Only the ones this Display State shows (mitcad#5538,
+    /// [`Document::display_state_instances`]), the design's own display
+    /// unchanged; not with `hidden`.
+    #[serde(default)]
+    display_state: Option<String>,
 }
 
 impl InstancesQuery {
@@ -521,6 +964,8 @@ impl InstancesQuery {
         Self {
             properties: true,
             hidden: true,
+            shown: false,
+            display_state: None,
         }
     }
 }
@@ -602,13 +1047,19 @@ impl<K: Kernel> ComponentsCrateOps<K> for Document<K> {
             } => {
                 let transform = optional(transform.as_ref())?.unwrap_or(Transform::IDENTITY);
                 let base = mitcad_model::policy::Policy::GENERAL;
+                // A preset is a built-in one, one the project's design
+                // policy stores by value, or the user's own (mitcad#5176).
+                let project = self.project_policy();
                 let policy = match &policy {
                     None => base,
-                    Some(Value::String(preset)) => {
-                        super::policy::changed_policy(base, Some(preset.as_str()), None)?
-                    }
+                    Some(Value::String(preset)) => super::policy::changed_policy_in(
+                        project,
+                        base,
+                        Some(preset.as_str()),
+                        None,
+                    )?,
                     Some(Value::Object(settings)) => {
-                        super::policy::changed_policy(base, None, Some(settings))?
+                        super::policy::changed_policy_in(project, base, None, Some(settings))?
                     }
                     Some(_) => {
                         return Err(ApiError(
@@ -646,7 +1097,25 @@ impl<K: Kernel> ComponentsCrateOps<K> for Document<K> {
                     json!({"component": uid})
                 }
             }
-            ComponentCommand::RenameComponent { component, name } => {
+            ComponentCommand::RenameComponent {
+                component,
+                name,
+                formula: Some(formula),
+            } => {
+                let uid = self.component_ref(&component)?;
+                if !name.is_empty() {
+                    return Err(ApiError(
+                        "rename_component takes a name or a formula, not both".to_owned(),
+                    ));
+                }
+                self.rename_component_by_formula(uid, &formula)?;
+                json!({"renamed_body": null, "name": self.assembly().name(uid)})
+            }
+            ComponentCommand::RenameComponent {
+                component,
+                name,
+                formula: None,
+            } => {
                 let uid = self.component_ref(&component)?;
                 // Its only body, default-named, is renamed with it (mitcad#291).
                 let body = self.rename_component(uid, &name)?;
@@ -732,13 +1201,22 @@ impl<K: Kernel> ComponentsCrateOps<K> for Document<K> {
                 base,
                 mount,
                 parameters,
+                config,
                 copy_into_project,
                 parts,
+                show_origins,
             } => {
+                if config.is_some() && library.is_some() {
+                    return Err(ApiError(
+                        "a library part's row is its `library.config`; `config` is a linked \
+                         design file's row"
+                            .to_owned(),
+                    ));
+                }
                 if parts.is_some() && library.is_some() {
                     return Err(ApiError(
-                        "a library part is inserted whole; chosen parts are for a linked design \
-                         file"
+                        "`parts` chooses parts of a linked design file; one part of a library \
+                         design of several parts is `library.part`"
                             .to_owned(),
                     ));
                 }
@@ -749,7 +1227,9 @@ impl<K: Kernel> ComponentsCrateOps<K> for Document<K> {
                     base: base.map(PathBuf::from),
                     mount: mount.map(|m| *m),
                     parameters,
+                    config,
                     parts,
+                    show_origins,
                 };
                 // A file the link would not follow, copied into the project
                 // first (mitcad#1719).
@@ -791,11 +1271,31 @@ impl<K: Kernel> ComponentsCrateOps<K> for Document<K> {
                 component,
                 parameters,
                 config,
+                occurrence,
             } => {
+                let occurrence = occurrence
+                    .as_deref()
+                    .map(|text| self.occurrence_ref(text))
+                    .transpose()?;
+                let component = match (component, occurrence) {
+                    (Some(component), _) => self.component_ref(&component)?,
+                    (None, Some(occurrence)) => self
+                        .assembly()
+                        .occurrence(occurrence)
+                        .map(|o| o.component)
+                        .ok_or_else(|| ApiError(format!("no occurrence {occurrence}")))?,
+                    (None, None) => {
+                        return Err(ApiError(
+                            "set_component_parameters needs a component or an occurrence"
+                                .to_owned(),
+                        ));
+                    }
+                };
                 let change = mitcad_model::OptionsChange {
-                    component: self.component_ref(&component)?,
+                    component,
                     parameters,
                     config,
+                    occurrence,
                 };
                 let changed = self.set_component_parameters(&change)?;
                 super::component_options::changed_json(self, &changed)
@@ -803,6 +1303,14 @@ impl<K: Kernel> ComponentsCrateOps<K> for Document<K> {
             ComponentCommand::SetDesignKind { kind } => {
                 self.set_design_kind(kind)?;
                 json!({"kind": kind.name()})
+            }
+            ComponentCommand::SetOccurrenceParameters {
+                occurrence,
+                parameters,
+            } => {
+                let occurrence = self.occurrence_ref(&occurrence)?;
+                let changed = self.set_occurrence_parameters(occurrence, &parameters)?;
+                super::component_options::changed_json(self, &changed)
             }
             ComponentCommand::SaveComponentAsDesign {
                 component,
@@ -825,8 +1333,9 @@ impl<K: Kernel> ComponentsCrateOps<K> for Document<K> {
             }
             ComponentCommand::UpdateLinks { base } => {
                 let base = base.map(PathBuf::from);
-                let messages = self.update_links(base.as_deref())?;
-                json!({"messages": messages})
+                let done = self.update_links_done(base.as_deref())?;
+                json!({"updated": done.updated, "messages": done.messages,
+                       "layers_left_out": layers_left_out_json(self, &done.layers_left_out)})
             }
             ComponentCommand::ReparentOccurrence {
                 occurrence,
@@ -879,12 +1388,24 @@ impl<K: Kernel> ComponentsCrateOps<K> for Document<K> {
                 let base = base.map(PathBuf::from);
                 let switched =
                     self.set_link_envelope(uid, envelope, detail, base.as_deref(), all)?;
-                let bodies: Vec<BodyUid> = self
-                    .bodies()
-                    .iter()
-                    .filter(|b| self.body_component(b.uid) == Some(switched.component))
-                    .map(|b| b.uid)
-                    .collect();
+                let assembly = self.assembly();
+                let tree = assembly
+                    .component(switched.component)
+                    .and_then(|c| c.link.as_ref())
+                    .and_then(|link| link.tree.as_ref());
+                let bodies: Vec<BodyUid> = if let Some(tree) = tree {
+                    if let Some(envelope) = tree.envelope(uid) {
+                        vec![envelope.body()]
+                    } else {
+                        self.instances()
+                            .into_iter()
+                            .filter(|instance| instance.path.contains(&uid))
+                            .map(|instance| instance.body)
+                            .collect()
+                    }
+                } else {
+                    self.component_bodies(switched.component)
+                };
                 json!({"component": switched.component, "envelope": switched.detail.is_some(),
                        "detail": switched.detail, "changed": switched.changed,
                        "bodies": bodies})
@@ -893,11 +1414,22 @@ impl<K: Kernel> ComponentsCrateOps<K> for Document<K> {
                 let found = self.find_repeated_parts(feature, tolerance)?;
                 repeated_parts_json(&found)
             }
-            ComponentCommand::UpdateLink { component, base } => {
+            ComponentCommand::UpdateLink {
+                component,
+                base,
+                hold_if_breaking,
+            } => {
                 let uid = component.map(|c| self.component_ref(&c)).transpose()?;
                 let base = base.map(PathBuf::from);
-                let done = self.update_link(uid, base.as_deref())?;
-                json!({"updated": done.updated, "messages": done.messages})
+                let done = self.update_link_checked(uid, base.as_deref(), hold_if_breaking)?;
+                json!({"updated": done.updated, "messages": done.messages,
+                       "layers_left_out": layers_left_out_json(self, &done.layers_left_out),
+                       "broken": broken_by_link_json(&done.broken), "held": done.held})
+            }
+            // Re-attach (mitcad#3643): the feature with its proposed faces.
+            ComponentCommand::ReattachFeature { uid } => {
+                self.reattach_feature(uid)?;
+                json!({"uid": uid})
             }
             ComponentCommand::SetOccurrenceFlexible {
                 occurrence,
@@ -950,10 +1482,239 @@ impl<K: Kernel> ComponentsCrateOps<K> for Document<K> {
                 let uid = self.component_ref(&component)?;
                 let base = base.map(PathBuf::from);
                 let set = self.set_link_parts(uid, parts.as_ref(), base.as_deref())?;
+                let assembly = self.assembly();
+                let tree = assembly
+                    .component(uid)
+                    .and_then(|c| c.link.as_ref())
+                    .and_then(|link| link.tree.as_ref());
+                let bodies = if let Some(tree) = tree {
+                    std::iter::once(uid)
+                        .chain(
+                            tree.components
+                                .iter()
+                                .filter(|part| !part.gone)
+                                .map(|part| part.component),
+                        )
+                        .flat_map(|component| self.component_bodies(component))
+                        .filter(|body| !tree.is_envelope_body(*body))
+                        .collect()
+                } else {
+                    self.component_bodies(uid)
+                };
                 json!({"component": uid, "changed": set.changed,
                        "parts": link_parts_value(set.parts.as_deref()),
                        "messages": set.messages,
-                       "bodies": self.component_bodies(uid)})
+                       "bodies": bodies})
+            }
+            ComponentCommand::ReplaceComponent {
+                occurrence,
+                component,
+                path,
+                library,
+                with,
+                link,
+                structure,
+                all,
+                base,
+                name,
+                parameters,
+                mount_setup,
+            } => {
+                // A mounted component's replacement without a setup
+                // (mitcad#4374): set up later, or by the picks given.
+                let mount_setup = mount_setup
+                    .filter(|v| !v.is_null())
+                    .map(|v| match v {
+                        Value::String(s) if s == "later" => Ok(ReplaceMountSetup::Later),
+                        Value::Object(_) => serde_json::from_value::<Box<ReplaceMountPicks>>(v)
+                            .map(ReplaceMountSetup::Picks)
+                            .map_err(|e| ApiError(format!("mount_setup: {e}"))),
+                        _ => Err(ApiError(
+                            "mount_setup is \"later\" or the setup's face and holes".to_owned(),
+                        )),
+                    })
+                    .transpose()?;
+                let occurrence = match (occurrence, component) {
+                    (Some(occurrence), None) => self.occurrence_ref(&occurrence)?,
+                    (None, Some(component)) => {
+                        let uid = self.component_ref(&component)?;
+                        self.assembly()
+                            .occurrences_of(uid)
+                            .next()
+                            .map(|o| o.uid)
+                            .ok_or_else(|| {
+                                ApiError(format!("{component} is not placed anywhere"))
+                            })?
+                    }
+                    _ => {
+                        return Err(ApiError(
+                            "replace_component needs the occurrence or the component to \
+                             replace, not both"
+                                .to_owned(),
+                        ));
+                    }
+                };
+                let imported = path
+                    .as_deref()
+                    .is_some_and(mitcad_model::is_import_replacement_path);
+                if structure.is_some() && !imported {
+                    return Err(ApiError(
+                        "how an assembly comes in is chosen only for a STEP or IGES file"
+                            .to_owned(),
+                    ));
+                }
+                let with = match (path, library, with) {
+                    // A STEP or IGES file as Import's New Component, a copy
+                    // (mitcad#4113).
+                    (Some(path), None, None) if imported => {
+                        if link == Some(true) {
+                            return Err(ApiError(
+                                "a STEP or IGES file comes in as a copy; it cannot be linked"
+                                    .to_owned(),
+                            ));
+                        }
+                        mitcad_model::ReplaceWith::Import {
+                            path,
+                            structure: structure.unwrap_or_default(),
+                        }
+                    }
+                    // A board as Insert Board links it (mitcad#4113).
+                    (Some(path), None, None) if mitcad_model::is_board_path(&path) => {
+                        if link == Some(false) {
+                            return Err(ApiError(
+                                "a circuit board stays linked to its file; it cannot come in as \
+                                 a copy"
+                                    .to_owned(),
+                            ));
+                        }
+                        mitcad_model::ReplaceWith::Board { path }
+                    }
+                    (Some(path), None, None) => mitcad_model::ReplaceWith::File {
+                        path,
+                        link: link.unwrap_or(true),
+                    },
+                    (None, Some(library), None) => mitcad_model::ReplaceWith::Library {
+                        part: library.part(),
+                        link: link.unwrap_or(true),
+                    },
+                    (None, None, Some(with)) => {
+                        mitcad_model::ReplaceWith::Component(self.component_ref(&with)?)
+                    }
+                    _ => {
+                        return Err(ApiError(
+                            "replace_component needs one replacement: a path, a library part \
+                             or another component (with)"
+                                .to_owned(),
+                        ));
+                    }
+                };
+                // A replacement already in the design (mitcad#4345).
+                let replacement = match &with {
+                    mitcad_model::ReplaceWith::Component(c) => Some(*c),
+                    _ => None,
+                };
+                let options = mitcad_model::ReplaceOptions {
+                    occurrence,
+                    all,
+                    with,
+                    base: base.map(PathBuf::from),
+                    name,
+                    parameters,
+                    config: None,
+                };
+                // Replace becomes Build-aware (mitcad#4345): a Build part's
+                // record, what it added and a mount move to the replacement,
+                // in the same undo step; refused, with nothing changed, when
+                // a mounted component's replacement has no mount setup.
+                let old = self.assembly().occurrence(occurrence).map(|o| o.component);
+                let record = old
+                    .and_then(|c| self.assembly().component(c))
+                    .and_then(|c| c.build.clone());
+                // A shaft in a hole needs no mount setup (mitcad#4605).
+                let mounted = record.as_ref().is_some_and(|r| {
+                    r.role == mitcad_model_build::BuildRole::Mounted
+                        && !mitcad_model_build::is_shaft_mount(r)
+                });
+                let mut setup_needed = false;
+                let (done, warnings) = self.as_one_step(|doc| {
+                    use mitcad_model_build::MountBuild;
+                    // A mount reads the replacement's frames: after it.
+                    // A replacement of the design without a mount setup
+                    // (mitcad#4374): set up by the picks first, or later.
+                    if let (Some(old), Some(new)) = (old, replacement) {
+                        let without = mounted && !doc.has_mount_setup(new);
+                        match (&mount_setup, without) {
+                            (Some(ReplaceMountSetup::Picks(picks)), true) => {
+                                doc.mount_setup(&mitcad_model::MountSetupInput {
+                                    component: new,
+                                    face: picks.face.clone(),
+                                    holes: picks.holes.clone(),
+                                    name: picks.name.clone(),
+                                })?;
+                                doc.build_mount_before_replace(old, new)?;
+                            }
+                            (Some(ReplaceMountSetup::Later), true) => {
+                                doc.build_mount_before_replace_later(old, new)?;
+                            }
+                            _ => doc.build_mount_before_replace(old, new)?,
+                        }
+                    }
+                    let done = doc.replace_component(&options)?;
+                    let new = done.component;
+                    let warnings = match old {
+                        Some(old) if done.removed => {
+                            let without = mounted && !doc.has_mount_setup(new);
+                            match (&mount_setup, without) {
+                                (Some(ReplaceMountSetup::Picks(picks)), true) => {
+                                    doc.mount_setup(&mitcad_model::MountSetupInput {
+                                        component: new,
+                                        face: picks.face.clone(),
+                                        holes: picks.holes.clone(),
+                                        name: picks.name.clone(),
+                                    })?;
+                                    doc.build_follow_replace(old, record, new)?
+                                }
+                                (Some(ReplaceMountSetup::Later), true) => {
+                                    setup_needed = true;
+                                    doc.build_follow_replace_later(old, record, new)?
+                                }
+                                _ => doc.build_follow_replace(old, record, new)?,
+                            }
+                        }
+                        _ => Vec::new(),
+                    };
+                    Ok((done, warnings))
+                })?;
+                let mut answer = replaced_json(&done);
+                if !warnings.is_empty() {
+                    answer["warnings"] = json!(warnings);
+                }
+                if setup_needed {
+                    answer["mount_setup_needed"] = json!(true);
+                }
+                answer
+            }
+            ComponentCommand::SetComponentColor { component, color } => {
+                let uid = self.component_ref(&component)?;
+                self.set_component_color(uid, color)?;
+                json!({"component": uid, "color": color})
+            }
+            ComponentCommand::UpdateAssemblyProjections {
+                assembly,
+                file,
+                repair,
+                sources,
+                base,
+            } => {
+                let base = base.map(PathBuf::from);
+                let done = self.update_assembly_projections(
+                    &assembly,
+                    Path::new(&file),
+                    repair,
+                    &sources,
+                    base.as_deref(),
+                )?;
+                serde_json::to_value(&done).map_err(|e| ApiError(e.to_string()))?
             }
         })
     }
@@ -1112,6 +1873,9 @@ impl<K: Kernel> ComponentsCrateOps<K> for Document<K> {
 
     fn components_json(&self) -> Value {
         let a = self.assembly();
+        // Components with variants (mitcad#2691), which the Browser shows
+        // as one entry.
+        let families = self.variant_families();
         let component = |uid: ComponentUid| {
             let def = a.component(uid);
             let features: Vec<_> = self
@@ -1119,7 +1883,14 @@ impl<K: Kernel> ComponentsCrateOps<K> for Document<K> {
                 .filter(|f| f.component == uid)
                 .map(|f| f.uid)
                 .collect();
-            let bodies = self.component_bodies(uid);
+            let tree = def
+                .and_then(|d| d.link.as_ref())
+                .and_then(|l| l.tree.as_ref());
+            let bodies: Vec<BodyUid> = self
+                .component_bodies(uid)
+                .into_iter()
+                .filter(|body| tree.is_none_or(|tree| !tree.is_envelope_body(*body)))
+                .collect();
             let mut value = json!({
                 "uid": uid,
                 "name": a.name(uid),
@@ -1147,14 +1918,77 @@ impl<K: Kernel> ComponentsCrateOps<K> for Document<K> {
             // A whole design linked with its components (mitcad#2209):
             // the linked component says so, and each of its components
             // names it.
-            if def
-                .and_then(|d| d.link.as_ref())
-                .is_some_and(|l| l.tree.is_some())
-            {
+            // Read in options of its own (mitcad#2695): the row it starts
+            // from, its values as written, the row its values match,
+            // whether its rows are the only combinations (an open table's
+            // rows are presets, mitcad#2691) and what is wrong with them;
+            // null without.
+            let options_json = |o: mitcad_model::ComponentOptions| {
+                let closed = o
+                    .configured
+                    .as_ref()
+                    .is_some_and(|c| c.state.configurations.closed);
+                json!({"config": o.config, "parameters": o.parameters,
+                       "row": o.combination.row, "closed": closed, "error": o.error})
+            };
+            if tree.is_some() {
                 value["link_tree"] = json!(true);
+                value["link_options"] = self
+                    .component_options(uid)
+                    .map_or(Value::Null, options_json);
+            } else if def
+                .is_some_and(|d| d.link.is_some() && d.library.is_none() && d.build.is_none())
+                && let Some(o) = self.component_options(uid).filter(|o| {
+                    o.config.is_some()
+                        || o.configured
+                            .as_ref()
+                            .is_some_and(|c| !c.state.configurations.rows.is_empty())
+                })
+            {
+                // A design file without components linked in one of its
+                // rows (a derived part of the file, mitcad#4254) says its
+                // row the same way; one with options but no rows says
+                // nothing here.
+                value["link_options"] = options_json(o);
+            }
+            // A circuit board linked from its file: its options
+            // (mitcad#2847, Board Options…).
+            if let Some(board) = def.and_then(|d| d.link.as_ref()).and_then(|l| l.board) {
+                value["board"] = crate::boards::options_json(&board);
             }
             if let Some(linked) = a.linked_in(uid) {
                 value["linked_in"] = json!(linked);
+            }
+            // Named by a text formula (mitcad#3861): the formula, and why
+            // the name is not its value now (null when it is).
+            if let Some(formula) = self.component_name_formula(uid) {
+                value["name_formula"] =
+                    json!({"formula": formula.formula, "problem": formula.problem});
+            }
+            // Inserted with options whose source keeps values per
+            // occurrence (mitcad#2691): those values, and the family of
+            // its variants with the entry's name.
+            if let Some(values) = self.per_occurrence_values(uid) {
+                value["per_occurrence"] = json!(values);
+            }
+            if let Some(family) = families.iter().find(|f| f.components.contains(&uid)) {
+                value["variants"] = json!({"name": family.name, "components": family.components});
+            }
+            // The empty component of a referenced file an import did not
+            // find: the file's path as saved (mitcad#2658, Locate Missing
+            // File).
+            if let Some(saved) = def.and_then(|d| d.missing_file.as_deref()) {
+                value["missing_file"] = json!(saved);
+            }
+            // The color chosen for it in the Browser (mitcad#3134): a slot
+            // of the application's component palette.
+            if let Some(color) = def.and_then(|d| d.color) {
+                value["color"] = json!(color);
+            }
+            // Options to change in its Edit Options card (mitcad#2865):
+            // the Browser's gear on its row.
+            if self.component_has_options(uid) {
+                value["has_options"] = json!(true);
             }
             value
         };
@@ -1163,6 +1997,9 @@ impl<K: Kernel> ComponentsCrateOps<K> for Document<K> {
         json!({
             "active": a.active,
             "kind": a.kind.name(),
+            // The preset the design is by its root's policy and structure
+            // (mitcad#3547: the Browser Root's icon); null for a custom one.
+            "design_preset": self.design_preset().map(|p| p.id()),
             "components": components,
             "occurrences": self.occurrence_tree(ComponentUid::ROOT, &[], Transform::IDENTITY),
         })
@@ -1171,8 +2008,26 @@ impl<K: Kernel> ComponentsCrateOps<K> for Document<K> {
     fn instances_json(&self, query: &InstancesQuery) -> Result<Value, ApiError> {
         let a = self.assembly();
         let kernel = self.kernel();
+        if query.shown && query.hidden {
+            return Err(ApiError(
+                "give hidden or shown, not both: shown lists only what the view shows".into(),
+            ));
+        }
+        if query.display_state.is_some() && query.hidden {
+            return Err(ApiError(
+                "give hidden or display_state, not both: a display state lists only what it shows"
+                    .into(),
+            ));
+        }
+        let instances = if let Some(name) = &query.display_state {
+            self.display_state_instances(name)?
+        } else if query.shown {
+            self.shown_instances()
+        } else {
+            self.instances()
+        };
         let mut out = Vec::new();
-        for i in self.instances() {
+        for i in instances {
             if !(i.visible || query.hidden) {
                 continue;
             }
@@ -1306,9 +2161,31 @@ impl<K: Kernel> ComponentsLocal<K> for Document<K> {
                     "visible": o.visible,
                     "children": self.occurrence_tree(o.component, &path, world),
                 });
+                if let Some(envelope) = a
+                    .component(o.component)
+                    .and_then(|c| c.link.as_ref())
+                    .and_then(|link| link.tree.as_ref())
+                    .and_then(|tree| tree.envelope(o.uid))
+                    .filter(|envelope| self.body_shape(envelope.body()).is_some())
+                {
+                    value["envelope"] = json!(envelope.detail);
+                    value["envelope_body"] = json!(envelope.body());
+                }
                 // Drawn see-through with its contents (mitcad#1093).
                 if o.transparent {
                     value["transparent"] = json!(true);
+                }
+                // A copy a pattern of components made (mitcad#3657): the
+                // pattern, which Release from Pattern takes it from.
+                if let Some(pattern) = &o.pattern {
+                    value["pattern"] = json!(pattern.feature);
+                }
+                // Its Assembly Pose (mitcad#3494), unless it is an unjoined
+                // one's default (off, not posed).
+                let pose = self.assembly_pose(o.uid);
+                if pose.on || pose.posed || pose.joined {
+                    value["assembly_pose"] =
+                        json!({"on": pose.on, "posed": pose.posed, "joined": pose.joined});
                 }
                 // Machined by assembly cuts here (mitcad#2131): the cuts
                 // and what the browser row says.

@@ -1,9 +1,16 @@
 # The built-in woods' and panels' textures
 
 The texture sets of the library's woods and panels (mitcad#2186,
-`src/appearance/wood_textures.rs`, commands.md "Built-in wood and panel
+`src/appearance/wood_textures.rs`, reference/app-and-agents.md "Built-in wood and panel
 textures"), shipped with MitCad as files and read at run time
 (mitcad#2218).
+
+These procedural sets stay the looks' textures until the design gets the
+look's real texture from the internet (mitcad#4092,
+`src/appearance/online_textures.rs`, reference/linked-designs.md "Library textures"): a
+CC0 set fetched by the application when the look is set and embedded in
+the design, which then shows it instead. Nothing of those sets is shipped
+here.
 
 - **Installed once:** the install rules copy this folder's `*.jpg` to
   `bin/textures` (Windows, `cmake/Packaging.cmake`),
@@ -19,7 +26,13 @@ textures"), shipped with MitCad as files and read at run time
   into the programs with `include_bytes!`, as before mitcad#2218, each
   program linking the model carried its own copy: `mitcad` and
   `mitcad-cli` (`mitcad-render` and `mitcad-thumbnailer` do not link the
-  model), so the packages had the images twice.
+  model), so the packages had the images twice. `tools/appimage-test.sh`
+  also checks that the installed programs find and load them
+  (mitcad#2358): the AppImage's `mitcad-cli` lists every look with its
+  three images, its view draws a board in Wood - Birch with the texture,
+  and the extracted `mitcad-cli` lists an image changed in
+  `usr/share/mitcad/textures`, so it read that folder and not the
+  source tree's copy, which the build machine also has.
 
 - **Source:** MitCad's own images, made from noise by
   [`tools/wood-textures/generate.rs`](../../../tools/wood-textures/generate.rs)

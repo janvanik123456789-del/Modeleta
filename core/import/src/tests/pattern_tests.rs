@@ -33,10 +33,19 @@ fn pattern_provenance_marks_only_omitted_dressup_inputs() {
         report: DesignReport::default(),
         pending: Vec::new(),
         mesh_bodies: Vec::new(),
+        meshes_before_moves: Vec::new(),
         translating: None,
         cut_sources: std::cell::OnceCell::new(),
+        pasted_from_elsewhere: Default::default(),
+        cleaned_bodies: Default::default(),
+        cleaned_bases: Default::default(),
+        cleaning: false,
+        finishing: false,
+        unchanged: Default::default(),
         defined: Default::default(),
         at_final: false,
+        past_states: false,
+        cut_both_sides: false,
         started: std::time::Instant::now(),
         components: components::Components::default(),
         component: ComponentUid::ROOT,
@@ -49,8 +58,15 @@ fn pattern_provenance_marks_only_omitted_dressup_inputs() {
         defer_guesses: false,
         own_state: None,
         untranslated: None,
+        faces_refused: false,
+        departure_traced: false,
+        face_surplus: 0,
+        surplus_traced: 0,
+        missing_fonts: Vec::new(),
         kernel_failed: false,
+        unbuilt_dressups: None,
         start_bases: HashMap::new(),
+        sliver_profiles: HashMap::new(),
         deadline: None,
         captures: captures::Captures::default(),
         memory_released: 0,
@@ -272,6 +288,36 @@ fn pattern_provenance_marks_only_omitted_dressup_inputs() {
             json!({"origin": [0.0, 0.0, 0.0], "direction": [1.0, 0.0, 0.0]})
         );
         assert_eq!(direction["distance"].as_f64(), Some(distance), "{vector:?}");
+    }
+    // A symmetric direction (mitcad#4975): the file puts an even count's
+    // extra copy ahead of the original, MitCad's symmetric direction behind
+    // it, so the direction is turned round (its distance negated), and back
+    // where the stored vector already turns it.
+    for (vector, symmetric, distance) in [
+        ([1.0, 0.0, 0.0], true, -10.0),
+        ([-1.0, 0.0, 0.0], true, 10.0),
+        ([1.0, 0.0, 0.0], false, 10.0),
+    ] {
+        let item = serde_json::from_value(
+            json!({"index": 4, "objectType": "RectangularPatternFeature",
+            "detail": {"inputEntities": [plain.clone()],
+                       "directionOneEntity": {"kind": "construction_axis", "origin": "X"},
+                       "directionOne": vector,
+                       "isSymmetricInDirectionOne": symmetric,
+                       "quantityOne": {"kind": "parameter", "value": 4.0, "unit": ""},
+                       "distanceOne": {"kind": "parameter", "value": 1.0, "unit": "cm"}}}),
+        )
+        .unwrap();
+        let candidates = importer
+            .translate_op("RectangularPatternFeature", &item)
+            .unwrap();
+        let direction = &candidates[0].defs[0]["direction1"];
+        assert_eq!(direction["symmetric"], symmetric, "{vector:?}");
+        assert_eq!(
+            direction["distance"].as_f64(),
+            Some(distance),
+            "{vector:?} {symmetric}"
+        );
     }
     // A tapped hole's pattern copies its thread with it (mitcad#719).
     let item = serde_json::from_value(json!({"index": 6, "objectType": "CircularPatternFeature",
@@ -922,11 +968,20 @@ fn route_b_patterns_and_holes_fall_back() {
 #[test]
 fn a_pattern_gets_the_extrusion_profiles_it_copies() {
     for learning in [false, true] {
-        check_pattern_reselects_decoded_profiles(learning);
+        check_pattern_reselects_decoded_profiles(learning, false);
     }
+    // A feature between the extrusion and the pattern: the other
+    // definition is checked first with the features after the extrusion
+    // rolled back, then edited in (mitcad#2966); the outcome is the same.
+    check_pattern_reselects_decoded_profiles(false, true);
 }
 
-fn check_pattern_reselects_decoded_profiles(learning: bool) {
+/// The items of [`check_pattern_reselects_decoded_profiles`]'s design.
+fn items_len(between: bool) -> usize {
+    if between { 4 } else { 3 }
+}
+
+fn check_pattern_reselects_decoded_profiles(learning: bool, between: bool) {
     // Both rectangles extruded give the same body as far as the history
     // tells (the test kernel measures every body alike), but only the
     // file's region gives the pattern's copies: the extrusion takes the
@@ -944,8 +999,12 @@ fn check_pattern_reselects_decoded_profiles(learning: bool) {
         curve["id"] = json!(format!("c{k}"));
         curve["primary"] = json!(k);
     }
+    let pattern = if between { 3 } else { 2 };
+    if between {
+        items.push(two_rectangles(2));
+    }
     items.push(
-        json!({"index": 2, "name": "C-Pattern1", "objectType": "CircularPatternFeature",
+        json!({"index": pattern, "name": "C-Pattern1", "objectType": "CircularPatternFeature",
                       "detail": {"quantity": param("d6", "2", 2.0, "")}}),
     );
     let file = reference(vec![
@@ -957,7 +1016,7 @@ fn check_pattern_reselects_decoded_profiles(learning: bool) {
     let extruded = file.bodies()[..1].iter().map(|b| b.shape.clone()).collect();
     let mut geometry = TestGeometry {
         states: vec![Vec::new(), extruded, shapes(&file)],
-        items: HashMap::from([(1, 1), (2, 2)]),
+        items: HashMap::from([(1, 1), (pattern, 2)]),
         ..TestGeometry::default()
     };
     let mut doc = Document::new(TestKernel {
@@ -982,17 +1041,12 @@ fn check_pattern_reselects_decoded_profiles(learning: bool) {
         settled
     });
     let outcomes: Vec<_> = report.items.iter().map(|i| i.outcome).collect();
-    assert_eq!(
-        outcomes,
-        [
-            Outcome::Parametric,
-            Outcome::Parametric,
-            Outcome::Parametric
-        ],
+    assert!(
+        outcomes.iter().all(|o| *o == Outcome::Parametric) && outcomes.len() == items_len(between),
         "{}",
         report.text()
     );
-    assert_eq!(report.items[2].verified, Some(true));
+    assert_eq!(report.items[pattern as usize].verified, Some(true));
     assert_eq!(
         report.items[1].input_provenance,
         Some(InputProvenance::Inferred)
@@ -1280,4 +1334,1055 @@ fn an_align_moves_its_bodies_and_a_pattern_of_a_paste_copies_the_pasted_bodies()
         pattern["objects"],
         json!({"type": "bodies", "bodies": ["F3.b0"]})
     );
+}
+
+#[test]
+fn a_pattern_of_a_pattern_also_tries_the_inner_patterns_features_once() {
+    // mitcad#2529: a design of an older build patterns an earlier pattern,
+    // and its history copies only that pattern's own features, once at each
+    // copy. After the read objects (the inner pattern, repeated at every
+    // place it put its features), the inner pattern's features come as a
+    // candidate of their own, inferred, with a note.
+    let mut items = vec![
+        rectangle_sketch(0),
+        extrude(1, 0, "NewBodyFeatureOperation", "d2"),
+    ];
+    items.push(
+        json!({"index": 2, "name": "C-Pattern1", "objectType": "CircularPatternFeature",
+        "detail": {"inputEntities": [
+                       {"kind": "feature", "objectType": "ExtrudeFeature", "name": "Extrude1",
+                        "timeline_index": 1}],
+                   "patternEntityType": "FeaturesPatternType",
+                   "axis": {"kind": "construction_axis", "name": "Z", "origin": "Z"},
+                   "quantity": param("d6", "2", 2.0, ""),
+                   "totalAngle": param("d7", "360 deg", std::f64::consts::TAU, "deg"),
+                   "isSymmetric": false}}),
+    );
+    let mut dump = timeline_dump(items);
+    for (name, expression, unit) in [("d6", "2", ""), ("d7", "360 deg", "deg")] {
+        dump.parameters
+            .as_mut()
+            .unwrap()
+            .model
+            .as_mut()
+            .unwrap()
+            .push(
+                serde_json::from_value(
+                    json!({"name": name, "expression": expression, "unit": unit}),
+                )
+                .unwrap(),
+            );
+    }
+    let mut doc = Document::new(TestKernel::default());
+    let report = import_design(&mut doc, &dump, &mut NoGeometry, &Options::default());
+    assert_eq!(
+        report.items[2].outcome,
+        Outcome::Parametric,
+        "{}",
+        report.text()
+    );
+    let extrusion: FeatureUid = report.items[1].features[0].parse().unwrap();
+    let inner: FeatureUid = report.items[2].features[0].parse().unwrap();
+
+    let empty = timeline_dump(Vec::new());
+    let options = Options::default();
+    let mut geometry = NoGeometry;
+    let mut oracle = Oracle::new(&mut geometry);
+    oracle.enabled = false;
+    let mut importer = Importer {
+        body_scope: body_scope::Scope::capture(&doc).enter(&doc),
+        families: &crate::ReplayFamilies,
+        oracle,
+        doc: &mut doc,
+        dump: &empty,
+        options: &options,
+        params: ParamMap::default(),
+        sketches: HashMap::new(),
+        features: HashMap::from([(1, extrusion), (2, inner)]),
+        report: DesignReport::default(),
+        pending: Vec::new(),
+        mesh_bodies: Vec::new(),
+        meshes_before_moves: Vec::new(),
+        translating: None,
+        cut_sources: std::cell::OnceCell::new(),
+        pasted_from_elsewhere: Default::default(),
+        cleaned_bodies: Default::default(),
+        cleaned_bases: Default::default(),
+        cleaning: false,
+        finishing: false,
+        unchanged: Default::default(),
+        defined: Default::default(),
+        at_final: false,
+        past_states: false,
+        cut_both_sides: false,
+        started: std::time::Instant::now(),
+        components: components::Components::default(),
+        component: ComponentUid::ROOT,
+        sketch_copies: HashMap::new(),
+        part_sketches: HashMap::new(),
+        stopped_at: Cell::new(None),
+        trying: false,
+        alternatives: HashMap::new(),
+        guesses: None,
+        defer_guesses: false,
+        own_state: None,
+        untranslated: None,
+        faces_refused: false,
+        departure_traced: false,
+        face_surplus: 0,
+        surplus_traced: 0,
+        missing_fonts: Vec::new(),
+        kernel_failed: false,
+        unbuilt_dressups: None,
+        start_bases: HashMap::new(),
+        sliver_profiles: HashMap::new(),
+        deadline: None,
+        captures: captures::Captures::default(),
+        memory_released: 0,
+        frame_entities: Default::default(),
+        workers: Default::default(),
+        learn: None,
+        dressups: HashMap::new(),
+        notes: Default::default(),
+        suppressed: Default::default(),
+        made_ahead: HashMap::new(),
+        exact_pairs: None,
+        waited: Default::default(),
+        deviations: Default::default(),
+        deviated: Default::default(),
+        deviated_log: Default::default(),
+        deviation_points: Default::default(),
+        sources: None,
+        linker: None,
+        focus_paths: HashMap::new(),
+        link_paths: Default::default(),
+    };
+    let pattern = json!({"kind": "feature", "objectType": "CircularPatternFeature",
+                         "name": "C-Pattern1", "timeline_index": 2});
+    for kind in ["RectangularPatternFeature", "CircularPatternFeature"] {
+        let item = serde_json::from_value(json!({"index": 3, "objectType": kind,
+        "detail": {
+            "inputEntities": [pattern.clone()],
+            "axis": {"kind": "construction_axis", "origin": "X"},
+            "quantity": {"kind": "parameter", "value": 2.0, "unit": ""},
+            "totalAngle": {"kind": "parameter", "value": 180.0, "unit": "deg"},
+            "directionOne": [1.0, 0.0, 0.0],
+            "quantityOne": {"kind": "parameter", "value": 2.0, "unit": ""},
+            "distanceOne": {"kind": "parameter", "value": 1.0, "unit": "cm"}
+        }}))
+        .unwrap();
+        let candidates = importer.translate_op(kind, &item).unwrap();
+        let objects: Vec<&Value> = candidates.iter().map(|c| &c.defs[0]["objects"]).collect();
+        let mut expected = vec![
+            json!({"type": "features", "features": [inner.to_string()]}),
+            json!({"type": "features", "features": [extrusion.to_string()]}),
+        ];
+        // A rectangular pattern also tries the inner pattern's other
+        // element, its features as that element placed them (mitcad#2722,
+        // as a path pattern does, mitcad#2710).
+        if kind == "RectangularPatternFeature" {
+            expected.push(json!({"type": "features", "features": [inner.to_string()]}));
+        }
+        assert_eq!(objects, expected.iter().collect::<Vec<_>>(), "{kind}");
+        if kind == "RectangularPatternFeature" {
+            let last = &candidates[2];
+            assert_eq!(last.defs[0]["inner_elements"], json!([1]), "{kind}");
+            assert_eq!(last.input_provenance, InputProvenance::Inferred, "{kind}");
+            assert_eq!(
+                last.note.as_deref(),
+                Some(
+                    "the features of one element of the pattern it copies, as that element \
+                     placed them, once at each copy (checked against the history)"
+                ),
+                "{kind}"
+            );
+        } else {
+            assert!(
+                candidates
+                    .iter()
+                    .all(|c| c.defs[0].get("inner_elements").is_none())
+            );
+        }
+        assert_ne!(
+            candidates[0].input_provenance,
+            InputProvenance::Inferred,
+            "{kind}"
+        );
+        assert_eq!(
+            candidates[1].input_provenance,
+            InputProvenance::Inferred,
+            "{kind}"
+        );
+        assert_eq!(
+            candidates[1].note.as_deref(),
+            Some(
+                "the features of the pattern it copies, once at each copy (checked against the history)"
+            ),
+            "{kind}"
+        );
+    }
+    // A pattern of the extrusion alone has no such candidate.
+    let item = serde_json::from_value(json!({"index": 3, "objectType": "RectangularPatternFeature",
+    "detail": {
+        "inputEntities": [{"kind": "feature", "objectType": "ExtrudeFeature", "name": "Extrude1",
+                           "timeline_index": 1}],
+        "directionOne": [1.0, 0.0, 0.0],
+        "quantityOne": {"kind": "parameter", "value": 2.0, "unit": ""},
+        "distanceOne": {"kind": "parameter", "value": 1.0, "unit": "cm"}
+    }}))
+    .unwrap();
+    assert_eq!(
+        importer
+            .translate_op("RectangularPatternFeature", &item)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn a_mirror_of_an_extrusion_up_to_an_object_also_tries_it_mirrored_as_it_is() {
+    // mitcad#2529: Adjust rebuilds the image of an extrusion up to an
+    // object up to the same object (through the body between them, where
+    // the object lies on the original's side); a design's mirror of such a
+    // cut removes only the cut's own volume. After the read candidates, the
+    // mirror with Identical (the tool mirrored as it is) comes as a guess.
+    // The block, and a second extrusion of its rectangle up to the block's
+    // corner (as an_extrusion_up_to_a_vertex_comes_in_up_to_the_point).
+    let block = || {
+        vec![
+            rectangle_sketch(0),
+            extrude(1, 0, "NewBodyFeatureOperation", "d2"),
+        ]
+    };
+    let mut first = Document::new(MockKernel::default());
+    import(&mut first, &timeline_dump(block()));
+    let top = first
+        .body_shape(BodyUid::new(FeatureUid(2), 0))
+        .expect("the block")
+        .faces
+        .iter()
+        .map(ToString::to_string)
+        .find(|f| f.contains(":end("))
+        .expect("a top face");
+    let vertex = format!("V{{{top}}}")
+        .parse::<mitcad_model::VertexName>()
+        .unwrap()
+        .to_string();
+    let mut items = block();
+    let mut item = extrude(2, 0, "NewBodyFeatureOperation", "d2");
+    let detail = item["detail"].as_object_mut().unwrap();
+    detail.remove("taperAngleOne");
+    detail.insert(
+        "extentOne".to_owned(),
+        json!({"_type": "ToEntityExtentDefinition",
+               "entity": {"kind": "vertex", "objectType": "BRepVertex", "point": [4.0, 0.0, 1.0]}}),
+    );
+    items.push(item);
+    let mut doc = Document::new(MockKernel::default());
+    doc.kernel()
+        .vertex_points
+        .borrow_mut()
+        .insert(vertex, [40.0, 0.0, 10.0]);
+    let report = import(&mut doc, &timeline_dump(items));
+    assert_eq!(
+        report.items[2].outcome,
+        Outcome::Parametric,
+        "{}",
+        report.text()
+    );
+    let by_distance: FeatureUid = report.items[1].features[0].parse().unwrap();
+    let up_to: FeatureUid = report.items[2].features[0].parse().unwrap();
+
+    let empty = timeline_dump(Vec::new());
+    let options = Options::default();
+    let mut geometry = NoGeometry;
+    let mut oracle = Oracle::new(&mut geometry);
+    oracle.enabled = false;
+    let mut importer = Importer {
+        body_scope: body_scope::Scope::capture(&doc).enter(&doc),
+        families: &crate::ReplayFamilies,
+        oracle,
+        doc: &mut doc,
+        dump: &empty,
+        options: &options,
+        params: ParamMap::default(),
+        sketches: HashMap::new(),
+        features: HashMap::from([(1, by_distance), (2, up_to)]),
+        report: DesignReport::default(),
+        pending: Vec::new(),
+        mesh_bodies: Vec::new(),
+        meshes_before_moves: Vec::new(),
+        translating: None,
+        cut_sources: std::cell::OnceCell::new(),
+        pasted_from_elsewhere: Default::default(),
+        cleaned_bodies: Default::default(),
+        cleaned_bases: Default::default(),
+        cleaning: false,
+        finishing: false,
+        unchanged: Default::default(),
+        defined: Default::default(),
+        at_final: false,
+        past_states: false,
+        cut_both_sides: false,
+        started: std::time::Instant::now(),
+        components: components::Components::default(),
+        component: ComponentUid::ROOT,
+        sketch_copies: HashMap::new(),
+        part_sketches: HashMap::new(),
+        stopped_at: Cell::new(None),
+        trying: false,
+        alternatives: HashMap::new(),
+        guesses: None,
+        defer_guesses: false,
+        own_state: None,
+        untranslated: None,
+        faces_refused: false,
+        departure_traced: false,
+        face_surplus: 0,
+        surplus_traced: 0,
+        missing_fonts: Vec::new(),
+        kernel_failed: false,
+        unbuilt_dressups: None,
+        start_bases: HashMap::new(),
+        sliver_profiles: HashMap::new(),
+        deadline: None,
+        captures: captures::Captures::default(),
+        memory_released: 0,
+        frame_entities: Default::default(),
+        workers: Default::default(),
+        learn: None,
+        dressups: HashMap::new(),
+        notes: Default::default(),
+        suppressed: Default::default(),
+        made_ahead: HashMap::new(),
+        exact_pairs: None,
+        waited: Default::default(),
+        deviations: Default::default(),
+        deviated: Default::default(),
+        deviated_log: Default::default(),
+        deviation_points: Default::default(),
+        sources: None,
+        linker: None,
+        focus_paths: HashMap::new(),
+        link_paths: Default::default(),
+    };
+    for (index, moved) in [(2, true), (1, false)] {
+        let item = serde_json::from_value(json!({"index": 3, "objectType": "MirrorFeature",
+        "detail": {
+            "inputEntities": [{"kind": "feature", "objectType": "ExtrudeFeature",
+                               "timeline_index": index}],
+            "mirrorPlane": {"kind": "construction_plane", "origin": "YZ"},
+            "isCombine": false
+        }}))
+        .unwrap();
+        let candidates = importer.translate_op("MirrorFeature", &item).unwrap();
+        // The mirror as read and its join flag the other way; for the
+        // extrusion up to the corner, the mirror as it is after them.
+        assert_eq!(candidates.len(), if moved { 3 } else { 2 }, "{index}");
+        assert_eq!(candidates[0].defs[0]["compute"], "adjust");
+        if moved {
+            let last = &candidates[2];
+            assert_eq!(last.defs[0]["compute"], "identical");
+            assert_eq!(
+                last.defs[0]["objects"],
+                json!({"type": "features", "features": [up_to.to_string()]})
+            );
+            assert!(last.guess);
+            assert_eq!(last.input_provenance, InputProvenance::Inferred);
+            assert_eq!(
+                last.note.as_deref(),
+                Some(
+                    "its extrusions up to an object mirrored as they are (a guess the history checks)"
+                )
+            );
+        }
+    }
+}
+
+#[test]
+fn a_path_pattern_of_a_pattern_copies_the_element_the_file_copies() {
+    // mitcad#2710: a design of an older build patterns an earlier pattern
+    // along a path and copies only the features of the inner pattern's
+    // element at the path's start (here its second, 30 mm along x), which
+    // need not be the inner pattern's originals. The objects' centre the
+    // file keeps lies there; the history holds that one copy.
+    let line = json!([{"_type": "PathEntity", "entity": {"kind": "sketch_entity",
+        "objectType": "SketchLine", "sketch_timeline_index": 0, "id": "c0"}}]);
+    let mut path = path_pattern_item(line, false);
+    path["index"] = json!(3);
+    let detail = &mut path["detail"];
+    detail["inputEntities"] = json!([{"kind": "feature", "objectType": "RectangularPatternFeature",
+                                      "name": "R-Pattern1", "timeline_index": 2}]);
+    detail["patternEntityType"] = json!("FeaturesPatternType");
+    detail["isFlipDirection"] = json!(false);
+    detail["isOrientationAlongPath"] = json!(false);
+    detail["isSymmetric"] = json!(false);
+    detail["_f3d_objects_center"] = json!([2.5, 0.0, 0.0]);
+    let items = vec![
+        rectangle_sketch(0),
+        extrude(1, 0, "NewBodyFeatureOperation", "d2"),
+        json!({"index": 2, "name": "R-Pattern1", "objectType": "RectangularPatternFeature",
+        "detail": {
+            "inputEntities": [{"kind": "feature", "objectType": "ExtrudeFeature",
+                               "name": "Extrude1", "timeline_index": 1}],
+            "patternEntityType": "FeaturesPatternType",
+            "directionOne": [1.0, 0.0, 0.0],
+            "quantityOne": {"kind": "parameter", "value": 2.0, "unit": ""},
+            "distanceOne": {"kind": "parameter", "value": 3.0, "unit": "cm"}
+        }}),
+        path,
+    ];
+    let built = |n: usize| {
+        let mut doc = Document::new(TestKernel::default());
+        let report = import_design(
+            &mut doc,
+            &timeline_dump(items[..n].to_vec()),
+            &mut NoGeometry,
+            &Options::default(),
+        );
+        (doc, report)
+    };
+    // Without the history: the pattern of the whole inner pattern, as
+    // read.
+    let (mut reference, report) = built(4);
+    assert_eq!(
+        report.items[3].outcome,
+        Outcome::Parametric,
+        "{}",
+        report.text()
+    );
+    let uid: mitcad_model::FeatureUid = report.items[3].features[0].parse().unwrap();
+    let def = |doc: &Document<TestKernel>, uid: &str| -> Value {
+        serde_json::from_str::<Value>(
+            &doc.query(&format!(r#"{{"query": "feature", "uid": "{uid}"}}"#))
+                .unwrap(),
+        )
+        .unwrap()["def"]
+            .clone()
+    };
+    let read = def(&reference, &uid.to_string());
+    assert!(read.get("inner_elements").is_none(), "{read}");
+    let all = shapes(&reference);
+    // The file's state: the copies of the inner pattern's element 1 only.
+    let mut file = read.clone();
+    file["inner_elements"] = json!([1]);
+    reference
+        .edit_feature(uid, &serde_json::from_value(file).unwrap())
+        .unwrap();
+    assert_ne!(all, shapes(&reference));
+    let mut geometry = TestGeometry {
+        states: vec![
+            Vec::new(),
+            shapes(&built(2).0),
+            shapes(&built(3).0),
+            shapes(&reference),
+        ],
+        items: HashMap::from([(1, 1), (2, 2), (3, 3)]),
+        ..TestGeometry::default()
+    };
+    let mut doc = Document::new(TestKernel::default());
+    let report = import_design(
+        &mut doc,
+        &timeline_dump(items.clone()),
+        &mut geometry,
+        &Options::default(),
+    );
+    let item = &report.items[3];
+    assert_eq!(item.outcome, Outcome::Parametric, "{}", report.text());
+    assert_eq!(item.verified, Some(true), "{}", report.text());
+    let found = def(&doc, &item.features[0]);
+    assert_eq!(found["inner_elements"], json!([1]), "{found}");
+    assert_eq!(found["objects"], read["objects"], "{found}");
+    assert_eq!(
+        item.input_provenance,
+        Some(InputProvenance::Inferred),
+        "{}",
+        report.text()
+    );
+}
+
+#[test]
+fn a_rectangular_pattern_of_a_pattern_copies_the_element_the_file_copies() {
+    // mitcad#2722: as mitcad#2710's path pattern, a design of an older
+    // build patterns an earlier pattern in a row and copies at each copy
+    // only the features of the inner pattern's second element (30 mm along
+    // x), not its originals; the history holds those copies only.
+    let items = vec![
+        rectangle_sketch(0),
+        extrude(1, 0, "NewBodyFeatureOperation", "d2"),
+        json!({"index": 2, "name": "R-Pattern1", "objectType": "RectangularPatternFeature",
+        "detail": {
+            "inputEntities": [{"kind": "feature", "objectType": "ExtrudeFeature",
+                               "name": "Extrude1", "timeline_index": 1}],
+            "patternEntityType": "FeaturesPatternType",
+            "directionOne": [1.0, 0.0, 0.0],
+            "quantityOne": {"kind": "parameter", "value": 2.0, "unit": ""},
+            "distanceOne": {"kind": "parameter", "value": 3.0, "unit": "cm"}
+        }}),
+        json!({"index": 3, "name": "R-Pattern2", "objectType": "RectangularPatternFeature",
+        "detail": {
+            "inputEntities": [{"kind": "feature", "objectType": "RectangularPatternFeature",
+                               "name": "R-Pattern1", "timeline_index": 2}],
+            "patternEntityType": "FeaturesPatternType",
+            "directionOne": [0.0, 1.0, 0.0],
+            "quantityOne": {"kind": "parameter", "value": 2.0, "unit": ""},
+            "distanceOne": {"kind": "parameter", "value": 2.0, "unit": "cm"}
+        }}),
+    ];
+    let built = |n: usize| {
+        let mut doc = Document::new(TestKernel::default());
+        let report = import_design(
+            &mut doc,
+            &timeline_dump(items[..n].to_vec()),
+            &mut NoGeometry,
+            &Options::default(),
+        );
+        (doc, report)
+    };
+    // Without the history: the pattern of the whole inner pattern, as
+    // read.
+    let (mut reference, report) = built(4);
+    assert_eq!(
+        report.items[3].outcome,
+        Outcome::Parametric,
+        "{}",
+        report.text()
+    );
+    let uid: mitcad_model::FeatureUid = report.items[3].features[0].parse().unwrap();
+    let def = |doc: &Document<TestKernel>, uid: &str| -> Value {
+        serde_json::from_str::<Value>(
+            &doc.query(&format!(r#"{{"query": "feature", "uid": "{uid}"}}"#))
+                .unwrap(),
+        )
+        .unwrap()["def"]
+            .clone()
+    };
+    let read = def(&reference, &uid.to_string());
+    assert_eq!(read["type"], "rectangular_pattern", "{read}");
+    assert!(read.get("inner_elements").is_none(), "{read}");
+    let all = shapes(&reference);
+    // The file's state: the copies of the inner pattern's element 1 only.
+    let mut file = read.clone();
+    file["inner_elements"] = json!([1]);
+    reference
+        .edit_feature(uid, &serde_json::from_value(file).unwrap())
+        .unwrap();
+    assert_ne!(all, shapes(&reference));
+    let mut geometry = TestGeometry {
+        states: vec![
+            Vec::new(),
+            shapes(&built(2).0),
+            shapes(&built(3).0),
+            shapes(&reference),
+        ],
+        items: HashMap::from([(1, 1), (2, 2), (3, 3)]),
+        ..TestGeometry::default()
+    };
+    let mut doc = Document::new(TestKernel::default());
+    let report = import_design(
+        &mut doc,
+        &timeline_dump(items.clone()),
+        &mut geometry,
+        &Options::default(),
+    );
+    let item = &report.items[3];
+    assert_eq!(item.outcome, Outcome::Parametric, "{}", report.text());
+    assert_eq!(item.verified, Some(true), "{}", report.text());
+    let found = def(&doc, &item.features[0]);
+    assert_eq!(found["type"], "rectangular_pattern", "{found}");
+    assert_eq!(found["inner_elements"], json!([1]), "{found}");
+    assert_eq!(found["objects"], read["objects"], "{found}");
+    assert_eq!(
+        item.input_provenance,
+        Some(InputProvenance::Inferred),
+        "{}",
+        report.text()
+    );
+}
+
+#[test]
+fn a_mirror_of_an_extrusion_that_changed_nothing_mirrors_the_tool_that_holds_it() {
+    // mitcad#2711: a cut of one of an earlier cut's regions, up to the same
+    // face, changed nothing in the file (its tool lies in what the earlier
+    // cut removed): it is skipped as failed in the file. A mirror of it
+    // mirrors its tool as the file built it, which the earlier cut's tool
+    // holds: the earlier cut, its tool mirrored as it is (Identical) first,
+    // then with the compute option read, inferred guesses the history
+    // checks. Rebuilt at the mirrored place up to the same face, the image
+    // ran through the body between them.
+    let cut = |regions: &[&str]| {
+        let profiles: Vec<Value> = regions
+            .iter()
+            .map(|r| json!({"sketch": "F2", "region": r}))
+            .collect();
+        json!({"type": "extrude", "operation": "cut", "flip": false, "profiles": profiles,
+               "extent": {"type": "to_object",
+                          "object": {"type": "face", "body": "F1.b0", "face": "F1:end(r1)"}}})
+    };
+    let holder: FeatureUid = "F3".parse().unwrap();
+    let mut unchanged = unchanged::Unchanged::default();
+    unchanged.keep_tool(holder, 2, &cut(&["r{c1}", "r{c2}"]));
+    unchanged.keep_tried(3, [cut(&["r{c2}"])].iter());
+    assert_eq!(unchanged.failed(3), Some(holder));
+
+    let mut doc = Document::new(MockKernel::default());
+    let empty = timeline_dump(Vec::new());
+    let options = Options::default();
+    let mut geometry = NoGeometry;
+    let mut oracle = Oracle::new(&mut geometry);
+    oracle.enabled = false;
+    let mut importer = Importer {
+        body_scope: body_scope::Scope::capture(&doc).enter(&doc),
+        families: &crate::ReplayFamilies,
+        oracle,
+        doc: &mut doc,
+        dump: &empty,
+        options: &options,
+        params: ParamMap::default(),
+        sketches: HashMap::new(),
+        features: HashMap::from([(2, holder)]),
+        report: DesignReport::default(),
+        pending: Vec::new(),
+        mesh_bodies: Vec::new(),
+        meshes_before_moves: Vec::new(),
+        translating: None,
+        cut_sources: std::cell::OnceCell::new(),
+        pasted_from_elsewhere: Default::default(),
+        cleaned_bodies: Default::default(),
+        cleaned_bases: Default::default(),
+        cleaning: false,
+        finishing: false,
+        unchanged,
+        defined: Default::default(),
+        at_final: false,
+        past_states: false,
+        cut_both_sides: false,
+        started: std::time::Instant::now(),
+        components: components::Components::default(),
+        component: ComponentUid::ROOT,
+        sketch_copies: HashMap::new(),
+        part_sketches: HashMap::new(),
+        stopped_at: Cell::new(None),
+        trying: false,
+        alternatives: HashMap::new(),
+        guesses: None,
+        defer_guesses: false,
+        own_state: None,
+        untranslated: None,
+        faces_refused: false,
+        departure_traced: false,
+        face_surplus: 0,
+        surplus_traced: 0,
+        missing_fonts: Vec::new(),
+        kernel_failed: false,
+        unbuilt_dressups: None,
+        start_bases: HashMap::new(),
+        sliver_profiles: HashMap::new(),
+        deadline: None,
+        captures: captures::Captures::default(),
+        memory_released: 0,
+        frame_entities: Default::default(),
+        workers: Default::default(),
+        learn: None,
+        dressups: HashMap::new(),
+        notes: Default::default(),
+        suppressed: Default::default(),
+        made_ahead: HashMap::new(),
+        exact_pairs: None,
+        waited: Default::default(),
+        deviations: Default::default(),
+        deviated: Default::default(),
+        deviated_log: Default::default(),
+        deviation_points: Default::default(),
+        sources: None,
+        linker: None,
+        focus_paths: HashMap::new(),
+        link_paths: Default::default(),
+    };
+    let mirror = |index: i64| -> TimelineItem {
+        serde_json::from_value(json!({"index": 4, "objectType": "MirrorFeature",
+        "detail": {
+            "inputEntities": [{"kind": "feature", "objectType": "ExtrudeFeature",
+                               "timeline_index": index}],
+            "mirrorPlane": {"kind": "construction_plane", "origin": "XY"},
+            "isCombine": false
+        }}))
+        .unwrap()
+    };
+    let candidates = importer
+        .translate_op("MirrorFeature", &mirror(3))
+        .expect("the mirror of the cut that holds its object");
+    let computes: Vec<&Value> = candidates.iter().map(|c| &c.defs[0]["compute"]).collect();
+    assert_eq!(computes, [&json!("identical"), &json!("adjust")]);
+    for c in &candidates {
+        assert_eq!(c.defs[0]["type"], "mirror");
+        assert_eq!(
+            c.defs[0]["objects"],
+            json!({"type": "features", "features": [holder.to_string()]})
+        );
+        assert!(c.guess);
+        assert_eq!(c.input_provenance, InputProvenance::Inferred);
+        assert_eq!(c.note.as_deref(), Some(ops::HELD_OBJECT));
+        assert_eq!(c.defs[0]["combine"], false);
+    }
+    // mitcad#3002: the file keeps a join flag set on the reported base's
+    // mirror of features (a mirror of bodies' setting); MitCad's mirror of
+    // features refuses to join, and the images of features join no body.
+    let mut joined = mirror(3);
+    if let Some(Detail::Other(map)) = &mut joined.detail {
+        map.insert("isCombine".to_owned(), json!(true));
+    }
+    let candidates = importer
+        .translate_op("MirrorFeature", &joined)
+        .expect("the mirror of the cut that holds its object");
+    assert_eq!(candidates.len(), 2);
+    assert!(candidates.iter().all(|c| c.defs[0]["combine"] == false));
+    // An object that did not come in and that no earlier tool holds: as
+    // before, the mirror says so.
+    assert_eq!(
+        importer
+            .translate_op("MirrorFeature", &mirror(5))
+            .err()
+            .as_deref(),
+        Some(ops::PATTERNED_NOT_IMPORTED)
+    );
+    // An object that came in is mirrored as read, not through the holder.
+    let read = importer.translate_op("MirrorFeature", &mirror(2)).unwrap();
+    assert!(
+        read.iter()
+            .all(|c| c.note.as_deref() != Some(ops::HELD_OBJECT))
+    );
+    assert_eq!(read[0].defs[0]["compute"], "adjust");
+}
+
+#[test]
+fn a_rectangular_pattern_of_one_inner_element_tries_it_first_from_its_own_start() {
+    // mitcad#2846: as in mitcad#2722, the file's rectangular pattern copies
+    // the inner pattern's second element (30 mm along x) at each of its
+    // copies, each copy an operation of its own in the history (states 3
+    // and 4). The reported base tried the read objects (every inner
+    // element) first from the state before the item's first operation and
+    // ran out of the item's time there; from the state before its last
+    // operation the first copy is in the bodies already. The item's change
+    // in the history lies on the line of the inner element's place along
+    // the pattern's direction: that element's definition comes first, and
+    // the one attempt allowed here gives the item's state from its start.
+    // mitcad#3029: the item's settings are not all stored here, so the
+    // history's guesses (copies of Extrude1, ranked by the volume they
+    // add) come with its definitions; from the item's own start their
+    // volume comes near the change, and the inner element's definition
+    // must still come before them.
+    let items = |quantity: f64| {
+        vec![
+            rectangle_sketch(0),
+            extrude(1, 0, "NewBodyFeatureOperation", "d2"),
+            json!({"index": 2, "name": "R-Pattern1", "objectType": "RectangularPatternFeature",
+            "detail": {
+                "inputEntities": [{"kind": "feature", "objectType": "ExtrudeFeature",
+                                   "name": "Extrude1", "timeline_index": 1}],
+                "patternEntityType": "FeaturesPatternType",
+                "directionOne": [1.0, 0.0, 0.0],
+                "quantityOne": {"kind": "parameter", "value": 2.0, "unit": ""},
+                "distanceOne": {"kind": "parameter", "value": 3.0, "unit": "cm"}
+            }}),
+            json!({"index": 3, "name": "R-Pattern2", "objectType": "RectangularPatternFeature",
+            "detail": {
+                "inputEntities": [{"kind": "feature", "objectType": "RectangularPatternFeature",
+                                   "name": "R-Pattern1", "timeline_index": 2}],
+                "patternEntityType": "FeaturesPatternType",
+                "directionOne": [0.0, 1.0, 0.0],
+                "quantityOne": {"kind": "parameter", "value": quantity, "unit": ""},
+                "distanceOne": {"kind": "parameter", "value": 2.0, "unit": "cm"}
+            }}),
+        ]
+    };
+    let built = |quantity: f64, n: usize| {
+        let mut doc = Document::new(TestKernel::default());
+        let report = import_design(
+            &mut doc,
+            &timeline_dump(items(quantity)[..n].to_vec()),
+            &mut NoGeometry,
+            &Options::default(),
+        );
+        (doc, report)
+    };
+    let def = |doc: &Document<TestKernel>, uid: &str| -> Value {
+        serde_json::from_str::<Value>(
+            &doc.query(&format!(r#"{{"query": "feature", "uid": "{uid}"}}"#))
+                .unwrap(),
+        )
+        .unwrap()["def"]
+            .clone()
+    };
+    // The file's states after each copy: the copies of the inner
+    // pattern's element 1 only.
+    let one_element = |quantity: f64| {
+        let (mut doc, report) = built(quantity, 4);
+        assert_eq!(
+            report.items[3].outcome,
+            Outcome::Parametric,
+            "{}",
+            report.text()
+        );
+        let uid: mitcad_model::FeatureUid = report.items[3].features[0].parse().unwrap();
+        let read = def(&doc, &uid.to_string());
+        assert!(read.get("inner_elements").is_none(), "{read}");
+        let all = shapes(&doc);
+        let mut file = read.clone();
+        file["inner_elements"] = json!([1]);
+        doc.edit_feature(uid, &serde_json::from_value(file).unwrap())
+            .unwrap();
+        assert_ne!(all, shapes(&doc));
+        (shapes(&doc), read)
+    };
+    let (first_copy, _) = one_element(2.0);
+    let (both_copies, read) = one_element(3.0);
+    let mut geometry = TestGeometry {
+        states: vec![
+            Vec::new(),
+            shapes(&built(3.0, 2).0),
+            shapes(&built(3.0, 3).0),
+            first_copy,
+            both_copies,
+        ],
+        items: HashMap::from([(1, 1), (2, 2), (3, 4)]),
+        starts: HashMap::from([(3, 2)]),
+        ..TestGeometry::default()
+    };
+    let options = Options {
+        max_attempts: 1,
+        ..Options::default()
+    };
+    let mut doc = Document::new(TestKernel::default());
+    let report = import_design(
+        &mut doc,
+        &timeline_dump(items(3.0)),
+        &mut geometry,
+        &options,
+    );
+    let item = &report.items[3];
+    assert_eq!(item.outcome, Outcome::Parametric, "{}", report.text());
+    assert_eq!(item.verified, Some(true), "{}", report.text());
+    let found = def(&doc, &item.features[0]);
+    assert_eq!(found["type"], "rectangular_pattern", "{found}");
+    assert_eq!(found["inner_elements"], json!([1]), "{found}");
+    assert_eq!(found["objects"], read["objects"], "{found}");
+    assert_eq!(
+        item.input_provenance,
+        Some(InputProvenance::Inferred),
+        "{}",
+        report.text()
+    );
+}
+
+/// An `.ipt` mirror (`_ipt_edges_by_name`, mitcad#3108) whose features hold
+/// a fillet tries each definition with the images of the fillet rounding
+/// only the edges they have by their names first, then as it was (the
+/// edges also found at their mirrored places): the file's image of a boss
+/// rounded where it meets one side wall has no rounding where it meets the
+/// opposite wall. Without the mark, as before.
+#[test]
+fn an_ipt_mirror_of_a_fillet_tries_its_edges_by_name_first() {
+    wall_clock();
+    let mut b = mitcad_model::test_support::block();
+    let edge = mitcad_model::test_support::top_edge(b.extrude, 1, &b.region, 0);
+    let fillet = b.fillet(&[&edge], 1.0);
+    let extrude = b.extrude;
+    let mut doc = b.doc;
+    let dump = timeline_dump(Vec::new());
+    let options = Options::default();
+    let mut geometry = NoGeometry;
+    let mut oracle = Oracle::new(&mut geometry);
+    oracle.enabled = false;
+    let mut importer = Importer {
+        body_scope: body_scope::Scope::capture(&doc).enter(&doc),
+        families: &crate::ReplayFamilies,
+        oracle,
+        doc: &mut doc,
+        dump: &dump,
+        options: &options,
+        params: ParamMap::default(),
+        sketches: HashMap::new(),
+        features: HashMap::from([(1, extrude), (2, fillet)]),
+        report: DesignReport::default(),
+        pending: Vec::new(),
+        mesh_bodies: Vec::new(),
+        meshes_before_moves: Vec::new(),
+        translating: None,
+        cut_sources: std::cell::OnceCell::new(),
+        pasted_from_elsewhere: Default::default(),
+        cleaned_bodies: Default::default(),
+        cleaned_bases: Default::default(),
+        cleaning: false,
+        finishing: false,
+        unchanged: Default::default(),
+        defined: Default::default(),
+        at_final: false,
+        past_states: false,
+        cut_both_sides: false,
+        started: std::time::Instant::now(),
+        components: components::Components::default(),
+        component: ComponentUid::ROOT,
+        sketch_copies: HashMap::new(),
+        part_sketches: HashMap::new(),
+        stopped_at: Cell::new(None),
+        trying: false,
+        alternatives: HashMap::new(),
+        guesses: None,
+        defer_guesses: false,
+        own_state: None,
+        untranslated: None,
+        faces_refused: false,
+        departure_traced: false,
+        face_surplus: 0,
+        surplus_traced: 0,
+        missing_fonts: Vec::new(),
+        kernel_failed: false,
+        unbuilt_dressups: None,
+        start_bases: HashMap::new(),
+        sliver_profiles: HashMap::new(),
+        deadline: None,
+        captures: captures::Captures::default(),
+        memory_released: 0,
+        frame_entities: Default::default(),
+        workers: Default::default(),
+        learn: None,
+        dressups: HashMap::from([(2, vec![fillet])]),
+        notes: Default::default(),
+        suppressed: Default::default(),
+        made_ahead: HashMap::new(),
+        exact_pairs: None,
+        waited: Default::default(),
+        deviations: Default::default(),
+        deviated: Default::default(),
+        deviated_log: Default::default(),
+        deviation_points: Default::default(),
+        sources: None,
+        linker: None,
+        focus_paths: HashMap::new(),
+        link_paths: Default::default(),
+    };
+    // The `.ipt` decoder's references name no object type.
+    let mirror = |marked: bool| -> TimelineItem {
+        let mut detail = json!({
+            "inputEntities": [{"kind": "feature", "timeline_index": 1},
+                              {"kind": "feature", "timeline_index": 2}],
+            "patternEntityType": "FeaturesPatternType",
+            "mirrorPlane": {"kind": "construction_plane", "origin": "YZ"}
+        });
+        if marked {
+            detail["_ipt_edges_by_name"] = json!(true);
+        }
+        serde_json::from_value(json!({"index": 3, "objectType": "MirrorFeature",
+                                      "detail": detail}))
+        .unwrap()
+    };
+    let plain = importer
+        .translate_op("MirrorFeature", &mirror(false))
+        .unwrap();
+    assert!(
+        plain
+            .iter()
+            .all(|c| c.defs[0].get("edges_by_name").is_none()),
+        "{:?}",
+        plain.iter().map(|c| &c.defs).collect::<Vec<_>>()
+    );
+    let marked = importer
+        .translate_op("MirrorFeature", &mirror(true))
+        .unwrap();
+    assert_eq!(marked.len(), 2 * plain.len());
+    for (k, c) in plain.iter().enumerate() {
+        let (by_name, as_was) = (&marked[2 * k], &marked[2 * k + 1]);
+        assert_eq!(by_name.defs[0]["edges_by_name"], true, "{:?}", by_name.defs);
+        assert_eq!(by_name.defs[0]["objects"], c.defs[0]["objects"]);
+        assert_eq!(by_name.guess, c.guess);
+        assert_eq!(as_was.defs, c.defs);
+    }
+    assert_eq!(
+        marked[0].defs[0]["objects"],
+        json!({"type": "features", "features": [extrude.to_string(), fillet.to_string()]})
+    );
+}
+
+/// mitcad#4080: a pattern or mirror whose objects leave out the fillets and
+/// chamfers the file selected with them (inferred) looks on for a closer
+/// definition after an approximate match, so that the file's own selection,
+/// which repeats the roundings, is tried too; the file's selection as read,
+/// a history guess and other features do not.
+#[test]
+fn patterns_of_inferred_objects_look_for_a_closer_definition() {
+    let candidate = |kind: &str, provenance: InputProvenance, guess: bool| {
+        let mut c = Candidate::new(json!({"type": kind}));
+        c.input_provenance = provenance;
+        c.guess = guess;
+        c
+    };
+    for kind in [
+        "circular_pattern",
+        "rectangular_pattern",
+        "path_pattern",
+        "mirror",
+    ] {
+        assert!(
+            inferred_copies(&candidate(kind, InputProvenance::Inferred, false)),
+            "{kind}"
+        );
+        assert!(!inferred_copies(&candidate(
+            kind,
+            InputProvenance::Read,
+            false
+        )));
+        assert!(!inferred_copies(&candidate(
+            kind,
+            InputProvenance::Unknown,
+            false
+        )));
+        assert!(!inferred_copies(&candidate(
+            kind,
+            InputProvenance::Inferred,
+            true
+        )));
+    }
+    assert!(!inferred_copies(&candidate(
+        "fillet",
+        InputProvenance::Inferred,
+        false
+    )));
+    assert!(!inferred_copies(&candidate(
+        "extrude",
+        InputProvenance::Inferred,
+        false
+    )));
+}
+
+/// mitcad#4434: a circular pattern of three that selects two extrusions and
+/// the 0.4 mm rounding of four narrow faces between them. Its copies without
+/// the rounding (inferred) come within 3.1e-5 of the file's state, the
+/// rounding before it within 6.7e-8 of its own; the copies with the
+/// rounding, the file's selection as read, within 8.9e-7. The first match
+/// is not taken while the file's selection may come closer, and the closer
+/// one takes its place. Copies that already match within the exact measure
+/// look for nothing more, so files whose copies are stored without their
+/// roundings take no longer.
+#[test]
+fn a_pattern_without_its_rounding_gives_way_to_the_rounded_copies() {
+    let pattern = |objects: &[&str], provenance: InputProvenance| {
+        let mut c = Candidate::new(json!({"type": "circular_pattern", "quantity": "d19",
+            "objects": {"type": "features", "features": objects}}));
+        c.input_provenance = provenance;
+        c
+    };
+    let without = pattern(&["F7", "F5"], InputProvenance::Inferred);
+    let with = pattern(&["F7", "F5", "F8"], InputProvenance::Read);
+    // The copies without the rounding made the difference themselves: the
+    // bodies before them carried 6.7e-8.
+    assert!(inferred_copies(&without) && introduced(3.1e-5, 6.7e-8));
+    // The file's own selection is not one that looks for more.
+    assert!(!inferred_copies(&with));
+    // The rounded copies come closer and are taken.
+    assert!(closer(&with, 8.9e-7, 3.1e-5));
+    assert!(!closer(&with, 3.1e-5, 3.1e-5));
+    // Copies within the exact measure are taken as they are.
+    assert!(!introduced(5e-6, 0.0));
 }

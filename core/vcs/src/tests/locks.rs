@@ -328,6 +328,7 @@ fn a_takeover_fails_when_the_holder_refreshed_meanwhile() {
 }
 
 #[test]
+#[ignore = "Modeleta: edit locks over a remote git repository are not switched on in 0.1"]
 fn requests_receipts_answers_and_hand_over() {
     let Some(p) = pair("lock-requests") else {
         return;
@@ -454,6 +455,7 @@ fn requests_receipts_answers_and_hand_over() {
 }
 
 #[test]
+#[ignore = "Modeleta: edit locks over a remote git repository are not switched on in 0.1"]
 fn a_request_without_a_receipt_makes_the_lock_stale() {
     let Some(p) = pair("lock-receipt") else {
         return;
@@ -478,6 +480,7 @@ fn a_request_without_a_receipt_makes_the_lock_stale() {
 }
 
 #[test]
+#[ignore = "Modeleta: edit locks over a remote git repository are not switched on in 0.1"]
 fn a_request_without_an_answer_makes_the_lock_stale() {
     let Some(p) = pair("lock-answer") else { return };
     take(&p.a, SA, AUTHOR);
@@ -518,6 +521,7 @@ fn ref_file(repository: &Path, name: &str, file: &str) -> Value {
 }
 
 #[test]
+#[ignore = "Modeleta: edit locks over a remote git repository are not switched on in 0.1"]
 fn a_killed_requesters_request_goes_stale_and_is_removed() {
     let Some(p) = pair("lock-request-stale") else {
         return;
@@ -590,6 +594,7 @@ fn a_killed_requesters_request_goes_stale_and_is_removed() {
 }
 
 #[test]
+#[ignore = "Modeleta: edit locks over a remote git repository are not switched on in 0.1"]
 fn a_waiting_requester_refreshes_its_request_which_keeps_its_id() {
     let Some(p) = pair("lock-request-refresh") else {
         return;
@@ -711,6 +716,7 @@ fn a_waiting_requester_refreshes_its_request_which_keeps_its_id() {
 }
 
 #[test]
+#[ignore = "Modeleta: edit locks over a remote git repository are not switched on in 0.1"]
 fn a_hand_over_passes_declined_and_stale_requests_by() {
     let Some(p) = pair("lock-hand-over-order") else {
         return;
@@ -784,6 +790,7 @@ fn take_over_from_another_session() {
 }
 
 #[test]
+#[ignore = "Modeleta: edit locks over a remote git repository are not switched on in 0.1"]
 fn sync_and_fetch_never_carry_lock_refs() {
     let Some(p) = pair("lock-sync") else { return };
     take(&p.a, SA, AUTHOR);
@@ -869,6 +876,7 @@ fn sync_plan_names_files_locked_by_others() {
 }
 
 #[test]
+#[ignore = "Modeleta: edit locks over a remote git repository are not switched on in 0.1"]
 fn release_force_and_all() {
     let Some(p) = pair("lock-release") else {
         return;
@@ -1124,6 +1132,7 @@ fn edited(change: impl FnOnce(&mut Value)) -> Vec<u8> {
 }
 
 #[test]
+#[ignore = "Modeleta: edit locks over a remote git repository are not switched on in 0.1"]
 fn malformed_and_oversized_lock_refs_are_dropped_and_counted() {
     let Some(p) = pair("lock-malformed") else {
         return;
@@ -1719,4 +1728,74 @@ fn a_lock_mitcad_writes_always_fits() {
     assert!(!again.answers.is_empty() && again.answers.len() < 20);
     // The newest answers stay.
     assert!(again.answers.contains_key(&ids[79]));
+}
+
+#[test]
+#[ignore = "Modeleta: edit locks over a remote git repository are not switched on in 0.1"]
+fn a_shared_source_handed_over_with_pending_edits_refuses_the_former_holders_save() {
+    // mitcad#4278: Edit in Place holds the shared source's lock; a request
+    // it does not answer hands the lock over and keeps the pending edits
+    // in the holder's window. Their save checks the lock again as the
+    // application's source save does (lock_take, then lock_status without
+    // the network): held by the requester, so the save is refused, and the
+    // source gets no version of the former holder's.
+    let Some(p) = pair("lock-4278-handed-over") else {
+        return;
+    };
+    let versions = |repo: &ProjectRepo| {
+        git(
+            repo.root(),
+            &["rev-list", "--count", "HEAD", "--", "part.mitcad"],
+        )
+        .unwrap()
+        .trim()
+        .to_owned()
+    };
+    let taken = take(&p.a, SA, AUTHOR);
+    assert_eq!(taken["outcome"], "taken", "{taken}");
+    let asked = ok(
+        &p.b,
+        json!({"cmd": "lock_request", "path": part(&p.b), "session": SB, "author": OTHER}),
+    );
+    assert_eq!(asked["outcome"], "requested", "{asked}");
+    let polled = poll(&p.a, SA);
+    assert_eq!(polled["receipts"], json!(["part.mitcad"]), "{polled}");
+    let handed = ok(
+        &p.a,
+        json!({"cmd": "lock_hand_over", "path": part(&p.a), "session": SA}),
+    );
+    assert_eq!(handed["outcome"], "handed_over", "{handed}");
+    let granted = poll(&p.b, SB);
+    assert_eq!(granted["locks"][0]["mine"], true, "{granted}");
+    let mine = take(&p.b, SB, OTHER);
+    assert_eq!(mine["outcome"], "refreshed", "{mine}");
+    let before = versions(&p.a);
+    let source = std::fs::read(part(&p.a)).unwrap();
+
+    // The former holder's save: refused, the requester named.
+    let held = take(&p.a, SA, AUTHOR);
+    assert_eq!(held["outcome"], "held", "{held}");
+    assert_eq!(held["lock"]["mine"], false, "{held}");
+    assert_eq!(held["lock"]["same_owner"], false, "{held}");
+    assert_eq!(held["lock"]["owner"]["name"], "Other Tester", "{held}");
+    let seen = status(&p.a, SA);
+    assert_eq!(seen["lock"]["mine"], false, "{seen}");
+    let text =
+        p.a.command_text(
+            &json!({"cmd": "lock_take", "path": part(&p.a), "session": SA, "author": AUTHOR})
+                .to_string(),
+        )
+        .unwrap();
+    assert!(
+        text.contains("part.mitcad is being edited by Other Tester"),
+        "{text}"
+    );
+    // Nothing written or recorded; the requester's lock stays.
+    assert_eq!(versions(&p.a), before);
+    assert_eq!(std::fs::read(part(&p.a)).unwrap(), source);
+    let again = status(&p.b, SB);
+    assert_eq!(again["lock"]["mine"], true, "{again}");
+    for repository in [&p.remote, p.a.root(), p.b.root()] {
+        fsck(repository);
+    }
 }

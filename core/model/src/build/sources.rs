@@ -161,16 +161,25 @@ pub struct LibrarySourceDef {
     pub supplier: String,
     pub part_number: String,
     pub supplier_url: String,
+    /// A section of a sketch of the design (mitcad#5762, Profile's Custom
+    /// Sketch Profile): the sketch and the region its design is made of
+    /// and follows (`sketch_section.rs`); None for a library's part.
+    pub section: Option<super::SketchSection>,
 }
 
 impl LibrarySourceDef {
-    /// What derived parts read of it, for the recompute cache: its design
-    /// and its `build`; None while its design is not resolved.
+    /// What derived parts read of it, for the recompute cache: its design,
+    /// its `build` and the sketch region it is a section of; None while its
+    /// design is not resolved.
     pub(crate) fn version(&self) -> Option<u128> {
         self.design.text()?;
         let mut fingerprint = crate::fingerprint::Fingerprint::new("library source");
         fingerprint.str(&self.design.sha256.to_string());
         serde_json::to_writer(&mut fingerprint, &self.build).expect("JSON values serialize");
+        // (A library's part as before: its key unchanged.)
+        if let Some(section) = &self.section {
+            serde_json::to_writer(&mut fingerprint, section).expect("sections serialize");
+        }
         Some(fingerprint.finish())
     }
 
@@ -223,6 +232,13 @@ impl LibrarySourceDef {
                 // Not for print services (mitcad#2214): every part made of
                 // the source records it.
                 non_printable: source.non_printable,
+                // Not sectioned in drawings (mitcad#3135), the same way.
+                not_sectioned: source.not_sectioned,
+                // Each component made of the source records its own part
+                // (mitcad#2909).
+                part: None,
+                // A source's options are its parts' (`DerivedPart`).
+                options: false,
             },
             name: source.name.clone(),
             standard: source.standard.clone(),
@@ -231,7 +247,22 @@ impl LibrarySourceDef {
             supplier: source.supplier.clone().unwrap_or_default(),
             part_number: source.part_number.clone().unwrap_or_default(),
             supplier_url: source.supplier_url.clone().unwrap_or_default(),
+            // A library's part, not a sketch's section (mitcad#5762).
+            section: None,
         })
+    }
+
+    /// Its design's state as its options are read: a component cut to
+    /// length (its `build.length`) with its length an option even when the
+    /// design at its version has none for it (mitcad#4462,
+    /// [`crate::part_options::with_cut_length_option`]); else the design's
+    /// own state.
+    pub fn state(&self) -> Result<Arc<DocState>, String> {
+        let design = self.design.state()?;
+        Ok(
+            crate::part_options::with_cut_length_option(&design, self.build.as_ref())
+                .map_or(design, Arc::new),
+        )
     }
 
     /// The source's name for people: the component's name, else its id in
@@ -272,12 +303,13 @@ impl LibrarySources {
     }
 
     /// The source of a library's component at a commit, if the design has
-    /// it.
+    /// it; never a sketch's section (mitcad#5762), which no library has.
     pub fn find(&self, library: &str, component: &str, rev: &str) -> Option<SourceId> {
         self.0
             .iter()
             .find(|s| {
-                s.library.library == library
+                s.section.is_none()
+                    && s.library.library == library
                     && s.library.component == component
                     && s.library.rev == rev
             })
@@ -386,6 +418,9 @@ pub(crate) struct SourceOut<'a> {
     part_number: &'a str,
     #[serde(skip_serializing_if = "str::is_empty")]
     supplier_url: &'a str,
+    /// A sketch's section (mitcad#5762).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    section: Option<&'a super::SketchSection>,
 }
 
 #[derive(Serialize)]
@@ -410,6 +445,7 @@ impl<'a> SourceOut<'a> {
             supplier: &source.supplier,
             part_number: &source.part_number,
             supplier_url: &source.supplier_url,
+            section: source.section.as_ref(),
         }
     }
 }
@@ -432,6 +468,8 @@ pub(crate) struct SourceIn {
     part_number: String,
     #[serde(default)]
     supplier_url: String,
+    #[serde(default)]
+    section: Option<super::SketchSection>,
 }
 
 /// A design's text, or its SHA-256 alone (a reference into a project's
@@ -485,6 +523,7 @@ impl SourceIn {
             supplier: self.supplier,
             part_number: self.part_number,
             supplier_url: self.supplier_url,
+            section: self.section,
         })
     }
 }

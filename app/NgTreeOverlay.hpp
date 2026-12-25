@@ -101,6 +101,8 @@ public:
     QModelIndex selected_index() const;
     void expand_all();
     void collapse_all();
+    // Opens or closes these rows with everything below them (the right click in the tree).
+    void set_branches_open(const QModelIndexList &rows, bool open);
 
     // A row classic CAD opens closed - the part's "Axis Systems" folder. It
     // stays closed until the user opens it, and a rebuild of the model
@@ -116,6 +118,8 @@ protected:
     void paintEvent(QPaintEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;
+    void mouseMoveEvent(QMouseEvent *event) override;
+    void mouseReleaseEvent(QMouseEvent *event) override;
     void mouseDoubleClickEvent(QMouseEvent *event) override;
     void contextMenuEvent(QContextMenuEvent *event) override;
     void wheelEvent(QWheelEvent *event) override;
@@ -123,6 +127,7 @@ protected:
     // The layer stands on the view's face: it is told when the view or
     // any window above it moves, resizes, shows or hides.
     bool eventFilter(QObject *watched, QEvent *event) override;
+    bool event(QEvent *event) override;
 
     // Windows would spend a click on the layer to activate its window
     // and throw the click away; the filter answers that the layer does
@@ -157,6 +162,11 @@ private:
     QVector<QLine> connector_lines(const Row &row) const;
     const Row *hit(const QPoint &pos) const;
     const Row *hit_toggle(const QPoint &pos) const;
+    // The scroll bar of a tree longer than its room: a narrow strip at its left edge (nothing of a row reaches there).
+    static constexpr int kBarWidth = 7;
+    bool on_bar(const QPoint &pos) const { return overflows_ && pos.x() < kBarWidth; }
+    QRect thumb() const;
+    void drag_thumb(int top);
     QString path_of(const QModelIndex &index) const;
     bool is_open(const QString &path) const { return !collapsed_.value(path, false); }
 
@@ -176,9 +186,13 @@ private:
     QString anchor_path_;   // where a Shift + click run starts: the last row clicked without Shift
     QString hover_path_;   // the row of what the cursor is over in the view
     int scroll_ = 0;   // how far the rows are pushed up (pixels)
+    int scroll_most_ = 0;   // and how far they can be
+    int drag_offset_ = -1;   // while the thumb is dragged: where in it the mouse holds it
+    bool overflows_ = false;   // more rows than the tree has room for: the wheel over them scrolls
     QSet<QString> also_selected_;   // the other rows of a many-item selection
     QHash<QString, bool> collapsed_;
     QSet<QObject *> watched_;   // the windows already asked to report their moves
+    bool blocked_ = false;   // a modal dialog is open: the layer is not brought to the front over it
 };
 
 } // namespace cadcat

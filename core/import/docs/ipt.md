@@ -13,7 +13,7 @@ points: `mitcad-cli import-ipt part.ipt [--save part.mitcad] [--report
 report.json] [--reference part.stp [--max-relative X] [--deviation]]
 [--bodies-only] [--no-verify] [--no-fallback] [--no-compare] [--time-limit
 S] [--hang-limit S] [--dump design.json] [--design design.json] [--json]`, the `import_ipt`
-command ([commands.md](../../model-api/src/commands.md#ipt-import)) and File ›
+command ([reference/import-export.md](../../model-api/src/reference/import-export.md#ipt-import)) and File ›
 Open or Import in the application (the import process, as for `.f3d` and
 FreeCAD documents; Cancel only).
 
@@ -80,6 +80,78 @@ FreeCAD documents; Cancel only).
   coincident (a body a fallback took to the previous state) OCCT's boolean
   can take minutes (two minutes for one hole of the test files): the item
   then has no time left for its definitions and falls back.
+- A hole starts from the planar face through all its points that faces
+  the way of its decoded direction (the outward normal of its face): a
+  hole on a side wall at the height of a top face no longer takes the top
+  face. A hole up to a face ends at the face its record names, found in
+  the history state before it (plane or cylinder), as MitCad's hole up to
+  an object (mitcad#2830); a face a shell made is found by the shell's
+  face name (mitcad#2831). A flat hole up to a planar face ends on that
+  face, as the file's does: MitCad's hole up to an object with `follow`
+  (mitcad#2834), so that against a face that is not square to the hole (a
+  drafted wall) no wedge is left under it. A hole with a drill point up to
+  a planar face that is not square to its decoded direction ends on the
+  face first too, then where its axis meets it, the history telling
+  (mitcad#3108: a hole up to another hole's flat bottom tilted 2 degrees
+  left a wedge the file's state has not); one up to a face square to it,
+  and one up to a cylinder, still ends where its axis meets it.
+- Sketch offsets come in as MitCad's offsets with their source curves
+  along the chain, the curves they made as sketch curves (not reference
+  geometry), so an offset of an offset follows its dimension; an
+  ellipse's major and minor radius dimensions drive it, and a horizontal,
+  vertical or parallel constraint of an ellipse holds its major axis
+  (mitcad#2831).
+- A face draft whose fixed edges lie at several heights along the pull
+  direction, or lean out of the plane square to it, comes in as MitCad's
+  draft with `fixed_edges` (mitcad#2834): each face turns about its own
+  straight fixed edge until it makes the draft angle with the pull
+  direction, as the file's does (a face with a straight fixed edge and the
+  closed edge of a hole through it turns about the straight one). A part
+  that fell back on two drafts now comes in fully parametric
+  (mitcad#2890): one draft turns an extrusion's eight side faces about
+  fixed edges at two heights, and the draft after it, about the first
+  extrusion's start face, is flipped as decoded. That second draft had
+  failed only because it ran on the body the first one's fallback stored:
+  flipped, the kernel's draft gave an invalid shape there, and unflipped
+  it added material where the file removes it.
+- A rounding of a boss standing on a drafted wall, its edges along the
+  wall, up its sides and round its end at one radius (16 edges,
+  mitcad#2834), was built by the geometry kernel in a tenth of a second as
+  a body that was not closed ("the fillet would leave the body open"),
+  and the item fell back to the file's state after it, the rounding on its
+  faces with it. The kernel ended the end edge's rounding against the wall
+  in a point on the side's edge against the wall, which the fillet rounds
+  too; OCCT port patch 2878 leaves that end to the corner of the two
+  roundings (mitcad#2878), and both items come in parametric.
+- A work plane offset from another plane runs along its own normal; where
+  that normal lies opposite its base's in MitCad (a plane 40 mm under the
+  XY plane with an offset of +40, its normal down, and the planes offset
+  from it), the offset comes in negated, the parameter still driving it,
+  read from the file (mitcad#2878).
+- A mirror of features that copies face drafts (a boss with its drafts,
+  roundings and the cuts into it) fell back: MitCad's patterns and
+  mirrors of features repeated fillets, chamfers and threads on the copies
+  but not drafts (mitcad#2878); they repeat drafts too since mitcad#3069.
+  Its images of the roundings came within the tolerance of the file's
+  state but not onto it (mitcad#3108): the bosses' roundings where they
+  meet one side wall were repeated where the images meet the opposite
+  wall, found at their mirrored places, which the file's images do not
+  round. An `.ipt` mirror of features that holds a fillet or a chamfer is
+  now tried first with its images rounding only the edges they have by
+  their names (MitCad's mirror with `edges_by_name`), and gives the
+  file's state exactly; every item after it no longer carries the
+  difference.
+- An extrusion whose prism holds less than its state adds or removes is
+  not tried (`feasible`); that change is now the file's own, from the
+  state before the item (mitcad#3108), not from the replay's bodies, which
+  may carry an earlier item's difference within the tolerance: 47 mm³ of
+  a body of 47 000 cm³ (1e-6) was 5 % of a later 938 mm³ cut, which was
+  then not tried at all. Since mitcad#2966 an extrusion whose prism can
+  make either the file's change or the change from the replay's bodies is
+  tried (`feasible_any`): the file's state before an item may also hold
+  material the replay's earlier items took away (an `.f3d` package's blade
+  assembly: a cut of 44.2 mm³ asked for 49.3 mm³, not tried, its body then
+  the file's and a later Delete Face failing on it).
 
 ## Corpus test
 
@@ -92,7 +164,12 @@ child process of its own, several at once (`mitcad_run_parallel`;
 `MITCAD_CORPUS_JOBS=1` checks them in the script's process). Every body
 must be built and valid, every expression of the part's parameters must
 agree with its stored value (in the file and in MitCad), and the final
-bodies must be the file's; the line per file gives the features' outcomes.
+bodies must be the file's; the line per file gives the features' outcomes,
+and no feature may fall back (come in as the file's stored bodies). A file
+that does is listed in the corpus folder's `lab-queue.txt` and skipped,
+with one line on the queue; it leaves the queue when the import lab gets
+it fully parametric, with its narrow test (mitcad#2739,
+[development.md](../../../docs/development.md#the-lab-queue-files-that-fall-back)).
 A file with a STEP file of the same part next to it (`<name>.stp` or
 `.step`) is compared with it: as many solids, each one's volume and area
 within 1e-6 relative, unless the folder's `references.tsv` gives the file
@@ -100,7 +177,7 @@ a limit of its own (`<name>.ipt`, a tab, the limit, a tab, why). Such a
 limit is for a reference that was not exported from the file and models
 the part a little differently: it is the difference measured, rounded up
 by a few per cent, so that a change in what the import reads still fails.
-`core/ipt/tests/corpus.rs` checks the same files without OCCT: the B-rep
+`core/ipt/tests/read/corpus.rs` checks the same files without OCCT: the B-rep
 records split out of their segments and every body converts cleanly, the
 parameters and their expressions, the features' history states.
 

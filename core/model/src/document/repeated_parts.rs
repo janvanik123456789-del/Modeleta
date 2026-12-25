@@ -194,7 +194,7 @@ impl<K: Kernel> Document<K> {
             };
             match &used.def {
                 FeatureDef::Combine(combine) if used.component == owner => {
-                    pinned.insert(combine.target);
+                    pinned.extend(combine.target);
                     pinned.extend(combine.tool_links.keys().copied());
                     for tool in &combine.tools {
                         if tool.link.is_some() {
@@ -241,6 +241,9 @@ impl<K: Kernel> Document<K> {
             if !attributes.face_appearances.is_empty()
                 || !attributes.face_appearance_exprs.is_empty()
                 || attributes.print_bed_face.is_some()
+                || attributes.print_down.is_some()
+                // A grain direction in its own coordinates (mitcad#4366).
+                || attributes.grain.is_some()
             {
                 continue;
             }
@@ -406,6 +409,7 @@ impl<K: Kernel> Document<K> {
                             OccurrenceLink {
                                 source: OccurrencePath(source),
                                 target: OccurrencePath(context.clone()),
+                                position: None,
                             },
                         );
                         any = true;

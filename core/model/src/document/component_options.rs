@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Inserted components with options (mitcad#801; `commands.md`, "Options
+//! Inserted components with options (mitcad#801; `reference/parameters.md`, "Options
 //! of inserted components"; the rules' side is `crate::part_options`).
 //!
 //! A library part or a linked design inserted with `parameters` is made
@@ -18,9 +18,11 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use super::component_reuse::{ProductKey, per_occurrence_texts, renamed_after_values};
 use super::components::{
     check_transform, design_digest, file_label, followed_link, recorded_link_path, resolve_path,
 };
+use super::link_tree_options::option_text;
 use super::linked_looks::{LookOrigin, PartLooks};
 use super::mounts::{Inserted, MountFrame, listed_mounts};
 use super::{DocState, Document, InsertOptions, LibraryChange, LibraryPart, ModelError, invalid};
@@ -31,10 +33,10 @@ use crate::features::derived_part::{CutBack, DerivedPartDef, Ends};
 use crate::features::geom_ref::{GeomRef, valid_mount_name};
 use crate::features::joint::{JointOriginDef, MOUNT_PREFIX, MountSpec};
 use crate::features::{FeatureDef, Operation, ValueInput};
-use crate::ids::{ComponentUid, FeatureUid};
+use crate::ids::{ComponentUid, FeatureUid, OccurrenceUid};
 use crate::kernel::Kernel;
-use crate::library::{LibraryRef, LibraryRequest};
-use crate::parameters::ParamId;
+use crate::library::{DesignPart, LibraryRef, LibraryRequest, LibrarySource, PartRef, part_name};
+use crate::parameters::{ParamId, Parameters};
 use crate::part_options::{
     self, BrokenRule, Combination, ConfiguredSource, Naming, OptionMove, PartValue,
 };
@@ -51,6 +53,11 @@ pub struct OptionsChange {
     /// Another configuration row to start from (not for a BUILD part, whose
     /// row is `build_edit`'s).
     pub config: Option<String>,
+    /// One occurrence of the component only (mitcad#2691,
+    /// `component_reuse.rs`): it moves to a component of the source in the
+    /// new values (one the design has, else a new one), and a component
+    /// left without occurrences goes. None: every occurrence.
+    pub occurrence: Option<OccurrenceUid>,
 }
 
 /// What a change of options did.
@@ -63,6 +70,12 @@ pub struct OptionsChanged {
     pub moves: Vec<OptionMove>,
     /// The rule a bound value breaks: the part fails with it.
     pub broken: Option<BrokenRule>,
+    /// The one occurrence changed (`OptionsChange::occurrence`).
+    pub occurrence: Option<OccurrenceUid>,
+    /// `component` is one the design had in those values already.
+    pub reused: bool,
+    /// The component the occurrence left, gone with its last occurrence.
+    pub removed: Option<ComponentUid>,
 }
 
 /// An inserted component's options as the queries show them.
@@ -102,7 +115,7 @@ impl DocState {
 
 /// How a source names its parts: a library's pattern and standard; a BUILD
 /// part's default is the name and the row, as BUILD names them.
-fn naming(source: &LibrarySourceDef, build: bool) -> Naming<'_> {
+pub(super) fn naming(source: &LibrarySourceDef, build: bool) -> Naming<'_> {
     Naming {
         pattern: &source.library.designation,
         standard: &source.standard,
@@ -122,7 +135,7 @@ fn naming(source: &LibrarySourceDef, build: bool) -> Naming<'_> {
 /// A library part's record for its combination: the source's library, the
 /// row, the designation, and the row's part number and page when it has
 /// its own.
-fn record_of(source: &LibrarySourceDef, combination: &Combination) -> LibraryRef {
+pub(super) fn record_of(source: &LibrarySourceDef, combination: &Combination) -> LibraryRef {
     let mut reference = source.library.clone();
     reference.config = combination.row.clone();
     reference.designation = combination.designation.clone();
@@ -221,51 +234,123 @@ pub(super) struct OptionsUpdate {
     pub source: Option<LibrarySourceDef>,
     pub digest: String,
     pub looks: Option<PartLooks>,
+    /// Its sketches and construction geometry read again in the new
+    /// source (mitcad#4271); None: they stay as they are.
+    pub references: Option<super::link_references::ReferenceUpdate>,
 }
 
-/// A library part's record after its options, row or version changed:
-/// the combination's row and designation; a part whose name was its old
-/// designation (or that with a free name's ` (k)`, mitcad#2030) takes the
-/// new one.
-fn refresh_record(state: &mut DocState, component: ComponentUid, configured: &DocState) {
-    let Some(c) = state.assembly.component(component) else {
-        return;
-    };
-    let (Some(old), None) = (c.library.clone(), &c.build) else {
-        return;
-    };
+/// A part's record and name after its options, row or version changed:
+/// a library part's record takes the combination's row and designation.
+/// A name the model gave follows the values (mitcad#2030, mitcad#2691):
+/// one that was its old designation (or that with a free name's ` (k)`)
+/// takes the new one, and a variant's (`Cable box 60 (Shelf A)`, its
+/// designation, or a linked design's source name, followed by its
+/// per-occurrence values `old_per`) the new designation and values; a name
+/// the user typed stays.
+fn refresh_record(
+    state: &mut DocState,
+    component: ComponentUid,
+    configured: &DocState,
+    old_per: &[String],
+) {
     let Some(part) = state.options_part(component) else {
         return;
     };
     let Ok(def) = part_def(state, part) else {
         return;
     };
-    let Some(source) = state.library_sources.get(def.source) else {
+    refresh_record_of(
+        state,
+        component,
+        def.source,
+        def.config.as_deref(),
+        configured,
+        old_per,
+    );
+}
+
+/// [`refresh_record`] of a library part linked with its components and
+/// options (mitcad#2948), whose source is `source` in the row `config`
+/// (else the source's default), `configured` its design in its options and
+/// `old_per` its per-occurrence values before; another component stays as
+/// it is.
+pub(super) fn refresh_library_record(
+    state: &mut DocState,
+    component: ComponentUid,
+    source: SourceId,
+    config: Option<&str>,
+    configured: &DocState,
+    old_per: &[String],
+) {
+    if state
+        .assembly
+        .component(component)
+        .is_some_and(|c| c.library.is_some())
+    {
+        refresh_record_of(state, component, source, config, configured, old_per);
+    }
+}
+
+/// [`refresh_record`] of a part whose source is `source` in the row
+/// `config`: a derived part's, or a library part linked with its
+/// components and options.
+fn refresh_record_of(
+    state: &mut DocState,
+    component: ComponentUid,
+    source: SourceId,
+    config: Option<&str>,
+    configured: &DocState,
+    old_per: &[String],
+) {
+    let Some(c) = state.assembly.component(component) else {
         return;
     };
-    let combination = part_options::combination(
-        configured,
-        def.config.as_deref(),
-        &naming(source, false),
-        &BTreeMap::new(),
-    );
-    let reference = record_of(source, &combination);
-    let rename = !old.designation.is_empty()
-        && !reference.designation.is_empty()
-        && crate::build::is_automatic_name(&c.name, &old.designation)
-        && reference.designation != old.designation;
-    let new_name = rename.then(|| state.free_component_name(&reference.designation));
+    if c.build.is_some() {
+        return;
+    }
+    let Some(source) = state.library_sources.get(source) else {
+        return;
+    };
+    let (old_base, new_base, reference) = match &c.library {
+        Some(old) => {
+            let combination = part_options::combination(
+                configured,
+                config,
+                &naming(source, false),
+                &BTreeMap::new(),
+            );
+            // A part of a library design of several parts stays that part
+            // (mitcad#2909), named after it.
+            let reference =
+                super::design_parts::with_part(record_of(source, &combination), old.part.as_ref());
+            (
+                old.designation.clone(),
+                reference.designation.clone(),
+                Some(reference),
+            )
+        }
+        None => (source.name.clone(), source.name.clone(), None),
+    };
+    let new_per = per_occurrence_texts(configured);
+    let new_name = renamed_after_values(&c.name, (&old_base, old_per), (&new_base, &new_per))
+        .map(|name| state.free_component_name(&name));
     let c = state.assembly.component_mut(component).expect("checked");
     if let Some(name) = new_name {
         c.name = name;
     }
-    c.library = Some(reference);
+    if let Some(reference) = reference {
+        c.library = Some(reference);
+    }
 }
 
 /// A linked design as a source the design keeps: written as one file, so
 /// that its text holds everything (as a library's source is), named by
 /// its path.
-fn file_source(path: &str, state: &DocState, stem: &str) -> Result<LibrarySourceDef, ModelError> {
+pub(super) fn file_source(
+    path: &str,
+    state: &DocState,
+    stem: &str,
+) -> Result<LibrarySourceDef, ModelError> {
     if crate::file::has_references(state) {
         return Err(invalid(format!(
             "{path}: B-rep data it refers to is missing"
@@ -285,16 +370,21 @@ fn file_source(path: &str, state: &DocState, stem: &str) -> Result<LibrarySource
         supplier: String::new(),
         part_number: String::new(),
         supplier_url: String::new(),
+        section: None,
     })
 }
 
 /// The source of the same design the design keeps already, else the next
 /// free id.
-fn source_id(state: &DocState, source: &LibrarySourceDef) -> SourceId {
+pub(super) fn source_id(state: &DocState, source: &LibrarySourceDef) -> SourceId {
     state
         .library_sources
         .iter()
-        .find(|s| s.library == source.library && s.design.sha256 == source.design.sha256)
+        .find(|s| {
+            s.library == source.library
+                && s.design.sha256 == source.design.sha256
+                && s.section == source.section
+        })
         .map_or_else(|| state.library_sources.next_id(), |s| s.id)
 }
 
@@ -333,6 +423,57 @@ fn add_part_mounts(
     Ok(frames)
 }
 
+/// A part's mount frames after its options changed (mitcad#2691): each
+/// joint origin on a frame of the derived part `part` takes the frame's
+/// values (a grid's cells and pitch) as its source evaluates them in the
+/// new values, and a frame the source has now and the component not yet
+/// is added. Where a frame is follows the part at recompute; a frame the
+/// source no longer has stays (joints may use it) and fails with the
+/// part's reason.
+fn refresh_part_mounts(
+    state: &mut DocState,
+    component: ComponentUid,
+    part: FeatureUid,
+    configured: &DocState,
+) -> Result<(), ModelError> {
+    let specs: Vec<MountSpec> = listed_mounts(configured)
+        .into_iter()
+        .map(|(_, spec)| spec)
+        .filter(|spec| valid_mount_name(&spec.name))
+        .collect();
+    let mut have: BTreeMap<String, FeatureUid> = BTreeMap::new();
+    for entry in state.features.iter().filter(|e| e.component == component) {
+        if let FeatureDef::JointOrigin(def) = &entry.def
+            && let GeomRef::Mount { feature, name } = &def.geometry
+            && *feature == part
+        {
+            have.entry(name.clone()).or_insert(entry.uid);
+        }
+    }
+    let mut added = Vec::new();
+    for spec in specs {
+        match have.get(&spec.name) {
+            Some(uid) => {
+                let position = state.require(*uid)?;
+                let mut entry = (*state.features[position]).clone();
+                if let FeatureDef::JointOrigin(def) = &mut entry.def {
+                    let numbers = spec.numbers();
+                    if def.mount.as_ref() == Some(&numbers) {
+                        continue;
+                    }
+                    def.mount = Some(numbers);
+                }
+                state.features[position] = std::sync::Arc::new(entry);
+            }
+            None => added.push(spec),
+        }
+    }
+    if !added.is_empty() {
+        add_part_mounts(state, component, part, &added)?;
+    }
+    Ok(())
+}
+
 /// What an insert with options reads first: the source, the row it starts
 /// from, whether it is a library's, the root policy of a linked design,
 /// the link's path and digest, and the undo label's name.
@@ -346,6 +487,22 @@ struct OptionsInsert {
     label: Option<String>,
     /// Where the source's images are read from (mitcad#1923).
     origin: LookOrigin,
+    /// The parts of a library design of several parts to make, each a
+    /// component (mitcad#2909), and all the parts the design has (whose
+    /// `mounts` say which frames are whose); both empty: the whole design
+    /// in one component.
+    parts: Vec<DesignPart>,
+    all_parts: Vec<DesignPart>,
+}
+
+/// One component an insert with options makes: the whole design, or one
+/// part of a library design of several parts (mitcad#2909) with its
+/// bodies, its mount frames and what its source gives its bodies.
+struct OptionsUnit {
+    part: Option<DesignPart>,
+    name: String,
+    specs: Vec<MountSpec>,
+    looks: Option<PartLooks>,
 }
 
 impl<K: Kernel> Document<K> {
@@ -356,6 +513,7 @@ impl<K: Kernel> Document<K> {
         part: &LibraryPart,
         options: &InsertOptions,
         parameters: &BTreeMap<String, ValueInput>,
+        reuse: bool,
     ) -> Result<Inserted, ModelError> {
         let request = LibraryRequest {
             library: part.library.clone(),
@@ -364,7 +522,37 @@ impl<K: Kernel> Document<K> {
             component: part.component.clone(),
         };
         let read = self.library_source(&request).map_err(invalid)?;
-        let source = LibrarySourceDef::from_library(SourceId(0), &read).map_err(invalid)?;
+        self.insert_library_read(part, options, parameters, &read, reuse)
+    }
+
+    /// [`Document::insert_library_with_options`] of a component read
+    /// already; a design of several parts makes a component of each part
+    /// (mitcad#2909), or of the one `part.part` names. `reuse` as there.
+    pub(super) fn insert_library_read(
+        &mut self,
+        part: &LibraryPart,
+        options: &InsertOptions,
+        parameters: &BTreeMap<String, ValueInput>,
+        read: &LibrarySource,
+        reuse: bool,
+    ) -> Result<Inserted, ModelError> {
+        let parts = super::design_parts::chosen_parts(read, part.part.as_deref())?;
+        let source = LibrarySourceDef::from_library(SourceId(0), read).map_err(invalid)?;
+        // A design whose components are joined (a hinge), linked: with its
+        // components and joints, read in the options (mitcad#2948), as
+        // without options (mitcad#2911).
+        if options.link && parts.is_empty() {
+            // A design cut to length with its length an option at any
+            // library version (mitcad#4462, mitcad#5168).
+            let design = source
+                .state()
+                .map_err(|e| invalid(format!("{}: {e}", source.label())))?;
+            if super::link_tree::library_keeps_components(&design) {
+                return self.insert_library_tree_with_options(
+                    part, options, parameters, read, source, &design,
+                );
+            }
+        }
         let digest = design_digest(&read.text);
         let origin = library_origin(&source);
         let insert = OptionsInsert {
@@ -376,8 +564,10 @@ impl<K: Kernel> Document<K> {
             digest,
             label: None,
             origin,
+            parts,
+            all_parts: read.parts.clone(),
         };
-        self.insert_with_options(insert, options, parameters)
+        self.insert_with_options(insert, options, parameters, reuse)
     }
 
     /// Inserts a design file linked with options (`insert_component` with
@@ -387,6 +577,7 @@ impl<K: Kernel> Document<K> {
         path: &str,
         options: &InsertOptions,
         parameters: &BTreeMap<String, ValueInput>,
+        reuse: bool,
     ) -> Result<Inserted, ModelError> {
         let resolved = std::path::absolute(resolve_path(path, options.base.as_deref()))
             .map_err(|e| invalid(format!("cannot resolve {path}: {e}")))?;
@@ -395,27 +586,47 @@ impl<K: Kernel> Document<K> {
         let (design, _) = crate::file::load_state_at(&text, &resolved)
             .map_err(|e| invalid(format!("{path}: {e}")))?;
         let stem = file_stem(path);
+        // A row of the design's (mitcad#2695), one it has.
+        if let Some(row) = &options.config
+            && design.configurations.row(row).is_none()
+        {
+            return Err(invalid(format!(
+                "{} has no configuration {row} (its rows: {})",
+                file_label(path),
+                super::library_parts::row_names(&design.configurations)
+            )));
+        }
         // Recorded relative to the design when in its project (mitcad#929),
         // as `update_links` reads it again.
         let recorded = recorded_link_path(path, &resolved, options.base.as_deref());
+        // Read again from where it was read while the design has no folder
+        // (mitcad#2691: an occurrence moved to other options).
+        self.remember_link_folder(&recorded, options.base.as_deref());
         let insert = OptionsInsert {
             source: file_source(&recorded, &design, &stem)?,
-            config: None,
+            config: options.config.clone(),
             library: false,
             policy: Some(design.assembly.root_policy),
             path: recorded,
             digest: design_digest(&text),
             label: Some(file_label(path)),
             origin: LookOrigin::Folder(resolved.parent().map(Path::to_path_buf)),
+            parts: Vec::new(),
+            all_parts: Vec::new(),
         };
-        self.insert_with_options(insert, options, parameters)
+        self.insert_with_options(insert, options, parameters, reuse)
     }
 
+    /// Inserts a component with options; with `reuse`, another occurrence
+    /// of a component of the same source in the same option values when
+    /// the design has one (mitcad#2691, `component_reuse.rs`; with a
+    /// `name`, only one of that name).
     fn insert_with_options(
         &mut self,
         insert: OptionsInsert,
         options: &InsertOptions,
         parameters: &BTreeMap<String, ValueInput>,
+        reuse: bool,
     ) -> Result<Inserted, ModelError> {
         check_transform(&options.transform)?;
         let parent = self.state.assembly.active;
@@ -435,10 +646,11 @@ impl<K: Kernel> Document<K> {
             digest,
             label,
             origin,
+            parts,
+            all_parts,
         } = insert;
         source.id = source_id(&self.state, &source);
         let design = source
-            .design
             .state()
             .map_err(|e| invalid(format!("{}: {e}", source.label())))?;
         let (values, pinned) = self.trial_values(&design, &source.label(), parameters)?;
@@ -450,6 +662,33 @@ impl<K: Kernel> Document<K> {
             &pinned,
         )
         .map_err(invalid)?;
+        // The same source in the same values as a component of the design
+        // already: that component placed again. Not for the parts of a
+        // library design of several parts (mitcad#2909), each a component.
+        if reuse && parts.is_empty() {
+            let texts: BTreeMap<String, String> = parameters
+                .iter()
+                .map(|(name, value)| (name.clone(), option_text(&design, name, value)))
+                .collect();
+            let key = ProductKey::of(source.id, &configured.state, &texts, &pinned);
+            if let Some(shared) = self.reusable(&key, options.name.as_deref(), None) {
+                let undo = format!(
+                    "Insert {}",
+                    label
+                        .clone()
+                        .unwrap_or_else(|| self.state.assembly.name(shared))
+                );
+                return self.place_shared(
+                    shared,
+                    &configured.state,
+                    options,
+                    parent,
+                    undo,
+                    configured.moves.clone(),
+                    configured.broken.clone(),
+                );
+            }
+        }
         let combination = part_options::combination(
             &configured.state,
             config.as_deref(),
@@ -459,10 +698,12 @@ impl<K: Kernel> Document<K> {
         // The materials and appearances its source gives its bodies
         // (mitcad#1923); a source that cannot give them leaves them to the
         // next `update_links`.
-        let looks = match self.part_looks(&configured.state, &source.label(), &origin) {
-            Ok(looks) => Some(looks),
-            Err(ModelError::Cancelled) => return Err(ModelError::Cancelled),
-            Err(_) => None,
+        let looks_of = |only: &[String]| -> Result<Option<PartLooks>, ModelError> {
+            match self.part_looks(&configured.state, &source, &origin, only) {
+                Ok(looks) => Ok(Some(looks)),
+                Err(ModelError::Cancelled) => Err(ModelError::Cancelled),
+                Err(_) => Ok(None),
+            }
         };
         let wanted = options.name.clone().unwrap_or_else(|| {
             if library && !combination.designation.is_empty() {
@@ -476,77 +717,164 @@ impl<K: Kernel> Document<K> {
             .map(|(_, spec)| spec)
             .filter(|spec| valid_mount_name(&spec.name))
             .collect();
+        // A library design of several parts (mitcad#2909): a component of
+        // each part asked for, with its bodies and its own mount frames,
+        // named after the whole and the part; else one of the whole design.
+        let owners = super::design_parts::frame_parts(&configured.state, &parts, &all_parts);
+        let mut units = Vec::with_capacity(parts.len().max(1));
+        if parts.is_empty() {
+            units.push(OptionsUnit {
+                part: None,
+                name: wanted.clone(),
+                specs,
+                looks: looks_of(&[])?,
+            });
+        } else {
+            for (k, part) in parts.iter().enumerate() {
+                units.push(OptionsUnit {
+                    part: Some(part.clone()),
+                    name: part_name(&wanted, &part.name),
+                    specs: specs
+                        .iter()
+                        .filter(|s| owners.get(&s.name) == Some(&k))
+                        .cloned()
+                        .collect(),
+                    looks: looks_of(&part.bodies)?,
+                });
+            }
+        }
         let plan = match &options.mount {
             Some(mount) => {
-                let mounts = self.design_mounts(&configured.state)?;
+                let mut mounts = self.design_mounts(&configured.state)?;
+                // Only the frames of the parts inserted.
+                if !parts.is_empty() {
+                    mounts.retain(|m| owners.contains_key(&m.spec.name));
+                }
                 Some(self.plan_mount(&mounts, mount, &wanted)?)
             }
             None => None,
         };
+        // The part placed by its frame; the others go where the design has
+        // them beside it.
+        let lead = plan
+            .as_ref()
+            .and_then(|p| {
+                units
+                    .iter()
+                    .position(|u| u.specs.iter().any(|s| s.name == p.frame))
+            })
+            .unwrap_or(0);
         let transform = plan.as_ref().map_or(options.transform, |p| p.placement);
         let reference = library.then(|| record_of(&source, &combination));
+        // A design file that comes in flat and shows a sketch or
+        // construction feature comes with them, read in the row and values
+        // given, as it does linked whole (mitcad#4271, mitcad#3800). A
+        // library part brings its bodies only, as before.
+        let mut references = if library || !parts.is_empty() {
+            None
+        } else {
+            self.options_reference_read(&configured.state, &path, None)?
+        };
+        // The design's joints between two of the parts made (mitcad#2948).
+        let joints =
+            super::design_parts::part_joints(&self.kernel, &configured.state, &parts, &all_parts);
         let label = format!("Insert {}", label.unwrap_or_else(|| wanted.clone()));
-        let parameters = parameters.clone();
         self.apply(|state| {
             if state.library_sources.get(source.id).is_none() {
                 state.library_sources.0.push(source.clone());
             }
-            let name = match &options.name {
-                Some(name) => {
-                    state.check_component_name(name, ComponentUid(u32::MAX))?;
-                    name.clone()
+            let mut made_all: Vec<Inserted> = Vec::with_capacity(units.len());
+            let mut part_features = Vec::with_capacity(units.len());
+            let mut together = None;
+            for (k, unit) in units.iter().enumerate() {
+                let name = if options.name.is_some() {
+                    state.check_component_name(&unit.name, ComponentUid(u32::MAX))?;
+                    unit.name.clone()
+                } else {
+                    state.free_component_name(&unit.name)
+                };
+                let made = state.assembly.create(Some(&name), None);
+                if let Some(policy) = policy {
+                    state.assembly.set_policy(made, policy);
                 }
-                None => state.free_component_name(&wanted),
-            };
-            let made = state.assembly.create(Some(&name), None);
-            if let Some(policy) = policy {
-                state.assembly.set_policy(made, policy);
+                let occurrence = state.assembly.place(made, parent, transform);
+                let together = *together.get_or_insert(made);
+                let def = DerivedPartDef::<ValueInput> {
+                    source: source.id,
+                    config: config.clone(),
+                    parameters: parameters.clone(),
+                    ends: Ends { a: None, b: None },
+                    operation: Operation::NewBody,
+                    cuts: Vec::new(),
+                    cut_back: CutBack::none(),
+                    bodies: unit
+                        .part
+                        .as_ref()
+                        .map(|p| p.bodies.clone())
+                        .unwrap_or_default(),
+                };
+                let added = state.add_feature_in(&FeatureDef::DerivedPart(def), None, made)?;
+                let settled = settle_options(state, added.uid)?;
+                let frames = add_part_mounts(state, made, added.uid, &unit.specs)?;
+                // After its part and frames (mitcad#4271).
+                let linked = match references.take() {
+                    Some(read) => Some(state.add_link_references(made, read)?),
+                    None => None,
+                };
+                let part_ref = unit.part.as_ref().map(|p| PartRef {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                    together,
+                });
+                let component = state.assembly.component_mut(made).expect("made");
+                component.link = Some(ExternalLink {
+                    path: path.clone(),
+                    digest: digest.clone(),
+                    feature: added.uid,
+                    envelope: None,
+                    frames: Vec::new(),
+                    looks: false,
+                    given: Vec::new(),
+                    parts: None,
+                    unlinked: Vec::new(),
+                    tree: None,
+                    board: None,
+                    references: linked,
+                });
+                component.library = reference
+                    .clone()
+                    .map(|r| super::design_parts::with_part(r, part_ref.as_ref()));
+                if let Some(looks) = &unit.looks {
+                    state.give_part_looks(made, added.uid, looks);
+                }
+                let placed = if k == lead { plan.clone() } else { None };
+                let joint = match &placed {
+                    Some(plan) => Some(super::mounts::attach_mount(
+                        state, parent, occurrence, &frames, plan,
+                    )?),
+                    None => None,
+                };
+                made_all.push(Inserted {
+                    component: made,
+                    occurrence,
+                    joint,
+                    frames,
+                    plan: placed,
+                    moves: settled.moves,
+                    broken: settled.broken,
+                    reused: false,
+                    others: Vec::new(),
+                });
+                part_features.push(added.uid);
             }
-            let occurrence = state.assembly.place(made, parent, transform);
-            let def = DerivedPartDef::<ValueInput> {
-                source: source.id,
-                config,
-                parameters,
-                ends: Ends { a: None, b: None },
-                operation: Operation::NewBody,
-                cuts: Vec::new(),
-                cut_back: CutBack::none(),
-            };
-            let added = state.add_feature_in(&FeatureDef::DerivedPart(def), None, made)?;
-            let settled = settle_options(state, added.uid)?;
-            let frames = add_part_mounts(state, made, added.uid, &specs)?;
-            let component = state.assembly.component_mut(made).expect("made");
-            component.link = Some(ExternalLink {
-                path,
-                digest,
-                feature: added.uid,
-                envelope: None,
-                frames: Vec::new(),
-                looks: false,
-                given: Vec::new(),
-                parts: None,
-                unlinked: Vec::new(),
-                tree: None,
-            });
-            component.library = reference;
-            if let Some(looks) = &looks {
-                state.give_part_looks(made, added.uid, looks);
+            // The design's joints between two of the parts made join them
+            // here (mitcad#2948).
+            if !joints.is_empty() {
+                let occurrences: Vec<_> = made_all.iter().map(|m| m.occurrence).collect();
+                state.join_parts(parent, &joints, &occurrences, &part_features)?;
             }
-            let joint = match &plan {
-                Some(plan) => Some(super::mounts::attach_mount(
-                    state, parent, occurrence, &frames, plan,
-                )?),
-                None => None,
-            };
-            let inserted = Inserted {
-                component: made,
-                occurrence,
-                joint,
-                frames,
-                plan,
-                moves: settled.moves,
-                broken: settled.broken,
-            };
+            let mut inserted = made_all.remove(lead);
+            inserted.others = made_all;
             Ok((label, inserted))
         })
     }
@@ -559,58 +887,7 @@ impl<K: Kernel> Document<K> {
         label: &str,
         parameters: &BTreeMap<String, ValueInput>,
     ) -> Result<TrialValues, ModelError> {
-        let params = &self.state.parameters;
-        let mut values = Vec::with_capacity(parameters.len());
-        let mut pinned = BTreeSet::new();
-        for (name, input) in parameters {
-            let param = design
-                .parameters
-                .find(name)
-                .and_then(|id| design.parameters.get(id))
-                .ok_or_else(|| invalid(format!("{label} has no parameter {name}")))?;
-            if param.kind() != ParamKind::User {
-                return Err(invalid(format!(
-                    "{name} of {label} is not a user parameter: a component's options are its \
-                     source's user parameters"
-                )));
-            }
-            let (value, bound) = match input {
-                ValueInput::Number(number) => (PartValue::Number(*number), false),
-                ValueInput::Name(text) => {
-                    let expression = split_named(text)
-                        .map_or(text.as_str(), |(_, rest)| rest)
-                        .trim();
-                    let mut trial = params.clone();
-                    let id = match params.find(expression) {
-                        Some(id) => id,
-                        None => {
-                            let unit = param.unit();
-                            let unit = if !unit.is_text() && unit.dims() == Unit::MM.dims() {
-                                Unit::of_length(params.context().default_length_unit)
-                            } else {
-                                unit
-                            };
-                            trial
-                                .add_dimension(expression, unit, "", None)
-                                .map_err(|e| invalid(format!("{name}: {e}")))?
-                        }
-                    };
-                    let value = match trial.text(id) {
-                        Some(text) => PartValue::Text(text.to_owned()),
-                        None => PartValue::Number(trial.value(id).unwrap_or(f64::NAN)),
-                    };
-                    (
-                        value,
-                        !Expr::parse(expression).is_ok_and(|e| e.is_constant()),
-                    )
-                }
-            };
-            if bound {
-                pinned.insert(name.clone());
-            }
-            values.push((name.clone(), value));
-        }
-        Ok((values, pinned))
+        trial_values_in(&self.state.parameters, design, label, parameters)
     }
 
     /// Changes an inserted component's options (`set_component_parameters`):
@@ -618,7 +895,34 @@ impl<K: Kernel> Document<K> {
     /// one undo step (`Change Options of Shelf board`). The source's rules
     /// move its constants (`moves`); a bound value that breaks a rule is
     /// kept, and the part fails with the rule (`broken`).
+    ///
+    /// With `occurrence` (mitcad#2691) only that occurrence changes: it
+    /// moves to a component of the source in the new values, one the
+    /// design has (`reused`) or a new one, and a component left without
+    /// occurrences goes (`removed`). A component whose source keeps
+    /// options per occurrence changes with its variants, each keeping its
+    /// own per-occurrence values (`component_reuse.rs`).
     pub fn set_component_parameters(
+        &mut self,
+        change: &OptionsChange,
+    ) -> Result<OptionsChanged, ModelError> {
+        // A library part linked as its bodies in its row (mitcad#5555).
+        if let Some(reference) = self.linked_library_options(change.component).cloned() {
+            return self.set_linked_library_options(change, &reference);
+        }
+        if let Some(occurrence) = change.occurrence {
+            return self.set_occurrence_options(change, occurrence, false);
+        }
+        let variants = self.variants(change.component);
+        if variants.is_empty() {
+            return self.set_options_in_place(change);
+        }
+        self.set_family_options(change, &variants)
+    }
+
+    /// [`Document::set_component_parameters`] of the component itself, in
+    /// place: its uid, occurrences and the joints on them stay.
+    pub(super) fn set_options_in_place(
         &mut self,
         change: &OptionsChange,
     ) -> Result<OptionsChanged, ModelError> {
@@ -630,6 +934,15 @@ impl<K: Kernel> Document<K> {
             .ok_or_else(|| invalid(format!("component {component} does not exist")))?;
         let name = c.name.clone();
         let build = c.build.is_some();
+        // A design linked with its components (mitcad#2695): read again in
+        // the options, in place.
+        let tree = c.link.as_ref().and_then(|l| l.tree.as_ref());
+        // A library part linked with its components takes other options
+        // when it was inserted with them (mitcad#2948).
+        let takes = tree.is_some_and(|t| c.library.is_none() || t.options.is_some());
+        if takes && self.state.options_part(component).is_none() {
+            return self.set_tree_options(change);
+        }
         let part = self.state.options_part(component).ok_or_else(|| {
             invalid(format!(
                 "{name} has no options: insert a library part or a linked design with \
@@ -653,7 +966,6 @@ impl<K: Kernel> Document<K> {
         })?;
         let label = source.label();
         let design = source
-            .design
             .state()
             .map_err(|e| invalid(format!("{label}: {e}")))?;
         for (option, value) in &change.parameters {
@@ -676,22 +988,24 @@ impl<K: Kernel> Document<K> {
                 super::library_parts::row_names(&design.configurations)
             )));
         }
+        // The parts of a library design inserted with it (mitcad#2909) take
+        // the same change: one configured design underneath. Each with its
+        // derived part and the bodies that make it.
+        let fellows: Vec<(ComponentUid, FeatureUid, Vec<String>)> = self
+            .state
+            .inserted_together(component)
+            .into_iter()
+            .filter_map(|c| {
+                let part = self.state.options_part(c)?;
+                let bodies = part_def(&self.state, part).ok()?.bodies;
+                Some((c, part, bodies))
+            })
+            .collect();
         // Another row may show other bodies, of other materials: they take
         // what the source gives them in it (mitcad#1923).
-        let looks = match &change.config {
+        let looks: Vec<Option<PartLooks>> = match &change.config {
             Some(row) => {
-                let (mut values, mut pinned) =
-                    part_options::part_values(&def, &self.state.parameters, part);
-                let given: BTreeMap<String, ValueInput> = change
-                    .parameters
-                    .iter()
-                    .filter_map(|(option, value)| Some((option.clone(), value.clone()?)))
-                    .collect();
-                let (tried, tried_bound) = self.trial_values(&design, &label, &given)?;
-                values.retain(|(option, _)| !change.parameters.contains_key(option));
-                values.extend(tried);
-                pinned.retain(|option| !change.parameters.contains_key(option));
-                pinned.extend(tried_bound);
+                let (values, pinned) = self.changed_values(&def, part, &design, &label, change)?;
                 let origin = match self
                     .state
                     .assembly
@@ -702,54 +1016,214 @@ impl<K: Kernel> Document<K> {
                     None => LookOrigin::Folder(self.part_folder(component)),
                 };
                 match part_options::configure(source, Some(row.as_str()), &values, &pinned) {
-                    Ok(configured) => match self.part_looks(&configured.state, &label, &origin) {
-                        Ok(looks) => Some(looks),
-                        Err(ModelError::Cancelled) => return Err(ModelError::Cancelled),
-                        Err(_) => None,
-                    },
-                    Err(_) => None,
+                    Ok(configured) => {
+                        let mut looks = Vec::with_capacity(fellows.len());
+                        for (_, _, bodies) in &fellows {
+                            looks.push(
+                                match self.part_looks(&configured.state, source, &origin, bodies) {
+                                    Ok(looks) => Some(looks),
+                                    Err(ModelError::Cancelled) => {
+                                        return Err(ModelError::Cancelled);
+                                    }
+                                    Err(_) => None,
+                                },
+                            );
+                        }
+                        looks
+                    }
+                    Err(_) => fellows.iter().map(|_| None).collect(),
                 }
             }
-            None => None,
+            None => fellows.iter().map(|_| None).collect(),
         };
-        let undo = format!("Change Options of {name}");
-        self.apply(|state| {
-            let def = part_def(state, part)?;
-            let mut input = part_input(state, &def);
-            for (option, value) in &change.parameters {
-                match value {
-                    Some(value) => {
-                        input.parameters.insert(option.clone(), value.clone());
-                    }
-                    None => {
-                        input.parameters.remove(option);
+        // A design file linked with its sketches and construction geometry
+        // reads them again in the new row and values, so that a sketch the
+        // row changes changes with it (mitcad#4271); one linked without
+        // them takes them when the design shows one there.
+        let references = if build
+            || self
+                .state
+                .assembly
+                .component(component)
+                .is_some_and(|c| c.library.is_some())
+        {
+            None
+        } else {
+            let config = change.config.as_deref().or(def.config.as_deref());
+            match self.changed_values(&def, part, &design, &label, change) {
+                Ok((values, pinned)) => {
+                    match part_options::configure(source, config, &values, &pinned) {
+                        Ok(configured) => self.options_reference_update(
+                            &self.state,
+                            component,
+                            &configured.state,
+                        )?,
+                        // A value its rules refuse: the part fails with the
+                        // rule, the sketches stay as they were.
+                        Err(_) => None,
                     }
                 }
+                Err(_) => None,
             }
-            if let Some(row) = &change.config {
-                input.config = Some(row.clone());
+        };
+        let mut messages = Vec::new();
+        // Its per-occurrence values now, which a variant's name shows
+        // (mitcad#2691).
+        let old_pers: Vec<Vec<String>> = fellows
+            .iter()
+            .map(|(fellow, _, _)| self.per_occurrence_texts_of(*fellow))
+            .collect();
+        let undo = format!("Change Options of {name}");
+        let changed = self.apply(|state| {
+            let mut asked = None;
+            if let Some((update, lines)) = references {
+                state.apply_reference_update(component, update)?;
+                messages = lines;
             }
-            state.edit_feature(part, &FeatureDef::DerivedPart(input))?;
-            let settled = settle_options(state, part)?;
-            refresh_record(state, component, &settled.state);
-            if let Some(looks) = &looks {
-                state.give_part_looks(component, part, looks);
+            for (((fellow, part, _), looks), old_per) in fellows.iter().zip(&looks).zip(&old_pers) {
+                let (fellow, part) = (*fellow, *part);
+                let def = part_def(state, part)?;
+                let mut input = part_input(state, &def);
+                for (option, value) in &change.parameters {
+                    match value {
+                        Some(value) => {
+                            input.parameters.insert(option.clone(), value.clone());
+                        }
+                        None => {
+                            input.parameters.remove(option);
+                        }
+                    }
+                }
+                if let Some(row) = &change.config {
+                    input.config = Some(row.clone());
+                }
+                state.edit_feature(part, &FeatureDef::DerivedPart(input))?;
+                let settled = settle_options(state, part)?;
+                refresh_record(state, fellow, &settled.state, old_per);
+                // Its mount frames follow the values (mitcad#2691).
+                refresh_part_mounts(state, fellow, part, &settled.state)?;
+                if let Some(looks) = looks {
+                    state.give_part_looks(fellow, part, looks);
+                }
+                if fellow == component {
+                    asked = Some(OptionsChanged {
+                        component,
+                        part,
+                        moves: settled.moves,
+                        broken: settled.broken,
+                        occurrence: None,
+                        reused: false,
+                        removed: None,
+                    });
+                }
             }
-            let changed = OptionsChanged {
-                component,
-                part,
-                moves: settled.moves,
-                broken: settled.broken,
-            };
+            let changed = asked.ok_or_else(|| invalid(format!("{name} has no options")))?;
             Ok((undo, changed))
-        })
+        })?;
+        // A sketch a feature here uses that the new row does not have keeps
+        // its last geometry, said as Update Link says it; the command's
+        // lines once the step is taken (mitcad#4253).
+        self.link_messages.extend(messages);
+        Ok(changed)
+    }
+
+    /// The design files linked with options and with their sketches and
+    /// construction geometry (mitcad#4271) whose values change in `next`
+    /// (an edit of this design's parameters that a value uses): their
+    /// sketches and construction geometry read again in the new values, in
+    /// the edit's undo step, as the part's bodies follow them at
+    /// recompute. A part whose new values its source's rules refuse fails
+    /// with the rule and keeps them as they were. Whether anything changed;
+    /// the lines for those a feature here uses that the design no longer
+    /// has go to `messages`.
+    pub(super) fn follow_part_references(
+        &self,
+        next: &mut DocState,
+        messages: &mut Vec<String>,
+    ) -> Result<bool, ModelError> {
+        let linked: Vec<(ComponentUid, FeatureUid)> = next
+            .assembly
+            .components
+            .iter()
+            .filter(|c| c.library.is_none() && c.build.is_none())
+            .filter(|c| c.link.as_ref().is_some_and(|l| l.references.is_some()))
+            .filter_map(|c| Some((c.uid, next.options_part(c.uid)?)))
+            .collect();
+        let mut changed = false;
+        for (component, part) in linked {
+            let Ok(def) = part_def(next, part) else {
+                continue;
+            };
+            let (values, pinned) = part_options::part_values(&def, &next.parameters, part);
+            // Only a part the edit gives other values; one made by this
+            // edit read them already.
+            let before = part_def(&self.state, part)
+                .ok()
+                .map(|old| part_options::part_values(&old, &self.state.parameters, part).0);
+            if before.is_none_or(|before| before == values) {
+                continue;
+            }
+            let Some(source) = next.library_sources.get(def.source) else {
+                continue;
+            };
+            let Ok(configured) =
+                part_options::configure(source, def.config.as_deref(), &values, &pinned)
+            else {
+                continue;
+            };
+            if let Some((update, lines)) =
+                self.options_reference_update(next, component, &configured.state)?
+            {
+                next.apply_reference_update(component, update)?;
+                messages.extend(lines);
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// The values and bound option names the derived part `def` (the part
+    /// `part`) of the source's design `design` (named `label`) takes after
+    /// `change`: its own now, those `change` gives instead.
+    fn changed_values(
+        &self,
+        def: &DerivedPartDef,
+        part: FeatureUid,
+        design: &DocState,
+        label: &str,
+        change: &OptionsChange,
+    ) -> Result<TrialValues, ModelError> {
+        let (mut values, mut pinned) = part_options::part_values(def, &self.state.parameters, part);
+        let given: BTreeMap<String, ValueInput> = change
+            .parameters
+            .iter()
+            .filter_map(|(option, value)| Some((option.clone(), value.clone()?)))
+            .collect();
+        let (tried, tried_bound) = self.trial_values(design, label, &given)?;
+        values.retain(|(option, _)| !change.parameters.contains_key(option));
+        values.extend(tried);
+        pinned.retain(|option| !change.parameters.contains_key(option));
+        pinned.extend(tried_bound);
+        Ok((values, pinned))
     }
 
     /// An inserted component's options (one with a derived part: inserted
-    /// with `parameters`, or a BUILD part), None for another component.
+    /// with `parameters`, or a BUILD part; a design linked with its
+    /// components and options, mitcad#2695), None for another component.
     pub fn component_options(&self, component: ComponentUid) -> Option<ComponentOptions> {
-        let state = &self.state;
-        let part = state.options_part(component)?;
+        self.state.component_options(component)
+    }
+}
+
+impl DocState {
+    /// [`Document::component_options`] of a design's state (worked out
+    /// without the kernel): a design read to be linked or copied gives its
+    /// components with options their purchased items (mitcad#2941).
+    pub(crate) fn component_options(&self, component: ComponentUid) -> Option<ComponentOptions> {
+        let state = self;
+        let Some(part) = state.options_part(component) else {
+            return self.tree_component_options(component);
+        };
         let def = part_def(state, part).ok()?;
         let source = state.library_sources.get(def.source)?;
         let params = &state.parameters;
@@ -811,6 +1285,40 @@ impl<K: Kernel> Document<K> {
             error,
         })
     }
+}
+
+impl<K: Kernel> Document<K> {
+    /// Whether an inserted component has options to change (mitcad#2865,
+    /// the Browser's gear on its row): one with options
+    /// ([`Document::component_options`]) whose source design has a
+    /// published parameter (a field of its form) or a configuration option
+    /// (with the rows of its table to choose). These are the components
+    /// whose Edit Options card shows fields; any other one's card says it
+    /// has no options. Reads the source as the design keeps it; nothing is
+    /// configured.
+    pub fn component_has_options(&self, component: ComponentUid) -> bool {
+        // A library part linked as its bodies in its row (mitcad#5555).
+        if self.linked_library_options(component).is_some() {
+            return true;
+        }
+        let state = &self.state;
+        let source = match state.options_part(component) {
+            Some(part) => part_def(state, part).ok().map(|def| def.source),
+            // A design linked with its components and options (mitcad#2695).
+            None => state
+                .assembly
+                .component(component)
+                .filter(|c| c.library.is_none())
+                .and_then(|c| c.link.as_ref())
+                .and_then(|link| link.tree.as_ref())
+                .and_then(|tree| tree.options.as_ref())
+                .map(|options| options.source),
+        };
+        source
+            .and_then(|id| state.library_sources.get(id))
+            .and_then(|source| source.state().ok())
+            .is_some_and(|design| design_has_options(&design))
+    }
 
     /// The `configure` query of an inserted component (mitcad#801): the
     /// choosers' view of its options with its values, `overrides` (by
@@ -821,7 +1329,30 @@ impl<K: Kernel> Document<K> {
         component: ComponentUid,
         overrides: &BTreeMap<String, ValueInput>,
     ) -> Result<Value, ModelError> {
+        self.component_configure_json_in(component, overrides, None)
+    }
+
+    /// [`Document::component_configure_json`] in the row `config` of its
+    /// source instead of its own when given (mitcad#2695: the Edit Options
+    /// dialog's preview of another row); an unknown row is refused with
+    /// the rows. Nothing changes.
+    pub fn component_configure_json_in(
+        &self,
+        component: ComponentUid,
+        overrides: &BTreeMap<String, ValueInput>,
+        config: Option<&str>,
+    ) -> Result<Value, ModelError> {
         let name = self.state.assembly.name(component);
+        // A library part linked as its bodies in its row (mitcad#5555).
+        if let Some(reference) = self.linked_library_options(component) {
+            return self.linked_library_configure(reference, overrides, config);
+        }
+        // A design linked with its components and options (mitcad#2695).
+        if self.state.options_part(component).is_none()
+            && let Some(answer) = self.tree_configure_json(component, overrides, config)
+        {
+            return answer;
+        }
         let part = self
             .state
             .options_part(component)
@@ -835,9 +1366,18 @@ impl<K: Kernel> Document<K> {
         })?;
         let label = source.label();
         let design = source
-            .design
             .state()
             .map_err(|e| invalid(format!("{label}: {e}")))?;
+        // The row tried, one the source has (mitcad#2695).
+        if let Some(row) = config
+            && design.configurations.row(row).is_none()
+        {
+            return Err(invalid(format!(
+                "{label} has no configuration {row} (its rows: {})",
+                super::library_parts::row_names(&design.configurations)
+            )));
+        }
+        let row = config.or(def.config.as_deref());
         let (mut values, mut pinned) =
             part_options::part_values(&def, &self.state.parameters, part);
         let (tried, tried_bound) = self.trial_values(&design, &label, overrides)?;
@@ -864,32 +1404,20 @@ impl<K: Kernel> Document<K> {
         let mut answer = part_options::configure_json(
             &design,
             &label,
-            def.config.as_deref(),
+            row,
             &values,
             &pinned,
             &expressions,
             Some(&naming(source, build)),
         )
         .map_err(invalid)?;
-        // The source's rows, which a part's edit panel offers (mitcad#1812):
-        // their names in the table's order, the part's own row (null for the
-        // source's default) and that default.
-        let table = &design.configurations;
-        answer["rows"] = Value::from(
-            table
-                .rows
-                .iter()
-                .map(|row| row.name.clone())
-                .collect::<Vec<_>>(),
-        );
-        answer["config"] = def.config.clone().map_or(Value::Null, Value::from);
-        answer["default_row"] = table
-            .default_row()
-            .map_or(Value::Null, |row| Value::from(row.name.clone()));
-        // Whether its rows are the only combinations: a part's edit panel
-        // offers an open table's options beside its rows (mitcad#1950).
-        answer["closed"] = Value::from(table.closed);
-        answer["open"] = Value::from(table.open.clone());
+        rows_json(&mut answer, &design, row);
+        // Its values as written and what is wrong with them (mitcad#2695),
+        // as a design linked with options gives them.
+        if let Some(options) = self.component_options(component) {
+            answer["parameters"] = serde_json::json!(options.parameters);
+            answer["error"] = options.error.map_or(Value::Null, Value::from);
+        }
         Ok(answer)
     }
 
@@ -907,7 +1435,12 @@ impl<K: Kernel> Document<K> {
         let library = c.library.as_ref()?;
         let options = self.component_options(component)?;
         let source = self.state.library_sources.get(options.source)?;
-        let mut reference = record_of(source, &options.combination);
+        // A part of a library design of several parts: a row of its own,
+        // named after the part (mitcad#2909).
+        let mut reference = super::design_parts::with_part(
+            record_of(source, &options.combination),
+            library.part.as_ref(),
+        );
         // Its version as recorded on the component.
         reference.rev.clone_from(&library.rev);
         reference.label.clone_from(&library.label);
@@ -990,11 +1523,22 @@ impl<K: Kernel> Document<K> {
             if line.ends_with(':') {
                 line.push_str(" unchanged");
             }
+            // A part of a library design of several parts takes its bodies
+            // as that version names them (mitcad#2909).
+            let bodies = match &old.part {
+                Some(own) => Some(super::design_parts::part_bodies(&read, own, &c.name)?),
+                None => None,
+            };
             // The materials and appearances the source gives its bodies at
             // the version and row (mitcad#1923).
             let looks = match configured_part(&self.state, part, &source, change.config.as_deref())
                 .and_then(|configured| {
-                    self.part_looks(&configured, &source.label(), &library_origin(&source))
+                    self.part_looks(
+                        &configured,
+                        &source,
+                        &library_origin(&source),
+                        bodies.as_deref().unwrap_or(&[]),
+                    )
                 }) {
                 Ok(looks) => Some(looks),
                 Err(ModelError::Cancelled) => return Err(ModelError::Cancelled),
@@ -1003,6 +1547,7 @@ impl<K: Kernel> Document<K> {
                     None
                 }
             };
+            let old_per = self.per_occurrence_texts_of(change.component);
             planned.push((
                 change.component,
                 part,
@@ -1010,6 +1555,8 @@ impl<K: Kernel> Document<K> {
                 change.config.clone(),
                 line,
                 looks,
+                old_per,
+                bodies,
             ));
         }
         let label = match planned.as_slice() {
@@ -1018,7 +1565,7 @@ impl<K: Kernel> Document<K> {
         };
         self.apply(|state| {
             let mut lines = Vec::with_capacity(planned.len());
-            for (component, part, mut source, config, line, looks) in planned {
+            for (component, part, mut source, config, line, looks, old_per, bodies) in planned {
                 source.id = source_id(state, &source);
                 if state.library_sources.get(source.id).is_none() {
                     state.library_sources.0.push(source.clone());
@@ -1029,9 +1576,13 @@ impl<K: Kernel> Document<K> {
                 if let Some(row) = config {
                     input.config = Some(row);
                 }
+                if let Some(bodies) = bodies {
+                    input.bodies = bodies;
+                }
                 state.edit_feature(part, &FeatureDef::DerivedPart(input))?;
                 let settled = settle_options(state, part)?;
-                refresh_record(state, component, &settled.state);
+                refresh_record(state, component, &settled.state, &old_per);
+                refresh_part_mounts(state, component, part, &settled.state)?;
                 if let Some(looks) = &looks {
                     state.give_part_looks(component, part, looks);
                 }
@@ -1110,10 +1661,14 @@ impl<K: Kernel> Document<K> {
                                 source: None,
                                 digest,
                                 looks,
+                                references: None,
                             });
                         }
                     }
                 }
+                // What its linked sketches no longer have, said again until
+                // it is repaired (mitcad#4271, as mitcad#3537).
+                messages.extend(self.state.gone_reference_lines(c.uid, link));
                 continue;
             }
             let read = crate::file::load_state_at(&text, &resolved)
@@ -1123,12 +1678,31 @@ impl<K: Kernel> Document<K> {
                 Ok(source) => {
                     messages.push(format!("{} is updated from {}", c.name, link.path));
                     let looks = self.update_looks(part, &source, &origin, &c.name, messages)?;
+                    // Its sketches and construction geometry read again in
+                    // its row and values (mitcad#4271); a part whose values
+                    // the changed design's rules refuse fails with the rule
+                    // and keeps them as they were.
+                    let references = match configured_part(&self.state, part, &source, None) {
+                        Ok(configured) => {
+                            match self.options_reference_update(&self.state, c.uid, &configured) {
+                                Ok(Some((update, lines))) => {
+                                    messages.extend(lines);
+                                    Some(update)
+                                }
+                                Ok(None) => None,
+                                Err(ModelError::Cancelled) => return Err(ModelError::Cancelled),
+                                Err(_) => None,
+                            }
+                        }
+                        Err(_) => None,
+                    };
                     updates.push(OptionsUpdate {
                         component: c.uid,
                         part,
                         source: Some(source),
                         digest,
                         looks,
+                        references,
                     });
                 }
                 Err(e) => messages.push(format!(
@@ -1181,6 +1755,7 @@ impl<K: Kernel> Document<K> {
                     source: None,
                     digest: link.digest.clone(),
                     looks,
+                    references: None,
                 });
             }
         }
@@ -1198,8 +1773,13 @@ impl<K: Kernel> Document<K> {
         name: &str,
         messages: &mut Vec<String>,
     ) -> Result<Option<PartLooks>, ModelError> {
+        // A part of a library design of several parts: its own bodies
+        // (mitcad#2909).
+        let only = part_def(&self.state, part)
+            .map(|def| def.bodies)
+            .unwrap_or_default();
         match configured_part(&self.state, part, source, None)
-            .and_then(|configured| self.part_looks(&configured, &source.label(), origin))
+            .and_then(|configured| self.part_looks(&configured, source, origin, &only))
         {
             Ok(looks) => Ok(Some(looks)),
             Err(ModelError::Cancelled) => Err(ModelError::Cancelled),
@@ -1215,7 +1795,7 @@ impl<K: Kernel> Document<K> {
 
     /// The folder of the file a component is linked to, when it is
     /// followed (mitcad#1923: where its design's images are).
-    fn part_folder(&self, component: ComponentUid) -> Option<PathBuf> {
+    pub(super) fn part_folder(&self, component: ComponentUid) -> Option<PathBuf> {
         let link = self.state.assembly.component(component)?.link.as_ref()?;
         let base = self.source_directory();
         followed_link(&link.path, base.as_deref())
@@ -1239,7 +1819,11 @@ pub(super) fn apply_file_updates(
             source,
             digest,
             looks,
+            references,
         } = update;
+        if let Some(references) = references {
+            state.apply_reference_update(component, references)?;
+        }
         if let Some(mut source) = source {
             source.id = source_id(state, &source);
             if state.library_sources.get(source.id).is_none() {
@@ -1265,6 +1849,31 @@ pub(super) fn apply_file_updates(
     Ok(())
 }
 
+/// The source's rows in a `configure` answer, which a part's edit panel
+/// offers (mitcad#1812): their names in the table's order, the part's own
+/// row `config` (null for the source's default) and that default; and
+/// whether its rows are the only combinations: a part's edit panel offers
+/// an open table's options beside its rows (mitcad#1950); and whether
+/// the options' values choose the row (mitcad#2691,
+/// `Configurations::rows_by_options`).
+pub(super) fn rows_json(answer: &mut Value, design: &DocState, config: Option<&str>) {
+    let table = &design.configurations;
+    answer["rows"] = Value::from(
+        table
+            .rows
+            .iter()
+            .map(|row| row.name.clone())
+            .collect::<Vec<_>>(),
+    );
+    answer["config"] = config.map_or(Value::Null, Value::from);
+    answer["default_row"] = table
+        .default_row()
+        .map_or(Value::Null, |row| Value::from(row.name.clone()));
+    answer["closed"] = Value::from(table.closed);
+    answer["open"] = Value::from(table.open.clone());
+    answer["rows_by_options"] = Value::from(table.rows_by_options());
+}
+
 /// Whether looks taken give any body a material or an appearance.
 fn part_gives_any(looks: &Option<PartLooks>) -> bool {
     looks
@@ -1273,8 +1882,191 @@ fn part_gives_any(looks: &Option<PartLooks>) -> bool {
         .is_some_and(super::linked_looks::gives_any)
 }
 
+/// A library part linked as its bodies in its row whose design has options
+/// (mitcad#5555, [`LibraryRef::options`]): placed as the library gives it,
+/// with no values of its own, it has no derived part, yet its options are
+/// there to change. `configure` reads them from its library design in its
+/// row; a change replaces it, in every place or in the one occurrence, by
+/// the same library part inserted with the values (Replace Component keeps
+/// its occurrences, the joints on them and its name), one undo step
+/// `Change Options of …`.
+impl<K: Kernel> Document<K> {
+    /// The library reference of such a part; None for any other component
+    /// (one with a derived part, a BUILD part, a linked tree with options).
+    pub(super) fn linked_library_options(&self, component: ComponentUid) -> Option<&LibraryRef> {
+        let state = &self.state;
+        if state.options_part(component).is_some() {
+            return None;
+        }
+        let c = state.assembly.component(component)?;
+        let tree_options = c
+            .link
+            .as_ref()
+            .and_then(|link| link.tree.as_ref())
+            .is_some_and(|tree| tree.options.is_some());
+        if c.build.is_some() || tree_options {
+            return None;
+        }
+        c.library.as_ref().filter(|library| library.options)
+    }
+
+    /// The `configure` answer of such a part: its library design's options
+    /// in its row (`config` instead when given), `overrides` tried; its
+    /// own values none (`parameters`), so its row's hold.
+    fn linked_library_configure(
+        &self,
+        reference: &LibraryRef,
+        overrides: &BTreeMap<String, ValueInput>,
+        config: Option<&str>,
+    ) -> Result<Value, ModelError> {
+        let request = LibraryRequest {
+            library: reference.library.clone(),
+            url: reference.url.clone(),
+            rev: reference.rev.clone(),
+            component: reference.component.clone(),
+        };
+        let (source, design) = self.library_options_design(&request)?;
+        let label = source.name.clone();
+        if let Some(row) = config
+            && design.configurations.row(row).is_none()
+        {
+            return Err(invalid(format!(
+                "{label} has no configuration {row} (its rows: {})",
+                super::library_parts::row_names(&design.configurations)
+            )));
+        }
+        let row = config.or(reference.config.as_deref());
+        let (values, pinned) = self.trial_values(&design, &label, overrides)?;
+        let expressions: BTreeMap<String, String> = overrides
+            .iter()
+            .map(|(option, value)| {
+                let text = match value {
+                    ValueInput::Number(n) => crate::expr::format_number_exact(*n),
+                    ValueInput::Name(text) => text.clone(),
+                };
+                (option.clone(), text)
+            })
+            .collect();
+        let naming = super::library_parts::library_naming(&source, &reference.standard);
+        let mut answer = part_options::configure_json(
+            &design,
+            &label,
+            row,
+            &values,
+            &pinned,
+            &expressions,
+            Some(&naming),
+        )
+        .map_err(invalid)?;
+        rows_json(&mut answer, &design, row);
+        answer["parameters"] = serde_json::json!({});
+        answer["error"] = Value::Null;
+        Ok(answer)
+    }
+
+    /// The `form` answer of such a part: its library design's form in its
+    /// row (`config` instead when given), `parameters` tried (None: the
+    /// row's value), as the library's form before an insert gives it.
+    pub(super) fn linked_library_form(
+        &self,
+        reference: &LibraryRef,
+        parameters: &BTreeMap<String, Option<ValueInput>>,
+        config: Option<&str>,
+    ) -> Result<super::component_reuse::ComponentForm, ModelError> {
+        let part = LibraryPart {
+            library: reference.library.clone(),
+            url: reference.url.clone(),
+            rev: reference.rev.clone(),
+            component: reference.component.clone(),
+            config: config
+                .map(str::to_owned)
+                .or_else(|| reference.config.clone()),
+            standard: reference.standard.clone(),
+            part: reference.part.as_ref().map(|p| p.id.clone()),
+        };
+        let values: BTreeMap<String, ValueInput> = parameters
+            .iter()
+            .filter_map(|(option, value)| value.clone().map(|value| (option.clone(), value)))
+            .collect();
+        let mut form = self.library_form(&part, &values)?;
+        // A component's form, not a record for an insert.
+        form.library = None;
+        Ok(form)
+    }
+
+    /// `set_component_parameters` of such a part: the same library part in
+    /// the values (and the row) given, in its place.
+    fn set_linked_library_options(
+        &mut self,
+        change: &OptionsChange,
+        reference: &LibraryRef,
+    ) -> Result<OptionsChanged, ModelError> {
+        let component = change.component;
+        let name = self.state.assembly.name(component);
+        if change.parameters.is_empty() && change.config.is_none() {
+            return Err(invalid("set_component_parameters: nothing to change"));
+        }
+        let occurrence = match change.occurrence {
+            Some(occurrence) => occurrence,
+            None => self
+                .state
+                .assembly
+                .occurrences_of(component)
+                .map(|o| o.uid)
+                .next()
+                .ok_or_else(|| invalid(format!("{name} is not placed")))?,
+        };
+        let config = change.config.clone().or_else(|| reference.config.clone());
+        let with = self.remade(component, config.as_deref())?;
+        let parameters: BTreeMap<String, ValueInput> = change
+            .parameters
+            .iter()
+            .filter_map(|(option, value)| value.clone().map(|value| (option.clone(), value)))
+            .collect();
+        let replace = super::ReplaceOptions {
+            occurrence,
+            all: change.occurrence.is_none(),
+            with,
+            base: None,
+            name: None,
+            parameters: Some(parameters),
+            config: None,
+        };
+        let depth = self.undo_depth();
+        let replaced = self.replace_component(&replace)?;
+        self.merge_undo(depth, &format!("Change Options of {name}"));
+        let new = replaced.component;
+        let part = self
+            .component_options(new)
+            .map(|o| o.part)
+            .ok_or_else(|| invalid(format!("{} has no options", self.state.assembly.name(new))))?;
+        Ok(OptionsChanged {
+            component: new,
+            part,
+            moves: Vec::new(),
+            broken: None,
+            occurrence: change.occurrence,
+            reused: false,
+            removed: (change.occurrence.is_some() && replaced.removed).then_some(component),
+        })
+    }
+}
+
+/// Whether a source design has options to choose (mitcad#2865): a
+/// configuration option (with the rows of its table) or a published
+/// parameter (a field of its form). A library component of such a design
+/// linked in its row keeps them to change (mitcad#5555,
+/// [`LibraryRef::options`]).
+pub(super) fn design_has_options(design: &DocState) -> bool {
+    if !design.configurations.options.is_empty() {
+        return true;
+    }
+    let form = design.form();
+    !form.fields.is_empty() || !form.sections.is_empty()
+}
+
 /// A file's name without its extension, for a component's name.
-fn file_stem(path: &str) -> String {
+pub(super) fn file_stem(path: &str) -> String {
     Path::new(path)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -1285,4 +2077,66 @@ fn file_stem(path: &str) -> String {
 
 /// The values a trial gives a component's parameters, and the names of
 /// those bound to the design's parameters.
-type TrialValues = (Vec<(String, PartValue)>, BTreeSet<String>);
+pub(super) type TrialValues = (Vec<(String, PartValue)>, BTreeSet<String>);
+
+/// The values `parameters` give a source's design `design` (named `label`
+/// in messages), evaluated in the parameters `params` of the design that
+/// inserts it, and the names of those bound to them.
+pub(super) fn trial_values_in(
+    params: &Parameters,
+    design: &DocState,
+    label: &str,
+    parameters: &BTreeMap<String, ValueInput>,
+) -> Result<TrialValues, ModelError> {
+    let mut values = Vec::with_capacity(parameters.len());
+    let mut pinned = BTreeSet::new();
+    for (name, input) in parameters {
+        let param = design
+            .parameters
+            .find(name)
+            .and_then(|id| design.parameters.get(id))
+            .ok_or_else(|| invalid(format!("{label} has no parameter {name}")))?;
+        if param.kind() != ParamKind::User {
+            return Err(invalid(format!(
+                "{name} of {label} is not a user parameter: a component's options are its \
+                 source's user parameters"
+            )));
+        }
+        let (value, bound) = match input {
+            ValueInput::Number(number) => (PartValue::Number(*number), false),
+            ValueInput::Name(text) => {
+                let expression = split_named(text)
+                    .map_or(text.as_str(), |(_, rest)| rest)
+                    .trim();
+                let mut trial = params.clone();
+                let id = match params.find(expression) {
+                    Some(id) => id,
+                    None => {
+                        let unit = param.unit();
+                        let unit = if !unit.is_text() && unit.dims() == Unit::MM.dims() {
+                            Unit::of_length(params.context().default_length_unit)
+                        } else {
+                            unit
+                        };
+                        trial
+                            .add_dimension(expression, unit, "", None)
+                            .map_err(|e| invalid(format!("{name}: {e}")))?
+                    }
+                };
+                let value = match trial.text(id) {
+                    Some(text) => PartValue::Text(text.to_owned()),
+                    None => PartValue::Number(trial.value(id).unwrap_or(f64::NAN)),
+                };
+                (
+                    value,
+                    !Expr::parse(expression).is_ok_and(|e| e.is_constant()),
+                )
+            }
+        };
+        if bound {
+            pinned.insert(name.clone());
+        }
+        values.push((name.clone(), value));
+    }
+    Ok((values, pinned))
+}

@@ -4,15 +4,21 @@
 //! stored occurrence placements check the frames, and the reference
 //! model with a ground item; no reference model has a joint)*.
 //!
-//! A joint ([`JOINT`], class versions 3 and 4) after its root part:
+//! A joint ([`JOINT`], class versions 3 to 5) after its root part:
 //!
 //! ```text
-//! u8 opposed | 2 bytes (version 3) or 10 bytes (version 4)
-//! 2 × side: ref geometry | 6 bytes (version 4) | u8 1 (no matrix) or
+//! u8 opposed | 2 bytes (version 3), 10 bytes (version 4) or 11 bytes
+//!              (version 5)
+//! 2 × side: ref geometry | 6 bytes (versions 4, 5) | u8 1 (no matrix) or
 //!           u8 0 + f64[16] frame | [str16 GUID (later writers)]
 //! u32 0 | refs alignAngle, alignOffsetZ, alignOffsetX, alignOffsetY
 //! 6 bytes | u32 2 | 2 × ref placement | ref state | ...
 //! ```
+//!
+//! *(Version 5: every joint of the reported assembly package's designs
+//! that have it, 56 in three designs, reads with the eleven bytes, its
+//! sides' frames and the placements' frames agreeing as in version 4; with
+//! ten, no side read, mitcad#2530.)*
 //!
 //! A side's geometry is a frame input ([`FRAME_INPUT`]: the frame and the
 //! key point and direction inputs it was built from, with the faces and
@@ -37,7 +43,21 @@
 //! (f64 at 23, 31, 39, whether enabled or not) and an axis code (u8 at
 //! 47), not the current value *(the joint test model, mitcad#81: its
 //! current values are only in the occurrences' placements and a captured
-//! position's parameters)*.
+//! position's parameters)*. An occurrence of the list may be a null
+//! reference (`00`) or one into another document in the older form of the
+//! context ([`older_context_end`]).
+//!
+//! Class version 4 (designs saved by builds up to 2.0.9305) has no type:
+//! `... | u8 f | [u32 if f = 1] | u32 ordinal | u8 | 6 × (u32 0, or u32 1 +
+//! 51-byte motion) | u32 placements`. The type follows from the slots
+//! filled ([`kind_of_slots`]), as the states with a type have them *(the
+//! corpora's states of class versions 5 and 6: none rigid or a rigid
+//! group, `rz` revolute, one slide a slider, `rz tz` cylindrical, `rz tx`
+//! pin-slot, `rz tx ty` planar, `rx ry rz` ball; the older states of the
+//! reported assembly package: revolutes, a slider and rigid ones,
+//! mitcad#2530)*. Without a type, an as-built joint without motions is a
+//! rigid group where it has more than two members (with two, a rigid
+//! as-built joint holds them the same way).
 //!
 //! An as-built joint ([`AS_BUILT_JOINT`]): `ref frame input or 00 | ref
 //! placement of the geometry | u32 n | n limit parameters | u32 c | c ×
@@ -50,7 +70,15 @@
 //!
 //! A ground item ([`GROUND_OCCURRENCE`]) refers to a placement whose path
 //! names the grounded occurrence (the reference model's ground item names
-//! the occurrence its dump grounds).
+//! the occurrence its dump grounds): `root part | u8 grounded | ref
+//! placement | ...`. The byte is 1 on an item that grounds its occurrence
+//! and 0 on one that frees it again (an unground item, mitcad#2706)
+//! *(read from the reported assembly package: a planetary gear assembly's
+//! 43 ground items take each of its 15 occurrences in turn 1, 0, 1, 0 …,
+//! never twice the same in a row, and its top design grounds its shell and
+//! frees it again; every ground item of the reference models and the
+//! corpus has 1)*. An occurrence is grounded where its last ground item
+//! grounds it ([`grounded`]).
 //!
 //! A captured position ([`SNAPSHOT`], mitcad#75) lists placements, each
 //! with the occurrence's matrix in the item's component *(read from the
@@ -58,7 +86,15 @@
 //! at its matrices)*. A path level ([`CONTEXT_LEVEL`]) names `n`
 //! occurrences: one in the file, several for a path inside a component of
 //! another document *(captured positions of an inserted assembly's
-//! parts)*.
+//! parts)*. A captured position of joints' values lists those before its
+//! placements ([`snapshot_entries`], mitcad#3003). A path may name an
+//! occurrence by a GUID that no occurrence object of the file holds: one
+//! the design no longer has *(the reported assembly package's top design:
+//! its three rigid groups name only such occurrences, of components that
+//! no occurrence of the design places and whose documents are not in the
+//! package; two early captured positions name one of a component whose
+//! two occurrences in the design were inserted after them, and the
+//! timeline's insert items skip the numbers of the inserts deleted)*.
 
 use std::collections::HashMap;
 
@@ -68,7 +104,9 @@ use super::super::classes::*;
 use super::super::decode::{self, ParameterEntry, TimelineEntry};
 use super::super::ir::*;
 use super::super::recipe;
-use super::super::stream::{Segment, f64_at, f64s_at, header_end, str16_at, u32_at};
+use super::super::stream::{
+    Segment, f64_at, f64s_at, header_end, older_context_end, str16_at, u32_at,
+};
 use super::{Builder, edge_input, face_input, inputs_of, json_value, paramref, rigid_matrix};
 
 /// Occurrence and component objects by the GUIDs the occurrence paths
@@ -107,6 +145,39 @@ fn is_guid(s: &str) -> bool {
         })
 }
 
+/// The text keys of object data, in order, lower case: the `str16` values
+/// of 3 to 256 characters with a `|` and no control character. The parts
+/// a circuit board places are occurrences named by such a key (a library,
+/// a package and two numbers before the part's name), and the occurrence
+/// paths of other documents name them by it, not by a GUID (mitcad#2530:
+/// 367 of the 409 keys the reported assembly package's paths name are
+/// keys of its occurrences; the others' boards are not in the package).
+pub(crate) fn text_keys(d: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut p = 0;
+    while p + 4 < d.len() {
+        if u32_at(d, p).is_some_and(|n| (3..=256).contains(&n))
+            && let Some((s, e)) = str16_at(d, p)
+            && s.contains('|')
+            && !s.chars().any(char::is_control)
+        {
+            out.push(s.to_lowercase());
+            p = e;
+        } else {
+            p += 1;
+        }
+    }
+    out
+}
+
+/// What an occurrence object goes by in occurrence paths: its GUIDs, then
+/// its text keys ([`text_keys`]).
+pub(crate) fn occurrence_keys(d: &[u8]) -> Vec<String> {
+    let mut out = guid_strings(d);
+    out.extend(text_keys(d));
+    out
+}
+
 impl Guids {
     pub(super) fn new(seg: &Segment) -> Self {
         let mut out = Self::default();
@@ -115,7 +186,13 @@ impl Guids {
             (COMPONENT, &mut out.components),
         ] {
             for o in seg.objects_of(class) {
-                for g in guid_strings(seg.data(o)) {
+                let d = seg.data(o);
+                let keys = if class == OCCURRENCE {
+                    occurrence_keys(d)
+                } else {
+                    guid_strings(d)
+                };
+                for g in keys {
                     map.entry(g)
                         .and_modify(|v| {
                             if *v != Some(o.id) {
@@ -131,23 +208,67 @@ impl Guids {
 }
 
 /// One level of an occurrence path ([`CONTEXT_LEVEL`]).
-struct Level {
-    /// The GUIDs of the occurrences, from the outermost down: one for a
-    /// level in the file, several for a path inside a component of
-    /// another document *(captured positions of an inserted assembly's
-    /// parts)*, none for the component itself.
-    occurrences: Vec<String>,
+#[derive(Debug, PartialEq)]
+pub(crate) struct Level {
+    /// The GUIDs (or text keys, [`text_keys`]) of the occurrences, lower
+    /// case, from the outermost down: one for a level in the file, several
+    /// for a path inside a component of another document *(captured
+    /// positions of an inserted assembly's parts)*, none for the component
+    /// itself.
+    pub occurrences: Vec<String>,
     /// The GUID of the component the (first) occurrence sits in.
-    context: Option<String>,
+    pub context: Option<String>,
 }
 
-/// A level: `u32 n`, the GUIDs of `n` occurrences, of the document and
-/// the component the last one places, then of the document and the
-/// component the first one sits in.
-fn level(seg: &Segment, id: u64) -> Option<Level> {
+/// A level: `u32 n`, `n` occurrences, then the document and the component
+/// the last one places, 8 bytes, the document and the component the first
+/// one sits in, each a `str16`. An occurrence is a GUID, or the text key of
+/// a part a circuit board placed (mitcad#2530), and so may the component
+/// be; the documents and the component sat in are GUIDs. Read as laid out,
+/// else by the GUIDs it holds *(the levels of the reported assembly
+/// package and the corpora: where the GUIDs read a level, the layout reads
+/// the same; it also reads the 2270 and 26 levels the GUIDs did not, which
+/// were dropped and their paths cut short)*.
+pub(crate) fn level(seg: &Segment, id: u64) -> Option<Level> {
     let d = seg.data_of(id);
     let p = seg.root_part(d)?.end;
     let n = u32_at(d, p)? as usize;
+    laid_out_level(d, p + 4, n).or_else(|| guid_level(d, p, n))
+}
+
+/// A level as laid out ([`level`]), its `n` occurrences from `q`.
+fn laid_out_level(d: &[u8], mut q: usize, n: usize) -> Option<Level> {
+    if n > 64 {
+        return None;
+    }
+    let mut occurrences = Vec::with_capacity(n);
+    for _ in 0..n {
+        let (s, e) = str16_at(d, q)?;
+        if s.is_empty() {
+            return None;
+        }
+        occurrences.push(s.to_lowercase());
+        q = e;
+    }
+    let mut fields = Vec::with_capacity(4);
+    for k in 0..4 {
+        if k == 2 {
+            q += 8;
+        }
+        let (s, e) = str16_at(d, q)?;
+        fields.push(s);
+        q = e;
+    }
+    (is_guid(&fields[0]) && is_guid(&fields[2]) && is_guid(&fields[3])).then(|| Level {
+        occurrences,
+        context: Some(fields[3].to_lowercase()),
+    })
+}
+
+/// A level by the GUIDs it holds after `p`: those of `n` occurrences, of
+/// the document and the component the last one places, then of the
+/// document and the component the first one sits in.
+fn guid_level(d: &[u8], p: usize, n: usize) -> Option<Level> {
     let g = guid_strings(&d[p..]);
     match n {
         0 if g.len() >= 3 => Some(Level {
@@ -168,16 +289,22 @@ fn matrix_at(d: &[u8], p: usize) -> Option<Mat4> {
     rigid_matrix(&d[p..p + 128])
 }
 
-/// The end of a reference at `p` that need not resolve (to a deleted
-/// object, or through an assembly context to another document).
+/// The end of a reference at `p` that need not resolve (a null reference,
+/// one to a deleted object, or one through an assembly context to another
+/// document, in the newer or the older form of the context).
 fn any_ref_end(seg: &Segment, d: &[u8], p: usize) -> Option<usize> {
     if let Some(r) = seg.ref_at(d, p) {
         return Some(r.end);
     }
-    if *d.get(p)? != 1 {
-        return None;
+    match *d.get(p)? {
+        0 => return Some(p + 1),
+        1 => {}
+        _ => return None,
     }
     let q = p + 9 + if seg.long_refs { 40 } else { 0 };
+    if let Some(end) = older_context_end(d, q) {
+        return Some(end);
+    }
     match d.get(q..q + 2)? {
         [0, 0] => Some(q + 2),
         [1, _] => Some(q + 51),
@@ -187,7 +314,7 @@ fn any_ref_end(seg: &Segment, d: &[u8], p: usize) -> Option<usize> {
 
 /// A joint's or as-built joint's state ([`JOINT_STATE`]).
 #[derive(Debug, PartialEq)]
-pub(super) struct JointState {
+pub(crate) struct JointState {
     /// The motion's type code.
     pub kind: u32,
     /// The free motions, in the order of [`MOTION_SLOTS`]: the slot's
@@ -195,11 +322,15 @@ pub(super) struct JointState {
     /// raw values, whether enabled or not).
     pub motions: Vec<Motion>,
     pub ordinal: u32,
+    /// The type was stored (class versions 5 and later); else it follows
+    /// from the slots filled, and a state without motions may be a rigid
+    /// group as well as a rigid joint.
+    pub typed: bool,
 }
 
 /// A free motion of a joint state.
 #[derive(Debug, PartialEq)]
-pub(super) struct Motion {
+pub(crate) struct Motion {
     /// `rx`, `ry`, `rz`, `tx`, `ty` or `tz`.
     pub motion: &'static str,
     pub axis: u8,
@@ -211,11 +342,14 @@ pub(super) struct Motion {
 /// z in the fourth to sixth, a ball's three turns in the first three)*.
 pub(super) const MOTION_SLOTS: [&str; 6] = ["rx", "ry", "rz", "tx", "ty", "tz"];
 
+/// A joint's or as-built joint's state, in the layout of its class version.
 pub(super) fn joint_state(seg: &Segment, id: u64) -> Option<JointState> {
     if seg.guid_of(id) != Some(JOINT_STATE) {
         return None;
     }
-    let d = seg.data_of(id);
+    let o = seg.object(id)?;
+    let typed = seg.version(o)? >= 5;
+    let d = seg.data(o);
     let mut p = header_end(d)?;
     if *d.get(p)? != 1 {
         return None;
@@ -233,6 +367,14 @@ pub(super) fn joint_state(seg: &Segment, id: u64) -> Option<JointState> {
         return None;
     }
     p += 1 + if f == 1 { 4 } else { 0 };
+    // Class version 4: the ordinal and a byte before the slots.
+    let ordinal = if typed {
+        None
+    } else {
+        let ordinal = u32_at(d, p)?;
+        p += 5;
+        Some(ordinal)
+    };
     let mut motions = Vec::new();
     for motion in MOTION_SLOTS {
         let present = u32_at(d, p)?;
@@ -254,8 +396,14 @@ pub(super) fn joint_state(seg: &Segment, id: u64) -> Option<JointState> {
             _ => return None,
         }
     }
-    let kind = u32_at(d, p)?;
-    let ordinal = u32_at(d, p + 4)?;
+    let (kind, ordinal) = match ordinal {
+        Some(ordinal) => {
+            // The placements' count closes the state.
+            u32_at(d, p)?;
+            (kind_of_slots(&motions)?, ordinal)
+        }
+        None => (u32_at(d, p)?, u32_at(d, p + 4)?),
+    };
     if kind > 64 {
         return None;
     }
@@ -263,6 +411,23 @@ pub(super) fn joint_state(seg: &Segment, id: u64) -> Option<JointState> {
         kind,
         motions,
         ordinal,
+        typed,
+    })
+}
+
+/// The motion type code of a state that does not store it (class version
+/// 4), by the slots its motions fill; `None` for a set no stored type has.
+pub(crate) fn kind_of_slots(motions: &[Motion]) -> Option<u32> {
+    let slots: Vec<&str> = motions.iter().map(|m| m.motion).collect();
+    Some(match slots.as_slice() {
+        [] => 0,
+        ["rz"] => 1,
+        ["tx"] | ["ty"] | ["tz"] => 2,
+        ["rz", "tz"] => 4,
+        ["rz", "tx"] => 6,
+        ["rz", "tx", "ty"] => 7,
+        ["rx", "ry", "rz"] => 8,
+        _ => return None,
     })
 }
 
@@ -285,6 +450,19 @@ fn kind_of(code: u32) -> Option<(&'static str, usize)> {
 
 /// The motion type code of a rigid group (an as-built joint's class).
 pub(super) const RIGID_GROUP: u32 = 11;
+
+/// Whether an as-built joint's state makes it a rigid group, with its
+/// `members` (the placements after the geometry's): the rigid group type,
+/// or for a state without a type (class version 4) no motions and more
+/// than two members.
+pub(crate) fn rigid_group(state: &JointState, members: usize) -> bool {
+    state.motions.is_empty()
+        && if state.typed {
+            state.kind == RIGID_GROUP
+        } else {
+            members > 2
+        }
+}
 
 /// A key point input ([`KEY_POINT`]): the point (cm) and its code. The
 /// point is at 16 bytes after the root part in class version 0, 21 in the
@@ -333,14 +511,19 @@ struct Side {
 /// The opposed byte and the two sides of a joint.
 fn joint_sides(seg: &Segment, id: u64) -> Option<(u8, [Side; 2])> {
     let o = seg.object(id)?;
-    let v4 = seg.version(o)? >= 4;
+    let version = seg.version(o)?;
+    let v4 = version >= 4;
     let d = seg.data(o);
     let mut p = seg.root_part(d)?.end;
     let opposed = *d.get(p)?;
     if opposed > 1 {
         return None;
     }
-    p += if v4 { 11 } else { 3 };
+    p += match version {
+        5.. => 12,
+        4 => 11,
+        _ => 3,
+    };
     let mut side = || -> Option<Side> {
         let r = seg.ref_at(d, p)?;
         if !matches!(
@@ -490,7 +673,10 @@ impl Builder<'_> {
     /// The occurrence a placement's path names, as a reference: the
     /// component's name, and in `_f3d` the path (occurrence object ids, from
     /// the component the item belongs to down; `null` for a level in
-    /// another document), its GUIDs and the component it starts in.
+    /// another document), its GUIDs and the component it starts in, and
+    /// where there are some, `unknown_levels`: the levels whose GUID no
+    /// occurrence object of the file holds (a level inside a component of
+    /// another document, or an occurrence the design no longer has).
     pub(super) fn placement_occurrence(&self, placement: u64) -> Option<Value> {
         let seg = self.seg;
         let path = inputs_of(seg, placement, CONTEXT_PATH).into_iter().next()?;
@@ -507,8 +693,17 @@ impl Builder<'_> {
             .iter()
             .map(|g| self.guids.occurrences.get(*g).copied().flatten())
             .collect();
+        let unknown: Vec<usize> = guids
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| !self.guids.occurrences.contains_key(g.as_str()))
+            .map(|(k, _)| k)
+            .collect();
         let mut v = json!({"kind": "occurrence",
             "_f3d": {"path": ids, "path_guids": guids, "context_component": context}});
+        if !unknown.is_empty() {
+            v["_f3d"]["unknown_levels"] = json!(unknown);
+        }
         let last = ids.last().copied().flatten();
         if let Some(name) = last
             .and_then(|o| super::occurrence_info(seg, o))
@@ -661,8 +856,13 @@ impl Builder<'_> {
 
     /// Whether an as-built joint item is a rigid group (its motion type).
     pub(super) fn is_rigid_group(&self, fid: u64) -> bool {
-        self.state_of(fid)
-            .is_some_and(|s| s.kind == RIGID_GROUP && s.motions.is_empty())
+        // The first placement is the geometry's, the members' follow.
+        self.state_of(fid).is_some_and(|s| {
+            rigid_group(
+                &s,
+                inputs_of(self.seg, fid, PLACEMENT).len().saturating_sub(1),
+            )
+        })
     }
 
     /// A rigid group's detail (SCHEMA.md §5.3, `RigidGroup`): its members.
@@ -735,7 +935,8 @@ impl Builder<'_> {
         self.joint_geometry(f)
     }
 
-    /// A ground item's detail: the grounded occurrence.
+    /// A ground item's detail: the occurrence, and whether the item
+    /// grounds it or frees it again (`isGrounded`, mitcad#2706).
     pub(super) fn ground(&self, it: &TimelineEntry) -> Detail {
         let mut map = Map::new();
         if let Some(o) = inputs_of(self.seg, it.id, PLACEMENT)
@@ -743,6 +944,9 @@ impl Builder<'_> {
             .and_then(|&p| self.placement_occurrence(p))
         {
             map.insert("occurrence".into(), o);
+        }
+        if let Some(on) = ground_flag(self.seg, it.id) {
+            map.insert("isGrounded".into(), json!(on));
         }
         Detail::Other(map)
     }
@@ -762,11 +966,37 @@ impl Builder<'_> {
     }
 
     /// A captured position's detail (SCHEMA.md §5.3, `Snapshot`): each
-    /// occurrence it places with its matrix.
+    /// occurrence it places with its matrix, and in `_f3d.joint_values`
+    /// the joints' values it lists (mitcad#3003).
     pub(super) fn snapshot(&self, it: &TimelineEntry) -> Detail {
         let mut map = Map::new();
-        if let Some(entries) = snapshot_entries(self.seg, it.id) {
-            let positions: Vec<Value> = entries
+        if std::env::var_os("MITCAD_IMPORT_TRACE").is_some() {
+            eprintln!(
+                "decode: captured position {} at {} is object {}",
+                it.name.as_deref().unwrap_or("(no name)"),
+                it.pos,
+                it.id
+            );
+        }
+        if let Some(records) = snapshot_entries(self.seg, it.id) {
+            if !records.joint_values.is_empty() {
+                let values: Vec<Value> = records
+                    .joint_values
+                    .iter()
+                    .map(|j| {
+                        let mut v = json!({"values": j.values.iter()
+                            .map(|(code, value)| json!({"code": code, "value": value}))
+                            .collect::<Vec<_>>()});
+                        if let Some(o) = j.placement.and_then(|p| self.placement_occurrence(p)) {
+                            v["occurrence"] = o;
+                        }
+                        v
+                    })
+                    .collect();
+                map.insert("_f3d".into(), json!({"joint_values": values}));
+            }
+            let positions: Vec<Value> = records
+                .positions
                 .iter()
                 .map(|(placement, m)| {
                     let mut v =
@@ -783,54 +1013,247 @@ impl Builder<'_> {
     }
 }
 
-/// The entries of a captured position ([`SNAPSHOT`]): after the root part
-/// 8 bytes (class version 6; 4 in version 5) and `u32 n`, then `n` × (`u8
-/// | ref placement | u8 0 + f64[16] matrix, or u8 1`).
-fn snapshot_entries(seg: &Segment, id: u64) -> Option<Vec<(u64, Option<Mat4>)>> {
+/// What a captured position lists ([`snapshot_entries`]).
+#[derive(Default)]
+struct SnapshotRecords {
+    /// The placements with their matrices in the item's component (`None`
+    /// where none is stored).
+    positions: Vec<(u64, Option<Mat4>)>,
+    /// The joints' values it lists.
+    joint_values: Vec<JointValue>,
+}
+
+/// A joint's values in a captured position: the placement naming the
+/// joint's occurrence (where it reads), and each value's code and value
+/// (raw: radians or centimetres).
+struct JointValue {
+    placement: Option<u64>,
+    values: Vec<(u32, f64)>,
+}
+
+/// The records of a captured position ([`SNAPSHOT`]): after the root part
+/// `u32 0` (class version 6 only), `u32 m` and `m` joint values, then `u32
+/// n` and `n` placements, each `u8 | ref placement | u8 0 + f64[16]
+/// matrix, or u8 1`.
+///
+/// A joint value is `u32 k | k × value | ref state | ref placement | u32`
+/// (class versions 5 and 6) or `ref state | ref placement | u32 | u32 k |
+/// k × value` (version 4); a value is `u32 | f64 | ref parameter or 00 |
+/// u32 | u32 code | f64 value | u8`. The state is a joint's
+/// ([`JOINT_STATE`]), often one of another document through an assembly
+/// context; the placement names the joint's occurrence
+/// *(mitcad#3003: all 61 captured positions of the reported assembly
+/// package and the corpora read so, 254 joint values of one value in the
+/// package, codes 2 and 8 with no parameter; the joint test model's 8 of
+/// one to three values, codes 2 to 8 each with its parameter holder;
+/// before, the count of joint values was read as part of a gap)*. Where a
+/// record is laid out otherwise, the import's trace shows its bytes and
+/// the classes of the references after it (mitcad#2966).
+fn snapshot_entries(seg: &Segment, id: u64) -> Option<SnapshotRecords> {
     if seg.guid_of(id) != Some(SNAPSHOT) {
         return None;
     }
     let o = seg.object(id)?;
     let d = seg.data(o);
-    let gap = if seg.version(o)? >= 6 { 8 } else { 4 };
-    let mut p = seg.root_part(d)?.end + gap;
-    let n = u32_at(d, p)?;
-    if n > 100_000 {
+    let version = seg.version(o)?;
+    let trace = std::env::var_os("MITCAD_IMPORT_TRACE").is_some();
+    let mut p = seg.root_part(d)?.end + if version >= 6 { 4 } else { 0 };
+    let mut out = SnapshotRecords::default();
+    let m = u32_at(d, p)?;
+    if m > 100_000 {
+        if trace {
+            eprintln!(
+                "decode: captured position (object {id}, class version {version}): no joint \
+                 value count at {p}: {}",
+                hex(d, p)
+            );
+        }
         return None;
     }
     p += 4;
-    let mut out = Vec::new();
-    for _ in 0..n {
-        let r = seg.ref_at(d, p + 1)?;
-        if seg.guid_of(r.id) != Some(PLACEMENT) {
+    for k in 0..m {
+        let read = if version <= 4 {
+            joint_value_refs(seg, d, p).and_then(|(placement, q)| {
+                u32_at(d, q)?;
+                let (values, end) = joint_value_list(seg, d, q + 4)?;
+                Some((placement, values, end))
+            })
+        } else {
+            joint_value_list(seg, d, p).and_then(|(values, q)| {
+                let (placement, end) = joint_value_refs(seg, d, q)?;
+                u32_at(d, end)?;
+                Some((placement, values, end + 4))
+            })
+        };
+        let Some((placement, values, end)) = read else {
+            if trace {
+                eprintln!(
+                    "decode: captured position (object {id}, class version {version}): joint \
+                     value {k} of {m} at {p} does not read: {}",
+                    hex(d, p)
+                );
+            }
             return None;
+        };
+        out.joint_values.push(JointValue { placement, values });
+        p = end;
+    }
+    let n = u32_at(d, p)?;
+    if n > 100_000 {
+        if trace {
+            eprintln!(
+                "decode: captured position (object {id}, class version {version}): no entry \
+                 count at {p}: {}",
+                hex(d, p)
+            );
         }
+        return None;
+    }
+    p += 4;
+    for k in 0..n {
+        let r = seg
+            .ref_at(d, p + 1)
+            .filter(|r| seg.guid_of(r.id) == Some(PLACEMENT));
+        let Some(r) = r else {
+            if trace {
+                // The references the rest of the object holds: offset, id,
+                // class (a context reference: the other document's class).
+                let refs: Vec<(usize, u64, &str)> = seg
+                    .refs_in(d, p, d.len())
+                    .into_iter()
+                    .map(|(at, r)| (at, r.id, seg.guid_of(r.id).unwrap_or("?")))
+                    .collect();
+                let context: Vec<(usize, u64, String)> = seg
+                    .context_refs_in(d, p, d.len())
+                    .into_iter()
+                    .map(|(at, r)| (at, r.id, r.guid))
+                    .collect();
+                eprintln!(
+                    "decode: captured position (object {id}, class version {version}): entry \
+                     {k} of {n} at {p} of {} bytes holds no placement: {}; references {refs:?}; \
+                     context references {context:?}",
+                    d.len(),
+                    hex(d, p)
+                );
+            }
+            return None;
+        };
         let matrix = match *d.get(r.end)? {
             0 => Some(matrix_at(d, r.end + 1)?),
             1 => None,
             _ => return None,
         };
         p = r.end + if matrix.is_some() { 129 } else { 1 };
-        out.push((r.id, matrix));
+        out.positions.push((r.id, matrix));
+    }
+    let without = out.positions.iter().filter(|(_, m)| m.is_none()).count();
+    if trace && without > 0 {
+        eprintln!(
+            "decode: captured position (object {id}): {without} of its {n} entries without a \
+             matrix"
+        );
+    }
+    if trace {
+        eprintln!(
+            "decode: captured position (object {id}, class version {version}): {m} joint \
+             values, {n} entries, {} bytes of {} read",
+            p,
+            d.len()
+        );
     }
     Some(out)
 }
 
-/// The occurrence object ids the ground items ground (the last level of
-/// each path).
+/// A joint value's state and placement references at `p`: the placement
+/// (where it is one of this segment) and the end.
+fn joint_value_refs(seg: &Segment, d: &[u8], p: usize) -> Option<(Option<u64>, usize)> {
+    let q = any_ref_end(seg, d, p)?;
+    let placement = seg
+        .ref_at(d, q)
+        .filter(|r| seg.guid_of(r.id) == Some(PLACEMENT));
+    let end = match &placement {
+        Some(r) => r.end,
+        None => any_ref_end(seg, d, q)?,
+    };
+    Some((placement.map(|r| r.id), end))
+}
+
+/// A joint value's `u32 k | k × value` at `p` ([`snapshot_entries`]):
+/// each value's code and value, and the end.
+fn joint_value_list(seg: &Segment, d: &[u8], p: usize) -> Option<(Vec<(u32, f64)>, usize)> {
+    let k = u32_at(d, p)?;
+    if k > 16 {
+        return None;
+    }
+    let mut p = p + 4;
+    let mut out = Vec::new();
+    for _ in 0..k {
+        u32_at(d, p)?;
+        f64_at(d, p + 4)?;
+        let q = any_ref_end(seg, d, p + 12)?;
+        u32_at(d, q)?;
+        let code = u32_at(d, q + 4)?;
+        let value = f64_at(d, q + 8)?;
+        d.get(q + 16)?;
+        out.push((code, value));
+        p = q + 17;
+    }
+    Some((out, p))
+}
+
+/// Up to 96 bytes of `d` from `p` in hex, for the import's trace.
+fn hex(d: &[u8], p: usize) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for b in d.get(p..d.len().min(p + 96)).unwrap_or_default() {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Whether a ground item grounds its occurrence (its byte after the root
+/// part 1) or frees it again (0, an unground item, mitcad#2706); `None`
+/// where no placement reference follows the byte.
+fn ground_flag(seg: &Segment, id: u64) -> Option<bool> {
+    let d = seg.data_of(id);
+    let p = seg.root_part(d)?.end;
+    let flag = *d.get(p)?;
+    let r = seg.ref_at(d, p + 1)?;
+    (flag <= 1 && seg.guid_of(r.id) == Some(PLACEMENT)).then_some(flag == 1)
+}
+
+/// The occurrence object ids the ground items leave grounded (the last
+/// level of each path): those whose last ground item in the timeline
+/// grounds them; an item that frees its occurrence (`isGrounded` false,
+/// mitcad#2706) takes back the grounds before it. An item without the
+/// flag grounds.
 pub(super) fn grounded(items: &[TimelineItem]) -> Vec<u64> {
-    items
+    let mut last: Vec<(u64, bool)> = Vec::new();
+    for item in items
         .iter()
         .filter(|i| i.object_type() == Some("GroundOccurrence"))
-        .filter_map(|i| match &i.detail {
-            Some(Detail::Other(m)) => m
-                .get("occurrence")?
-                .pointer("/_f3d/path")?
-                .as_array()?
-                .last()?
-                .as_u64(),
-            _ => None,
-        })
+    {
+        let Some(Detail::Other(m)) = &item.detail else {
+            continue;
+        };
+        let Some(id) = m
+            .get("occurrence")
+            .and_then(|o| o.pointer("/_f3d/path"))
+            .and_then(Value::as_array)
+            .and_then(|p| p.last())
+            .and_then(Value::as_u64)
+        else {
+            continue;
+        };
+        let on = m.get("isGrounded").and_then(Value::as_bool).unwrap_or(true);
+        match last.iter_mut().find(|(o, _)| *o == id) {
+            Some(entry) => entry.1 = on,
+            None => last.push((id, on)),
+        }
+    }
+    last.into_iter()
+        .filter(|&(_, on)| on)
+        .map(|(id, _)| id)
         .collect()
 }
 

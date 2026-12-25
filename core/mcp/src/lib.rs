@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: MIT
 //! MCP 2025-11-25 protocol for stdio and live GUI tools, without geometry.
 //!
-//! The backend owns documents and validates their operations and filesystem
-//! paths. This crate owns protocol envelopes, discovery and tool argument shapes.
+//! The backend owns documents and validates their operations; the rules of
+//! the folders a server reads and writes in are this crate's `workspace`
+//! (mitcad#4488). This crate owns protocol envelopes, discovery and tool argument shapes.
 //! The live profile defers tool execution to the application's document owner.
 //! Calls run synchronously; cancellation of an active kernel call is not offered.
+// The drawing commands' schemas are one `json!` each, past the macro's
+// default depth (mitcad#3892).
+#![recursion_limit = "256"]
 
 pub mod assistant_setup;
 pub mod permissions;
@@ -37,6 +41,13 @@ pub use comments::{COMMENTS_URI, RESOLVE_REFUSED};
 // Guided tutorials (mitcad#2012): ui_guide's resource of the guide step.
 mod ui_guide;
 pub use ui_guide::UI_GUIDE_URI;
+// Scene-aware navigation (mitcad#3224): the camera resource.
+mod camera;
+pub use camera::CAMERA_URI;
+// The working context for controllers (mitcad#4989): the toolbar tab and
+// the sketch editing of the design the connection uses.
+mod ui_context;
+pub use ui_context::UI_CONTEXT_URI;
 
 // Commands' JSON Schemas on demand through model_reference, with the
 // server's restrictions (mitcad#1897).
@@ -56,6 +67,34 @@ pub use new_feature_defaults::new_feature_defaults;
 // (mitcad#2224): which calls use them, the refusal without the
 // preference, and the binding to the open design's project.
 pub mod print_library;
+// The live queries that run as model jobs, off the window's UI thread
+// (mitcad#2540).
+pub mod query_jobs;
+// The generated API reference for users and integrators (mitcad#2606):
+// HTML and Markdown pages from the reference, the schemas and the names.
+pub mod api_reference;
+// What each query is for, a sentence or two (mitcad#2636): the API
+// reference's query pages and model_reference's `purpose`.
+pub mod query_purposes;
+// model_import (mitcad#4405): a mesh or CAD file read into the design,
+// by path or as its bytes inline; both servers check the call here, and
+// write inline bytes to a private file with it (mitcad#4433).
+pub mod model_import;
+
+// model_export's plan (mitcad#689, mitcad#4333): the model command a call
+// runs, the same in both servers; here, where its tests run (mitcad#4444).
+pub mod export_plan;
+
+// The folders a server reads and writes files in, and the print imports'
+// sources read from them before the import (mitcad#4404): both servers'
+// rules, here where their tests run (mitcad#4488).
+pub mod print_import;
+pub mod workspace;
+
+// An example request of each query whose topic file has none
+// (mitcad#5594): the API reference's query pages and model_reference's
+// `example`.
+pub mod query_examples;
 
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -76,7 +115,114 @@ pub const IMAGE_INLINE_BYTES: u64 = catalog::SCREENSHOT_INLINE_BYTES;
 /// Resource containing the model's command and query reference.
 pub const COMMANDS_URI: &str = "mitcad://reference/commands";
 
-const COMMANDS_REFERENCE: &str = include_str!("../../model-api/src/commands.md");
+/// The reference's topic files (mitcad#5291), each one's name and text, in
+/// the order of `core/model-api/src/reference/README.md`; read one after
+/// another they are the reference. One literal `include_str!` per file, so
+/// that the tests that read the reference run again when a file changes
+/// (the test fingerprints count only literal paths).
+pub(crate) const REFERENCE_FILES: &[(&str, &str)] = &[
+    (
+        "core.md",
+        include_str!("../../model-api/src/reference/core.md"),
+    ),
+    (
+        "documents.md",
+        include_str!("../../model-api/src/reference/documents.md"),
+    ),
+    (
+        "parameters.md",
+        include_str!("../../model-api/src/reference/parameters.md"),
+    ),
+    (
+        "sketch-geometry.md",
+        include_str!("../../model-api/src/reference/sketch-geometry.md"),
+    ),
+    (
+        "sketch-projections.md",
+        include_str!("../../model-api/src/reference/sketch-projections.md"),
+    ),
+    (
+        "sketch-constraints.md",
+        include_str!("../../model-api/src/reference/sketch-constraints.md"),
+    ),
+    (
+        "sketch-3d.md",
+        include_str!("../../model-api/src/reference/sketch-3d.md"),
+    ),
+    (
+        "construction-measure.md",
+        include_str!("../../model-api/src/reference/construction-measure.md"),
+    ),
+    (
+        "solid-features.md",
+        include_str!("../../model-api/src/reference/solid-features.md"),
+    ),
+    (
+        "sweeps-surfaces.md",
+        include_str!("../../model-api/src/reference/sweeps-surfaces.md"),
+    ),
+    (
+        "dress-ups.md",
+        include_str!("../../model-api/src/reference/dress-ups.md"),
+    ),
+    (
+        "face-features.md",
+        include_str!("../../model-api/src/reference/face-features.md"),
+    ),
+    (
+        "holes-machine-elements.md",
+        include_str!("../../model-api/src/reference/holes-machine-elements.md"),
+    ),
+    (
+        "sheet-metal.md",
+        include_str!("../../model-api/src/reference/sheet-metal.md"),
+    ),
+    (
+        "assemblies.md",
+        include_str!("../../model-api/src/reference/assemblies.md"),
+    ),
+    (
+        "linked-designs.md",
+        include_str!("../../model-api/src/reference/linked-designs.md"),
+    ),
+    (
+        "drawing-views.md",
+        include_str!("../../model-api/src/reference/drawing-views.md"),
+    ),
+    (
+        "drawing-annotations.md",
+        include_str!("../../model-api/src/reference/drawing-annotations.md"),
+    ),
+    (
+        "import-export.md",
+        include_str!("../../model-api/src/reference/import-export.md"),
+    ),
+    (
+        "manufacturing.md",
+        include_str!("../../model-api/src/reference/manufacturing.md"),
+    ),
+    (
+        "printing.md",
+        include_str!("../../model-api/src/reference/printing.md"),
+    ),
+    (
+        "build.md",
+        include_str!("../../model-api/src/reference/build.md"),
+    ),
+    (
+        "app-and-agents.md",
+        include_str!("../../model-api/src/reference/app-and-agents.md"),
+    ),
+    (
+        "drafting.md",
+        include_str!("../../model-api/src/reference/drafting.md"),
+    ),
+];
+
+/// The whole reference, the topic files one after another.
+#[cfg(test)]
+static COMMANDS_REFERENCE: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| REFERENCE_FILES.iter().map(|(_, text)| *text).collect());
 
 /// The longest server instructions, in characters (mitcad#1506): Claude
 /// Code before v2.1.296 keeps only the first 2,048 and later versions the
@@ -207,6 +353,11 @@ struct Session<B> {
     /// ui_dialog, which the application allows only in a run started with
     /// --mcp-folder; never in the headless server.
     input_tools: bool,
+    /// Whether MitCad Cloud is available in the application (mitcad#3221):
+    /// off, the tools that exist only for it ([`catalog::CLOUD_TOOLS`])
+    /// are neither listed nor accepted. On by default, as the Cloud is
+    /// (mitcad#3094); the headless server never has them.
+    cloud_tools: bool,
     /// The resources the client subscribed to (live profile).
     subscriptions: BTreeSet<String>,
     /// The `comments` query's answer as the application last gave it
@@ -215,6 +366,12 @@ struct Session<B> {
     /// The guide step's state as the application last gave it (live
     /// profile, mitcad#2012): the `mitcad://ui-guide` resource.
     guide_step: Option<Value>,
+    /// The view's camera as the application last gave it (live profile,
+    /// mitcad#3224): the `mitcad://camera` resource.
+    camera: Option<Value>,
+    /// The working context as the application last gave it (live profile,
+    /// mitcad#4989): the `mitcad://ui-context` resource.
+    ui_context: Option<Value>,
 }
 
 impl<B: Backend> Session<B> {
@@ -229,9 +386,12 @@ impl<B: Backend> Session<B> {
             may_resolve_comments: false,
             may_use_print_libraries: false,
             input_tools: false,
+            cloud_tools: true,
             subscriptions: BTreeSet::new(),
             comments: None,
             guide_step: None,
+            camera: None,
+            ui_context: None,
         }
     }
 
@@ -272,12 +432,20 @@ impl<B: Backend> Session<B> {
     fn tools(&self) -> Vec<Value> {
         match self.profile {
             Profile::Headless => catalog::tools(),
-            Profile::Live if self.input_tools => {
+            Profile::Live => {
                 let mut tools = catalog::live_tools();
-                tools.extend(catalog::input_tools());
+                if !self.cloud_tools {
+                    tools.retain(|tool| {
+                        !tool["name"]
+                            .as_str()
+                            .is_some_and(|name| catalog::CLOUD_TOOLS.contains(&name))
+                    });
+                }
+                if self.input_tools {
+                    tools.extend(catalog::input_tools());
+                }
                 tools
             }
-            Profile::Live => catalog::live_tools(),
         }
     }
 
@@ -376,6 +544,8 @@ impl<B: Backend> Session<B> {
                         if live {
                             resources.push(comments::resource());
                             resources.push(ui_guide::resource());
+                            resources.push(camera::resource());
+                            resources.push(ui_context::resource());
                         }
                         // The guides mirrored (mitcad#1508).
                         resources.extend(guide::resources());
@@ -392,6 +562,8 @@ impl<B: Backend> Session<B> {
                         if uri != COMMANDS_URI
                             && uri != COMMENTS_URI
                             && uri != UI_GUIDE_URI
+                            && uri != CAMERA_URI
+                            && uri != UI_CONTEXT_URI
                             && guide::read(uri).is_none()
                         {
                             return Dispatch::response(error(
@@ -401,8 +573,9 @@ impl<B: Backend> Session<B> {
                             ));
                         }
                         // The reference and the guides never change while
-                        // connected; the comments (mitcad#1119) and the
-                        // guide step (mitcad#2012) notify.
+                        // connected; the comments (mitcad#1119), the guide
+                        // step (mitcad#2012), the camera (mitcad#3224) and
+                        // the working context (mitcad#4989) notify.
                         if method == "resources/subscribe" {
                             self.subscriptions.insert(uri.to_owned());
                         } else {
@@ -437,6 +610,14 @@ impl<B: Backend> Session<B> {
                         if live && uri == UI_GUIDE_URI {
                             let state = self.guide_step.clone().unwrap_or_else(ui_guide::idle);
                             return Dispatch::response(success(id, ui_guide::contents(&state)));
+                        }
+                        if live && uri == CAMERA_URI {
+                            let state = self.camera.clone().unwrap_or_else(camera::idle);
+                            return Dispatch::response(success(id, camera::contents(&state)));
+                        }
+                        if live && uri == UI_CONTEXT_URI {
+                            let state = self.ui_context.clone().unwrap_or_else(ui_context::idle);
+                            return Dispatch::response(success(id, ui_context::contents(&state)));
                         }
                         if let Some(contents) = guide::read(uri) {
                             return Dispatch::response(success(id, contents));
@@ -597,8 +778,22 @@ fn mcp_defaults(name: &str, arguments: &Value) -> Value {
     {
         query.insert("measures".to_owned(), json!(true));
     }
+    // A drafting space read by a window in pages for agents (mitcad#4751):
+    // a window over a space of a million entities would not fit a response.
+    if name == "model_query"
+        && let Some(query) = arguments.get_mut("query").and_then(Value::as_object_mut)
+        && query.get("query").and_then(Value::as_str) == Some("drafting_query")
+        && !query.contains_key("limit")
+    {
+        query.insert("limit".to_owned(), json!(DRAFTING_QUERY_LIMIT));
+    }
     arguments
 }
+
+/// The entities `drafting_query` gives an agent when it asks no `limit`
+/// (mitcad#4751): the answer's `total` says how many there are, and
+/// `offset` reads the next page.
+pub(crate) const DRAFTING_QUERY_LIMIT: usize = 500;
 
 /// A refused `model_command` that misses fields gets the reference of its
 /// feature type or command (mitcad#714).
@@ -739,6 +934,37 @@ impl LiveSession {
             .then(|| comments::updated(UI_GUIDE_URI))
     }
 
+    /// The view's camera (mitcad#3224): what `resources/read` of
+    /// `mitcad://camera` returns from now on. The application gives it at
+    /// most once per drawn frame; when it differs from the last one and the
+    /// client subscribed to the resource, the
+    /// `notifications/resources/updated` message to send it.
+    pub fn set_camera(&mut self, state: Value) -> Option<Value> {
+        let session = &mut self.session;
+        if session.camera.as_ref() == Some(&state) {
+            return None;
+        }
+        session.camera = Some(state);
+        (session.phase == Phase::Ready && session.subscriptions.contains(CAMERA_URI))
+            .then(|| comments::updated(CAMERA_URI))
+    }
+
+    /// The working context (mitcad#4989): what `resources/read` of
+    /// `mitcad://ui-context` returns from now on, the context of the design
+    /// the connection uses (its idle context without a design). When it
+    /// differs from the last one and the client subscribed to the resource,
+    /// the `notifications/resources/updated` message to send it; the same
+    /// context again sends nothing.
+    pub fn set_ui_context(&mut self, state: Value) -> Option<Value> {
+        let session = &mut self.session;
+        if session.ui_context.as_ref() == Some(&state) {
+            return None;
+        }
+        session.ui_context = Some(state);
+        (session.phase == Phase::Ready && session.subscriptions.contains(UI_CONTEXT_URI))
+            .then(|| comments::updated(UI_CONTEXT_URI))
+    }
+
     /// The user's preference Preferences › AI Assistants › Agents may resolve
     /// comments (mitcad#1119): off, `resolve_comment` is refused.
     pub fn set_may_resolve_comments(&mut self, allowed: bool) {
@@ -757,6 +983,13 @@ impl LiveSession {
     /// run started with --mcp-folder, not the chat's own connection).
     pub fn set_input_tools(&mut self, allowed: bool) {
         self.session.input_tools = allowed;
+    }
+
+    /// Whether MitCad Cloud is available in the application (mitcad#3221):
+    /// off, the tools that exist only for it (cloud_publish_suggest) are
+    /// left out of the tool list and refused as unknown tools.
+    pub fn set_cloud_tools(&mut self, available: bool) {
+        self.session.cloud_tools = available;
     }
 
     /// Wrap the application's result and release the pending request ID.
@@ -1152,7 +1385,7 @@ fn bounded_response(response: Value) -> Value {
         let message = if applied == Some(true) {
             "The operation was applied, but its result exceeds the 8 MiB response limit. Do not retry it; query smaller parts of the document."
         } else {
-            "The result exceeds the 8 MiB response limit. Request a smaller result."
+            "The result exceeds the 8 MiB response limit. Request a smaller result: read the faces or edges of a large body in pages with offset and limit, or narrow the query with its filters."
         };
         let mut compact = json!({
             "error": message,
@@ -1186,8 +1419,18 @@ fn bounded_response(response: Value) -> Value {
 }
 
 #[cfg(test)]
+mod api_reference_tests;
+#[cfg(test)]
 mod guide_tests;
+#[cfg(test)]
+mod model_import_tests;
+#[cfg(test)]
+mod print_import_tests;
+#[cfg(test)]
+mod reference_files_tests;
 #[cfg(test)]
 mod reference_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod ui_context_tests;

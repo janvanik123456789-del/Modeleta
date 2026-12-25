@@ -64,7 +64,15 @@ SheetSizeRows::SheetSizeRows(QFormLayout* form, const QString& sizeName) : m_for
 void SheetSizeRows::linkOrientation(QComboBox* orientation) {
   m_orientation = orientation;
   QObject::connect(m_size, &QComboBox::currentIndexChanged, orientation, [size = m_size, orientation] {
-    orientation->setEnabled(size->currentData().toString() != kCustom);
+    const QString chosen = size->currentData().toString();
+    orientation->setEnabled(chosen != kCustom);
+    // The format's usual way up (A4 upright, the others lying), to be changed after if wanted.
+    if (chosen != kCustom) {
+      const int usual = orientation->findData(chosen == QStringLiteral("A4") ? QStringLiteral("portrait") : QStringLiteral("landscape"));
+      if (usual >= 0) {
+        orientation->setCurrentIndex(usual);
+      }
+    }
   });
   update();
 }

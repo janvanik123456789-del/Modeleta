@@ -1,5 +1,8 @@
 #pragma once
 
+#include <gp_Ax1.hxx>
+#include <gp_Dir.hxx>
+
 // SPDX-License-Identifier: MIT
 //
 // The 3D view: a native window holding an OCCT V3d_View.
@@ -12,6 +15,9 @@
 // right zooms (drag up comes closer), the wheel zooms at the cursor
 // and the left button alone never navigates.
 
+#include <QJsonObject>
+#include <QImage>
+#include <QElapsedTimer>
 #include <QJsonArray>
 #include <QPoint>
 #include <QJsonValue>
@@ -24,6 +30,7 @@
 
 #include <AIS_InteractiveObject.hxx>
 #include <QSet>
+#include <gp_Ax2.hxx>
 #include <gp_Pnt.hxx>
 #include <gp_Trsf.hxx>
 #include <QDeadlineTimer>
@@ -127,12 +134,21 @@ public:
     std::vector<NgPickedGeometry> picked_geometry() const;
     // The middle of the bounding box of the shown bodies with these uids (all shown bodies when the list is empty); false when nothing is shown.
     bool shown_center(const QStringList &uids, std::array<double, 3> &center) const;
+    // The direction from the part toward the eye; false before the window is set up.
+    bool toward_eye(std::array<double, 3> &eye) const;
+    bool screen_up(std::array<double, 3> &up) const;
+    // Of the body the picked edge `from`-`to` belongs to: the normal of the largest flat face that runs along the edge and is seen nearly
+    // square (within 15 degrees of `eye`, either side). False when there is none.
+    bool facing_normal(const std::array<double, 3> &eye, const std::array<double, 3> &from, const std::array<double, 3> &to,
+                       std::array<double, 3> &normal) const;
     // While a dialog collects several elements, every click adds to the picks (as Ctrl + click does).
     void set_chain_picking(bool on) { chain_picking_ = on; if (!on) { mixed_picking_ = false; } }
     // With it a chain takes elements of any kind (edges, then a face), not only the kind of its first element (Hole).
     void set_mixed_picking(bool on) { mixed_picking_ = on; }
     // A command asks for a point or an axis: a click takes a vertex before the edge and the face it lies on.
     void set_point_first(bool on) { point_first_ = on; }
+    // Insert Part: a left click names the place under the cursor and picks nothing.
+    void set_placing(bool on) { placing_ = on; }
     // While a constraint waits for its elements, a hole, a cylinder or a cone under the cursor shows its imaginary axis (the classic dash-dot line).
     void set_axis_hover(bool on);
     // While a projection waits for its elements, a click in the sketch view picks bodies' elements, not sketch points.
@@ -180,8 +196,16 @@ public:
     void set_appearance_wheel(bool on) { appearance_wheel_ = on; }
     // Move or Copy: arrows and rings (OCCT's manipulator) on the bodies of these uids, or on everything placed by these
     // top components; the picture follows the drag and the places given, the design is not touched.
-    void move_begin(const QSet<QString> &bodies, const QSet<QString> &tops);
+    // The handles of a component held by constraints: their frame and which arrows and rings it has.
+    struct MoveLimit {
+        gp_Ax2 frame;
+        std::array<bool, 3> arrows{}, rings{};
+    };
+    void move_begin(const QSet<QString> &bodies, const QSet<QString> &tops, const MoveLimit *limit = nullptr);
     void move_end();
+    // The same handles only to look at, one set for every component that can move (they are not dragged).
+    void show_freedom_marks(const std::vector<MoveLimit> &limits);
+    void clear_freedom_marks();
     void move_handles(bool shown);
     void move_place(const gp_Trsf &motion);
     void move_place_each(const QHash<QString, gp_Trsf> &by_top);
@@ -254,10 +278,14 @@ public:
     bool compass() const { return compass_; }
     Style style() const { return style_; }
     Tool tool() const { return tool_; }
+    // The occurrence of the origin plane construction_at last found (instances of one part share the plane's uid).
+    QString construction_occurrence() const { return construction_occurrence_; }
 
     // The construction elements of the part (points, planes, axes made with the Wireframe bar), drawn over the model.
     struct ConstructionItem {
         QString uid;                   // the kernel's feature: a click on it names it
+        QString top;                   // of an assembly: the occurrence at the top it stands in (a move carries it)
+        QString occurrence;            // of an assembly's origin plane: the names of the occurrences down to its part
         QString kind;                  // "point", "plane", "axis" or "frame" (an axis system: a is the origin, b the X axis, c the Y axis)
         double a[3] = {0, 0, 0};       // a point; a plane's or an axis's origin
         double b[3] = {1, 0, 0};       // a plane's x axis; an axis's direction
@@ -292,8 +320,42 @@ public:
         bool refused = false;  // red: a point left out of a plane
     };
     void set_measure_marks(std::vector<MeasureMark> marks);
+    // A constraint's symbol in the picture: at each element it holds, on the placement it stands in; `whole` names a
+    // component at the top instead (a Fix), marked at its middle. {} takes them off.
+    struct ConstraintMark {
+        std::vector<std::pair<QString, QJsonObject>> elements;   // occurrence ("Valec:1") and the kernel's geometry
+        QString whole;                                            // the occurrence uid of a fixed component
+        QImage symbol;
+        QString text;                                             // the distance or angle it holds
+        bool broken = false;
+    };
+    void set_constraint_marks(std::vector<ConstraintMark> marks);
     // The envelope of the measured bodies as a see-through body; a null shape takes it off.
     void set_envelope_body(const TopoDS_Shape &body);
+    // The common volume of two placed bodies (Interference Check), by body uid and occurrence path; a null shape when there is none.
+    TopoDS_Shape clash_shape(const QString &uid_a, const QString &path_a, const QString &uid_b, const QString &path_b) const;
+    void clear_clash();
+    // Section Analysis: the bodies shown are cut at the plane (what lies toward its normal goes), the cut faces hatched; the
+    // plane is drawn with an arrow that drags it.
+    // `handles`: with the plane, its arrow and ring (while the panel is open).
+    void set_section(const gp_Pnt &origin, const gp_Dir &normal, const gp_Dir &turn_axis, bool handles);
+    void hatch_section();   // the cut faces filled and hatched, once the plane rests
+    void clear_section();
+    bool section_plane(gp_Pnt &origin, gp_Dir &normal) const;
+    QPoint section_arrow_middle() const;   // where the arrow stands in the widget
+    QPoint section_ring_handle() const;    // where an end of the turning ring stands
+    bool model_box(gp_Pnt &low, gp_Pnt &high) const;
+    std::vector<gp_Ax1> hole_axes() const;   // the axes of the round holes of the bodies shown
+    double model_length(int pixels) const;   // what so many pixels of the view span in the model
+    // Where two parts touch: faces lying on one another (the same plane or cylinder), found between the bodies shown.
+    struct Contact {
+        QString a, b;         // the two placements, by their names
+        double area = 0;      // mm²
+        TopoDS_Shape faces;
+    };
+    std::vector<Contact> find_contacts() const;
+    // Over everything: common volumes red, touching faces green; one shape or a compound of many.
+    void show_interference(const TopoDS_Shape &shape, bool contact);
     // The planes fitted through picked points, see-through; a null shape takes them off.
     void set_plane_body(const TopoDS_Shape &body);
     // The direction from the model to the eye.
@@ -417,8 +479,13 @@ public:
     // While a measure window is open, a click picks an element of any kind (up to two stay lit), not only one kind as a chain does.
     void set_measure_picking(bool on) { measure_picking_ = on; }
 
+    // What View > Show / Hide leaves out of the picture (set_hidden_kinds).
+    enum HiddenKind { HideOriginPlanes = 1, HidePlanes = 2, HideWireframe = 4, HideSurfaces = 8, HideConstraintMarks = 16 };
+
 public slots:
     void fit_all();
+    // Moves the camera by a rigid motion (row-major 4 x 4): a picture drawn in other coordinates stays where it was on the screen.
+    void carry_camera(const std::array<double, 16> &motion);
 
     // Selects a body by its kernel uid in the picture (the tree asked); "" clears the selection.
     // Does not emit body_picked.
@@ -489,6 +556,11 @@ public slots:
     QString debug_timing();
     void sync_size();
     QSize picture_size() const;   // the size OCCT draws at, in device pixels
+    // Every plane, the wireframe or the surfaces left out of the picture at once; the model is not touched.
+    void set_hidden_kinds(int kinds);
+    // What set_hidden_kinds leaves out, as the tree knows it, so that its rows are grey: wireframe and plane uids, body and
+    // feature uids, and "ctxbody:<name>" for the rows of an assembly's parts.
+    QSet<QString> names_hidden_by_kind() const;
     void set_frames_shown(bool shown);               // the axis systems drawn or not (Measure still reads them)
 
     // The sketcher's face of the view: looking straight at the plane, the left button's clicks and the
@@ -510,6 +582,7 @@ public slots:
                            const std::vector<NgSketchCurve> &selected = {});
 
 signals:
+    void place_clicked(double x, double y, double z);
     // The view gave the left button tool back on its own (Esc, or the
     // end of a Zoom Area) - the menu unchecks its action then.
     void tool_done();
@@ -519,6 +592,12 @@ signals:
     void move_cancelled();
     // Ctrl + wheel over a face while the Appearance panel is open: steps up or down.
     void face_wheel(const QString &body, const QString &face, int steps);
+    // The section's arrow dragged: how far along the plane's normal since the button went down.
+    void section_drag_started();
+    void section_dragged(double delta);
+    // Its ring dragged: how many degrees about the turning axis since the button went down.
+    void section_turn_started();
+    void section_turned(double degrees);
 
     void end_mark_picked(int index);
     // The cursor came over a point, axis or plane of the wireframe (its uid), or left it ("").
@@ -594,6 +673,7 @@ private:
     void display_construction(bool keep_curves = false);
     // The wireframe element under a click (a point, then an axis, then a plane), by what is drawn on screen: they lie over
     // the solids, so they are chosen by their picture, not by their depth.
+    mutable QString construction_occurrence_;
     QString construction_at(const QPoint &pos) const;
     mutable QString frame_picked_;   // the axis system the last pick landed on, and which of its axes
     mutable int frame_axis_ = -1;
@@ -619,6 +699,7 @@ private:
     bool plane_hover_ = false;
     bool mixed_picking_ = false;
     bool point_first_ = false;
+    bool placing_ = false;
     bool click_tracking_ = true;   // the place under the cursor is kept as it moves, for the commands that need where a face was clicked
 
     // The orbit turns the camera about the middle of the part (the centre of what the bodies
@@ -646,6 +727,8 @@ private:
     double click_ray_o_[3] = {0, 0, 0};
     double click_ray_d_[3] = {0, 0, 1};
     std::vector<MeasureMark> measure_marks_;
+    std::vector<ConstraintMark> constraint_marks_;
+    void display_constraint_marks();
     TopoDS_Shape envelope_body_;
     TopoDS_Shape plane_body_;
     std::vector<MeasureMark> kept_marks_;
@@ -656,6 +739,15 @@ private:
     bool appearance_wheel_ = false;
     gp_Pnt move_pivot_{0, 0, 0};
     double move_reach_ = 10.0;
+    gp_Ax2 move_frame_;   // the directions of the handles
+    void draw_section();
+    double section_parameter(const QPoint &pos) const;
+    bool on_section_arrow(const QPoint &pos) const;
+    bool on_section_ring(const QPoint &pos) const;
+    double section_bearing(const QPoint &pos) const;
+    void drop_section_marks(bool fill_only);
+    bool section_dragging_ = false, section_turning_ = false;
+    double section_drag_start_ = 0;
     bool move_dragging_handle_ = false;
     QDeadlineTimer hold_picture_{0};
     std::vector<NgBody> context_;   // the bodies around the part (the product's others), read-only
@@ -674,6 +766,9 @@ private:
     bool perspective_ = false;
     bool compass_ = true;
     bool datum_planes_ = false;
+    int hidden_kinds_ = 0;           // HiddenKind bits
+    bool hidden_by_kind(const NgBody &body) const;
+    bool hidden_by_kind(const ConstructionItem &item) const;
     std::vector<std::array<double, 3>> end_marks_;
     QString hover_construct_;        // the wireframe element under the cursor, lit before the click
     void hover_construction(const QString &uid);
@@ -688,6 +783,13 @@ private:
     NgSelectionSettings selection_;
     NgChordTracker chords_;                      // what the buttons mean now (NgChords.hpp)
     NgNavAction nav_ = NgNavAction::None;        // the navigation chord in flight
+    // How smoothly a drag of the picture ran, for the log: its steps, what they took, and how long it lasted.
+    struct {
+        int steps = 0, paints = 0;
+        double total_ms = 0.0, worst_ms = 0.0, paint_ms = 0.0;
+        QElapsedTimer since;
+    } drag_stats_;
+    void log_drag();
     QPoint last_pos_;
     QPoint press_pos_;               // where the left button went down
     bool sketch_press_ = false;      // the left button went down while sketching

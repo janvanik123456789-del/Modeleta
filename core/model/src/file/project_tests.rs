@@ -186,6 +186,55 @@ fn missing_and_damaged_data_fail_the_base_feature() {
     assert_eq!(plain.to_json(), v3);
 }
 
+#[cfg(unix)]
+#[test]
+fn atomic_replace_preserves_private_and_group_writable_modes() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = scratch("permissions");
+    let path = root.join("design.mitcad");
+    write_atomically(&path, b"new design").unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+
+    for mode in [0o600, 0o660] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        write_atomically(&path, b"saved").unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            mode
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"saved");
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn atomic_write_leaves_an_existing_temporary_entry_alone() {
+    use std::fs;
+    use std::sync::atomic::AtomicU64;
+
+    let root = scratch("temporary-entry");
+    let path = root.join("design.mitcad");
+    let occupied = root.join(format!(".design.mitcad.{}.0.tmp", std::process::id()));
+    fs::write(&occupied, b"original").unwrap();
+    project::write_atomically_numbered(&path, b"saved", &AtomicU64::new(0)).unwrap();
+    assert_eq!(fs::read(&occupied).unwrap(), b"original");
+    assert_eq!(fs::read(&path).unwrap(), b"saved");
+
+    // A failed replacement cleans up only the temporary file it created.
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(project::write_atomically_numbered(&path, b"failed", &AtomicU64::new(0)).is_err());
+    assert_eq!(fs::read(&occupied).unwrap(), b"original");
+    assert!(
+        !root
+            .join(format!(".design.mitcad.{}.1.tmp", std::process::id()))
+            .exists()
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn newer_versions_are_refused() {
     let doc = with_bases();
@@ -289,7 +338,7 @@ fn init_keeps_what_is_there() {
     );
     assert_eq!(
         std::fs::read_to_string(dir.join(".gitignore")).unwrap(),
-        "build/\n.mitcad/cache/\n.mitcad/local/\n.*.tmp\n"
+        "build/\n.mitcad/cache/\n.mitcad/local/\n.*.tmp\n*.points/\n"
     );
     assert_eq!(
         std::fs::read_to_string(dir.join(".gitattributes")).unwrap(),
@@ -344,7 +393,7 @@ fn init_brings_older_attributes_up_to_date() {
         older.replace(
             "*.mitcad   text eol=lf",
             "*.mitcad text eol=lf merge=binary"
-        )
+        ) + ".mitcad/drafting/** binary\n"
     );
     let (_, written) = Project::init(&dir).unwrap();
     assert!(written.is_empty());
@@ -353,7 +402,8 @@ fn init_brings_older_attributes_up_to_date() {
     Project::init(&dir).unwrap();
     assert_eq!(
         std::fs::read_to_string(dir.join(".gitattributes")).unwrap(),
-        "*.mitcad diff=mitcad\n*.mitcad text eol=lf merge=binary\n.mitcad/brep/** binary\n"
+        "*.mitcad diff=mitcad\n*.mitcad text eol=lf merge=binary\n.mitcad/brep/** binary\n\
+         .mitcad/drafting/** binary\n"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -438,6 +488,109 @@ fn linked_components_read_their_data_from_their_project() {
     // The part's block and its three base feature bodies.
     assert_eq!(names.len(), 4, "{names:?}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn save_as_in_another_project_folder_keeps_the_original_link() {
+    use crate::drawing::def::{Drawing, DrawingSheet, DrawingUid};
+    use crate::ids::ComponentUid;
+    use crate::{BookDrawing, DrawingBook};
+
+    let root = scratch("save-as-link");
+    Project::init(&root).unwrap();
+    let old_folder = root.join("old");
+    let old_part = old_folder.join("part.mitcad");
+    let old_assembly = old_folder.join("assembly.mitcad");
+    let new_folder = root.join("new");
+    let new_part = new_folder.join("part.mitcad");
+    let new_assembly = new_folder.join("assembly.mitcad");
+    let mut source = with_bases();
+    let drawing = source
+        .add_drawing(Drawing {
+            uid: DrawingUid(0),
+            name: "Part drawing".to_owned(),
+            component: ComponentUid::ROOT,
+            sheets: vec![DrawingSheet::new("Sheet1").into()],
+            revisions: Vec::new(),
+            exported: 0,
+            defaults: Default::default(),
+            cut_sheet: None,
+            drafting: Default::default(), hatch_materials: Default::default() })
+        .unwrap();
+    source.save_file(&old_part, FileFormat::Auto).unwrap();
+    block().doc.save_file(&new_part, FileFormat::Auto).unwrap();
+
+    let mut assembly = Document::new(MockKernel::default());
+    assembly
+        .insert_component(
+            "part.mitcad",
+            &crate::document::InsertOptions {
+                link: true,
+                base: Some(old_folder),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assembly
+        .set_drawing_book(DrawingBook {
+            drawings: vec![BookDrawing {
+                source: Some("part.mitcad".to_owned()),
+                drawing,
+                name: "Part drawing".to_owned(),
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    let original = assembly.save_file(&old_assembly, FileFormat::Auto).unwrap();
+    let uid = assembly.link_states(None)[0].component;
+    assembly.rename_component(uid, "Linked part").unwrap();
+    let stamp = SaveStamp::now();
+
+    let blocked = root.join("blocked/assembly.mitcad");
+    std::fs::create_dir_all(&blocked).unwrap();
+    assert!(
+        assembly
+            .save_file_as_previewed(&old_assembly, &blocked, FileFormat::Auto, &stamp, None)
+            .is_err()
+    );
+    assert_eq!(assembly.link_states(None)[0].path, "part.mitcad");
+    assert_eq!(
+        assembly.drawing_book().drawings[0].source.as_deref(),
+        Some("part.mitcad")
+    );
+    assert_eq!(assembly.link_states(None)[0].file.as_ref(), Some(&old_part));
+
+    assembly
+        .save_file_as_previewed(&old_assembly, &new_assembly, FileFormat::Auto, &stamp, None)
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&old_assembly).unwrap(), original);
+    assert_eq!(assembly.link_states(None)[0].path, "../old/part.mitcad");
+    assert_eq!(assembly.link_states(None)[0].file.as_ref(), Some(&old_part));
+    assert!(assembly.undo().is_some());
+    assert_eq!(assembly.link_states(None)[0].file.as_ref(), Some(&old_part));
+    assert_eq!(
+        assembly.drawing_book().drawings[0].source.as_deref(),
+        Some("../old/part.mitcad")
+    );
+    assert!(assembly.redo().is_some());
+    assert_eq!(assembly.link_states(None)[0].file.as_ref(), Some(&old_part));
+
+    let mut reopened = Document::load_design(&new_assembly, MockKernel::default()).unwrap();
+    assert_eq!(reopened.link_states(None)[0].file.as_ref(), Some(&old_part));
+    let entries = reopened.drawing_book_entries(&reopened.drawing_book_sources(None));
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, "Part drawing");
+    assert_eq!(entries[0].sheets, 1);
+    assert_eq!(entries[0].problem, None);
+    assert_eq!(bodies(&mut reopened).len(), 4);
+    source.delete_feature(FeatureUid(3), false).unwrap();
+    source.save_file(&old_part, FileFormat::Auto).unwrap();
+    assert_eq!(
+        reopened.update_link(Some(uid), None).unwrap().updated,
+        [uid]
+    );
+    assert_eq!(bodies(&mut reopened).len(), 2);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -542,7 +695,7 @@ fn a_rename_is_tried_again_while_another_program_holds_the_file() {
     let transient = |e: &io::Error| e.raw_os_error() == Some(32);
     // Free after three tries.
     let tries = Cell::new(0);
-    let result = super::project::retrying(
+    let result: io::Result<()> = super::project::retrying(
         || {
             tries.set(tries.get() + 1);
             if tries.get() < 4 {
@@ -559,7 +712,7 @@ fn a_rename_is_tried_again_while_another_program_holds_the_file() {
     // Held for good: it gives up after its patience.
     let tries = Cell::new(0);
     let start = std::time::Instant::now();
-    let result = super::project::retrying(
+    let result: io::Result<()> = super::project::retrying(
         || {
             tries.set(tries.get() + 1);
             Err(locked())
@@ -568,10 +721,15 @@ fn a_rename_is_tried_again_while_another_program_holds_the_file() {
         Duration::from_millis(100),
     );
     assert_eq!(result.unwrap_err().raw_os_error(), Some(32));
-    assert!(tries.get() > 1 && start.elapsed() < Duration::from_secs(1));
+    assert!(tries.get() > 1);
+    mitcad_test_time::assert_within(
+        "giving up after the patience",
+        start.elapsed(),
+        Duration::from_secs(1),
+    );
     // Another error is not tried again.
     let tries = Cell::new(0);
-    let result = super::project::retrying(
+    let result: io::Result<()> = super::project::retrying(
         || {
             tries.set(tries.get() + 1);
             Err(io::Error::from(io::ErrorKind::NotFound))
@@ -604,4 +762,279 @@ fn references_are_read_without_loading() {
         brep_references(&damaged),
         Err(FileError::Invalid(_))
     ));
+}
+
+/// Windows' file system steps on this one (mitcad#4218): the first tries of
+/// a step fail with an os error (5, access denied, unless said), as a sync
+/// client or a virus scanner holding the file or its folder makes them.
+struct RefusingSteps {
+    windows: bool,
+    patience: std::time::Duration,
+    error: i32,
+    open_refusals: std::cell::Cell<u32>,
+    create_refusals: std::cell::Cell<u32>,
+    rename_refusals: std::cell::Cell<u32>,
+    creates: std::cell::Cell<u32>,
+    renames: std::cell::Cell<u32>,
+}
+
+impl RefusingSteps {
+    fn new(open: u32, create: u32, rename: u32, patience_ms: u64) -> Self {
+        Self {
+            windows: true,
+            patience: std::time::Duration::from_millis(patience_ms),
+            error: 5,
+            open_refusals: open.into(),
+            create_refusals: create.into(),
+            rename_refusals: rename.into(),
+            creates: 0.into(),
+            renames: 0.into(),
+        }
+    }
+
+    fn refused(&self, refusals: &std::cell::Cell<u32>) -> Option<io::Error> {
+        let left = refusals.get();
+        (left > 0).then(|| {
+            refusals.set(left - 1);
+            io::Error::from_raw_os_error(self.error)
+        })
+    }
+}
+
+impl project::WriteSteps for RefusingSteps {
+    fn open_existing(&self, path: &Path) -> io::Result<()> {
+        match self.refused(&self.open_refusals) {
+            Some(error) => Err(error),
+            None => project::WriteSteps::open_existing(&project::FileSystem, path),
+        }
+    }
+
+    fn create_new(&self, path: &Path) -> io::Result<std::fs::File> {
+        self.creates.set(self.creates.get() + 1);
+        match self.refused(&self.create_refusals) {
+            Some(error) => Err(error),
+            None => project::WriteSteps::create_new(&project::FileSystem, path),
+        }
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.renames.set(self.renames.get() + 1);
+        match self.refused(&self.rename_refusals) {
+            Some(error) => Err(error),
+            None => project::WriteSteps::rename(&project::FileSystem, from, to),
+        }
+    }
+
+    fn windows(&self) -> bool {
+        self.windows
+    }
+
+    fn patience(&self) -> std::time::Duration {
+        self.patience
+    }
+}
+
+fn write_with(path: &Path, data: &[u8], steps: &RefusingSteps) -> io::Result<()> {
+    use std::sync::atomic::AtomicU64;
+    project::write_atomically_with(path, data, &AtomicU64::new(0), steps)
+}
+
+#[test]
+fn a_save_on_a_share_waits_while_the_temporary_file_and_the_rename_are_refused() {
+    let root = scratch("share-refuses-a-while");
+    let path = root.join("design.mitcad");
+    std::fs::write(&path, b"old").unwrap();
+    // Access denied on the temporary file's create and on the rename over
+    // the design, three times each, as a sync client holding them does.
+    let steps = RefusingSteps::new(3, 3, 3, 5000);
+    project::check_writable_with(&path, &steps).unwrap();
+    write_with(&path, b"new", &steps).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    assert_eq!((steps.creates.get(), steps.renames.get()), (4, 4));
+    // A sharing violation (os error 32) the same way, and a new file.
+    let steps = RefusingSteps {
+        error: 32,
+        ..RefusingSteps::new(0, 2, 2, 5000)
+    };
+    let other = root.join("other.mitcad");
+    write_with(&other, b"other", &steps).unwrap();
+    assert_eq!(std::fs::read(&other).unwrap(), b"other");
+    assert_eq!(files(&root), ["design.mitcad", "other.mitcad"]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_refused_save_names_its_step_and_cause_and_leaves_the_file_whole() {
+    let root = scratch("share-refuses");
+    let path = root.join("design.mitcad");
+    std::fs::write(&path, b"old").unwrap();
+    let message = |result: io::Result<()>| result.unwrap_err().to_string();
+
+    // The folder refuses the temporary file for good.
+    let steps = RefusingSteps::new(0, u32::MAX, 0, 100);
+    let text = message(write_with(&path, b"new", &steps));
+    assert!(
+        text.starts_with(
+            "could not create the temporary file beside it: access was denied for more than 1 \
+             seconds: the folder may not allow new files in it ("
+        ),
+        "{text}"
+    );
+    assert!(steps.creates.get() > 1, "tried again");
+    assert_eq!(steps.renames.get(), 0);
+
+    // The rename over the design is refused for good.
+    let steps = RefusingSteps::new(0, 0, u32::MAX, 100);
+    let text = message(write_with(&path, b"new", &steps));
+    assert!(
+        text.starts_with(
+            "could not replace it with the temporary file written beside it: access was denied \
+             for more than 1 seconds: another program, such as a sync client or a virus scanner, \
+             may hold the file open, or the folder's permissions may not allow replacing it ("
+        ),
+        "{text}"
+    );
+    assert!(steps.renames.get() > 1, "tried again");
+
+    // A new file's rename, held by another program.
+    let steps = RefusingSteps {
+        error: 32,
+        ..RefusingSteps::new(0, 0, u32::MAX, 100)
+    };
+    let text = message(write_with(&root.join("new.mitcad"), b"new", &steps));
+    assert!(
+        text.starts_with(
+            "could not give the temporary file written beside it its name: another program held \
+             the file open for more than 1 seconds ("
+        ),
+        "{text}"
+    );
+
+    // Opening the design for writing is refused for good.
+    let steps = RefusingSteps::new(u32::MAX, 0, 0, 100);
+    let text = message(project::check_writable_with(&path, &steps));
+    assert!(
+        text.starts_with(
+            "could not open it for writing: access was denied for more than 1 seconds: another \
+             program, such as a sync client or a virus scanner, may hold the file open, or its \
+             permissions may not allow writing it ("
+        ),
+        "{text}"
+    );
+
+    // Whole or not at all: the design as it was, no temporary file left.
+    assert_eq!(std::fs::read(&path).unwrap(), b"old");
+    assert_eq!(files(&root), ["design.mitcad"]);
+
+    // Elsewhere than on Windows the same error is the system's, at once.
+    let steps = RefusingSteps {
+        windows: false,
+        ..RefusingSteps::new(0, u32::MAX, 0, 5000)
+    };
+    let text = message(write_with(&path, b"new", &steps));
+    assert_eq!(
+        text,
+        format!(
+            "could not create the temporary file beside it: {}",
+            io::Error::from_raw_os_error(5)
+        )
+    );
+    assert_eq!(steps.creates.get(), 1);
+    assert_eq!(std::fs::read(&path).unwrap(), b"old");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_read_only_design_is_refused_at_once_on_windows() {
+    let root = scratch("read-only");
+    let path = root.join("design.mitcad");
+    std::fs::write(&path, b"old").unwrap();
+    let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&path, permissions.clone()).unwrap();
+
+    let steps = RefusingSteps::new(0, 0, 0, 5000);
+    let text = project::check_writable_with(&path, &steps)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(text, "could not open it for writing: the file is read-only");
+    let text = write_with(&path, b"new", &steps).unwrap_err().to_string();
+    assert_eq!(
+        text,
+        "could not replace it with the temporary file written beside it: the file is read-only"
+    );
+    assert_eq!(steps.renames.get(), 0);
+    assert_eq!(std::fs::read(&path).unwrap(), b"old");
+    assert_eq!(files(&root), ["design.mitcad"]);
+
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    std::fs::set_permissions(&path, permissions).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn shown_paths_have_the_systems_separators() {
+    // Qt's path of a Windows share (mitcad#4218).
+    assert_eq!(
+        project::native_separators("//QNAS/QSyncFolder/Work/Cap.mitcad", true),
+        r"\\QNAS\QSyncFolder\Work\Cap.mitcad"
+    );
+    assert_eq!(
+        project::native_separators("C:/Users/me/design.mitcad", true),
+        r"C:\Users\me\design.mitcad"
+    );
+    // A verbatim path keeps its '/', and other systems theirs.
+    assert_eq!(
+        project::native_separators(r"\\?\C:\a/b.mitcad", true),
+        r"\\?\C:\a/b.mitcad"
+    );
+    assert_eq!(
+        project::native_separators("/home/me/design.mitcad", false),
+        "/home/me/design.mitcad"
+    );
+}
+
+/// Display States (mitcad#5530) are the design's: in a project they stay in
+/// the versioned file while the display itself goes to the user's own file,
+/// so another user, who has no such file, opens the design with them and
+/// recalls the same display.
+#[test]
+fn display_states_stay_in_the_design_in_a_project() {
+    let dir = scratch("display-states");
+    let root = dir.join("project");
+    Project::init(&root).unwrap();
+    let mut doc = with_bases();
+    let path = root.join("bracket.mitcad");
+    let isolated = vec![crate::document::Isolated {
+        body: Some("F2.b0".parse().unwrap()),
+        occurrence: String::new(),
+    }];
+    doc.set_isolation(isolated.clone()).unwrap();
+    doc.add_display_state("Review", false).unwrap();
+    // This user's display shows everything again: no file of their own.
+    doc.set_isolation(Vec::new()).unwrap();
+    let text = doc.save_file(&path, FileFormat::Auto).unwrap();
+    assert_eq!(value(&text)["display_states"][0]["name"], "Review");
+    assert_eq!(
+        value(&text)["display_states"][0]["isolated"],
+        json!([{"body": "F2.b0"}])
+    );
+    assert!(value(&text).get("display").is_none());
+    let local = root
+        .join(".mitcad")
+        .join("local")
+        .join("display")
+        .join("bracket.mitcad.json");
+    assert!(!local.exists());
+
+    // Another user opens it: the state is there and brings the display back.
+    let mut other = Document::load_design(&path, MockKernel::default()).unwrap();
+    other.recompute();
+    assert_eq!(other.display_states().len(), 1);
+    assert!(other.display().isolated.is_empty());
+    other.apply_display_state("Review").unwrap();
+    assert_eq!(other.display().isolated, isolated);
+    assert_eq!(other.undo_label(), Some("Apply Display State Review"));
+    let _ = std::fs::remove_dir_all(&dir);
 }

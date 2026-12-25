@@ -3,7 +3,7 @@
 //! type and area, each edge's name, curve type and length; with
 //! `"geometry": true` also each item's geometry and `bbox`, and with a
 //! filter, `offset` or `limit` the matching items in a page with their
-//! total count, for bodies of hundreds of faces. See commands.md "Faces
+//! total count, for bodies of hundreds of faces. See reference/core.md "Faces
 //! and edges with geometry".
 
 use serde::Deserialize;
@@ -311,6 +311,78 @@ fn recognise_edges<K: Kernel>(
         edges[i].curve = curve.kind().to_owned();
         if let Some(own) = curves.get_mut(i) {
             own.1 = curve;
+        }
+    }
+}
+
+/// A whole [`Kernel::face_geometries`] list (one entry per face, in the
+/// order of [`Kernel::faces`]) with its faces stored as one of
+/// [`STORED_SURFACES`] read as [`recognise_faces`] reads them
+/// (mitcad#3178: the planes and cylinders of a folded sheet, stored as
+/// splines, as a drawing's picks see them). A kernel that cannot read them,
+/// or a list of another length, leaves them as stored.
+pub(super) fn recognise_listed_faces<K: Kernel>(
+    kernel: &K,
+    shape: &K::Shape,
+    faces: &mut [(Vec<String>, SurfaceGeometry)],
+) {
+    let candidates: Vec<usize> = faces
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, surface))| match surface {
+            SurfaceGeometry::Other { kind } => STORED_SURFACES.contains(&kind.as_str()),
+            _ => false,
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+    let Ok(found) = kernel.recognised_face_geometries(shape, &candidates) else {
+        return;
+    };
+    if found.len() != candidates.len() {
+        return;
+    }
+    for (i, surface) in candidates.into_iter().zip(found) {
+        if !matches!(surface, SurfaceGeometry::Other { .. }) {
+            faces[i].1 = surface;
+        }
+    }
+}
+
+/// A whole [`Kernel::edge_geometries`] list (one entry per edge, in the
+/// order of [`Kernel::edges`]) with its edges stored as one of
+/// [`STORED_CURVES`] read as [`recognise_edges`] reads them (mitcad#3178:
+/// the holes' circles and the straight edges of a folded sheet, stored as
+/// splines, as a drawing's picks see them). A genuinely free-form edge
+/// stays `Other`.
+pub(super) fn recognise_listed_edges<K: Kernel>(
+    kernel: &K,
+    shape: &K::Shape,
+    edges: &mut [(Option<String>, CurveGeometry)],
+) {
+    let candidates: Vec<usize> = edges
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, curve))| match curve {
+            CurveGeometry::Other { kind, .. } => STORED_CURVES.contains(&kind.as_str()),
+            _ => false,
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+    let Ok(found) = kernel.recognised_edge_geometries(shape, &candidates) else {
+        return;
+    };
+    if found.len() != candidates.len() {
+        return;
+    }
+    for (i, curve) in candidates.into_iter().zip(found) {
+        if !matches!(curve, CurveGeometry::Other { .. }) {
+            edges[i].1 = curve;
         }
     }
 }

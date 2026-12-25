@@ -5,6 +5,7 @@
 // The drawing environment taken from Mitcad (app/mitcad) over one of CADCAT's documents.
 
 #include "browser/DocumentHost.hpp"
+#include "NgChords.hpp"
 #include "NgDrawing.hpp"
 
 #include <QColor>
@@ -37,6 +38,7 @@ class NgDrawingStage : public QWidget, public mitcad::DocumentHost {
 public:
     // `document` outlives the stage.
     NgDrawingStage(NgDocument *document, const QString &title, QWidget *parent = nullptr);
+    void set_title(const QString &title) { title_ = title; }   // the file got its name
     ~NgDrawingStage() override;
 
     bool open(const QString &drawing);
@@ -121,6 +123,10 @@ private:
     void rebuild_tree();
     void tree_follows();   // what is selected on the sheet, selected in the tree
     mitcad::drawings::DrawingSheetView *sheet_view() const;
+    // The classic middle-button chords of the 3D view, on the sheet: true when the event was one of them.
+    bool sheet_navigation(mitcad::drawings::DrawingSheetView &sheet, QEvent &event);
+    cadcat::NgChordTracker chords_;
+    QPoint chord_pos_;
     QJsonObject shown_sheet(const QJsonObject &sheet);
     QJsonObject annotation(int id) const;
     int selected_annotation(const QString &type = {}) const;

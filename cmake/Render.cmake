@@ -3,7 +3,7 @@
 # mitcad_cycles_renderer, app/render/CyclesRenderer.cpp linked with Cycles
 # and its libraries. Cycles and Open Image Denoise come from the prefix
 # MITCAD_RENDER_DEPS of tools/dev-env/build-cycles.sh (build-cycles.ps1 on
-# Windows, build-cycles-macos.sh on Apple Silicon), which
+# Windows, build-cycles-macos.sh on macOS, Apple Silicon or Intel), which
 # cmake/RenderDeps.cmake checked before project(); the other libraries
 # from vcpkg.json's dependencies.
 
@@ -26,18 +26,51 @@ if(APPLE)
   # build directory. The builder's hash includes its device configuration;
   # the explicit pins also catch dependency changes without running it first.
   set(mitcad_render_rebuild "Run tools/dev-env/build-cycles-macos.sh to rebuild the CPU and Metal dependencies")
-  if(NOT MITCAD_CYCLES_EXPORT_VERSION STREQUAL "3"
-     OR NOT "CPU" IN_LIST MITCAD_CYCLES_DEVICES
-     OR NOT "METAL" IN_LIST MITCAD_CYCLES_DEVICES
-     OR NOT "WITH_METAL" IN_LIST MITCAD_CYCLES_DEFINITIONS
-     OR NOT "MITCAD_CYCLES_DENOISER_DIAGNOSTICS" IN_LIST MITCAD_CYCLES_DEFINITIONS
-     OR NOT "CPU" IN_LIST MITCAD_OIDN_DEVICES
-     OR NOT "BNNS" IN_LIST MITCAD_OIDN_DEVICES
-     OR NOT "METAL" IN_LIST MITCAD_OIDN_DEVICES
-     OR NOT MITCAD_OIDN_METAL_RESOURCES STREQUAL "EMBEDDED"
-     OR NOT MITCAD_CYCLES_ARCHITECTURES STREQUAL "arm64"
-     OR NOT MITCAD_CYCLES_DEPLOYMENT_TARGET STREQUAL "14.4")
-    message(FATAL_ERROR "The macOS renderer prefix has an incompatible device configuration. ${mitcad_render_rebuild}")
+  # The build's one architecture (CMakePresets.json): Apple Silicon has the
+  # CPU and Metal devices, an Intel Mac's separate build (mitcad#2994) the
+  # CPU devices only, from build-cycles-macos.sh run on an Intel Mac.
+  # A configure without a preset builds for the Mac it runs on.
+  set(mitcad_render_osx_arch "${CMAKE_OSX_ARCHITECTURES}")
+  if(NOT mitcad_render_osx_arch)
+    set(mitcad_render_osx_arch "${CMAKE_HOST_SYSTEM_PROCESSOR}")
+  endif()
+  if(mitcad_render_osx_arch STREQUAL "x86_64")
+    set(mitcad_render_triplet x64-osx-dynamic)
+    set(mitcad_render_ispc_pin ISPC_MACOS_X86_64_SHA256)
+    set(mitcad_render_oidn_modules cpu)
+    set(mitcad_render_rebuild "Run tools/dev-env/build-cycles-macos.sh on an Intel Mac to rebuild the CPU dependencies")
+    if(NOT MITCAD_CYCLES_EXPORT_VERSION STREQUAL "3"
+       OR NOT "CPU" IN_LIST MITCAD_CYCLES_DEVICES
+       OR "METAL" IN_LIST MITCAD_CYCLES_DEVICES
+       OR "WITH_METAL" IN_LIST MITCAD_CYCLES_DEFINITIONS
+       OR "WITH_SSE2NEON" IN_LIST MITCAD_CYCLES_DEFINITIONS
+       OR NOT "MITCAD_CYCLES_DENOISER_DIAGNOSTICS" IN_LIST MITCAD_CYCLES_DEFINITIONS
+       OR NOT "CPU" IN_LIST MITCAD_OIDN_DEVICES
+       OR NOT MITCAD_CYCLES_ARCHITECTURES STREQUAL "x86_64"
+       OR NOT MITCAD_CYCLES_DEPLOYMENT_TARGET STREQUAL "14.4")
+      message(FATAL_ERROR "The macOS renderer prefix has an incompatible device configuration "
+                          "(${MITCAD_CYCLES_ARCHITECTURES}: ${MITCAD_CYCLES_DEVICES}). ${mitcad_render_rebuild}")
+    endif()
+  elseif(mitcad_render_osx_arch STREQUAL "arm64")
+    set(mitcad_render_triplet arm64-osx-dynamic)
+    set(mitcad_render_ispc_pin ISPC_MACOS_ARM64_SHA256)
+    set(mitcad_render_oidn_modules cpu metal)
+    if(NOT MITCAD_CYCLES_EXPORT_VERSION STREQUAL "3"
+       OR NOT "CPU" IN_LIST MITCAD_CYCLES_DEVICES
+       OR NOT "METAL" IN_LIST MITCAD_CYCLES_DEVICES
+       OR NOT "WITH_METAL" IN_LIST MITCAD_CYCLES_DEFINITIONS
+       OR NOT "MITCAD_CYCLES_DENOISER_DIAGNOSTICS" IN_LIST MITCAD_CYCLES_DEFINITIONS
+       OR NOT "CPU" IN_LIST MITCAD_OIDN_DEVICES
+       OR NOT "BNNS" IN_LIST MITCAD_OIDN_DEVICES
+       OR NOT "METAL" IN_LIST MITCAD_OIDN_DEVICES
+       OR NOT MITCAD_OIDN_METAL_RESOURCES STREQUAL "EMBEDDED"
+       OR NOT MITCAD_CYCLES_ARCHITECTURES STREQUAL "arm64"
+       OR NOT MITCAD_CYCLES_DEPLOYMENT_TARGET STREQUAL "14.4")
+      message(FATAL_ERROR "The macOS renderer prefix has an incompatible device configuration. ${mitcad_render_rebuild}")
+    endif()
+  else()
+    message(FATAL_ERROR "A macOS build is for one architecture, arm64 (the macos presets) or x86_64 "
+                        "(the macos-x64 presets), not '${mitcad_render_osx_arch}'")
   endif()
   set(mitcad_render_builder "${PROJECT_SOURCE_DIR}/tools/dev-env/build-cycles-macos.sh")
   set(mitcad_render_versions "${PROJECT_SOURCE_DIR}/tools/dev-env/versions.sh")
@@ -51,7 +84,7 @@ if(APPLE)
     message(FATAL_ERROR "The macOS renderer prefix lacks native auxiliary pass support. ${mitcad_render_rebuild}")
   endif()
   set(mitcad_render_input_hashes "")
-  foreach(input vcpkg.json triplets/arm64-osx-dynamic.cmake
+  foreach(input vcpkg.json triplets/${mitcad_render_triplet}.cmake
                 third_party/oidn/respect-macos-deployment-target.patch
                 third_party/oidn/modern-macos-binding.patch
                 third_party/cycles/metal-resource-usage.patch
@@ -70,7 +103,7 @@ if(APPLE)
     message(FATAL_ERROR "The macOS renderer prefix has outdated build inputs. ${mitcad_render_rebuild}")
   endif()
   foreach(pin CYCLES_VERSION CYCLES_COMMIT OIDN_VERSION OIDN_SRC_SHA256
-              ISPC_VERSION ISPC_MACOS_ARM64_SHA256 VCPKG_COMMIT)
+              ISPC_VERSION ${mitcad_render_ispc_pin} VCPKG_COMMIT)
     file(STRINGS "${mitcad_render_versions}" mitcad_render_pin REGEX "^${pin}=")
     string(REGEX REPLACE "^[^=]+=" "" mitcad_render_pin "${mitcad_render_pin}")
     if(NOT "${MITCAD_RENDER_${pin}}" STREQUAL "${mitcad_render_pin}")
@@ -128,6 +161,9 @@ if("OPTIX" IN_LIST MITCAD_CYCLES_DEVICES)
                  "(docs/rendering.md, \"Building an OptiX worker yourself\"); no packages")
 endif()
 set_property(GLOBAL PROPERTY MITCAD_RENDER_OPTIX "${MITCAD_RENDER_OPTIX}")
+# For cli.render (tools/cli/CMakeLists.txt): the worker's --list-devices
+# names the build's GPU types (mitcad#5527).
+set_property(GLOBAL PROPERTY MITCAD_CYCLES_DEVICES "${MITCAD_CYCLES_DEVICES}")
 # For cmake/AppImage.cmake, which the top-level CMakeLists.txt includes.
 set_property(GLOBAL PROPERTY MITCAD_CYCLES_KERNELS "${MITCAD_CYCLES_KERNELS}")
 list(LENGTH MITCAD_CYCLES_KERNELS mitcad_cycles_kernel_count)
@@ -149,9 +185,10 @@ if(WIN32)
   file(GLOB MITCAD_OIDN_DLLS "${MITCAD_OIDN_ROOT}/bin/OpenImageDenoise*.dll")
   set_property(GLOBAL PROPERTY MITCAD_OIDN_DLLS "${MITCAD_OIDN_DLLS}")
 elseif(APPLE)
-  # Both modules are opened at run time. OIDN's module loader uses exact
+  # The modules (CPU, and Metal on Apple Silicon) are opened at run time.
+  # OIDN's module loader uses exact
   # versioned names, so unrelated/stale dylibs must not satisfy this check.
-  foreach(device cpu metal)
+  foreach(device IN LISTS mitcad_render_oidn_modules)
     set(module "${MITCAD_OIDN_ROOT}/lib/libOpenImageDenoise_device_${device}.${MITCAD_RENDER_OIDN_VERSION}.dylib")
     if(NOT module IN_LIST MITCAD_OIDN_MODULES OR NOT EXISTS "${module}")
       message(FATAL_ERROR "The macOS renderer prefix lacks its OIDN ${device} module. ${mitcad_render_rebuild}")
@@ -162,7 +199,7 @@ elseif(APPLE)
       message(FATAL_ERROR "An exported OIDN runtime module is missing: ${module}. ${mitcad_render_rebuild}")
     endif()
   endforeach()
-  message(STATUS "Open Image Denoise devices: ${MITCAD_OIDN_DEVICES} (Metal kernels embedded in the module)")
+  message(STATUS "Open Image Denoise devices: ${MITCAD_OIDN_DEVICES} (${mitcad_render_osx_arch}; Metal kernels: ${MITCAD_OIDN_METAL_RESOURCES})")
 endif()
 # Cycles compiles its GPU denoiser only for the Open Image Denoise devices
 # whose headers it was built with: in a prefix whose Open Image Denoise got
@@ -198,13 +235,17 @@ endif()
 
 # Cycles' headers need C++20; Mitcad's other code stays C++17, and only this
 # file includes them.
+# RenderThreadGuard: the renderer's threads end with words, not abort()
+# (mitcad#2686).
 add_library(mitcad_cycles_renderer STATIC "${PROJECT_SOURCE_DIR}/app/render/CyclesRenderer.cpp"
+            "${PROJECT_SOURCE_DIR}/app/render/RenderThreadGuard.cpp" "${PROJECT_SOURCE_DIR}/app/render/RenderThreadGuard.hpp"
             "${PROJECT_SOURCE_DIR}/app/render/Renderer.hpp" "${PROJECT_SOURCE_DIR}/app/render/RenderCamera.hpp")
 set_target_properties(mitcad_cycles_renderer PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON
                       CXX_EXTENSIONS OFF)
 # The definitions Cycles was compiled with: its headers depend on them.
 target_compile_definitions(mitcad_cycles_renderer PRIVATE ${MITCAD_CYCLES_DEFINITIONS})
-# And its host options: SSE4.2 on x86, NEON on Apple Silicon.
+# And its host options: SSE4.2 on x86, NEON on ARM (Apple Silicon, aarch64
+# Linux; sse2neon's header below).
 target_compile_options(mitcad_cycles_renderer PRIVATE ${MITCAD_CYCLES_OPTIONS})
 target_include_directories(mitcad_cycles_renderer PRIVATE "${PROJECT_SOURCE_DIR}/app")
 target_include_directories(mitcad_cycles_renderer SYSTEM PRIVATE "${MITCAD_CYCLES_ROOT}/include"

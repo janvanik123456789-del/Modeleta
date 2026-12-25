@@ -11,7 +11,9 @@
 //! (M3.9, M5.9), air blast (M7.1), its park (G27), probing the work zero
 //! (G6600 with the work offset's number, a setup option written after
 //! homing) and drilling cycles (G81, G83, G73: one whole line per hole,
-//! each ending at the retract height). RepRapFirmware itself has no
+//! each ending at the retract height; its macros go down to R before
+//! they go across, so the move across between holes is written out at
+//! the clearance height first). RepRapFirmware itself has no
 //! canned cycles, so its drilling is always written out.
 
 use super::grbl::work_offset;
@@ -51,8 +53,17 @@ fn select(out: &mut Output, change: &ToolChange, manual_pause: bool) {
 }
 
 impl PostProcessor for RepRapFirmware {
+    /// A pattern's work offset per copy (PT1).
+    fn work_offset_change(&self, n: u8) -> Option<String> {
+        Some(work_offset(n))
+    }
     fn id(&self) -> &'static str {
         "reprapfirmware"
+    }
+    /// Manual G-code (PT4): its header holds only the modes and the work
+    /// offset, written again after a block.
+    fn manual_control(&self) -> Option<crate::turning::Control> {
+        Some(crate::turning::Control::Fanuc)
     }
     fn label(&self) -> &'static str {
         "RepRapFirmware"

@@ -2,6 +2,8 @@
 // Glyph outlines of sketch text: the bundled font, fallback, styles.
 
 #include <cmath>
+#include <string>
+#include <vector>
 
 #include "check.hpp"
 #include "mitcad/geometry/text.hpp"
@@ -114,11 +116,103 @@ void test_fallback_and_styles() {
   }
 }
 
+// Entries of a Windows font list (mitcad#3488): the user's list names
+// absolute files, the machine's list names files in its folder.
+void test_font_list_entries() {
+  const std::string folder = "C:\\Users\\someone\\AppData\\Local\\Microsoft\\Windows\\Fonts";
+  CHECK(font_list_entry_path(folder + "\\Sans-Regular.ttf", "") == folder + "\\Sans-Regular.ttf");
+  CHECK(font_list_entry_path("Sans-Black.TTF", folder) == folder + "\\Sans-Black.TTF");
+  CHECK(font_list_entry_path("Sans.otf", folder + "\\") == folder + "\\Sans.otf");
+  CHECK(font_list_entry_path("D:/fonts/Sans.ttc", folder) == "D:/fonts/Sans.ttc");
+  CHECK(font_list_entry_path("/home/someone/Library/Fonts/Sans.ttf", "") == "/home/someone/Library/Fonts/Sans.ttf");
+  // Not a file the outlines read, or not to be found.
+  CHECK(font_list_entry_path("Sans.fon", folder).empty());
+  CHECK(font_list_entry_path("C:\\fonts.d\\Sans", folder).empty());
+  CHECK(font_list_entry_path("Sans.ttf", "").empty());
+  CHECK(font_list_entry_path("", folder).empty());
+}
+
+// A font installed for the current user only is found like one of the
+// machine (mitcad#3488): the outlines, the file the shaping reads and the
+// family list all take the same file and face.
+void test_added_installed_font() {
+  const std::string family = "Liberation Sans";
+  const std::string file = std::string(MITCAD_TEST_FONT_DIR) + "/LiberationSans-Regular.ttf";
+  const FontFile before = font_file(family, false, false);
+  const TextOutlines first = text_outlines(family, false, false, "O");
+  CHECK(first.fallback == !before.found);
+  // A file that is not a font, or not there, adds nothing.
+  CHECK(add_installed_font_files({std::string(MITCAD_TEST_FONT_DIR) + "/README.md"}).empty());
+  CHECK(add_installed_font_files({std::string(MITCAD_TEST_FONT_DIR) + "/missing.ttf"}).empty());
+  const std::vector<std::string> added = add_installed_font_files({file});
+  const FontFile after = font_file(family, false, false);
+  CHECK(after.found);
+  if (before.found) {
+    // The machine's font of the same family and style keeps its file.
+    CHECK((after.path == before.path && after.index == before.index) || (!added.empty() && after.path == file));
+  } else {
+    CHECK(added.size() == 1 && added.front() == family);
+    CHECK(after.path == file && after.index == 0 && after.family == family);
+    // Bold of a family with only the regular face: the regular file.
+    const FontFile bold = font_file(family, true, false);
+    CHECK(bold.found && bold.path == file);
+  }
+  // The same family as found for the outlines; the fallback asked for
+  // before is not kept.
+  const TextOutlines outlines = text_outlines(family, false, false, "O");
+  CHECK(!outlines.fallback && outlines.family == after.family);
+  CHECK(outlines.glyphs.size() == 1 && outlines.glyphs[0].contours.size() == 2);
+  bool listed = false;
+  for (const std::string& name : font_families()) {
+    listed = listed || name == family;
+  }
+  CHECK(listed);
+  // A family that is installed nowhere still falls back.
+  CHECK(text_outlines("No Such Font Family", false, false, "O").fallback);
+  CHECK(!font_file("No Such Font Family", false, false).found);
+}
+
+// A family the system lists without the style its face carries in its
+// only style name (mitcad#3514): the lettering font is "osifont" in
+// "Medium", which OCCT's font manager keys "osifont Medium". The system's
+// name finds it, and so does the manager's key (the exact key comes first,
+// which keeps a family the system lists with its style, "Roboto Black",
+// found as before); a family whose own name only starts with the
+// requested one ("Liberation Sans" for "Liberation") is not taken for it.
+void test_family_named_without_its_style() {
+  const std::string file = MITCAD_TEST_LETTERING_FONT;
+  add_installed_font_files({file}); // an installed osifont keeps its file
+  const FontFile found = font_file("osifont", false, false);
+  CHECK(found.found);
+  if (found.path == file) {
+    CHECK(found.family == "osifont Medium");
+    CHECK(font_file("OSIFONT", false, false).path == file);
+    // Bold of a family with only one face: the same file.
+    CHECK(font_file("osifont", true, false).path == file);
+    // The manager's own key still finds it.
+    const FontFile keyed = font_file("osifont Medium", false, false);
+    CHECK(keyed.found && keyed.path == file);
+  }
+  const TextOutlines outlines = text_outlines("osifont", false, false, "O");
+  CHECK(!outlines.fallback);
+  CHECK(outlines.family == found.family);
+  CHECK(outlines.glyphs.size() == 1 && !outlines.glyphs[0].contours.empty());
+  // Not another family that starts with the name, nor a style the family
+  // does not have.
+  add_installed_font_files({std::string(MITCAD_TEST_FONT_DIR) + "/LiberationSans-Regular.ttf"});
+  CHECK(!font_file("Liberation", false, false).found);
+  CHECK(text_outlines("Liberation", false, false, "O").fallback);
+  CHECK(!font_file("osifont Light", false, false).found);
+}
+
 } // namespace
 
 void text_tests() {
   guarded("bundled font", test_bundled_font_outlines);
   guarded("fallback and styles", test_fallback_and_styles);
+  guarded("font list entries", test_font_list_entries);
+  guarded("added installed font", test_added_installed_font);
+  guarded("family named without its style", test_family_named_without_its_style);
 }
 
 } // namespace test

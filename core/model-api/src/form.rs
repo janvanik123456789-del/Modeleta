@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! The JSON commands and queries of Forms (mitcad#1757; `commands.md`,
+//! The JSON commands and queries of Forms (mitcad#1757; `reference/sweeps-surfaces.md`,
 //! "Form: subdivision surfaces from a control cage"): `form.create` starts a
 //! Form from a primitive cage (a box, a cylinder, a sphere, a plane, a face
 //! of the model, or a cage given whole), the other `form.*` commands edit
@@ -326,6 +326,28 @@ named_enum! {
         "form.set_cage" => SetCage {
             form: FeatureUid,
             cage: Cage,
+            #[serde(default)]
+            preview: bool,
+        },
+        // Edit Form's Transform (mitcad#5529): a turn and a move as one
+        // edit.
+        "form.transform" => Transform {
+            form: FeatureUid,
+            #[serde(default)]
+            vertices: Vec<i64>,
+            #[serde(default)]
+            edges: Vec<[i64; 2]>,
+            #[serde(default)]
+            faces: Vec<i64>,
+            /// Radians about x, then y, then z, right-handed, through
+            /// `origin`, else the selection's centre.
+            #[serde(default)]
+            angles: [f64; 3],
+            /// The move after the turn [x, y, z].
+            #[serde(default)]
+            by: [f64; 3],
+            #[serde(default)]
+            origin: Option<[f64; 3]>,
             #[serde(default)]
             preview: bool,
         },
@@ -682,6 +704,26 @@ pub(super) fn run_form_command<K: Kernel>(
             *cage = new;
             Ok(json!({}))
         }),
+        FormCommand::Transform {
+            form,
+            vertices,
+            edges,
+            faces,
+            angles,
+            by,
+            origin,
+            preview,
+        } => {
+            let selection = Selection {
+                vertices,
+                edges,
+                faces,
+            };
+            let motion = Motion::Turn { origin, angles, by };
+            edit_cage(doc, form, "Transform", preview, move |cage| {
+                edit::transform(cage, &selection, motion).map(|moved| json!({"moved": moved}))
+            })
+        }
     }
 }
 

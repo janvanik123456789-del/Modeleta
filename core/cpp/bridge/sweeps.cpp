@@ -9,6 +9,7 @@
 #include <vector>
 
 #include <gp_Dir.hxx>
+#include <gp_Pnt.hxx>
 #include <gp_Vec.hxx>
 
 #include "bridge/profile.hpp"
@@ -167,6 +168,13 @@ std::shared_ptr<geometry::Shape> sweep_solid(rust::Str feature, const Frame& fra
     spec.profile_face = std::string(input.profile_face);
     spec.profile_key = std::string(input.profile_key);
   }
+  // Points as profiles (mitcad#4115).
+  if (input.has_start_tip) {
+    spec.start_tip = gp_Pnt(input.start_tip[0], input.start_tip[1], input.start_tip[2]);
+  }
+  if (input.has_end_tip) {
+    spec.end_tip = gp_Pnt(input.end_tip[0], input.end_tip[1], input.end_tip[2]);
+  }
   return geometry::sweep(spec);
 }
 
@@ -246,6 +254,9 @@ std::shared_ptr<geometry::Shape> loft_solid(rust::Str feature, const LoftInput& 
   }
   spec.start = loft_end(input.start_kind, input.start_angle, input.start_weight);
   spec.end = loft_end(input.end_kind, input.end_angle, input.end_weight);
+  // Direction ends by quarters round a whole circle (mitcad#2794).
+  spec.start.quarters = input.start_quarters;
+  spec.end.quarters = input.end_quarters;
   // The faces of Perpendicular ends (mitcad#2345).
   if (input.start_has_face) {
     spec.start.body = body_at(bodies, input.start_face_body);
@@ -255,6 +266,8 @@ std::shared_ptr<geometry::Shape> loft_solid(rust::Str feature, const LoftInput& 
     spec.end.body = body_at(bodies, input.end_face_body);
     spec.end.face = std::string(input.end_face);
   }
+  // Reverse Edge Pairing of open chains (mitcad#4438).
+  spec.reverse_pairing = input.reverse_pairing;
   return geometry::loft(spec);
 }
 
@@ -300,6 +313,11 @@ std::shared_ptr<geometry::Shape> coil_solid(rust::Str feature, const Frame& fram
                   : input.position == 2 ? geometry::CoilPosition::Outside
                                         : geometry::CoilPosition::OnCenter;
   spec.size = input.size;
+  // Flat ends (mitcad#3361).
+  spec.start_flat = input.ends[0];
+  spec.start_transition = input.ends[1];
+  spec.end_transition = input.ends[2];
+  spec.end_flat = input.ends[3];
   return geometry::coil(spec);
 }
 
@@ -359,6 +377,7 @@ std::shared_ptr<geometry::Shape> helix_solid(rust::Str feature, const Frame& fra
   spec.growth = input.growth;
   spec.flip = input.flip;
   spec.freecad = input.freecad;
+  spec.freecad_0_21 = input.freecad_0_21;
   spec.start_flat = input.ends[0];
   spec.start_transition = input.ends[1];
   spec.end_transition = input.ends[2];

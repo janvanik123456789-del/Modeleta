@@ -6,7 +6,7 @@ use std::f64::consts::{FRAC_PI_2, PI};
 
 use super::decimate::{DecimateOptions, decimate};
 use super::fit::{Fitted, SurfaceKind, boundary, fit_auto, fit_surface};
-use super::region::{Brush, Lasso, Pick, picked, remove};
+use super::region::{Brush, Lasso, Pick, picked, remove, triangle_at};
 use super::repair::{RepairOptions, repair};
 use super::section::{Polyline, SectionCurve, fit_curves, fit_polyline, plane_section};
 use super::segment::{RegionKind, segment};
@@ -235,14 +235,16 @@ fn repair_welds_orients_and_fills() {
     assert_eq!(report.duplicate, 1);
     assert_eq!(report.flipped, 1);
     assert_eq!(report.holes_filled, 1);
-    let text = report.describe();
-    assert!(text.starts_with("Welded "), "{text}");
-    assert!(
-        text.contains("removed 1 triangle lying on another"),
-        "{text}"
-    );
-    assert!(text.contains("turned 1 triangle to face"), "{text}");
-    assert!(text.contains("filled 1 hole"), "{text}");
+    // A line for each kind of repair, each a whole message (mitcad#3077).
+    let lines = report.describe();
+    assert!(lines[0].starts_with("Welded "), "{lines:?}");
+    for line in [
+        "Removed 1 triangle lying on another",
+        "Turned 1 triangle to face the same way as its neighbors",
+        "Filled 1 hole in the mesh",
+    ] {
+        assert!(lines.iter().any(|l| l == line), "{line}: {lines:?}");
+    }
 }
 
 #[test]
@@ -263,7 +265,8 @@ fn repair_leaves_a_hole_larger_than_the_size_open() {
     assert!(
         report
             .describe()
-            .contains("1 hole larger than the size to fill left open")
+            .iter()
+            .any(|l| l == "1 hole larger than the size to fill was left open")
     );
     let clean = repair(
         &noisy_box([20.0, 20.0, 20.0], 1, 0.0),
@@ -274,7 +277,7 @@ fn repair_leaves_a_hole_larger_than_the_size_open() {
     )
     .unwrap()
     .1;
-    assert_eq!(clean.describe(), "the mesh needed no repair");
+    assert_eq!(clean.describe(), ["the mesh needed no repair"]);
 }
 
 #[test]
@@ -391,6 +394,37 @@ fn a_brush_removes_the_triangles_about_its_points() {
             .unwrap_err()
             .contains("picks no triangle")
     );
+}
+
+#[test]
+fn a_click_names_its_triangle_and_picked_triangles_go_by_number() {
+    // mitcad#3366: Remove Region's triangles clicked one by one.
+    let mesh = block();
+    let count = mesh.triangles.len();
+    // A click inside a triangle names that one, at no distance.
+    for t in [0, 7, count / 2, count - 1] {
+        let at = super::centroid(&super::corners(&mesh, t));
+        let (found, distance) = triangle_at(&mesh, at).unwrap();
+        assert_eq!(found as usize, t);
+        assert!(distance < 1e-9, "{distance}");
+    }
+    // A point off the mesh: the nearest triangle, and how far away it is.
+    let (_, distance) = triangle_at(&mesh, [20.0, 10.0, 30.0]).unwrap();
+    assert!((distance - 20.0).abs() < 0.1, "{distance}");
+    assert!(triangle_at(&TriangleMesh::default(), [0.0; 3]).is_none());
+    // Two triangles picked by their numbers go, the rest stays.
+    let pick = Pick {
+        triangles: vec![7, (count / 2) as u32],
+        ..Pick::default()
+    };
+    let (out, removed) = remove(&mesh, &pick, false).unwrap();
+    assert_eq!(removed.triangles, 2);
+    assert_eq!(out.triangles.len(), count - 2);
+    assert!(mesh_stats(&out).open_edges > 0);
+    // With Fill Hole the mesh is closed again.
+    let (closed, removed) = remove(&mesh, &pick, true).unwrap();
+    assert!(removed.holes_filled >= 1);
+    assert_eq!(mesh_stats(&closed).open_edges, 0);
 }
 
 // Segmentation.

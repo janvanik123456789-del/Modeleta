@@ -90,7 +90,7 @@ void NgTreeOverlay::apply_placement() {
             setAttribute(Qt::WA_ShowWithoutActivating);
             setWindowTitle(QCoreApplication::translate("cadcat", "Tree"));
             window_placed_ = false;
-            if (shown) {
+            if (shown && !blocked_) {
                 show();
             }
         }
@@ -131,6 +131,17 @@ bool NgTreeOverlay::nativeEventFilter(const QByteArray &eventType, void *message
     Q_UNUSED(result);
 #endif
     return false;
+}
+
+bool NgTreeOverlay::event(QEvent *event) {
+    // Told of a modal dialog (the system's file dialogs too): raising the layer then would draw the tree across it.
+    if (event->type() == QEvent::WindowBlocked) {
+        blocked_ = true;
+    } else if (event->type() == QEvent::WindowUnblocked) {
+        blocked_ = false;
+        QTimer::singleShot(0, this, &NgTreeOverlay::relayout);
+    }
+    return QWidget::event(event);
 }
 
 bool NgTreeOverlay::eventFilter(QObject *watched, QEvent *event) {
@@ -211,11 +222,14 @@ void NgTreeOverlay::relayout() {
     // Taller than the view: the rows scroll (the wheel), and the last one can be brought into view.
     const int content = rows_.isEmpty() ? 60 : rows_.back().strip.bottom() + scroll_ + 5;
     const int most = qMax(0, content - room);
+    overflows_ = most > 0;
+    scroll_most_ = most;
     if (scroll_ > most || scroll_ < 0) {
         scroll_ = qBound(0, scroll_, most);
         layout(width);
     }
     const int height = windowed ? this->height() : panel ? area.height()
+                       : overflows_ ? qMax(60, area.height() - 12)   // the bar stays one length while the rows move under it
                                                        : qBound(60, rows_.isEmpty() ? 60 : rows_.back().strip.bottom() + 5, area.height() - 12);
     // A view that is not on the screen - a minimized or closed document -
     // keeps no tree floating over the desktop.
@@ -233,11 +247,13 @@ void NgTreeOverlay::relayout() {
     if (!windowed) {
         setGeometry(QRect(view->mapToGlobal(origin), QSize(width, height)));
     }
-    show();
-    raise();   // OCCT paints out of Qt's order; the layer stays up
-    for (const QPointer<QWidget> &window : windows_above()) {
-        if (window != nullptr && window->isVisible()) {
-            window->raise();   // ... but never over a floating window
+    if (!blocked_) {
+        show();
+        raise();   // OCCT paints out of Qt's order; the layer stays up
+        for (const QPointer<QWidget> &window : windows_above()) {
+            if (window != nullptr && window->isVisible()) {
+                window->raise();   // ... but never over a floating window
+            }
         }
     }
 
@@ -268,6 +284,9 @@ void NgTreeOverlay::relayout() {
         for (const QLine &line : connector_lines(row)) {
             ground += QRect(line.p1(), line.p2()).normalized().adjusted(-1, -1, 1, 1);
         }
+    }
+    if (overflows_) {
+        ground += QRect(0, 0, kBarWidth, height);
     }
     ground &= open.translated(-origin);   // never over another document window
     if (ground.isEmpty()) {
@@ -503,11 +522,53 @@ void NgTreeOverlay::paintEvent(QPaintEvent *event) {
         paint.fillRect(rect(), dark_ink_ ? QColor(0xdc, 0xe4, 0xf0) : QColor(0x2b, 0x30, 0x38));
     }
     paint_rows(paint);
+    if (overflows_) {
+        const QColor ink = dark_ink_ ? QColor(0x30, 0x38, 0x48) : QColor(0xe8, 0xec, 0xf4);
+        paint.setPen(Qt::NoPen);
+        paint.setBrush(QColor(ink.red(), ink.green(), ink.blue(), 40));
+        paint.drawRect(QRect(0, 0, kBarWidth, height()));
+        paint.setBrush(QColor(ink.red(), ink.green(), ink.blue(), drag_offset_ >= 0 ? 220 : 150));
+        paint.drawRect(thumb().adjusted(1, 0, -1, 0));
+    }
+}
+
+QRect NgTreeOverlay::thumb() const {
+    const int track = height();
+    const int length = qBound(24, int(qint64(track) * track / qMax(1, track + scroll_most_)), qMax(24, track));
+    const int top = scroll_most_ > 0 ? int(qint64(track - length) * scroll_ / scroll_most_) : 0;
+    return QRect(0, top, kBarWidth, length);
+}
+
+void NgTreeOverlay::drag_thumb(int top) {
+    const int room = height() - thumb().height();
+    scroll_ = room > 0 ? qBound(0, int(qint64(top) * scroll_most_ / room), scroll_most_) : 0;
+    relayout();
+}
+
+void NgTreeOverlay::mouseMoveEvent(QMouseEvent *event) {
+    if (drag_offset_ >= 0) {
+        drag_thumb(event->pos().y() - drag_offset_);
+    }
+}
+
+void NgTreeOverlay::mouseReleaseEvent(QMouseEvent *event) {
+    if (event->button() == Qt::LeftButton && drag_offset_ >= 0) {
+        drag_offset_ = -1;
+        update();
+    }
 }
 
 void NgTreeOverlay::mousePressEvent(QMouseEvent *event) {
     if (event->button() != Qt::LeftButton) {
         return;   // the right button is answered by contextMenuEvent
+    }
+    if (on_bar(event->pos())) {
+        // On the thumb: held where it was taken. Beside it: the thumb comes to the mouse.
+        const QRect at = thumb();
+        const bool held = event->pos().y() >= at.top() && event->pos().y() <= at.bottom();
+        drag_offset_ = held ? event->pos().y() - at.top() : at.height() / 2;
+        drag_thumb(event->pos().y() - drag_offset_);
+        return;
     }
     const Row *toggle = hit_toggle(event->pos());
     if (toggle != nullptr) {
@@ -611,6 +672,10 @@ QModelIndexList NgTreeOverlay::selected_indexes() const {
 }
 
 void NgTreeOverlay::mouseDoubleClickEvent(QMouseEvent *event) {
+    if (on_bar(event->pos())) {
+        mousePressEvent(event);
+        return;
+    }
     const Row *row = hit(event->pos());
     if (row != nullptr) {
         emit activated(row->index);
@@ -641,8 +706,13 @@ void NgTreeOverlay::scroll_by(int wheel_delta) {
 }
 
 void NgTreeOverlay::wheelEvent(QWheelEvent *event) {
-    // The wheel is the view's: zooming works across the tree's rows
-    // as it does over the rest of the ground.
+    // Over a tree longer than its room the wheel scrolls it. Otherwise (and with Ctrl) the wheel is the view's: zooming
+    // works across the tree's rows as it does over the rest of the ground.
+    if (overflows_ && (event->modifiers() & Qt::ControlModifier) == 0 && event->angleDelta().y() != 0) {
+        scroll_by(event->angleDelta().y());
+        event->accept();
+        return;
+    }
     if (QWidget *view = parentWidget()) {
         QApplication::sendEvent(view, event);
     }
@@ -802,6 +872,29 @@ void NgTreeOverlay::hover_by_data(int role, const QString &value) {
 
 void NgTreeOverlay::expand_all() {
     collapsed_.clear();
+    relayout();
+}
+
+void NgTreeOverlay::set_branches_open(const QModelIndexList &rows, bool open) {
+    if (model_ == nullptr) {
+        return;
+    }
+    const auto walk = [&](auto &&self, const QModelIndex &node) -> void {
+        if (!model_->hasChildren(node)) {
+            return;
+        }
+        if (open) {
+            collapsed_.remove(path_of(node));
+        } else {
+            collapsed_[path_of(node)] = true;
+        }
+        for (int r = 0; r < model_->rowCount(node); ++r) {
+            self(self, model_->index(r, 0, node));
+        }
+    };
+    for (const QModelIndex &row : rows) {
+        walk(walk, row);
+    }
     relayout();
 }
 

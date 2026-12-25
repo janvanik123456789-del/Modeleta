@@ -8,7 +8,10 @@
 //!   bodies. Z points away from the chuck; X is the radial direction of
 //!   the section (the work X).
 //! - **The work zero** is on the axis at the part's face (the bodies'
-//!   highest work Z), or at the Z of the setup's picked point.
+//!   highest work Z; also what a stock point gives), the stock's face, the
+//!   part's back, or at the Z of the setup's picked point or flat face
+//!   across the axis (mitcad#2761); that place has the Z of the lathe's
+//!   Origin Z (0 when left out).
 //! - **The profile** is the bodies' section by the plane through the axis
 //!   and the work X, its half on the work X side: the outside from the
 //!   face to the back, the bore from its mouth inwards.
@@ -21,7 +24,8 @@ use std::f64::consts::{PI, TAU};
 use serde_json::{Value, json};
 
 use super::super::{Document, ModelError, invalid};
-use super::{NO_MACHINE, hex, state};
+use super::{CamFailures, NO_MACHINE, hex, state};
+use crate::cam::engine::turning::TurnLimits;
 use crate::cam::engine::turning::{
     self as turn, FaceOp, FinishOp, GrooveOp, PartOp, RoughOp, ThreadOp, TurnMove, TurnPart,
     TurnPath, TurnSide, TurnSpindle, TurningProgram, TurningProgramOp, TurningTool,
@@ -29,14 +33,16 @@ use crate::cam::engine::turning::{
 use crate::cam::engine::{self, Move, Toolpath};
 use crate::cam::outline::{self, Seg, WorkFrame};
 use crate::cam::{
-    CamInput, CamMachine, CamOperation, CamSetup, CamState, CamValue, OperationKind, Stock,
-    ValueKind, WcsOrigin,
+    CamInput, CamMachine, CamOperation, CamSetup, CamState, CamValue, OperationKind, PointsProfile,
+    PointsRow, SetupRef, Stock, ValueKind, WcsOrigin,
 };
 use crate::datum::DatumPlane;
+use crate::features::OccurrencePath;
+use crate::features::geom_ref::GeomRef;
 use crate::ids::BodyUid;
 use crate::kernel::Kernel;
 use crate::transform::Transform;
-use mitcad_vec3::{cross, norm, scale};
+use mitcad_vec3::{cross, dot, norm, scale};
 
 /// A lathe setup's frame, part and stock at the marker.
 #[derive(Debug, Clone)]
@@ -49,6 +55,9 @@ pub(super) struct TurnFrame {
     pub stock_back: f64,
     /// The tool change position: `[x (radius), z]`.
     pub change: [f64; 2],
+    /// The setup has no bodies (mitcad#2766): `part` is the bar alone,
+    /// and only points profiles give roughings and finishes a contour.
+    pub bar_only: bool,
 }
 
 /// One turning operation as computed.
@@ -86,6 +95,19 @@ pub(super) fn main_after_sub(setup: &CamSetup) -> Vec<u32> {
         .filter(|o| !o.sub_spindle)
         .map(|o| o.id)
         .collect()
+}
+
+/// A finish refused for an undercut deeper than its insert cuts
+/// (mitcad#2503): the depths in words for the person, the deepest point of
+/// the contour (`deep.at`, work `[x, z]` in `frame`) as its place, its Z in
+/// the detail for agents.
+fn too_deep_refusal(frame: &WorkFrame, deep: &turn::ops::TooDeep) -> String {
+    let at = frame.to_model([deep.at[0], 0.0, deep.at[1]]);
+    crate::notice::placed(
+        deep.message(),
+        crate::notice::NoticePlace::point(at),
+        deep.detail(),
+    )
 }
 
 /// The inverse of a placement's linear part (a placement is invertible).
@@ -358,6 +380,9 @@ fn split_profile(contour: &engine::Contour) -> Result<(Vec<turn::PV>, Vec<turn::
     Ok((outside, inside))
 }
 
+/// A fixed-size box (idea I6a) is a mill's stock.
+const FIXED_ON_LATHE: &str = "A lathe's stock is a bar: give its diameter and length, or a stock body, not a fixed-size box.";
+
 impl<K: Kernel> Document<K> {
     /// Whether a setup turns on a lathe.
     pub(super) fn cam_on_lathe(&self, setup: &CamSetup) -> bool {
@@ -396,14 +421,258 @@ impl<K: Kernel> Document<K> {
         Ok(outline::chains(half(segs)))
     }
 
+    /// The section's outside and bore, spun about the axis of `frame`
+    /// when the setup asks for it (mitcad#2629, `LatheSetup::spun_target`):
+    /// the bodies' meshes (in work coordinates) widen the outside and
+    /// narrow the bore wherever a feature off the section's plane reaches
+    /// beyond them ([`turn::spun::spun`]); as they are otherwise. The
+    /// bodies are left as they are, for the live tools.
+    fn turn_spun(
+        &self,
+        setup: &CamSetup,
+        bodies: &[(BodyUid, Transform)],
+        frame: &WorkFrame,
+        outside: Vec<turn::PV>,
+        inside: Vec<turn::PV>,
+    ) -> Result<(Vec<turn::PV>, Vec<turn::PV>), String> {
+        if !setup.lathe.as_ref().is_some_and(|l| l.spun_target) {
+            return Ok((outside, inside));
+        }
+        let tolerance = crate::exchange::MeshTolerance {
+            deviation: super::CAM_SURFACE_DEVIATION,
+            angle: 10.0_f64.to_radians(),
+            face_triangles: 0,
+            max_edge: 0.0,
+        };
+        let mut triangles: Vec<turn::spun::Triangle> = Vec::new();
+        for (body, placement) in bodies {
+            let shape = self.body_shape(*body).ok_or_else(|| {
+                "A body of the setup is not in the design at the timeline marker.".to_owned()
+            })?;
+            let mesh = self
+                .kernel()
+                .triangle_mesh(shape, &tolerance)
+                .map_err(|_| {
+                    "A body of the setup cannot be meshed for its spun target.".to_owned()
+                })?;
+            let work: Vec<[f64; 3]> = mesh
+                .vertices
+                .iter()
+                .map(|p| frame.to_work(placement.apply_point(*p)))
+                .collect();
+            triangles.extend(mesh.triangles.iter().filter_map(|t| {
+                let corner = |i: u32| work.get(i as usize).copied();
+                Some([corner(t[0])?, corner(t[1])?, corner(t[2])?])
+            }));
+        }
+        let spun = turn::spun::spun(&outside, &inside, &triangles, super::CAM_SURFACE_DEVIATION);
+        Ok((spun.outside, spun.inside))
+    }
+
+    /// The chain of a points profile's rows (mitcad#2766; radii, X given
+    /// as diameters), its values evaluated with the design's parameters;
+    /// what cannot be made in words, with the row.
+    fn turn_rows_chain(&self, points: &[PointsRow]) -> Result<Vec<turn::PV>, String> {
+        let rows = points
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let value = |v: &Option<CamValue>, kind: ValueKind| {
+                    self.cam_value(v, kind)
+                        .map_err(|e| format!("Point {}: {e}", i + 1))
+                };
+                let corner = value(&r.corner, ValueKind::Length)?
+                    .filter(|c| *c != 0.0)
+                    .map(|c| {
+                        if r.chamfer {
+                            turn::Corner::Chamfer(c)
+                        } else {
+                            turn::Corner::Radius(c)
+                        }
+                    });
+                Ok(turn::ProfilePoint {
+                    x: value(&r.x, ValueKind::Length)?.map(|d| d / 2.0),
+                    z: value(&r.z, ValueKind::Length)?,
+                    angle: value(&r.angle, ValueKind::Angle)?,
+                    corner,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        turn::points_chain(&rows)
+    }
+
+    /// A points profile's chain, what cannot be made in words with the
+    /// profile's name.
+    fn turn_points_chain(&self, profile: &PointsProfile) -> Result<Vec<turn::PV>, String> {
+        self.turn_rows_chain(&profile.points)
+            .map_err(|e| format!("Points profile {}: {e}", profile.name))
+    }
+
+    /// The part a roughing or finishing on `side` follows (mitcad#2766):
+    /// the frame's, or with the points profile `id` of the setup in place
+    /// of that side's contour, and the Z the profile starts at when that
+    /// is behind the part's face. Such a profile has the stock's surface
+    /// in front of it, and its start is the operation's limit towards the
+    /// face ([`Self::turn_from_start`]): the stock in front is left and
+    /// the tool goes in there as at `limit_from` (mitcad#2629). A setup
+    /// without bodies refuses the model's contour.
+    fn turn_profiled_part(
+        &self,
+        tf: &TurnFrame,
+        side: TurnSide,
+        id: Option<u32>,
+        profiles: &[PointsProfile],
+    ) -> Result<(TurnPart, Option<f64>), String> {
+        let part = &tf.part;
+        let Some(id) = id else {
+            if tf.bar_only {
+                return Err(
+                    "The setup has no bodies to turn: choose a points profile as the operation's geometry."
+                        .to_owned(),
+                );
+            }
+            return Ok((part.clone(), None));
+        };
+        let profile = profiles.iter().find(|p| p.id == id).ok_or_else(|| {
+            "The operation's points profile is no longer in the setup: choose another geometry."
+                .to_owned()
+        })?;
+        let mut chain = self.turn_points_chain(profile)?;
+        let first = chain[0].z;
+        let face = part.face_z();
+        let mut start = None;
+        if first < face - 1e-6 {
+            let surface = match side {
+                TurnSide::Outside => part.stock_radius,
+                TurnSide::Inside => part.stock_inner_radius,
+            };
+            chain.splice(
+                0..0,
+                [turn::PV::new(surface, face), turn::PV::new(surface, first)],
+            );
+            start = Some(first);
+        }
+        let mut with = part.clone();
+        match side {
+            TurnSide::Outside => with.outside = chain,
+            TurnSide::Inside => with.inside = chain,
+        }
+        with.validate()
+            .map_err(|e| format!("Points profile {}: {e}", profile.name))?;
+        Ok((with, start))
+    }
+
+    /// The part the simulation compares the turned stock with: the
+    /// frame's; in a setup without bodies (mitcad#2766) the bar with the
+    /// contour of the last finish on the main spindle following a points
+    /// profile on each side, else of the last such roughing, else the
+    /// bar's own.
+    pub(super) fn turn_target_part(&self, setup: &CamSetup, tf: &TurnFrame) -> TurnPart {
+        let mut part = tf.part.clone();
+        if !tf.bar_only {
+            return part;
+        }
+        let profiles = setup
+            .lathe
+            .as_ref()
+            .map_or(&[][..], |l| l.profiles.as_slice());
+        for side in [TurnSide::Outside, TurnSide::Inside] {
+            let last = |finish: bool| {
+                setup
+                    .operations
+                    .iter()
+                    .rev()
+                    .filter(|o| !o.suppressed && !o.sub_spindle)
+                    .find_map(|o| {
+                        let followed = o.turning.as_ref().and_then(|t| t.profile)?;
+                        match &o.kind {
+                            OperationKind::TurnFinish { side: s, .. } if finish && *s == side => {
+                                Some(followed)
+                            }
+                            OperationKind::TurnRough { side: s, .. } if !finish && *s == side => {
+                                Some(followed)
+                            }
+                            _ => None,
+                        }
+                    })
+            };
+            let Some(id) = last(true).or_else(|| last(false)) else {
+                continue;
+            };
+            if let Ok((with, _)) = self.turn_profiled_part(tf, side, Some(id), profiles) {
+                match side {
+                    TurnSide::Outside => part.outside = with.outside,
+                    TurnSide::Inside => part.inside = with.inside,
+                }
+            }
+        }
+        // A bore profile ends where the boring ends; behind it, to the
+        // part's back, the tube's own bore is the part's (mitcad#2816):
+        // compared with nothing there, the bore would read as cut into.
+        let back = part.back_z();
+        let bore = part.stock_inner_radius;
+        if bore > 0.0
+            && let Some(last) = part.inside.last_mut()
+            && last.z > back + 1e-9
+        {
+            last.bulge = 0.0;
+            let last = *last;
+            if (last.x - bore).abs() > 1e-9 {
+                part.inside.push(turn::PV::new(bore, last.z));
+            }
+            part.inside.push(turn::PV::new(bore, back));
+        }
+        part
+    }
+
+    /// An operation's limits with a profile's start behind the face as
+    /// its limit towards the face (mitcad#2766): the nearer of the two to
+    /// the chuck when the operation has one.
+    fn turn_from_start(mut limits: TurnLimits, start: Option<f64>) -> TurnLimits {
+        if let Some(f) = start {
+            limits.from = Some(limits.from.map_or(f, |z| z.min(f)));
+        }
+        limits
+    }
+
+    /// The `cam_points_path` query (mitcad#2766): the contour a points
+    /// profile's rows make on a lathe setup, as Points Profile draws it
+    /// while its panel is open: the setup's `work` (as `cam_setups` gives
+    /// it) and the contour as a toolpath's moves (a rapid to its start,
+    /// then lines and arcs), or `{"error"}` in words. The design is
+    /// unchanged.
+    pub fn cam_points_path_json(
+        &self,
+        setup: &SetupRef,
+        points: &[PointsRow],
+    ) -> Result<Value, ModelError> {
+        let index = self.cam_setup_index(setup)?;
+        let setup = &self.state.cam.setups[index];
+        if !self.cam_on_lathe(setup) {
+            return Err(invalid("Points profiles are for a setup on a lathe."));
+        }
+        let chain = match self.turn_rows_chain(points) {
+            Ok(chain) => chain,
+            Err(e) => return Ok(json!({"error": e})),
+        };
+        let mut moves = vec![TurnMove::Rapid {
+            to: [chain[0].x, chain[0].z],
+        }];
+        moves.extend(turn::profile::chain_moves(&chain, 1.0));
+        let path = TurnPath { moves, cycle: None };
+        // A setup whose frame cannot be made yet keeps its profiles: its
+        // `work` says why, and there is nowhere to draw the contour.
+        Ok(json!({
+            "work": Self::turn_frame_json(&self.turn_frame(setup)),
+            "toolpath": Self::turn_view_path(&path),
+        }))
+    }
+
     /// A lathe setup's frame, part and stock at the marker.
     pub(super) fn turn_frame(&self, setup: &CamSetup) -> Result<TurnFrame, String> {
         let params = self.parameters();
         let length = |v: &CamValue| v.evaluate(params, ValueKind::Length);
         let bodies = self.cam_setup_bodies(setup)?;
-        if bodies.is_empty() {
-            return Err("The setup has no bodies to turn.".to_owned());
-        }
         // The axis: its direction and a point on it.
         let (z, axis_point) = match &setup.wcs.z {
             None => ([0.0, 0.0, 1.0], None),
@@ -433,7 +702,14 @@ impl<K: Kernel> Document<K> {
                 "The spindle axis cannot be found: pick a cylindrical face or an axis.".to_owned(),
             );
         }
-        let z = scale(z, 1.0 / length_z);
+        // Reverse Z (mitcad#2763): the part turned from its other end. The
+        // axis's direction is decided here, before the frame, the part's
+        // box, the section, the work zero and the stock are derived from
+        // it, so the front (the default zero, the top margin) is the end
+        // that was the back, and the paths, the program and the
+        // simulation all see the same reversed part.
+        let reverse = setup.lathe.as_ref().is_some_and(|l| l.reverse_z);
+        let z = scale(z, if reverse { -1.0 } else { 1.0 } / length_z);
         let hint = match &setup.wcs.x {
             Some(reference) => Some(
                 self.cam_direction(reference, &setup.wcs.x_occurrence, false)
@@ -451,6 +727,10 @@ impl<K: Kernel> Document<K> {
             y: plane.y_axis,
             z,
         };
+        // No bodies (mitcad#2766): the bar alone, for points profiles.
+        if bodies.is_empty() {
+            return self.turn_frame_bar_only(setup, axes, axis_point);
+        }
         let (lo, hi) = self
             .cam_box(&bodies, &axes)
             .ok_or_else(|| "The setup has no bodies to turn.".to_owned())?;
@@ -458,9 +738,17 @@ impl<K: Kernel> Document<K> {
             Some(p) => axes.to_work(p),
             None => [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, hi[2]],
         };
+        // The part's front for now: the lathe's own work zeros and Origin Z
+        // move it along the axis once the part and stock are known.
         let zero_z = match &setup.wcs.origin {
-            WcsOrigin::Point { at, occurrence } => axes.to_work(self.cam_point(at, occurrence)?)[2],
-            WcsOrigin::Stock { .. } => hi[2],
+            WcsOrigin::Point { at, occurrence } => {
+                axes.to_work(self.turn_zero_point(at, occurrence, z)?)[2]
+            }
+            WcsOrigin::Stock { .. }
+            | WcsOrigin::Model { .. }
+            | WcsOrigin::PartFront
+            | WcsOrigin::StockFront
+            | WcsOrigin::PartBack => hi[2],
         };
         let frame = WorkFrame {
             origin: axes.to_model([on_axis[0], on_axis[1], zero_z]),
@@ -477,15 +765,52 @@ impl<K: Kernel> Document<K> {
                     .to_owned()
             })?;
         let (outside, inside) = split_profile(&chain.contour)?;
+        // Spun about the axis when the setup asks for it (mitcad#2629).
+        let (mut outside, mut inside) = self.turn_spun(setup, &bodies, &frame, outside, inside)?;
         let face = outside.first().map_or(0.0, |v| v.z);
         let back = outside.last().map_or(0.0, |v| v.z);
         let radius = outside.iter().map(|v| v.x).fold(0.0, f64::max);
+        let lathe = setup.lathe.clone().unwrap_or_default();
         let (stock_radius, stock_face, stock_back) = match &setup.stock {
-            Stock::AroundBodies { side, top, bottom } => (
-                radius + length(side)?,
-                face + length(top)?,
-                back - length(bottom)?,
-            ),
+            // A bar of a given size (mitcad#2550): its diameter in place of
+            // the side margin, its length from the stock's face (the top
+            // margin in front of the part's face) towards the chuck in
+            // place of the bottom margin; each margin where its size is
+            // left out. A stock body keeps its own size.
+            Stock::Fixed { .. } => return Err(FIXED_ON_LATHE.to_owned()),
+            Stock::AroundBodies { side, top, bottom } => {
+                let stock_face = face + length(top)?;
+                let mm = |v: f64| (v * 1000.0).round() / 1000.0;
+                let stock_radius = match &lathe.stock_diameter {
+                    Some(v) => {
+                        let bar = length(v)?;
+                        if bar / 2.0 < radius - 1e-9 {
+                            return Err(format!(
+                                "The bar ({bar} mm) is thinner than the part ({part} mm).",
+                                bar = mm(bar),
+                                part = mm(2.0 * radius)
+                            ));
+                        }
+                        bar / 2.0
+                    }
+                    None => radius + length(side)?,
+                };
+                let stock_back = match &lathe.stock_length {
+                    Some(v) => {
+                        let bar = length(v)?;
+                        if stock_face - bar > back + 1e-9 {
+                            return Err(format!(
+                                "The bar ({bar} mm) is shorter than the part and the stock in front of its face ({needed} mm).",
+                                bar = mm(bar),
+                                needed = mm(stock_face - back)
+                            ));
+                        }
+                        stock_face - bar
+                    }
+                    None => back - length(bottom)?,
+                };
+                (stock_radius, stock_face, stock_back)
+            }
             Stock::Body { body, occurrence } => {
                 let placed = self.cam_body_placed(&crate::cam::CamBody {
                     body: *body,
@@ -507,7 +832,28 @@ impl<K: Kernel> Document<K> {
                 (r, zf.max(face), zb)
             }
         };
-        let lathe = setup.lathe.clone().unwrap_or_default();
+        // The work zero along the axis: the place the setup's origin names
+        // gets the Z of Origin Z (0 when left out), so everything moves by
+        // the place's Z less that.
+        let place = match &setup.wcs.origin {
+            WcsOrigin::PartFront => face,
+            WcsOrigin::StockFront => stock_face,
+            WcsOrigin::PartBack => back,
+            WcsOrigin::Stock { .. } | WcsOrigin::Model { .. } | WcsOrigin::Point { .. } => 0.0,
+        };
+        let origin_z = match &lathe.origin_z {
+            Some(v) => length(v)?,
+            None => 0.0,
+        };
+        let shift = place - origin_z;
+        for v in outside.iter_mut().chain(inside.iter_mut()) {
+            v.z -= shift;
+        }
+        let frame = WorkFrame {
+            origin: frame.to_model([0.0, 0.0, shift]),
+            ..frame
+        };
+        let (stock_face, stock_back) = (stock_face - shift, stock_back - shift);
         let bore = match &lathe.stock_bore {
             Some(v) => length(v)? / 2.0,
             None => 0.0,
@@ -520,22 +866,243 @@ impl<K: Kernel> Document<K> {
             stock_face,
         };
         part.validate()?;
-        let change = [
-            match &lathe.change_diameter {
-                Some(v) => length(v)? / 2.0,
-                None => stock_radius + 50.0,
-            },
-            match &lathe.change_z {
-                Some(v) => length(v)?,
-                None => stock_face + 50.0,
-            },
-        ];
+        let change = self.turn_change(&lathe, stock_radius, stock_face)?;
         Ok(TurnFrame {
             frame,
             part,
             stock_back,
             change,
+            bar_only: false,
         })
+    }
+
+    /// The tool change position: the setup's, else 50 mm clear of the
+    /// stock's diameter and its face.
+    fn turn_change(
+        &self,
+        lathe: &crate::cam::LatheSetup,
+        stock_radius: f64,
+        stock_face: f64,
+    ) -> Result<[f64; 2], String> {
+        Ok([
+            match self.cam_value(&lathe.change_diameter, ValueKind::Length)? {
+                Some(d) => d / 2.0,
+                None => stock_radius + 50.0,
+            },
+            self.cam_value(&lathe.change_z, ValueKind::Length)?
+                .unwrap_or(stock_face + 50.0),
+        ])
+    }
+
+    /// A lathe setup without bodies (mitcad#2766): the bar alone, for
+    /// roughings and finishes that follow points profiles. Everything is
+    /// given explicitly: the spindle axis (`wcs.z`, an axis, else the
+    /// design's Z), the work zero on it (`wcs.origin` a point, else where
+    /// the axis passes the design's origin, or the axis's own point) and
+    /// the bar (its diameter and length, `lathe.stock_diameter` and
+    /// `stock_length`, its face the top margin in front of the work zero;
+    /// or a stock body). The part is the bar from the work zero towards
+    /// the chuck: facing cuts the stock in front of the zero.
+    fn turn_frame_bar_only(
+        &self,
+        setup: &CamSetup,
+        axes: WorkFrame,
+        axis_point: Option<[f64; 3]>,
+    ) -> Result<TurnFrame, String> {
+        let params = self.parameters();
+        let length = |v: &CamValue| v.evaluate(params, ValueKind::Length);
+        let lathe = setup.lathe.clone().unwrap_or_default();
+        let zero = match &setup.wcs.origin {
+            WcsOrigin::Point { at, occurrence } => Some(self.cam_point(at, occurrence)?),
+            // The part's front is where a stock point puts the zero; the
+            // stock's front and the part's back move it along the axis
+            // once the bar is known (below, mitcad#2761).
+            WcsOrigin::Stock { .. }
+            | WcsOrigin::Model { .. }
+            | WcsOrigin::PartFront
+            | WcsOrigin::StockFront
+            | WcsOrigin::PartBack => None,
+        };
+        // The axis through its own point, else through the work zero,
+        // else through the design's origin.
+        let on_axis = axes.to_work(axis_point.or(zero).unwrap_or([0.0; 3]));
+        let zero_z = match zero {
+            Some(p) => axes.to_work(p)[2],
+            None => on_axis[2],
+        };
+        let frame = WorkFrame {
+            origin: axes.to_model([on_axis[0], on_axis[1], zero_z]),
+            ..axes
+        };
+        let (stock_radius, stock_face, stock_back) = match &setup.stock {
+            Stock::Fixed { .. } => return Err(FIXED_ON_LATHE.to_owned()),
+            Stock::AroundBodies { top, .. } => {
+                let (Some(diameter), Some(bar)) = (&lathe.stock_diameter, &lathe.stock_length)
+                else {
+                    return Err(
+                        "The setup has no bodies to turn: give the bar's diameter and length to turn points profiles without a model."
+                            .to_owned(),
+                    );
+                };
+                let face = length(top)?;
+                (length(diameter)? / 2.0, face, face - length(bar)?)
+            }
+            Stock::Body { body, occurrence } => {
+                let placed = self.cam_body_placed(&crate::cam::CamBody {
+                    body: *body,
+                    occurrence: occurrence.clone(),
+                })?;
+                let chains = self.turn_section(&[placed], &frame)?;
+                let pts = chains.iter().flat_map(|c| c.contour.vertices.iter());
+                let (mut r, mut zf, mut zb) = (0.0_f64, f64::NEG_INFINITY, f64::INFINITY);
+                for p in pts {
+                    r = r.max(p.x);
+                    zf = zf.max(p.y);
+                    zb = zb.min(p.y);
+                }
+                if !zf.is_finite() {
+                    return Err(
+                        "The stock body does not reach the spindle axis's plane.".to_owned()
+                    );
+                }
+                (r, zf, zb)
+            }
+        };
+        if !(stock_radius.is_finite() && stock_radius > 0.0) {
+            return Err("The stock needs a diameter above zero.".to_owned());
+        }
+        // A work zero at the stock's front or at the part's back: the bar's
+        // face or its back (the part being the bar from the zero towards
+        // the chuck, a zero at its back leaves no part and is refused
+        // below).
+        let shift = match &setup.wcs.origin {
+            WcsOrigin::StockFront => Some(stock_face),
+            WcsOrigin::PartBack => Some(stock_back),
+            _ => None,
+        };
+        let (frame, stock_face, stock_back) = match shift {
+            None => (frame, stock_face, stock_back),
+            Some(shift) => {
+                let moved = WorkFrame {
+                    origin: axes.to_model([on_axis[0], on_axis[1], zero_z + shift]),
+                    ..axes
+                };
+                (moved, stock_face - shift, stock_back - shift)
+            }
+        };
+        // The part's face at the work zero, or at the stock's face when
+        // that is behind it.
+        // What is wrong says what to change (mitcad#2816): the work zero,
+        // the bar's length against its top margin, or the stock body's
+        // place.
+        let face = stock_face.min(0.0);
+        if stock_back >= face - 1e-9 {
+            return Err(match (&setup.wcs.origin, &setup.stock) {
+                (WcsOrigin::PartBack, _) => {
+                    "With the work zero at the back of the part, a setup without bodies has no part to turn: put the work zero at the front of the part or of the stock."
+                }
+                (_, Stock::Fixed { .. }) => FIXED_ON_LATHE,
+                (_, Stock::AroundBodies { .. }) => {
+                    "The bar must be longer than the stock in front of its face: make Bar Length longer than Top Margin."
+                }
+                (_, Stock::Body { .. }) => {
+                    "The stock body does not reach from the work zero towards the chuck: put the work zero at the front of the stock or on the stock body."
+                }
+            }
+            .to_owned());
+        }
+        let bore = match &lathe.stock_bore {
+            Some(v) => length(v)? / 2.0,
+            None => 0.0,
+        };
+        let (outside, inside) = if bore > 0.0 {
+            (
+                vec![
+                    turn::PV::new(bore, face),
+                    turn::PV::new(stock_radius, face),
+                    turn::PV::new(stock_radius, stock_back),
+                ],
+                vec![turn::PV::new(bore, face), turn::PV::new(bore, stock_back)],
+            )
+        } else {
+            (
+                vec![
+                    turn::PV::new(0.0, face),
+                    turn::PV::new(stock_radius, face),
+                    turn::PV::new(stock_radius, stock_back),
+                ],
+                Vec::new(),
+            )
+        };
+        let part = TurnPart {
+            outside,
+            inside,
+            stock_radius,
+            stock_inner_radius: bore,
+            stock_face,
+        };
+        part.validate()?;
+        let change = self.turn_change(&lathe, stock_radius, stock_face)?;
+        Ok(TurnFrame {
+            frame,
+            part,
+            stock_back,
+            change,
+            bar_only: true,
+        })
+    }
+
+    /// A lathe's picked work zero: a point (a vertex, a sketch point, a
+    /// circular edge's centre), or a flat face across the spindle axis
+    /// `z`, whose plane gives the Z.
+    fn turn_zero_point(
+        &self,
+        at: &GeomRef,
+        occurrence: &OccurrencePath,
+        z: [f64; 3],
+    ) -> Result<[f64; 3], String> {
+        if let Ok(point) = self.cam_point(at, occurrence) {
+            return Ok(point);
+        }
+        let Ok(plane) = self.resolve_plane(at) else {
+            return self.cam_point(at, occurrence);
+        };
+        let placement = self.cam_placement(self.cam_ref_owner(at), occurrence)?;
+        let normal = placement.apply_vector(cross(plane.x_axis, plane.y_axis));
+        let length = norm(normal);
+        if length < 1e-12 || dot(normal, z).abs() < length * (1.0 - 1e-6) {
+            return Err(
+                "The face picked as the work zero must be flat across the spindle axis.".to_owned(),
+            );
+        }
+        Ok(placement.apply_point(plane.origin))
+    }
+
+    /// The `cam_turn_face` query (mitcad#2782): a face picked for Turn
+    /// Threading in the setup's work coordinates (the sub-spindle's when
+    /// `sub_spindle`), as its panel fills Z Start, Z End and X1 from it:
+    /// the face's Z range (`z_start` towards the face, `z_end` towards the
+    /// chuck) and its crest diameter (the largest outside, the smallest in
+    /// a bore), measured as the generation measures a face for the values
+    /// left out.
+    pub fn cam_turn_face_json(
+        &self,
+        setup: &crate::cam::SetupRef,
+        input: &CamInput,
+        inside: bool,
+        sub_spindle: bool,
+    ) -> Result<Value, ModelError> {
+        let index = self.cam_setup_index(setup)?;
+        let setup = &self.state.cam.setups[index];
+        if !self.cam_on_lathe(setup) {
+            return Err(invalid("The setup is not on a lathe."));
+        }
+        let mut tf = self.turn_frame(setup).map_err(invalid)?;
+        if sub_spindle {
+            tf = self.turn_sub_frame(setup, &tf).map_err(invalid)?;
+        }
+        let (z, x) = self.turn_face_extent(&tf, input, inside).map_err(invalid)?;
+        Ok(json!({"z_start": z[1], "z_end": z[0], "diameter": 2.0 * x}))
     }
 
     /// The Z range and the radius (the largest, or the smallest when
@@ -581,12 +1148,97 @@ impl<K: Kernel> Document<K> {
         Ok((z, x))
     }
 
-    /// One turning operation's toolpath and its program entry.
+    /// A Turn Roughing's or Turn Finishing's limits along Z (mitcad#2629):
+    /// its `limit_from` and `limit_to`, and how steeply the tool goes down
+    /// into the stock at the limit towards the face: as it plunges into
+    /// undercuts (`plunge`, degrees), else as steeply as its insert's back
+    /// angle allows (less `PLUNGE_CLEARANCE`). A tool without its insert
+    /// and holder has no known room behind its nose (mitcad#2760, GitHub
+    /// mitcad/Mitcad#837): 0, which the limit towards the face refuses in
+    /// words rather than send it straight down, where the edge behind its
+    /// nose could cut the stock in front of the limit. Roughing, finishing
+    /// and the finish's check after the roughings all take it from here.
+    fn turn_limits(
+        &self,
+        op: &CamOperation,
+        tool: &crate::cam::CamTool,
+        plunge: f64,
+    ) -> Result<TurnLimits, String> {
+        use ValueKind::Length;
+        let t = op.turning.clone().unwrap_or_default();
+        let entry = if plunge > 0.0 {
+            plunge
+        } else {
+            tool.back_angle()
+                .map_or(0.0, |b| (b - crate::cam::PLUNGE_CLEARANCE).max(0.0))
+        };
+        Ok(TurnLimits {
+            from: self.cam_value(&t.limit_from, Length)?,
+            to: self.cam_value(&t.limit_to, Length)?,
+            entry,
+            x: self.turn_limit_x(op)?,
+        })
+    }
+
+    /// An operation's X limit (GitHub mitcad/Mitcad#834): `limit_x`, a
+    /// diameter, as the radius the engine takes.
+    fn turn_limit_x(&self, op: &CamOperation) -> Result<Option<f64>, String> {
+        let t = op.turning.clone().unwrap_or_default();
+        Ok(self
+            .cam_value(&t.limit_x, ValueKind::Length)?
+            .map(|d| d / 2.0))
+    }
+
+    /// A Turn Roughing's engine operation, tool and limits, from the
+    /// operation whose kind has `side` and `plunge`: for the roughing
+    /// itself and for the finishes after it (mitcad#2549, limits
+    /// mitcad#2629).
+    fn turn_rough_op(
+        &self,
+        machine: &CamMachine,
+        op: &CamOperation,
+        side: TurnSide,
+        plunge: crate::cam::Plunge,
+    ) -> Result<(RoughOp, TurningTool, TurnLimits), String> {
+        use ValueKind::Length;
+        let tool = machine.tools.get(op.tool).ok_or_else(|| {
+            "The operation's tool is not in the machine's tool library.".to_owned()
+        })?;
+        let engine_tool: TurningTool = tool.turning_engine()?;
+        let t = op.turning.clone().unwrap_or_default();
+        let allowance = self.cam_value(&op.stock_to_leave, Length)?.unwrap_or(0.2);
+        let rough_op = RoughOp {
+            side,
+            depth: self
+                .cam_value(&t.depth_of_cut, Length)?
+                .unwrap_or_else(|| engine_tool.max_depth.min(2.0)),
+            retract: self.cam_value(&op.heights.retract, Length)?.unwrap_or(0.5),
+            allowance_x: allowance,
+            allowance_z: self
+                .cam_value(&t.stock_to_leave_z, Length)?
+                .unwrap_or(allowance / 2.0),
+            clearance: self
+                .cam_value(&op.heights.clearance, Length)?
+                .unwrap_or(2.0),
+            feed: self.cam_value(&t.feed_per_rev, Length)?.unwrap_or(0.25),
+            // Into undercuts as the Plunge choice and the tool allow.
+            plunge: plunge.angle(tool)?,
+        };
+        let limits = self.turn_limits(op, tool, rough_op.plunge)?;
+        Ok((rough_op, engine_tool, limits))
+    }
+
+    /// One turning operation's toolpath and its program entry; `earlier`
+    /// the setup's operations before it that run (not suppressed, not
+    /// refused for their place), for a finish into undercuts after a
+    /// roughing (mitcad#2549).
     fn turn_compute_operation(
         &self,
         tf: &TurnFrame,
         machine: &CamMachine,
         op: &CamOperation,
+        earlier: &[&CamOperation],
+        profiles: &[PointsProfile],
     ) -> Result<TurningProgramOp, String> {
         use ValueKind::{Length, Number};
         let tool = machine.tools.get(op.tool).ok_or_else(|| {
@@ -598,7 +1250,6 @@ impl<K: Kernel> Document<K> {
         let clearance = self
             .cam_value(&op.heights.clearance, Length)?
             .unwrap_or(2.0);
-        let retract = self.cam_value(&op.heights.retract, Length)?.unwrap_or(0.5);
         let feed_default = match op.kind {
             OperationKind::TurnFace => 0.2,
             OperationKind::TurnRough { .. } => 0.25,
@@ -612,17 +1263,17 @@ impl<K: Kernel> Document<K> {
             .cam_value(&t.depth_of_cut, Length)?
             .unwrap_or_else(|| engine_tool.max_depth.min(2.0));
         let peck = self.cam_value(&t.peck, Length)?.unwrap_or(0.0);
-        let leave = self.cam_value(&op.stock_to_leave, Length)?;
-        let leave_z = self.cam_value(&t.stock_to_leave_z, Length)?;
         let max_rpm = self
             .cam_value(&t.max_rpm, Number)?
             .unwrap_or(machine.machine.spindle.max_rpm);
         let speed_default = match op.kind {
             OperationKind::TurnRough {
                 side: TurnSide::Inside,
+                ..
             }
             | OperationKind::TurnFinish {
                 side: TurnSide::Inside,
+                ..
             } => 150.0,
             OperationKind::TurnGroove { .. } | OperationKind::TurnThread { .. } => 100.0,
             OperationKind::TurnPartOff { .. } => 80.0,
@@ -655,7 +1306,9 @@ impl<K: Kernel> Document<K> {
         };
         let (path, spindle): (Result<TurnPath, engine::CamError>, TurnSpindle) = match &op.kind {
             OperationKind::TurnFace => (
-                turn::face(
+                // Stopped at its X limit, short of the centre (GitHub
+                // mitcad/Mitcad#834).
+                turn::face_within(
                     part,
                     &FaceOp {
                         step: depth,
@@ -663,40 +1316,83 @@ impl<K: Kernel> Document<K> {
                         feed,
                     },
                     &engine_tool,
+                    &TurnLimits {
+                        x: self.turn_limit_x(op)?,
+                        ..TurnLimits::default()
+                    },
                 ),
                 spindle_for(part.stock_radius),
             ),
-            OperationKind::TurnRough { side } => {
-                let allowance = leave.unwrap_or(0.2);
+            OperationKind::TurnRough { side, plunge } => {
+                // Into undercuts too (mitcad#2549): written as moves then.
+                // Within its limits along Z (mitcad#2629). The model's
+                // contour or a points profile (mitcad#2766).
+                let (rough_op, _, limits) = self.turn_rough_op(machine, op, *side, *plunge)?;
+                let (part, start) = self.turn_profiled_part(tf, *side, t.profile, profiles)?;
+                let limits = Self::turn_from_start(limits, start);
                 (
-                    turn::rough(
-                        part,
-                        &RoughOp {
-                            side: *side,
-                            depth,
-                            retract,
-                            allowance_x: allowance,
-                            allowance_z: leave_z.unwrap_or(allowance / 2.0),
-                            clearance,
-                            feed,
-                        },
-                        &engine_tool,
-                    ),
+                    turn::rough_within(&part, &rough_op, &engine_tool, &limits),
                     spindle_for(part.stock_radius),
                 )
             }
-            OperationKind::TurnFinish { side } => (
-                turn::finish(
+            OperationKind::TurnFinish { side, plunge } => {
+                let mut finish_op = FinishOp {
+                    side: *side,
+                    clearance,
+                    feed,
+                    // Into undercuts as the Plunge choice and the tool
+                    // allow (mitcad#2503).
+                    plunge: plunge.angle(tool)?,
+                    roughed: false,
+                };
+                // The model's contour or a points profile (mitcad#2766).
+                let (part, start) = self.turn_profiled_part(tf, *side, t.profile, profiles)?;
+                let part = &part;
+                // Within its limits along Z (mitcad#2629), a profile's
+                // start behind the face among them.
+                let limits =
+                    Self::turn_from_start(self.turn_limits(op, tool, finish_op.plunge)?, start);
+                // The roughings of the side before it on its spindle
+                // (mitcad#2549): what they leave in an undercut deeper
+                // than the insert cuts is what the finish takes. One that
+                // cannot be computed leaves nothing known, and so does
+                // one following other geometry (the model or another
+                // points profile, mitcad#2766); one following the same
+                // profile counts within its own limits, the profile's
+                // start among them.
+                let roughings: Vec<(RoughOp, TurningTool, TurnLimits)> = earlier
+                    .iter()
+                    .filter(|o| !o.suppressed && o.sub_spindle == op.sub_spindle)
+                    .filter(|o| o.turning.as_ref().and_then(|ot| ot.profile) == t.profile)
+                    .filter_map(|o| match &o.kind {
+                        OperationKind::TurnRough { side: s, plunge: p } if s == side => self
+                            .turn_rough_op(machine, o, *s, *p)
+                            .ok()
+                            .map(|(r, tool, l)| (r, tool, Self::turn_from_start(l, start))),
+                        _ => None,
+                    })
+                    .collect();
+                // An undercut deeper than the insert cuts, or than it
+                // cuts after the roughings: the depths in words, the
+                // deepest point as the place, its Z in the detail.
+                if let Some(deep) = turn::ops::too_deep_after_within(
                     part,
-                    &FinishOp {
-                        side: *side,
-                        clearance,
-                        feed,
-                    },
+                    &finish_op,
                     &engine_tool,
-                ),
-                spindle_for(part.stock_radius),
-            ),
+                    &limits,
+                    &roughings,
+                )
+                .map_err(|e| e.message)?
+                {
+                    return Err(too_deep_refusal(&tf.frame, &deep));
+                }
+                // Checked with the roughings: the engine need not refuse.
+                finish_op.roughed = true;
+                (
+                    turn::finish_within(part, &finish_op, &engine_tool, &limits),
+                    spindle_for(part.stock_radius),
+                )
+            }
             OperationKind::TurnGroove { side, z_from, z_to } => {
                 let (from, to) = match (
                     self.cam_value(z_from, Length)?,
@@ -746,19 +1442,38 @@ impl<K: Kernel> Document<K> {
                 side,
                 pitch,
                 diameter,
+                diameter_end,
                 z_start,
                 z_end,
                 depth: thread_depth,
+                thread,
+                tip_radius: op_tip,
+                tip_corrected,
             } => {
+                use crate::cam::threading::{ThreadCut, auto_depth, effective_tip};
                 let pitch = pitch.evaluate(self.parameters(), Length)?;
                 let inside = *side == TurnSide::Inside;
+                // The standard thread the values were filled from
+                // (mitcad#2782): its form sets the depth left out, its
+                // taper an X2 left out; a size the table does not have,
+                // or a multi-start one, is refused in words.
+                let cut = thread
+                    .as_ref()
+                    .map(|t| ThreadCut::lookup(t.standard, &t.designation, inside, None))
+                    .transpose()?;
                 let given = (
                     self.cam_value(diameter, Length)?,
                     self.cam_value(z_start, Length)?,
                     self.cam_value(z_end, Length)?,
                 );
-                let (crest, start, end) = match given {
-                    (Some(d), Some(a), Some(b)) => (d / 2.0, a, b),
+                let standard_length = cut.as_ref().and_then(|c| c.length);
+                let (crest, start, end) = match (given, standard_length) {
+                    ((Some(d), Some(a), Some(b)), _) => (d / 2.0, a, b),
+                    // A taper pipe thread with no end and no face: its
+                    // standard length from its start.
+                    ((Some(d), Some(a), None), Some(length)) if op.inputs.is_empty() => {
+                        (d / 2.0, a, a - length)
+                    }
                     _ => {
                         let input = op.inputs.first().ok_or_else(|| {
                             "Pick the threaded face, or give the thread's diameter, start and end."
@@ -772,10 +1487,53 @@ impl<K: Kernel> Document<K> {
                         )
                     }
                 };
+                // X2: as given, a taper when it is not X1; left out, a
+                // taper pipe thread's 1:16 from the X1 in use over the Z
+                // span in use, else straight.
+                let crest_end = match self.cam_value(diameter_end, Length)? {
+                    Some(d) => Some(d / 2.0),
+                    None => cut
+                        .as_ref()
+                        .filter(|c| c.taper > 0.0)
+                        .map(|c| c.end_diameter(2.0 * crest, start - end, inside) / 2.0),
+                };
+                // The insert's tip radius typed on the operation (Insert Tip
+                // Radius, mitcad#3641), in place of the tool's; refused below
+                // zero even when the depth is given.
+                let op_tip = match self.cam_value(op_tip, Length)? {
+                    Some(r) if !(r.is_finite() && r >= 0.0) => {
+                        return Err("The Insert Tip Radius must be zero or more.".to_owned());
+                    }
+                    r => r,
+                };
+                // The depth: given, else the standard thread's form at this
+                // pitch with a partial-profile insert's tip correction;
+                // without a standard, from the pitch, corrected for a
+                // partial-profile insert's tip on an operation that takes it
+                // up (`effective_tip`; `cam_thread_standard` works it out the
+                // same way for the panel).
                 let height = match self.cam_value(thread_depth, Length)? {
                     Some(h) => h,
-                    None if inside => turn::ops::internal_thread_height(pitch),
-                    None => turn::ops::external_thread_height(pitch),
+                    None => {
+                        let crate::cam::ToolKind::Threading {
+                            angle, tip_radius, ..
+                        } = tool.shape
+                        else {
+                            return Err("Threading needs a threading tool.".to_owned());
+                        };
+                        auto_depth(
+                            cut.as_ref().map(|c| c.form),
+                            pitch,
+                            inside,
+                            angle,
+                            effective_tip(
+                                op_tip,
+                                tip_radius,
+                                cut.is_some(),
+                                *tip_corrected == Some(true),
+                            ),
+                        )?
+                    }
                 };
                 let first = self
                     .cam_value(&t.depth_of_cut, Length)?
@@ -795,6 +1553,7 @@ impl<K: Kernel> Document<K> {
                             spring_passes: 1,
                             run_in: 3.0,
                             clearance,
+                            crest_end,
                         },
                         &engine_tool,
                     ),
@@ -850,12 +1609,28 @@ impl<K: Kernel> Document<K> {
         // here, at Generate, not only when the program is written
         // (mitcad#2392).
         let misplaced = main_after_sub(setup);
+        // The setup's points profiles (mitcad#2766).
+        let profiles = setup
+            .lathe
+            .as_ref()
+            .map_or(&[][..], |l| l.profiles.as_slice());
         let operations = setup
             .operations
             .iter()
             .filter(|op| only.is_none_or(|ids| ids.contains(&op.id)))
             .map(|op| {
                 let fingerprint = self.cam_fingerprint(setup, &sf, Some(machine), op);
+                // The operations before it that run, for a finish after a
+                // roughing (mitcad#2549).
+                let at = setup
+                    .operations
+                    .iter()
+                    .position(|o| o.id == op.id)
+                    .unwrap_or(0);
+                let earlier: Vec<&CamOperation> = setup.operations[..at]
+                    .iter()
+                    .filter(|o| !o.suppressed && !misplaced.contains(&o.id))
+                    .collect();
                 let result = (!op.suppressed).then(|| match (&frame, &sub_frame) {
                     _ if misplaced.contains(&op.id) => Err(MAIN_AFTER_SUB.to_owned()),
                     (Err(e), _) => Err(e.clone()),
@@ -864,7 +1639,7 @@ impl<K: Kernel> Document<K> {
                         // Turning, or a live tool on the sub-spindle's C
                         // axis (mitcad#2375), in its work coordinates.
                         let mut turned = if op.kind.is_turning() {
-                            self.turn_compute_operation(sub, machine, op)?
+                            self.turn_compute_operation(sub, machine, op, &earlier, profiles)?
                         } else {
                             self.live_compute_operation(setup, sub, machine, op)?
                         };
@@ -872,7 +1647,7 @@ impl<K: Kernel> Document<K> {
                         Ok(turned)
                     }
                     (Ok(tf), _) if op.kind.is_turning() => {
-                        self.turn_compute_operation(tf, machine, op)
+                        self.turn_compute_operation(tf, machine, op, &earlier, profiles)
                     }
                     // A live tool on the C axis (mitcad#2067).
                     (Ok(tf), _) => self.live_compute_operation(setup, tf, machine, op),
@@ -904,6 +1679,12 @@ impl<K: Kernel> Document<K> {
         setup: &CamSetup,
         tf: &TurnFrame,
     ) -> Result<TurnFrame, String> {
+        // The bar alone (mitcad#2766) has no part to take over.
+        if tf.bar_only {
+            return Err(
+                "The sub-spindle takes a part over only in a setup with bodies to turn.".to_owned(),
+            );
+        }
         let back = tf.part.back_z();
         let frame = WorkFrame {
             origin: tf.frame.to_model([0.0, 0.0, back]),
@@ -920,6 +1701,7 @@ impl<K: Kernel> Document<K> {
             .max_by(|a, b| widest(a).total_cmp(&widest(b)))
             .ok_or_else(|| "The part's back cannot be cut through the spindle axis.".to_owned())?;
         let (outside, inside) = split_profile(&chain.contour)?;
+        let (outside, inside) = self.turn_spun(setup, &bodies, &frame, outside, inside)?;
         let live = |o: &&CamOperation| !o.suppressed;
         let first = setup
             .operations
@@ -949,6 +1731,7 @@ impl<K: Kernel> Document<K> {
             part,
             stock_back: back - tf.part.stock_face,
             change,
+            bar_only: false,
         })
     }
 
@@ -996,21 +1779,54 @@ impl<K: Kernel> Document<K> {
         // The lathe's codes of the C axis and its live tools (mitcad#2067).
         if let Some(lathe) = &run.machine.machine.lathe {
             program.mill_turn = lathe.mill_turn.clone();
+            // The tool change position by the controller's G30, the
+            // lathe's choice (mitcad#2765).
+            program.change_g30 = lathe.change_g30;
         }
         // The sub-spindle's hand-over (mitcad#2319).
         if let Some(hand_over) = &run.hand_over {
             program.hand_over = Some(hand_over.clone()?);
         }
+        // Where each operation's manual G-code goes (mitcad#2506): after
+        // the operations written up to it, a suppressed one's where it
+        // would be.
+        let mut written_after: Vec<(u32, usize)> = Vec::new();
         for computed in &run.operations {
             match &computed.result {
                 None => {}
                 Some(Ok(op)) => program.operations.push(op.clone()),
                 Some(Err(e)) => return Err(format!("{}: {e}", computed.name)),
             }
+            written_after.push((computed.id, program.operations.len()));
         }
         if program.operations.is_empty() {
             return Err("The setup has no operations to write.".to_owned());
         }
+        for block in setup.lathe.iter().flat_map(|l| &l.manual_code) {
+            let at = match block.after {
+                None => 0,
+                Some(after) => match written_after.iter().find(|(id, _)| *id == after) {
+                    Some(&(_, at)) => at,
+                    // Some of the setup's operations posted (mitcad#2806):
+                    // a block after one left out is left out with it.
+                    None if setup.operations.iter().any(|o| o.id == after) => continue,
+                    None => {
+                        return Err(format!(
+                            "The manual G-code {} follows an operation the setup does not have.",
+                            block.name
+                        ));
+                    }
+                },
+            };
+            program.manual.push(turn::ManualBlock {
+                name: block.name.clone(),
+                at,
+                lines: block.lines(),
+            });
+        }
+        // The program in the order the blocks are written: by place, and
+        // in the setup's order at one place.
+        program.manual.sort_by_key(|b| b.at);
         Ok(program)
     }
 
@@ -1054,9 +1870,17 @@ impl<K: Kernel> Document<K> {
     /// the section's plane (X radial, Y zero, Z along the axis), arcs as
     /// short lines; feeds per revolution.
     fn turn_view_path(path: &TurnPath) -> Toolpath {
+        Self::turn_view_moves(path).0
+    }
+
+    /// [`Self::turn_view_path`] with each view move's source move: its
+    /// index in `path.moves`, an arc's short lines all the arc's
+    /// (Simulate's Next Move and move count, mitcad#3629).
+    fn turn_view_moves(path: &TurnPath) -> (Toolpath, Vec<usize>) {
         let mut moves = Vec::new();
+        let mut source = Vec::new();
         let mut at: Option<[f64; 2]> = None;
-        for m in &path.moves {
+        for (index, m) in path.moves.iter().enumerate() {
             let pts = match at {
                 Some(from) => turn::move_points(from, m, 0.005),
                 None => vec![m.to()],
@@ -1070,12 +1894,44 @@ impl<K: Kernel> Document<K> {
                     }
                     TurnMove::Thread { lead, .. } => Move::Line { to, feed: lead },
                 });
+                source.push(index);
             }
             at = Some(m.to());
         }
-        Toolpath {
-            moves,
-            cycles: Vec::new(),
+        (
+            Toolpath {
+                dwells: Vec::new(),
+                moves,
+                cycles: Vec::new(),
+            },
+            source,
+        )
+    }
+
+    /// What Simulate reads beside a lathe operation's view moves
+    /// (mitcad#3629): `source_moves` (each view move's source move),
+    /// `work_offset` (1 to 6 for G54 to G59: the hand-over's on the
+    /// sub-spindle (`sub`), else the setup's) and, where the view's moves
+    /// were turned round onto the part where it was, the moves as the
+    /// program has them in the sub-spindle's work coordinates (`work`, the
+    /// view's before that: `work_toolpath`).
+    fn turn_readout_json(
+        value: &mut Value,
+        setup: &CamSetup,
+        run: &TurnRun<'_>,
+        sub: bool,
+        work: Option<Toolpath>,
+        source: Vec<usize>,
+    ) {
+        let hand_over = run.hand_over.as_ref().and_then(|h| h.as_ref().ok());
+        let work_offset = match (hand_over, sub) {
+            (Some(h), true) => h.work_offset,
+            _ => setup.work_offset,
+        };
+        value["work_offset"] = json!(work_offset);
+        value["source_moves"] = json!(source);
+        if let Some(work) = work {
+            value["work_toolpath"] = json!(work);
         }
     }
 
@@ -1116,9 +1972,18 @@ impl<K: Kernel> Document<K> {
         let run = self.compute_turning(index, None)?;
         let setup = &self.state.cam.setups[index];
         let rapid = run.machine.machine.rapid_feed;
+        // A work frame that is not found fails every operation: it is
+        // reported as the setup's, not as theirs (mitcad#2841).
+        let failures = self.side_cache::<CamFailures>();
+        let setup_failed = run.frame.is_err();
         let mut operations = Vec::new();
         for computed in &run.operations {
             let mut entry = json!({"id": computed.id, "name": computed.name});
+            let failure = match &computed.result {
+                Some(Err(e)) if !setup_failed => Some((computed.fingerprint, e.clone())),
+                _ => None,
+            };
+            failures.record(computed.id, failure);
             match &computed.result {
                 None => entry["state"] = json!("suppressed"),
                 Some(Ok(op)) => {
@@ -1191,10 +2056,12 @@ impl<K: Kernel> Document<K> {
                     // (mitcad#2067).
                     Some(Ok(op)) if op.live.is_some() => {
                         let live = op.live.as_ref().expect("a live operation");
-                        let mut view = Self::live_view_path(live);
+                        let (mut view, source) = Self::live_view_moves(live);
+                        let mut work = None;
                         // On the sub-spindle (mitcad#2375): on the part
                         // where it was, turned round at its back.
                         if let (true, Ok(tf)) = (op.sub, &run.frame) {
+                            work = Some(view.clone());
                             let back = tf.part.back_z();
                             for m in &mut view.moves {
                                 if let Move::Rapid { to } | Move::Line { to, .. } = m {
@@ -1211,13 +2078,16 @@ impl<K: Kernel> Document<K> {
                         value["spindle"] = json!(op.spindle);
                         value["cut_length"] = json!(live.path.cut_length());
                         value["duration"] = json!(live.path.duration(rapid));
+                        Self::turn_readout_json(&mut value, setup, &run, op.sub, work, source);
                     }
                     Some(Ok(op)) => {
-                        let mut view = Self::turn_view_path(&op.path);
+                        let (mut view, source) = Self::turn_view_moves(&op.path);
+                        let mut work = None;
                         // The sub-spindle's moves on the part where it
                         // was (mitcad#2319): its Z turned round at the
                         // part's back.
                         if let (true, Ok(tf)) = (op.sub, &run.frame) {
+                            work = Some(view.clone());
                             let back = tf.part.back_z();
                             for m in &mut view.moves {
                                 if let Move::Rapid { to } | Move::Line { to, .. } = m {
@@ -1235,6 +2105,9 @@ impl<K: Kernel> Document<K> {
                         value["cut_length"] = json!(op.path.cut_length());
                         value["duration"] =
                             json!(op.path.duration(rapid, |x| op.spindle.rpm_at(x)));
+                        // Feeds per revolution (a thread's lead).
+                        value["feed_per_revolution"] = json!(true);
+                        Self::turn_readout_json(&mut value, setup, &run, op.sub, work, source);
                     }
                     Some(Err(e)) => value["error"] = json!(e),
                 }
@@ -1255,45 +2128,164 @@ impl<K: Kernel> Document<K> {
     }
 
     /// `cam_post` of a lathe setup: the program in its turning dialect,
-    /// checked by reading it back.
+    /// checked by reading it back. With `selection` (mitcad#2806), only
+    /// those operations, each computed after the setup's earlier ones as
+    /// in the whole setup; refused for a setup that hands its part over
+    /// to the sub-spindle.
     pub(super) fn turning_post_json(
         &self,
         index: usize,
         dialect: Option<&str>,
         units: Option<engine::Units>,
+        selection: Option<&super::PostSelection>,
     ) -> Result<Value, ModelError> {
         let setup = &self.state.cam.setups[index];
-        let run = self.compute_turning(index, None)?;
+        // The hand-over joins the main spindle's operations to the
+        // sub-spindle's (mitcad#2319): such a setup is written whole.
+        if selection.is_some() && setup.lathe.as_ref().is_some_and(|l| l.hand_over.is_some()) {
+            return Err(invalid(
+                "A setup that hands the part over to the sub-spindle is posted whole: post the \
+                 setup.",
+            ));
+        }
+        let only = selection.map(|s| s.ids.as_slice());
+        let run = self.compute_turning(index, only)?;
         let id = dialect
             .map(str::to_owned)
             .or_else(|| setup.dialect.clone())
             .unwrap_or_else(|| run.machine.machine.controller.clone());
-        let post = engine::turning_dialect(&id)
-            .ok_or_else(|| invalid("MitCad does not write lathe G-code for that controller."))?;
-        let program = Self::turn_program(setup, &run).map_err(invalid)?;
-        let mut settings = setup.post.clone();
+        // A post of the user's own the design keeps (mitcad#2838), refused
+        // in words before anything is written when it is missing or does
+        // not fit.
+        let mine = self.cam_my_post(&id, true)?;
+        let builtin = match &mine {
+            Some(_) => None,
+            None => Some(engine::turning_dialect(&id).ok_or_else(|| {
+                invalid("MitCad does not write lathe G-code for that controller.")
+            })?),
+        };
+        let mut program = Self::turn_program(setup, &run).map_err(invalid)?;
+        if let Some(selection) = selection {
+            program.name = selection.name.clone();
+        }
+        let mut settings = setup.post.settings.clone();
         if let Some(units) = units {
             settings.units = units;
         }
-        let text = engine::turning_post(&program, post.as_ref(), &settings)
-            .map_err(|e| invalid(e.message))?;
+        let (text, control, extension, label) = match (&mine, &builtin) {
+            (Some((post, _)), _) => {
+                let template = post
+                    .turning
+                    .as_ref()
+                    .ok_or_else(|| invalid("This post of your own is no turning post."))?;
+                let text = engine::my_post::post_turning(&program, template, &settings)
+                    .map_err(|e| invalid(e.message))?;
+                (
+                    text,
+                    template.control,
+                    post.extension().to_owned(),
+                    post.name.clone(),
+                )
+            }
+            (None, Some(post)) => {
+                let text = engine::turning_post(&program, post.as_ref(), &settings)
+                    .map_err(|e| invalid(e.message))?;
+                (
+                    text,
+                    post.control(),
+                    post.extension().to_owned(),
+                    post.label().to_owned(),
+                )
+            }
+            (None, None) => {
+                return Err(invalid(
+                    "MitCad does not write lathe G-code for that controller.",
+                ));
+            }
+        };
         // Read back with the lathe's own codes (the sub-spindle's stop,
         // mitcad#2375) as the dialect's control reads it (mitcad#2425).
-        let check =
-            turn::check_program_as(&text, &program.mill_turn, post.control()).map_err(|e| {
-                invalid(format!(
-                    "The written program does not read back as meant: {}",
-                    e.message
-                ))
-            })?;
-        Ok(json!({
+        let check = turn::check_program_as(&text, &program.mill_turn, control).map_err(|e| {
+            invalid(format!(
+                "The written program does not read back as meant: {}",
+                e.message
+            ))
+        })?;
+        // The manual G-code's lines (mitcad#2506): not simulated, not read
+        // back; from the comment that opens each to the one that closes it.
+        let manual: Vec<Value> = program
+            .manual
+            .iter()
+            .zip(&check.manual)
+            .map(|(block, [from, to])| json!({"name": block.name, "from": from, "to": to}))
+            .collect();
+        // The repeat post against the program last posted (mitcad#2838).
+        let fields = super::PostRecordFields {
+            dialect: id.clone(),
+            units: settings.units,
+            program: super::my_post::fingerprint("mitcad-cam-posted-program", &program),
+            choices: super::my_post::fingerprint(
+                "mitcad-cam-posting-choices",
+                &(
+                    &id,
+                    &settings,
+                    &run.machine.machine,
+                    mine.as_ref().map(|(_, d)| &d.post),
+                ),
+            ),
+        };
+        let (compare, record) = self.cam_post_compare(setup.id, &text, fields);
+        let mut value = json!({
             "text": text,
-            "extension": post.extension(),
-            "dialect": post.id(),
-            "label": post.label(),
+            "extension": extension,
+            "dialect": id,
+            "label": label,
             "units": settings.units,
             "cycles": check.cycles,
-        }))
+            "compare": compare,
+            "record": record,
+        });
+        if !manual.is_empty() {
+            value["manual"] = json!(manual);
+        }
+        if let Some((post, _)) = &mine {
+            value["my_post"] = json!({"name": post.name, "version": post.version,
+                                      "base": post.base});
+        }
+        if let Some(selection) = selection {
+            selection.mark(&mut value);
+        }
+        Ok(value)
+    }
+
+    /// The fixed zones, the zones moving with the sub-spindle and the
+    /// turret's body as Simulate draws them per operation (its id,
+    /// mitcad#2412): `(zones, turret)`; the fixed zones only with the work
+    /// zero's machine place.
+    pub(super) fn turn_drawn_json(
+        setup: &CamSetup,
+        machine: &engine::Machine,
+        program: &TurningProgram,
+        ids: &[u32],
+    ) -> (Vec<Value>, Vec<Value>) {
+        let work_z = setup.placement.map(|p| p[2]);
+        let zones: Vec<Value> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                json!({"id": id, "zones": turn::zones_shown(machine, program, i, work_z)})
+            })
+            .collect();
+        let turret: Vec<Value> = machine.lathe.as_ref().map_or_else(Vec::new, |lathe| {
+            ids.iter()
+                .enumerate()
+                .filter_map(|(i, id)| {
+                    let shown = turn::turret_shown(lathe, program, i)?;
+                    Some(json!({"id": id, "x": shown.x, "z": shown.z, "x_axis": shown.x_axis}))
+                })
+                .collect()
+        });
+        (zones, turret)
     }
 
     /// `cam_simulate` of a lathe setup: the turned stock's section (radii
@@ -1309,6 +2301,12 @@ impl<K: Kernel> Document<K> {
         let run = self.compute_turning(index, None)?;
         let program = Self::turn_program(setup, &run).map_err(invalid)?;
         let tf = run.frame.as_ref().map_err(|e| invalid(e.clone()))?;
+        // What the turned stock is compared with (mitcad#2766).
+        let target = TurnFrame {
+            part: self.turn_target_part(setup, tf),
+            ..tf.clone()
+        };
+        let tf = &target;
         let step = resolution
             .filter(|r| r.is_finite() && *r > 0.0)
             .unwrap_or(0.05);
@@ -1371,23 +2369,7 @@ impl<K: Kernel> Document<K> {
         // (mitcad#2412); the fixed zones and those hits only with the work
         // zero's machine place.
         let machine = &run.machine.machine;
-        let work_z = setup.placement.map(|p| p[2]);
-        let zones: Vec<Value> = ids
-            .iter()
-            .enumerate()
-            .map(|(i, id)| {
-                json!({"id": id, "zones": turn::zones_shown(machine, &program, i, work_z)})
-            })
-            .collect();
-        let turret: Vec<Value> = machine.lathe.as_ref().map_or_else(Vec::new, |lathe| {
-            ids.iter()
-                .enumerate()
-                .filter_map(|(i, id)| {
-                    let shown = turn::turret_shown(lathe, &program, i)?;
-                    Some(json!({"id": id, "x": shown.x, "z": shown.z, "x_axis": shown.x_axis}))
-                })
-                .collect()
-        });
+        let (zones, turret) = Self::turn_drawn_json(setup, machine, &program, &ids);
         let turret_hits = self
             .turn_placement(setup, &run)
             .map_or_else(Vec::new, |placement| {
@@ -1576,6 +2558,7 @@ mod tests {
             kind: turn::TurningToolKind::Turning,
             nose_radius: 0.8,
             max_depth: 4.0,
+            back_angle: None,
         };
         let roughing = turn::rough(
             &part,
@@ -1587,6 +2570,7 @@ mod tests {
                 allowance_z: 0.1,
                 clearance: 2.0,
                 feed: 0.25,
+                plunge: 0.0,
             },
             &tool,
         )
@@ -1597,6 +2581,8 @@ mod tests {
                 side: TurnSide::Outside,
                 clearance: 2.0,
                 feed: 0.1,
+                plunge: 0.0,
+                roughed: false,
             },
             &tool,
         )
@@ -1679,4 +2665,75 @@ mod tests {
         }
         assert!(checked > 100, "{checked} nodes on the fillet");
     }
+
+    /// A finish into a neck 2 mm deep with a 1 mm insert (mitcad#2503):
+    /// the person reads the depths in words, never the Z; the deepest
+    /// point (the wall's foot, x 13 at z -12) is the place, in the model
+    /// through the work frame; the detail gives the Z to agents.
+    #[test]
+    fn a_too_deep_undercut_is_refused_in_words_with_its_place() {
+        let part = TurnPart {
+            outside: vec![
+                turn::PV::new(0.0, 0.0),
+                turn::PV::new(15.0, 0.0),
+                turn::PV::new(15.0, -10.0),
+                turn::PV::new(13.0, -12.0),
+                turn::PV::new(13.0, -25.0),
+                turn::PV::new(15.0, -25.0),
+                turn::PV::new(15.0, -40.0),
+            ],
+            inside: vec![],
+            stock_radius: 16.0,
+            stock_inner_radius: 0.0,
+            stock_face: 0.0,
+        };
+        let tool = TurningTool {
+            number: 1,
+            offset: 0,
+            name: "Turning tool".into(),
+            kind: turn::TurningToolKind::Turning,
+            nose_radius: 0.4,
+            max_depth: 1.0,
+            back_angle: None,
+        };
+        let op = FinishOp {
+            side: TurnSide::Outside,
+            clearance: 2.0,
+            feed: 0.1,
+            plunge: 90.0,
+            roughed: false,
+        };
+        let deep = turn::ops::too_deep(&part, &op, &tool).unwrap().unwrap();
+        // The work's Z along the design's -Y, X along its X, 5 up.
+        let frame = WorkFrame {
+            origin: [0.0, 0.0, 5.0],
+            x: [1.0, 0.0, 0.0],
+            y: [0.0, 0.0, 1.0],
+            z: [0.0, -1.0, 0.0],
+        };
+        let error = crate::notice::FeatureError::from_text(&too_deep_refusal(&frame, &deep));
+        assert_eq!(
+            error.message,
+            "The undercut is 2 mm deep (radius), 1 mm deeper than the insert's depth of cut (1 mm): rough it first with a Turn Roughing that plunges, finish it with Don't plunge, or with an insert that cuts that deep."
+        );
+        assert_eq!(crate::notice::user_text_leaks(&error.message), None);
+        assert_eq!(
+            error.places,
+            vec![crate::notice::NoticePlace::point([13.0, 12.0, 5.0])]
+        );
+        assert_eq!(
+            error.detail,
+            "The undercut at Z -12 is 2 mm deep (radius), 1 mm deeper than the insert's depth of cut (1 mm)."
+        );
+        // The engine refuses with the same words.
+        assert_eq!(
+            turn::finish(&part, &op, &tool).unwrap_err().message,
+            error.message
+        );
+    }
 }
+
+// A finish into undercuts after the roughings before it (mitcad#2549).
+#[cfg(test)]
+#[path = "turning_rough_tests.rs"]
+mod turning_rough_tests;

@@ -43,6 +43,17 @@ pub const TAG_FLANGE: [u8; 16] = type_id("341b896fc649bafd4aaecf8eec120897");
 pub const TAG_BLEND: [u8; 16] = type_id("98415d8ec341c7a5adc5f990460579a4");
 pub const TAG_HOLE: [u8; 16] = type_id("7a260eaed211715d60007eb71269f1b0");
 pub const TAG_CUT_ACROSS_BEND: [u8; 16] = type_id("74ed69219f48c3b041ddf394d130e1b0");
+pub const TAG_SHELL_FACE: [u8; 16] = type_id("00a2d731d111414a000888ba32a3dc09");
+
+/// An item of a feature's face list (`ccb59f50…`, in a list of faces
+/// `f1b2bc24…`): after the header and the prefix a list (kind 2) of one
+/// value, then -1 *(seen: every face draft of the test files)*.
+pub const FACE_ITEM: [u8; 16] = type_id("ccb59f50d1114f6b0008a1ba32a3dc09");
+/// A feature's reference to a face (`2c81aa03…`), the record whose node
+/// number a face item's value is: the body, a list (kind 8) of feature
+/// nodes, an empty list and a byte, then the face's own table entry, u32
+/// n and n entries of the faces around it, and the item last *(seen)*.
+pub const FACE_REFERENCE: [u8; 16] = type_id("2c81aa03d211ff2600081fbb32a3dc09");
 
 /// A decoded name of a table entry.
 #[derive(Clone, Debug, PartialEq)]
@@ -106,7 +117,12 @@ impl TagName {
     /// - hole (`7a260eae…`): u32, u16; the attribute the two;
     /// - cut across a bend (`74ed6921…`): u32 0, u32, u32, u8, u32, u16;
     ///   the attribute: the second and third u32 around a 0, then 0, the
-    ///   last u32, 0.
+    ///   last u32, 0;
+    /// - a shell's face (`00a2d731…`, `NMx_shell_face_tag`): u32 the
+    ///   number of the face it was made from, an f64 (4.0 in both seen),
+    ///   u8 0, u32 its kind; the attribute: the number, 0, the kind *(seen:
+    ///   the faces two holes up to a face end at, each tag on one face,
+    ///   mitcad#2831)*.
     pub fn expected(&self) -> Option<(&'static str, Vec<Option<i64>>)> {
         let b = &self.fields;
         Some(match self.class {
@@ -146,6 +162,10 @@ impl TagName {
                 ],
             ),
             TAG_HOLE => ("hole", vec![Some(i64_at(b, 0)?), Some(u16_at(b, 4)?)]),
+            TAG_SHELL_FACE => (
+                "shell_face",
+                vec![Some(i64_at(b, 0)?), None, Some(i64_at(b, 13)?)],
+            ),
             TAG_CUT_ACROSS_BEND => (
                 "cutxbendrim",
                 vec![
@@ -163,9 +183,17 @@ impl TagName {
 
     /// Whether a B-rep entity's naming attribute is this tag.
     pub fn matches(&self, tag: &Tag) -> bool {
-        let Some((kind, fields)) = self.expected() else {
+        let Some((kind, mut fields)) = self.expected() else {
             return false;
         };
+        // A swept attribute of eleven numbers holds the name's last u32 too
+        // *(seen: the face a hole up to a face ends at, mitcad#2830)*.
+        if self.class == TAG_SWEPT
+            && tag.fields.len() == fields.len() + 1
+            && let Some(last) = i64_at(&self.fields, 40)
+        {
+            fields.push(Some(last));
+        }
         tag.kind() == kind
             && tag.features == self.features
             && tag.fields.len() == fields.len()
@@ -251,6 +279,33 @@ impl<'a> Naming<'a> {
             return None;
         }
         u32_at(rb, n - 4)
+    }
+
+    /// The table entry a face item names (mitcad#2789): the item's value
+    /// (the u32 before its closing -1) is the node number of a face
+    /// reference ([`FACE_REFERENCE`]), whose first table entry is the
+    /// face's own name; the entries of the faces around it and the item
+    /// follow it to the record's end.
+    pub fn face_item_entry(&self, item: usize) -> Option<u32> {
+        if !self.dc.is(item, &FACE_ITEM) {
+            return None;
+        }
+        let b = self.dc.bytes(item);
+        let v = u32_at(b, b.len().checked_sub(8)?)?;
+        let r = *self.by_node.get(&v)?;
+        if !self.dc.is(r, &FACE_REFERENCE) {
+            return None;
+        }
+        let rb = self.dc.bytes(r);
+        let table = (self.table? as u32 + 1) | 0x8000_0000;
+        let at = (self.dc.header_len()..rb.len().saturating_sub(4))
+            .find(|&k| u32_at(rb, k) == Some(table))?;
+        let entry = u32_at(rb, at + 4)?;
+        // The faces around it, each the table and an entry, then the item.
+        let around = u32_at(rb, at + 8)? as usize;
+        let end = at + 12 + 8 * around;
+        let item_ref = u32_at(rb, end)?;
+        (end + 4 == rb.len() && dc::reference(item_ref) == Some(item)).then_some(entry)
     }
 
     /// Where a name record's own data starts: after the head (u32, u16,
@@ -611,6 +666,35 @@ impl BrepState {
 }
 
 impl Naming<'_> {
+    /// Traces a tag name's stored numbers and the naming attributes of the
+    /// faces of `state` whose features are the tag's: what decodes a tag
+    /// class not decoded yet (mitcad#2831).
+    pub fn trace_tag(&self, entry: u32, state: &BrepState) {
+        let Some(Name::Tag(t)) = self.name(entry) else {
+            return;
+        };
+        eprintln!(
+            "import: tag {}: features {:?}, context {:?}, fields {:02x?}",
+            dc::type_text(&t.class),
+            t.features,
+            t.context,
+            t.fields
+        );
+        for c in &t.context {
+            eprintln!("import:   context {c}: {:?}", self.name(*c));
+        }
+        for (i, f) in state.faces.iter().enumerate() {
+            for a in &f.tags {
+                if a.features.first() == t.features.first() {
+                    eprintln!(
+                        "import:   face {i}: {} {:?} {:?}",
+                        a.class, a.features, a.fields
+                    );
+                }
+            }
+        }
+    }
+
     /// The faces of a state a name of a face names.
     pub fn faces_of(&self, entry: u32, state: &BrepState) -> Result<Vec<usize>, String> {
         match self.name(entry) {
@@ -645,6 +729,20 @@ impl Naming<'_> {
     /// one whose ends are the vertices its name names (by the faces that
     /// meet there).
     pub fn resolve_edge(&self, entry: u32, state: &BrepState) -> Result<usize, String> {
+        match self.edge_candidates(entry, state)?.as_slice() {
+            [e] => Ok(*e),
+            [] => Err("its faces share no edge in the history state".to_owned()),
+            more => Err(format!(
+                "its faces share {} edges in the history state",
+                more.len()
+            )),
+        }
+    }
+
+    /// The edges of a state an edge's name may name ([`Naming::resolve_edge`]
+    /// before it asks for exactly one): the one edge with its own tag, else
+    /// the edges its two faces share whose ends are the vertices it names.
+    fn edge_candidates(&self, entry: u32, state: &BrepState) -> Result<Vec<usize>, String> {
         let Some(Name::Edge { ends, faces, own }) = self.name(entry) else {
             return Err(match self.name(entry) {
                 Some(Name::Other(c)) => format!(
@@ -665,7 +763,7 @@ impl Naming<'_> {
                 .map(|(k, _)| *k)
                 .collect();
             if let [e] = tagged.as_slice() {
-                return Ok(*e);
+                return Ok(vec![*e]);
             }
         }
         let [a, b] = faces.as_slice() else {
@@ -713,14 +811,7 @@ impl Naming<'_> {
                 });
             }
         }
-        match shared.as_slice() {
-            [e] => Ok(*e),
-            [] => Err("its faces share no edge in the history state".to_owned()),
-            more => Err(format!(
-                "its faces share {} edges in the history state",
-                more.len()
-            )),
-        }
+        Ok(shared)
     }
 }
 
@@ -1016,6 +1107,18 @@ impl Brep {
         self.states.borrow_mut().insert(id, s.clone());
         Some(s)
     }
+
+    /// The bodies right after the history state `id` with their faces'
+    /// geometry (mitcad#2789: the faces a face draft names, as face
+    /// inputs); its faces are the entities of [`Brep::state`]'s.
+    pub fn named_state(&self, id: i64) -> Option<mitcad_f3d_names::NamedState<'_>> {
+        let history = self.history.as_ref()?;
+        let steps = steps_to(history, id)?;
+        Some(mitcad_f3d_names::NamedState::new(
+            &self.file,
+            Some(history.view(steps)),
+        ))
+    }
 }
 
 /// An edge of a history state as the dump's edge reference (a
@@ -1067,6 +1170,48 @@ impl<'a> Resolver<'a> {
         self.states.get(&node)?.first().copied()
     }
 
+    /// The part's B-rep record with its history (read when first asked
+    /// for); none without a file.
+    pub fn brep(&self) -> Option<&Brep> {
+        self.brep
+            .get_or_init(|| self.file.and_then(Brep::read))
+            .as_ref()
+    }
+
+    /// The face a face item ([`FACE_ITEM`]) names, found in the history
+    /// state before `feature`, as the dump's face reference (its surface
+    /// and a point inside it, `appearance::face_fingerprint`): a hole's
+    /// face it ends at (mitcad#2830). Of a face split in pieces, the first.
+    pub fn face_input(&self, item: usize, feature: usize) -> Result<serde_json::Value, String> {
+        let entry = self
+            .naming
+            .face_item_entry(item)
+            .ok_or("its face's name was not read")?;
+        let before = self
+            .before(feature)
+            .ok_or("the history state it starts from is not in the file")?;
+        let brep = self.brep().ok_or("the part's bodies were not read")?;
+        let state = brep
+            .state(before)
+            .ok_or("the history state it starts from was not read")?;
+        let named = brep
+            .named_state(before)
+            .ok_or("the history state it starts from was not read")?;
+        let faces = self.naming.faces_of(entry, &state);
+        if faces.is_err() && std::env::var_os("MITCAD_IMPORT_TRACE").is_some() {
+            self.naming.trace_tag(entry, &state);
+        }
+        let face = *faces?.first().ok_or("its face was not found")?;
+        let entity = state.faces[face].entity;
+        let i = named
+            .faces
+            .iter()
+            .position(|f| f.entity == entity)
+            .ok_or("its face was not found in the history state")?;
+        let fp = crate::appearance::face_fingerprint(&named, i)?;
+        serde_json::to_value(mitcad_dump::Reference::Face(Box::new(fp))).map_err(|e| e.to_string())
+    }
+
     /// The edges the items under `root` name, each found in the history
     /// state before `feature` (see [`Naming::edges`]).
     pub fn edges_under(
@@ -1076,6 +1221,19 @@ impl<'a> Resolver<'a> {
     ) -> Vec<Result<serde_json::Value, String>> {
         let items = self.naming.items_under(root);
         self.edges_of(&items, feature)
+    }
+
+    /// The edges of one corner round's or chamfer's edge set under `root`,
+    /// found in the history state before `feature` (see
+    /// [`Naming::edge_set`]).
+    pub fn edge_set_under(
+        &self,
+        root: usize,
+        feature: usize,
+    ) -> Vec<Result<serde_json::Value, String>> {
+        let items = self.naming.items_under(root);
+        let brep = self.brep();
+        self.naming.edge_set(&items, brep, self.before(feature))
     }
 
     /// The edges the items name, found in the history state before
@@ -1114,14 +1272,83 @@ impl Naming<'_> {
                     .as_ref()
                     .ok_or("the history state before the feature was not read")?;
                 let e = self.resolve_edge(entry, state)?;
-                let edge = &state.edges[&e];
-                if !edge.straight {
-                    return Err("its edge is not straight".to_owned());
-                }
-                Ok(edge_reference(edge))
+                straight_reference(state, e)
             })
             .collect()
     }
+
+    /// The edges of one edge set of a corner round or chamfer (one size for
+    /// all of them, their order of no meaning), as [`Naming::edges`] gives
+    /// them, but where several names of the set each fit the same edges,
+    /// as many edges as there are such names, those names name those edges
+    /// together, in the edges' order (mitcad#3520: the two corners of a
+    /// notch cut into a panel's end, whose two pieces of that end keep one
+    /// name, so that each corner's name fits both corners). An edge another
+    /// name of the set names alone is never shared out so.
+    pub fn edge_set(
+        &self,
+        items: &[usize],
+        brep: Option<&Brep>,
+        before: Option<i64>,
+    ) -> Vec<Result<serde_json::Value, String>> {
+        let state = brep.zip(before).and_then(|(b, s)| b.state(s));
+        let Some(state) = state.as_ref() else {
+            return self.edges(items, brep, before);
+        };
+        let candidates: Vec<Result<Vec<usize>, String>> = items
+            .iter()
+            .map(|&item| {
+                let entry = self
+                    .item_entry(item)
+                    .ok_or_else(|| format!("item {item}: its name was not read"))?;
+                let mut found = self.edge_candidates(entry, state)?;
+                found.sort_unstable();
+                Ok(found)
+            })
+            .collect();
+        let alone: Vec<usize> = candidates
+            .iter()
+            .filter_map(|c| match c.as_ref().map(Vec::as_slice) {
+                Ok([e]) => Some(*e),
+                _ => None,
+            })
+            .collect();
+        candidates
+            .iter()
+            .enumerate()
+            .map(|(k, found)| {
+                let found = found.as_ref().map_err(Clone::clone)?;
+                match found.as_slice() {
+                    [e] => return straight_reference(state, *e),
+                    [] => return Err("its faces share no edge in the history state".to_owned()),
+                    _ => {}
+                }
+                let same: Vec<usize> = (0..candidates.len())
+                    .filter(|&j| candidates[j].as_ref().ok() == Some(found))
+                    .collect();
+                if same.len() != found.len() || found.iter().any(|e| alone.contains(e)) {
+                    return Err(format!(
+                        "its faces share {} edges in the history state",
+                        found.len()
+                    ));
+                }
+                let rank = same.iter().position(|&j| j == k).unwrap_or(0);
+                straight_reference(state, found[rank])
+            })
+            .collect()
+    }
+}
+
+/// The dump's reference of the straight edge `e` of a state, or why not.
+fn straight_reference(state: &BrepState, e: usize) -> Result<serde_json::Value, String> {
+    let edge = state
+        .edges
+        .get(&e)
+        .ok_or("its edge is not in the history state")?;
+    if !edge.straight {
+        return Err("its edge is not straight".to_owned());
+    }
+    Ok(edge_reference(edge))
 }
 
 #[cfg(test)]
@@ -1277,6 +1504,51 @@ mod tests {
         }
     }
 
+    /// A face item's name (mitcad#2789): its value is the node of a face
+    /// reference, whose first table entry is the face's own name, the
+    /// faces around it and the item after it; the name is the faces of the
+    /// state with its tag.
+    #[test]
+    fn face_items_name_the_faces_of_a_state() {
+        let names = [generated(8, 20), generated(0, 12)];
+        let mut table = 0u32.to_le_bytes().to_vec();
+        table.extend(7u16.to_le_bytes());
+        table.extend(u32s(&[0, 3, 2]));
+        for k in 0..2u32 {
+            table.extend(u32s(&[k + 1, 0x8000_0000 | (k + 3)]));
+        }
+        let mut records: Vec<([u8; 16], Vec<u8>)> = vec![([0; 16], header(1)), (TABLE, table)];
+        records.extend(names.into_iter().map(|n| (TAG_GENERATED, n)));
+        // 4: the face reference (node 902): the body, the feature nodes, an
+        // empty list and a byte, the face (entry 1), one face around it
+        // (entry 2), then the item (record 5).
+        let mut r = header(902);
+        r.extend(u32s(&[0, 0x8000_0008, 0x3000_0008, 0]));
+        r.push(0);
+        r.extend(entry(1));
+        r.extend(u32s(&[1]));
+        r.extend(entry(2));
+        r.extend(u32s(&[0x8000_0006]));
+        records.push((FACE_REFERENCE, r));
+        // 5: the face item.
+        let mut it = header(0);
+        it.extend(u32s(&[0xffff_ffff, 0x3000_0002, 1, 1, 0x1000_0000, 902]));
+        it.extend(u32s(&[0xffff_ffff]));
+        records.push((FACE_ITEM, it.clone()));
+        // 6: an item of another face reference's node: none.
+        let at = it.len() - 8;
+        it[at..at + 4].copy_from_slice(&903u32.to_le_bytes());
+        records.push((FACE_ITEM, it));
+        let dc = Definitions::from_records(24, &records);
+        let naming = Naming::new(&dc);
+        assert_eq!(naming.face_item_entry(5), Some(1));
+        assert_eq!(naming.face_item_entry(6), None);
+        // An edge item is not a face item.
+        assert_eq!(naming.face_item_entry(4), None);
+        assert_eq!(naming.faces_of(1, &state()), Ok(vec![0]));
+        assert_eq!(naming.faces_of(2, &state()), Ok(vec![1]));
+    }
+
     /// An item's name is its reference record's table entry; an edge
     /// between two faces is the edge they share, an edge a feature made is
     /// the edge with its own tag.
@@ -1345,6 +1617,61 @@ mod tests {
             ..attribute
         };
         assert!(!name.matches(&other));
+    }
+
+    /// mitcad#2830: a swept tag (the side face of a feature's curve 36)
+    /// matches an attribute of the ten numbers and one of eleven, which
+    /// holds the name's last u32 too, as the face a hole up to a face ends
+    /// at has it; another curve's face does not match.
+    #[test]
+    fn swept_tags_match_attributes_of_ten_and_eleven_numbers() {
+        let fields: Vec<u8> = u32s(&[0, 36, 20, 0, 0, 1, 4096, 0, 0, 0, 0]);
+        let name = TagName {
+            class: TAG_SWEPT,
+            features: vec![227],
+            context: vec![],
+            fields,
+        };
+        let attribute = |fields: &[i64]| Tag {
+            class: "NMx_Sweep_Generated_Brep_tag".to_owned(),
+            features: vec![227],
+            fields: fields.to_vec(),
+        };
+        assert!(name.matches(&attribute(&[36, 0, 20, 0, 0, 1, 4096, 0, 0, 0])));
+        assert!(name.matches(&attribute(&[36, 0, 20, 0, 0, 1, 4096, 0, 0, 0, 0])));
+        assert!(!name.matches(&attribute(&[36, 0, 20, 0, 0, 1, 4096, 0, 0, 0, 1])));
+        assert!(!name.matches(&attribute(&[6, 0, 20, 0, 0, 1, 4096, 0, 0, 0, 0])));
+        assert!(!name.matches(&attribute(&[36, 0, 20, 0, 0, 1, 4096, 0, 0, 0, 0, 0])));
+    }
+
+    /// mitcad#2831: a shell's face tag (the face made from face 54: u32 54,
+    /// an f64, a byte, u32 3, as the holes up to a face of a test file name
+    /// the face they end at) matches the attribute 54, 0, 3 of the shell's
+    /// feature, not another face's.
+    #[test]
+    fn shell_face_tags_match_their_face() {
+        let mut fields: Vec<u8> = 54u32.to_le_bytes().to_vec();
+        fields.extend(4.0f64.to_le_bytes());
+        fields.push(0);
+        fields.extend(3u32.to_le_bytes());
+        let name = TagName {
+            class: TAG_SHELL_FACE,
+            features: vec![1484],
+            context: vec![],
+            fields,
+        };
+        let attribute = |fields: &[i64]| Tag {
+            class: "NMx_shell_face_tag".to_owned(),
+            features: vec![1484],
+            fields: fields.to_vec(),
+        };
+        assert_eq!(attribute(&[]).kind(), "shell_face");
+        assert!(name.matches(&attribute(&[54, 0, 3])));
+        assert!(!name.matches(&attribute(&[52, 0, 3])));
+        assert!(!name.matches(&Tag {
+            class: "NMx_Matched_Entity".to_owned(),
+            ..attribute(&[54, 1])
+        }));
     }
 
     /// mitcad#933: a lump, shell, face or loop whose `next` is its own

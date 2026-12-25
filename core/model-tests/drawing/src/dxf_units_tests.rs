@@ -232,7 +232,7 @@ fn a_millimetre_design_s_drawing_stays_in_millimetres() {
     let path = dir.join("block.dxf").to_string_lossy().into_owned();
     let result = command(
         &mut doc,
-        json!({"cmd": "export_drawing", "path": path, "sheet": "A3", "scale": "1:1",
+        json!({"cmd": "export_drawing", "text_as_lines": false, "path": path, "sheet": "A3", "scale": "1:1",
                "views": ["top"]}),
     );
     assert_eq!(result["file_units"], "mm", "{result}");
@@ -257,7 +257,7 @@ fn a_kept_drawing_is_written_in_its_sheet_s_unit_or_the_one_asked_for() {
     let path = dir.join("kept.dxf").to_string_lossy().into_owned();
     let result = command(
         &mut doc,
-        json!({"cmd": "export_drawing", "path": path, "drawing": uid}),
+        json!({"cmd": "export_drawing", "text_as_lines": false, "path": path, "drawing": uid}),
     );
     assert_eq!(result["file_units"], "in", "{result}");
     let (w, h) = size(&mitcad_dxf::read_file(&path).unwrap(), "VISIBLE");
@@ -265,7 +265,7 @@ fn a_kept_drawing_is_written_in_its_sheet_s_unit_or_the_one_asked_for() {
     // `units` writes the file in another unit; the drawing keeps its own.
     let result = command(
         &mut doc,
-        json!({"cmd": "export_drawing", "path": path, "drawing": uid, "units": "mm"}),
+        json!({"cmd": "export_drawing", "text_as_lines": false, "path": path, "drawing": uid, "units": "mm"}),
     );
     assert_eq!(result["file_units"], "mm", "{result}");
     assert_eq!(result["units"], "in");

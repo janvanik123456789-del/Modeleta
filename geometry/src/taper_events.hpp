@@ -39,9 +39,18 @@ namespace mitcad::geometry::detail {
 // one the prism without them (cut: a narrow part both of whose walls
 // sweep through it ends where they meet). Faces in one plane or surface
 // are merged; the leaned walls carry the names of the prism's walls, the
-// caps theirs. Null where a piece or the boolean fails, or the result is
-// not a valid solid. Throws std::invalid_argument (taper_vanishes_error)
-// when nothing of the profile reaches the prism's far end.
+// caps theirs. A narrowing cut is tried with the bands as many tools, then
+// as their union. Each result is checked with points well inside the bands
+// (mitcad#3000): a narrowed solid holding one, or a widened one missing
+// one, is not taken (a cut by many tools gave back the prism unchanged, a
+// valid solid reaching the far end). Null where a piece or every boolean
+// fails, or no result is a valid solid that holds the bands as it must.
+// Throws std::invalid_argument (taper_vanishes_error)
+// when a narrowing taper leaves nothing of the profile reaching the
+// prism's far end. A widening taper never closes the profile: a fuse with
+// no solid or one falling short of the far end is a failed boolean, tried
+// again with the tolerance and else null, for the caller to explain
+// (mitcad#3055).
 ShapePtr resolved_taper(const Shape& solid, const std::vector<bool>& leaned, int near, const gp_Pln& neutral,
                         const gp_Dir& pull, double angle);
 
@@ -56,5 +65,19 @@ std::string taper_vanishes_error(const Shape& solid, int near, double angle, dou
 // that could not be built (mitcad#1854): the words, KernelError::
 // TAPER_CLOSES_PART in core/model-base, and `detail` for agents.
 std::string taper_closes_part(const std::string& detail, const std::vector<ErrorPlace>& places);
+
+// The message of a wrapped emboss's narrowing taper that closes the whole
+// profile before the emboss's depth (mitcad#3868): the words, KernelError::
+// TAPER_CLOSES_EMBOSS in core/model-base, which say what to change (the
+// Depth smaller or the Taper Angle closer to zero), and `detail` for agents
+// (the top's collapse naming the region, how far the profile reaches).
+std::string taper_closes_emboss(const std::string& detail, const std::vector<ErrorPlace>& places);
+
+// With MITCAD_TAPER_TRACE set, a line `taper-trace: <seconds> s: <what>`
+// on stderr, as the tapered extrusion's own trace writes them (sweep.cpp,
+// mitcad#4778), the seconds since the first such line: the parts of a
+// failed taper's explanation (taper_closure) and of resolved_taper, so that
+// a slow one's log says which part took its time (mitcad#5043).
+void taper_trace(const std::string& what);
 
 } // namespace mitcad::geometry::detail

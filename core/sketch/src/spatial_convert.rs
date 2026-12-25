@@ -17,10 +17,11 @@
 //! | line | line; a centre line becomes a construction line |
 //! | arc, circle | arc or circle bound to the sketch plane (`Release Plane` frees it) |
 //! | ellipse, elliptical arc, text | plane-bound ellipse, elliptical arc, text |
-//! | spline | spline of the same kind, degree, weights and knots |
+//! | spline | spline of the same kind, degree, weights and knots; a fit point spline's own tangents at its ends become free ends with those tangents (mitcad#2627), inner fit points' own tangents automatic ones (3D sketch splines have end tangents only) |
 //! | coincidence of two points | 3D coincidence |
 //! | fixed point or curve | in-plane fix (its x and y) |
 //! | any other constraint or dimension | in-plane relation (on the x and y of its points) |
+//! | dimension from a line's or arc's midpoint (`c4:mid`) | in-plane dimension from a point held there by a Midpoint relation: one point per curve, the one a planar Midpoint holds there if there is one, else a new one (mitcad#4724) |
 //!
 //! One `On Sketch Plane` relation keeps the geometry in the plane: the
 //! representative (lowest id) of each elevation group, so a fully
@@ -65,13 +66,13 @@ use crate::solve::Solved;
 use crate::spatial::{
     SpatialAxis, SpatialConstraintDef, SpatialConstraintKind, SpatialCurve, SpatialCurveKind,
     SpatialCurvePoint, SpatialDimension, SpatialDimensionKind, SpatialDirection, SpatialPoint,
-    SpatialSketchDef, SpatialSource, SpatialSplineEnd, SpatialText,
+    SpatialSketchDef, SpatialSource, SpatialText,
 };
 use crate::spatial_planar::{DimensionLabel, InactiveRelation};
 use crate::topo::TopoName;
 use crate::{
-    ConstraintKind, ConstraintUid, Entity, EntityIndex, EntityKind, Projection, ProjectionSource,
-    Ref, SketchAxis,
+    Constraint, ConstraintKind, ConstraintUid, Entity, EntityIndex, EntityKind, Projection,
+    ProjectionSource, Ref, SketchAxis,
 };
 
 /// What a conversion made of a planar sketch.
@@ -100,6 +101,10 @@ pub struct Converted {
     /// What the 3D sketch keeps in its planar records (mitcad#1550), named:
     /// `k7 (circular pattern)`, `the placement on the plane`, ...
     pub kept: Vec<String>,
+    /// The points made at the midpoints of lines and arcs that dimensions
+    /// measure from (mitcad#4724): the point, its curve and the Midpoint
+    /// relation that holds it there.
+    pub midpoints: Vec<(EntityUid, EntityUid, ConstraintUid)>,
 }
 
 /// One projected curve or point of a linked projection, and its source.
@@ -130,7 +135,11 @@ fn linked(projection: &Projection) -> Result<Linked, String> {
             named()
         ));
     }
-    if !projection.chain.is_empty() || projection.outline || projection.after.is_some() {
+    if !projection.chain.is_empty()
+        || projection.outline
+        || projection.after.is_some()
+        || projection.part.is_some()
+    {
         return Err(format!(
             "{} is not one edge, vertex or sketch entity, which is what a 3D sketch keeps linked",
             named()
@@ -191,6 +200,14 @@ fn linked(projection: &Projection) -> Result<Linked, String> {
                 link: link.clone(),
             }))
         }
+        // A construction plane's, axis's or point's guide (mitcad#3238).
+        (ProjectionSource::Datum(_), _) => {
+            return Err(format!(
+                "{} is a construction plane's, axis's or point's guide, which a 3D sketch does \
+                 not keep linked (it keeps edges, vertices and sketch entities one by one)",
+                named()
+            ));
+        }
         (ProjectionSource::Curve(feature), _) => {
             let feature = *feature;
             SourceKind::Curve(Box::new(move |at| SpatialSource::Curve {
@@ -198,6 +215,15 @@ fn linked(projection: &Projection) -> Result<Linked, String> {
                 at,
                 link: link.clone(),
             }))
+        }
+        // An open edge of a surface (mitcad#4138): kept by its opening and
+        // a point, which a 3D sketch's sources do not take.
+        (ProjectionSource::FreeEdge(_), _) => {
+            return Err(format!(
+                "{} is an open edge of a surface, which a 3D sketch does not keep linked (it \
+                 keeps named edges, vertices and sketch entities one by one)",
+                named()
+            ));
         }
     };
     let curve = match (&source, curves.as_slice()) {
@@ -493,12 +519,26 @@ pub fn spatial_from_planar(def: &SketchDef, solved: Option<&Solved>) -> Result<C
                 weights: weights.clone(),
                 knots: knots.clone(),
             },
-            EntityKind::FittedSpline { points, closed } => SpatialCurveKind::FittedSpline {
-                points: points.clone(),
-                closed: *closed,
-                ends: [SpatialSplineEnd::Natural; 2],
-                tangents: [None, None],
-            },
+            EntityKind::FittedSpline {
+                points,
+                closed,
+                tangents,
+            } => {
+                // Own end tangents as free ends (mitcad#2627).
+                let (ends, tangents) = crate::spline_tangents::spatial_ends(
+                    points,
+                    *closed,
+                    tangents,
+                    |p| def.entity(p).map(at).map(|xyz| [xyz[0], xyz[1]]),
+                    |xy| [xy[0], xy[1], 0.0],
+                );
+                SpatialCurveKind::FittedSpline {
+                    points: points.clone(),
+                    closed: *closed,
+                    ends,
+                    tangents,
+                }
+            }
             // A 3D sketch has no conics (mitcad#2236): the same curve as a
             // rational quadratic spline of its points.
             EntityKind::Conic {
@@ -549,27 +589,192 @@ pub fn spatial_from_planar(def: &SketchDef, solved: Option<&Solved>) -> Result<C
         ends: Vec::new(),
         dropped,
         kept: Vec::new(),
+        midpoints: Vec::new(),
     };
     // Points whose elevation something other than the plane holds.
     let mut held: BTreeSet<EntityUid> = BTreeSet::new();
 
     // The planar relations, in their order and with their ids.
     let on_reference = |r: &Ref| !r.is_point() && references.contains(&r.uid());
-    // In plain words for a person, the ids for agents (mitcad#1644).
-    let what = |id: ConstraintUid, kind: &str, curve: EntityUid| {
+    // In plain words for a person, the ids for agents (mitcad#1644); the
+    // relation's or dimension's kind is no value (mitcad#5071).
+    let what = |id: ConstraintUid, curve: EntityUid| {
         crate::said(
             "a relation or dimension relates to a projected curve: a 3D sketch keeps projected \
              curves other than lines as reference curves, which take only points on them and \
              midpoints; Convert Projected makes it the sketch's own geometry first",
             format!(
-                "{id} ({kind}) relates to {}, a projected curve: a 3D sketch keeps projected \
+                "{id} relates to {}, a projected curve: a 3D sketch keeps projected \
                  curves other than lines as reference curves, which take only points on them and \
                  midpoints; Convert Projected makes it the sketch's own geometry first",
                 curve_name(curve)
             ),
         )
     };
+    // A constraint or dimension on a spline's tangent handle (mitcad#3619):
+    // a 3D sketch has no handle relations.
+    let handled = |id: ConstraintUid| {
+        crate::said(
+            "a constraint or dimension holds a tangent handle of a fit point spline, which a 3D \
+             sketch does not take: delete it before the conversion",
+            format!(
+                "{id} holds a tangent handle of a fit point spline, which a 3D sketch does not \
+                 take: delete it before the conversion"
+            ),
+        )
+    };
+    if let Some(c) = def
+        .constraints
+        .iter()
+        .find(|c| !c.kind.handles().is_empty())
+    {
+        return Err(handled(c.id));
+    }
+    if let Some(d) = def.dimensions.iter().find(|d| !d.kind.handles().is_empty()) {
+        return Err(handled(d.id));
+    }
+    // One on a control polygon segment (mitcad#4706): a 3D sketch has
+    // segment relations of its own, which a conversion does not make.
+    let segmented = |id: ConstraintUid| {
+        crate::said(
+            "a constraint or dimension holds a control polygon segment of a spline, which the \
+             conversion does not carry over: delete it before the conversion and add it again \
+             in the 3D sketch",
+            format!(
+                "{id} holds a control polygon segment of a spline, which the conversion does not \
+                 carry over: delete it before the conversion and add it again in the 3D sketch"
+            ),
+        )
+    };
+    if let Some(c) = def
+        .constraints
+        .iter()
+        .find(|c| !c.kind.segments().is_empty())
+    {
+        return Err(segmented(c.id));
+    }
+    if let Some(d) = def
+        .dimensions
+        .iter()
+        .find(|d| !d.kind.segments().is_empty())
+    {
+        return Err(segmented(d.id));
+    }
+    // A dimension from the midpoint of a line or an arc (mitcad#4587)
+    // measures from a point held there by the 3D sketch's Midpoint relation
+    // (mitcad#4724): a point a planar Midpoint holds there already, else a
+    // new one, whose relation holds all three of its coordinates (no On
+    // Sketch Plane for it, nothing redundant, the freedom unchanged).
+    let mut dimensions = def.dimensions.clone();
+    let mut mid_points: BTreeMap<EntityUid, EntityUid> = BTreeMap::new();
+    for c in def.constraints.iter().filter(|c| c.active) {
+        let (point, curve) = match c.kind {
+            ConstraintKind::Midpoint { point, curve }
+            | ConstraintKind::Coincident {
+                point: Ref::Point(point),
+                entity: Ref::Mid(curve),
+            }
+            | ConstraintKind::Coincident {
+                point: Ref::Mid(curve),
+                entity: Ref::Point(point),
+            } => (point, curve),
+            _ => continue,
+        };
+        if !derived.contains(&point) && !derived.contains(&curve) {
+            mid_points.entry(curve).or_insert(point);
+        }
+    }
+    let mut next_point = def.next_entity().0;
+    let mut midpoints = Vec::new();
+    for d in &mut dimensions {
+        // The id names the dimension; its kind is no value (mitcad#5071).
+        let id = d.id;
+        for slot in d.kind.positions_mut() {
+            let Ref::Mid(curve) = *slot else {
+                continue;
+            };
+            if let Some(point) = mid_points.get(&curve) {
+                *slot = Ref::Point(*point);
+                continue;
+            }
+            if derived.contains(&curve) {
+                return Err(crate::said(
+                    "a dimension measures from the midpoint of a curve that an offset of a spline \
+                     or an ellipse computes, which a 3D sketch only computes: dimension from \
+                     another point before the conversion",
+                    format!(
+                        "{id} measures from {}, a curve a derived offset computes, \
+                         which a 3D sketch only computes: dimension from another point before \
+                         the conversion",
+                        Ref::Mid(curve)
+                    ),
+                ));
+            }
+            let middle = entity(curve)
+                .filter(|_| out.curves.iter().any(|c| c.id == curve))
+                .and_then(|e| {
+                    crate::solve::mid_position(&e.kind, |p| {
+                        entity(p).map(at).map(|xyz| [xyz[0], xyz[1]])
+                    })
+                });
+            let Some(middle) = middle else {
+                return Err(crate::said(
+                    "a dimension measures from the midpoint of a curve that is not a line or an \
+                     arc of the sketch",
+                    format!(
+                        "{id} measures from {}, which is not the midpoint of a line \
+                         or an arc of the sketch",
+                        Ref::Mid(curve)
+                    ),
+                ));
+            };
+            next_point += 1;
+            let point = EntityUid(next_point - 1);
+            out.points.push(SpatialPoint {
+                id: point,
+                at: [middle[0], middle[1], 0.0],
+            });
+            held.insert(point);
+            let relation = new_id();
+            midpoints.push(SpatialConstraintDef {
+                id: relation,
+                kind: SpatialConstraintKind::Midpoint { point, curve },
+            });
+            converted.midpoints.push((point, curve, relation));
+            mid_points.insert(curve, point);
+            *slot = Ref::Point(point);
+        }
+    }
     for c in &def.constraints {
+        // A point at a curve's midpoint (mitcad#3356) is a midpoint of the
+        // 3D sketch; nothing else there names a midpoint.
+        let c = &match c.kind {
+            ConstraintKind::Coincident {
+                point: Ref::Point(point),
+                entity: Ref::Mid(curve),
+            }
+            | ConstraintKind::Coincident {
+                point: Ref::Mid(curve),
+                entity: Ref::Point(point),
+            } => Constraint {
+                kind: ConstraintKind::Midpoint { point, curve },
+                ..c.clone()
+            },
+            _ => c.clone(),
+        };
+        if let Some(r) = c.kind.refs().into_iter().find(|r| r.is_mid()) {
+            return Err(crate::said(
+                "a constraint holds the midpoint of a line or an arc, which a 3D sketch does not \
+                 take: hold a point there with Midpoint before the conversion",
+                // The id names the constraint; its kind is no value
+                // (mitcad#5071).
+                format!(
+                    "{} holds {r}, which a 3D sketch does not take: hold a point there with \
+                     Midpoint before the conversion",
+                    c.id
+                ),
+            ));
+        }
         // Inactive: kept in the plane, holding nothing until activated.
         if !c.active {
             converted.in_plane.push(c.id);
@@ -590,6 +795,17 @@ pub fn spatial_from_planar(def: &SketchDef, solved: Option<&Solved>) -> Result<C
         // A point held on a derived offset (mitcad#2278): the 3D sketch
         // keeps the offset's curves planar, computed only.
         if let Some(r) = c.kind.refs().iter().find(|r| derived.contains(&r.uid())) {
+            // A circle held tangent to one (mitcad#3847).
+            if matches!(c.kind, ConstraintKind::Tangent { .. }) {
+                return Err(crate::said(
+                    "a circle is held tangent to an offset of a spline or an ellipse, whose \
+                     curves a 3D sketch only computes: remove that Tangent before the conversion",
+                    format!(
+                        "{} holds a circle tangent to {r}, which a derived offset computes",
+                        c.id
+                    ),
+                ));
+            }
             return Err(crate::said(
                 "a point is held on an offset of a spline or an ellipse, whose curves a 3D sketch \
                  only computes: remove that Coincident before the conversion",
@@ -601,14 +817,14 @@ pub fn spatial_from_planar(def: &SketchDef, solved: Option<&Solved>) -> Result<C
         }
         let kind = match &c.kind {
             ConstraintKind::Coincident {
-                point,
+                point: Ref::Point(point),
                 entity: Ref::Point(b),
             } => {
                 converted.coincident.push(c.id);
                 SpatialConstraintKind::Coincident { a: *point, b: *b }
             }
             ConstraintKind::Coincident {
-                point,
+                point: Ref::Point(point),
                 entity: Ref::Curve(curve),
             } if references.contains(curve) => {
                 held.insert(*point);
@@ -626,7 +842,7 @@ pub fn spatial_from_planar(def: &SketchDef, solved: Option<&Solved>) -> Result<C
             }
             relation => {
                 if let Some(r) = relation.refs().iter().find(|r| on_reference(r)) {
-                    return Err(what(c.id, &relation.type_name(), r.uid()));
+                    return Err(what(c.id, r.uid()));
                 }
                 converted.in_plane.push(c.id);
                 SpatialConstraintKind::InPlane {
@@ -638,9 +854,11 @@ pub fn spatial_from_planar(def: &SketchDef, solved: Option<&Solved>) -> Result<C
         out.constraints
             .push(SpatialConstraintDef { id: c.id, kind });
     }
-    for d in &def.dimensions {
+    // The points at the midpoints dimensions measure from, held there.
+    out.constraints.extend(midpoints);
+    for d in &dimensions {
         if let Some(r) = d.kind.refs().iter().find(|r| on_reference(r)) {
-            return Err(what(d.id, d.kind.type_name(), r.uid()));
+            return Err(what(d.id, r.uid()));
         }
         converted.in_plane.push(d.id);
         if !d.active {

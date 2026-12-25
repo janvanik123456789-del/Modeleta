@@ -3,7 +3,7 @@
 The material dataset Mitcad bundles (mitcad#1213, GitHub mitcad/Mitcad#120):
 Browse material dataset… in the Materials manager searches it offline, and
 a material picked from it is created as the user's own with its values
-(`create_material`'s `dataset`, [commands.md](../../core/model-api/src/commands.md),
+(`create_material`'s `dataset`, [reference/app-and-agents.md](../../core/model-api/src/reference/app-and-agents.md),
 "Material properties"). The model compiles `materials.json` in
 (`core/model/src/material_dataset.rs`) and reads it with the materials
 import (`core/model/src/material_exchange.rs`), converting its units.
@@ -39,8 +39,9 @@ import (`core/model/src/material_exchange.rs`), converting its units.
 
 - One file in Mitcad's materials exchange format (format
   `mitcad-materials`, version 1, [material-files.md](../../docs/material-files.md)),
-  in the dataset's own units, which the file states: psi, lb/in³, °F and
-  µin/(in·°F). The model converts them when it reads the file.
+  in the dataset's own units, which the file states: psi, lb/in³, °F,
+  µin/(in·°F) and, for the elongation, a share of 1 (`fraction`). The model
+  converts them when it reads the file.
 - Each material is named after its file (Aluminum, Carbon steel, Cast iron,
   Low-alloy steel, Stainless steel, Titanium; none for the copper and nickel
   alloys and the printing materials, whose names say it), its material and
@@ -57,5 +58,46 @@ import (`core/model/src/material_exchange.rs`), converting its units.
   recommended nozzle temperature); the midpoints of the extruder and the
   bed ranges are the extruder and the bed temperature. The metals are of the
   class Metal, the printing materials FDM Plastic.
-- The ultimate strength and the elongation are left out: Mitcad's materials
-  have no such properties.
+- The ultimate strength (`ult_str`, psi) is the tensile strength
+  (mitcad#3353), added to the converted file from the source files above.
+  Two entries have none in the source (HY-80 and HY-100); one value is left
+  out because it is below the material's own yield strength, a slip of the
+  source (ASTM A533 Class 3: 10000 psi against a yield strength of 83000
+  psi): those three have no tensile strength, nothing guessed. The
+  dataset gives no stress–strain curves, and none are made up.
+- The elongation (`elongation`, a share of the gauge length without a
+  unit, `0.07` for 7 %) is the elongation at break (mitcad#5713), added to
+  the converted file from the source files above, as the source gives it:
+  the file's units name it `"strain": "fraction"`, and the model reads it
+  in %. 108 of the 119 entries have one; the source gives none for the
+  five gray irons (ASTM A159) and six of the printing materials (all but
+  PLA).
+- The dataset gives no thermal conductivity and no specific heat, and its
+  thermal expansion, maximum service temperature, Young's modulus and
+  Poisson's ratio only for some entries. The model adds MitCad's own
+  values to its entries when it reads them (mitcad#3333, mitcad#5713:
+  `core/model/data/<property>.json`, MIT, each from a public source:
+  [material-files.md](../../docs/material-files.md), "MitCad's own
+  values"); this file is not changed by them.
+
+## The source's fields
+
+Every field of the source files at the commit above (re-read for
+mitcad#5713: the files fetched again and checked against the SHA-256
+values of the table) and what became of it:
+
+| Field | Entries | Here |
+|---|---|---|
+| `den` | 119 | `density` |
+| `ult_str` | 117 | `tensile_strength`, all but ASTM A533 Class 3 (above) |
+| `moe` | 112 | `youngs_modulus` |
+| `pr` | 112 | `poissons_ratio` |
+| `elongation` | 108 | `elongation` (mitcad#5713) |
+| `yield_str` | 107 | `yield_strength` |
+| `max_service_temp` | 7 | `max_service_temperature` |
+| `coef_thermal_exp` | 7 | `thermal_expansion` |
+| `min_extrude_temp`, `max_extrude_temp` | 7 | `extruder_temperature_min`, `extruder_temperature_max`, and their midpoint the `extruder_temperature` |
+| `min_bed_temp`, `max_bed_temp` | 7 | their midpoint the `bed_temperature`; the range itself stays out: MitCad's print settings have one bed temperature and no recommended bed range (`core/print-keys/src/table.rs`), so there is no property to hold it |
+
+No other field is in the source files: each field of every entry is in
+the converted file, the bed temperature range as its midpoint.

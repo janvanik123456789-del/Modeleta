@@ -2,6 +2,7 @@
 #include "mitcad/geometry/loft.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -35,6 +36,7 @@
 #include <gp_Ax2.hxx>
 
 #include "history.hpp"
+#include "mitcad/geometry/boolean.hpp"
 #include "loft_merge.hpp"
 #include "loft_skin.hpp"
 #include "spine.hpp"
@@ -136,6 +138,8 @@ Prepared prepare(const std::string& feature, const LoftSection& section, std::si
     return prepared;
   case LoftSection::Kind::Region: {
     const ProfileFace profile = make_profile(section.frame, section.region);
+    // loft() takes the holes into a hollow loft or leaves them out
+    // (mitcad#3207, mitcad#5245) before the sections are prepared.
     if (wire_count(profile.face) > 1) {
       throw std::invalid_argument("unsupported: a loft " + which + " with holes");
     }
@@ -258,12 +262,100 @@ ShapePtr along_centerline(const LoftSpec& spec, const std::vector<Prepared>& sec
   return namer.shape();
 }
 
+// A sketch region section with holes (mitcad#3207).
+bool has_holes(const LoftSection& section) {
+  return section.kind == LoftSection::Kind::Region && section.region.loops.size() > 1;
+}
+
+// Whether the sections can make a hollow loft (mitcad#3207): a solid whose
+// sections are all sketch regions of one hole each. Otherwise their holes
+// are left out (mitcad#5245).
+bool makes_hollow(const LoftSpec& spec) {
+  return spec.solid && std::all_of(spec.sections.begin(), spec.sections.end(), [](const LoftSection& s) {
+           return s.kind == LoftSection::Kind::Region && s.region.loops.size() == 2;
+         });
+}
+
+// The sections 1 to count in words: "sections 1 and 2", "sections 1, 2
+// and 3".
+std::string sections_listed(std::size_t count) {
+  if (count < 2) {
+    return "section 1";
+  }
+  std::string listed = "sections ";
+  for (std::size_t n = 1; n < count; ++n) {
+    listed += (n == 1 ? "" : ", ") + std::to_string(n);
+  }
+  return listed + " and " + std::to_string(count);
+}
+
+// A hollow loft (mitcad#3207): two sketch regions of one hole each. Their
+// outer loops are lofted into the outside, their holes into the opening, as
+// any loft of those loops (ruled or smooth, edges merged or kept), and the
+// opening is cut out of the outside, so the opening runs through from one
+// section to the other. Faces: side(<segment>) of the outer loops' and of
+// the holes' segments, the caps start(<key>) and end(<key>) the rings the cut
+// leaves of the outside's caps. The opening must stay inside the outside
+// all the way between the sections. Its own limits are refused naming the
+// sections, all of which have a hole (makes_hollow).
+ShapePtr hollow_loft(const LoftSpec& spec) {
+  const std::string sections = sections_listed(spec.sections.size());
+  if (spec.sections.size() != 2) {
+    throw std::invalid_argument(sections + ": unsupported: a hollow loft through more than two sections");
+  }
+  if (spec.closed || !spec.centerline.empty() || !spec.rails.empty()) {
+    throw std::invalid_argument(sections +
+                                ": unsupported: a hollow loft that is closed, along a centre line or through rails");
+  }
+  if (spec.start.kind != LoftEnd::Kind::Free || spec.end.kind != LoftEnd::Kind::Free) {
+    throw std::invalid_argument(sections + ": unsupported: end conditions of a hollow loft");
+  }
+  LoftSpec outside = spec;
+  LoftSpec opening = spec;
+  for (std::size_t i = 0; i < 2; ++i) {
+    outside.sections[i].region.loops.resize(1);
+    std::vector<Loop>& loops = opening.sections[i].region.loops;
+    loops.erase(loops.begin());
+  }
+  const ShapePtr outer = loft(outside);
+  const ShapePtr inner = loft(opening);
+  const BooleanResult cut = boolean(BooleanOp::Cut, {outer.get()}, *inner);
+  if (cut.pieces.size() != 1) {
+    throw std::runtime_error("the loft's opening cuts its walls apart");
+  }
+  // Where the opening's wall reaches through the outer wall between the
+  // sections, less is cut away than the opening holds.
+  const ShapePtr& hollow = cut.pieces.front().shape;
+  const double whole = detail::volume_of(outer->occt());
+  const double left = detail::volume_of(hollow->occt()) + detail::volume_of(inner->occt());
+  if (std::abs(whole - left) > 1.0e-5 * whole) {
+    throw std::invalid_argument("the loft's opening runs through its outer wall between the sections");
+  }
+  return detail::run("loft", [&] { return detail::finished(*hollow, "the loft"); });
+}
+
 } // namespace
 
 ShapePtr loft(const LoftSpec& spec) {
   const std::size_t count = spec.sections.size();
   if (count < 2) {
     throw std::invalid_argument("a loft needs two or more sections");
+  }
+  // Sketch profiles with holes (mitcad#3207): a hollow loft where they can
+  // make one; otherwise their holes are left out (mitcad#5245) and each
+  // profile lofts its outer outline, solid across its holes as a face with
+  // holes does (mitcad#1183). The model warns about the holes it leaves out.
+  if (std::any_of(spec.sections.begin(), spec.sections.end(), has_holes)) {
+    if (makes_hollow(spec)) {
+      return hollow_loft(spec);
+    }
+    LoftSpec outlines = spec;
+    for (LoftSection& section : outlines.sections) {
+      if (section.kind == LoftSection::Kind::Region) {
+        section.region.loops.resize(1);
+      }
+    }
+    return loft(outlines);
   }
   for (std::size_t i = 1; i + 1 < count; ++i) {
     if (spec.sections[i].kind == LoftSection::Kind::Point) {
@@ -287,13 +379,16 @@ ShapePtr loft(const LoftSpec& spec) {
     throw std::invalid_argument("a smooth closed loft needs three or more sections");
   }
   // Chains of curves (mitcad#2345): a surface through chains only, all
-  // open or all closed (checked once they are wires).
+  // open or all closed (checked once they are wires), and points first or
+  // last (mitcad#4290; checked above): the sheet ends in the point, an open
+  // chain's ends running to it along the side edges.
   const bool chains = std::any_of(spec.sections.begin(), spec.sections.end(),
                                   [](const LoftSection& s) { return s.kind == LoftSection::Kind::Chain; });
   if (chains) {
-    if (!std::all_of(spec.sections.begin(), spec.sections.end(),
-                     [](const LoftSection& s) { return s.kind == LoftSection::Kind::Chain; })) {
-      throw std::invalid_argument("a loft of curve sections has only curve sections");
+    if (!std::all_of(spec.sections.begin(), spec.sections.end(), [](const LoftSection& s) {
+          return s.kind == LoftSection::Kind::Chain || s.kind == LoftSection::Kind::Point;
+        })) {
+      throw std::invalid_argument("a loft of curve sections has only curve sections, and points first or last");
     }
     if (spec.solid) {
       throw std::invalid_argument("a loft of curve sections is a surface");
@@ -325,7 +420,23 @@ ShapePtr loft(const LoftSpec& spec) {
   // through-sections do not give; two sections it makes the same ruled
   // surface.
   const bool hermite = !imposed && spec.centerline.empty() && !spec.ruled && count >= 3;
-  const bool skinned = imposed || hermite;
+  // Reverse Edge Pairing (mitcad#4438): open chains of curves, skinned so
+  // that the chains after the first can be turned round once matched (two
+  // sections ruled between them as OCCT rules them, more the Hermite
+  // surfaces); whether the chains are open is checked once they are wires.
+  if (spec.reverse_pairing) {
+    if (!chains) {
+      throw std::invalid_argument("Reverse Edge Pairing turns sections of curves or edges round, and the loft has "
+                                  "none");
+    }
+    if (spec.closed) {
+      throw std::invalid_argument("a closed loft has no Reverse Edge Pairing");
+    }
+    if (spec.ruled && count > 2) {
+      throw std::invalid_argument("a ruled loft through more than two sections has no Reverse Edge Pairing");
+    }
+  }
+  const bool skinned = imposed || hermite || spec.reverse_pairing;
   return detail::run("loft", [&] {
     std::vector<Prepared> sections;
     for (std::size_t i = 0; i < count; ++i) {
@@ -357,17 +468,25 @@ ShapePtr loft(const LoftSpec& spec) {
       throw std::invalid_argument("a loft needs a section that is not a point");
     }
     if (chains) {
-      const bool open = !BRep_Tool::IsClosed(sections.front().shape);
+      // A point section is neither (mitcad#4290).
+      const bool open = !BRep_Tool::IsClosed(named->shape);
       for (const Prepared& section : sections) {
-        if (BRep_Tool::IsClosed(section.shape) == open) {
+        if (!section.point && BRep_Tool::IsClosed(section.shape) == open) {
           throw std::invalid_argument("the curve sections must be all open or all closed");
         }
       }
+      // (mitcad#4438) Closed sections have no ends to pair.
+      if (spec.reverse_pairing && !open) {
+        throw std::invalid_argument("Reverse Edge Pairing turns open sections round, and the sections are closed");
+      }
     }
     // A Perpendicular end's face (mitcad#2345), found on its body: read
-    // only, its surface's normals along the section.
-    const auto perpendicular_face = [](const LoftEnd& end, const char* which) {
-      if (end.kind != LoftEnd::Kind::Perpendicular || !end.body) {
+    // only, its surface's normals along the section; so a Tangent end's at
+    // a chain (mitcad#4438), the face it continues; a region's or a face
+    // section's Tangent takes none.
+    const auto end_face_of = [](const LoftEnd& end, const LoftSection& section, const char* which) {
+      const bool tangent_at_chain = end.kind == LoftEnd::Kind::Tangent && section.kind == LoftSection::Kind::Chain;
+      if ((end.kind != LoftEnd::Kind::Perpendicular && !tangent_at_chain) || !end.body) {
         return TopoDS_Face();
       }
       const std::vector<int> faces = end.body->find_faces(end.face);
@@ -379,16 +498,16 @@ ShapePtr loft(const LoftSpec& spec) {
       }
       return end.body->face(faces.front());
     };
-    const TopoDS_Face start_face = perpendicular_face(spec.start, "start");
-    const TopoDS_Face end_face = perpendicular_face(spec.end, "end");
+    const TopoDS_Face start_face = end_face_of(spec.start, spec.sections.front(), "start");
+    const TopoDS_Face end_face = end_face_of(spec.end, spec.sections.back(), "end");
     const auto skin_of = [&] {
       std::vector<detail::SkinSection> skin;
       for (const Prepared& section : sections) {
         skin.push_back({section.shape, section.point, section.normal, section.body, section.face, section.sources,
                         TopoDS_Face()});
       }
-      skin.front().perpendicular = start_face;
-      skin.back().perpendicular = end_face;
+      skin.front().end_face = start_face;
+      skin.back().end_face = end_face;
       return skin;
     };
     // Chains have no caps (mitcad#2345).
@@ -404,7 +523,7 @@ ShapePtr loft(const LoftSpec& spec) {
       // them; free ends without rails keep its results.
       const std::vector<detail::SkinSection> skin = skin_of();
       result = detail::skinned_loft(skin, spec.start, spec.end, spec.rails, named->named, first, last, spec.closed,
-                                    spec.solid, false, aligned && spec.rails.empty());
+                                    spec.solid, false, aligned && spec.rails.empty(), spec.reverse_pairing);
     } else if (!spec.centerline.empty()) {
       result = along_centerline(spec, sections, named->named, first, last);
     } else {

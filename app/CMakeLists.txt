@@ -36,7 +36,7 @@ qt_add_executable(cadcat WIN32
   NgWindowTests.hpp NgWindowTests.cpp
   NgSaveManagement.hpp NgSaveManagement.cpp
   NgAppearancePanel.hpp NgAppearancePanel.cpp
-  NgMovePanel.hpp NgMovePanel.cpp NgShellMove.cpp
+  NgMovePanel.hpp NgMovePanel.cpp NgShellMove.cpp NgShellInsert.cpp
   NgStepNames.hpp NgStepNames.cpp
   NgFilePoints.hpp NgFilePoints.cpp
   NgFileCurves.cpp
@@ -71,7 +71,12 @@ qt_add_executable(cadcat WIN32
   NgShellBoolean.cpp
   NgShellWorkObject.cpp
   NgShellAxis.cpp
+  NgShellClash.cpp
+  NgShellSection.cpp
+  NgSectionHatch.cpp
+    NgPartDrawings.cpp
   NgShellConstraint.cpp
+  NgShellDof.cpp
   NgShellPolyline.cpp
   NgShellAxisSystem.cpp
   NgShellSurface.cpp
@@ -235,7 +240,7 @@ target_link_libraries(cadcat-log-tests PRIVATE Qt6::Widgets mitcad_warnings $<$<
 add_test(NAME log.file COMMAND cadcat-log-tests)
 
 # A probe for the kernel's answers (NgProbe.cpp): `cadcat-probe script.txt`.
-add_executable(cadcat-probe NgProbe.cpp NgDocument.cpp NgStepNames.cpp)
+add_executable(cadcat-probe NgProbe.cpp NgDocument.cpp NgStepNames.cpp NgPartDrawings.cpp)
 target_include_directories(cadcat-probe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(cadcat-probe PRIVATE Qt6::Core mitcad_ffi mitcad_geometry mitcad_geometry_io mitcad_warnings)
 

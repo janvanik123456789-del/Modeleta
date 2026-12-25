@@ -8,6 +8,9 @@ use mitcad_model_api::DocumentApi;
 #[derive(Default)]
 struct ComponentHistory {
     items: HashMap<i64, Vec<u64>>,
+    /// The components whose bodies a history blob of their own holds
+    /// (None: every component's).
+    with_history: Option<std::collections::HashSet<u64>>,
 }
 
 impl StoredGeometry<MockShape> for ComponentHistory {
@@ -25,6 +28,10 @@ impl StoredGeometry<MockShape> for ComponentHistory {
 
     fn item_components(&mut self, index: i64) -> Option<Vec<u64>> {
         self.items.get(&index).cloned()
+    }
+
+    fn history_components(&mut self) -> Option<std::collections::HashSet<u64>> {
+        self.with_history.clone()
     }
 }
 
@@ -175,6 +182,41 @@ fn items_go_into_the_components_that_own_them() {
     assert_eq!(doc.feature(copy).unwrap().component, plate);
     let origin = doc.sketch_output(copy).unwrap().frame.origin;
     assert!((origin[0] + 50.0).abs() < 1e-9, "{origin:?}");
+}
+
+/// Components of one name are distinct components (mitcad#3120): a
+/// product imported into the file can name all its parts alike. Each
+/// occurrence places the component its object id names, never another of
+/// the same name, and the items go into the one that owns them.
+#[test]
+fn components_of_one_name_stay_apart() {
+    let mut value: Value = serde_json::to_value(owned_dump(11, 11)).unwrap();
+    value["components"] = json!([
+        {"name": "Assembly", "is_root": true, "_f3d": {"object_id": 3}},
+        {"name": "Plate", "_f3d": {"object_id": 10}},
+        {"name": "Plate", "_f3d": {"object_id": 11}}]);
+    value["occurrences"] = json!([
+        {"component": "Plate", "_f3d": {"component_object": 10},
+         "transform": [[1.0, 0.0, 0.0, 5.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0],
+                       [0.0, 0.0, 0.0, 1.0]]},
+        {"component": "Plate", "_f3d": {"component_object": 11}}]);
+    let dump = Dump::from_json(&value.to_string()).unwrap();
+    let mut doc = Document::new(MockKernel::default());
+    let report = import_design(&mut doc, &dump, &mut NoGeometry, &Options::default());
+    let c = &report.components;
+    assert_eq!((c.components, c.occurrences), (2, 2), "{}", report.text());
+    let a = doc.assembly();
+    let (first, second) = (a.occurrences[0].component, a.occurrences[1].component);
+    assert_ne!(first, second);
+    assert!(
+        doc.features().all(|f| f.component == second),
+        "{}",
+        report.text()
+    );
+    assert!(doc.component_bodies(first).is_empty());
+    assert_eq!(report.items[1].outcome, Outcome::Parametric);
+    // The report counts the items by the components' names.
+    assert_eq!(c.items.get("Plate"), Some(&2));
 }
 
 /// [`owned_dump`] with Plate's occurrence stored `stored` cm along X and
@@ -884,6 +926,81 @@ fn an_occurrence_in_a_component_placed_twice_keeps_its_place_in_it() {
     assert!((x - 10.0).abs() < 1e-9, "{x} mm: {}", report.text());
 }
 
+/// An occurrence two levels below a component placed several times
+/// (mitcad#2492: the parts of a printed circuit board's sensor modules):
+/// Pad in Pin in Plate, Plate placed twice (5 cm and 20 cm along X), the
+/// file's placements only along the path through the first Plate (Pin at
+/// 6 cm, Pad at 8 cm in the root). Pad's placement in Pin is its step made
+/// relative to Pin along that path (2 cm), whatever it stores (0.5 cm).
+/// Before, the level placed twice was taken for the root, and Pad was
+/// placed at its root step less Pin's placement in Plate only (7 cm): the
+/// first Plate's placement stayed in.
+#[test]
+fn an_occurrence_below_a_component_placed_twice_keeps_its_place_in_its_parent() {
+    let mut value: Value = serde_json::to_value(assembly_dump(true)).unwrap();
+    let matrix = |x: f64| {
+        json!([
+            [1.0, 0.0, 0.0, x],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0]
+        ])
+    };
+    let step = |index: i64, x: f64| json!([{"index": index, "object_id": 900 + index, "transform": matrix(x)}]);
+    value["components"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "Pad", "_f3d": {"object_id": 30}}));
+    for (k, (plate, x)) in [(11, 5.0), (12, 20.0)].into_iter().enumerate() {
+        let occurrence = &mut value["occurrences"][k];
+        occurrence["transform"] = matrix(x);
+        occurrence["isGrounded"] = json!(false);
+        occurrence["_f3d"]["object_id"] = json!(plate);
+        if k == 0 {
+            occurrence["_f3d"]["placements"] = step(0, x);
+        }
+        let pin = &mut occurrence["children"][0];
+        pin["_f3d"]["object_id"] = json!(21);
+        pin["children"] = json!([{"component": "Pad", "isReferencedComponent": false,
+                                  "_f3d": {"component_object": 30, "object_id": 31,
+                                           "local_transform": matrix(0.5)},
+                                  "children": []}]);
+        if k == 0 {
+            pin["_f3d"]["placements"] = step(1, x + 1.0);
+            pin["children"][0]["_f3d"]["placements"] = step(1, x + 3.0);
+        }
+    }
+    let dump = Dump::from_json(&value.to_string()).unwrap();
+    let mut doc = Document::new(MockKernel::default());
+    let report = import_design(
+        &mut doc,
+        &dump,
+        &mut ComponentHistory::default(),
+        &Options::default(),
+    );
+    let assembly = doc.assembly();
+    let placed = |name: &str| {
+        assembly
+            .occurrences
+            .iter()
+            .find(|o| assembly.occurrence_name(o.uid).starts_with(name))
+            .unwrap_or_else(|| panic!("the occurrence of {name}"))
+            .transform
+            .translation[0]
+    };
+    let text = report.text();
+    assert!(
+        (placed("Pin") - 10.0).abs() < 1e-9,
+        "{} mm: {text}",
+        placed("Pin")
+    );
+    assert!(
+        (placed("Pad") - 20.0).abs() < 1e-9,
+        "{} mm: {text}",
+        placed("Pad")
+    );
+}
+
 /// A construction plane offset from a face of another component's body,
 /// linked to it (mitcad#389), goes into the item's component, where its
 /// link's target leads: not into the face's component, whose coordinates
@@ -937,4 +1054,116 @@ fn a_linked_plane_goes_into_the_items_component() {
     let mut unlinked = plane.clone();
     unlinked.as_object_mut().unwrap().remove("links");
     assert_eq!(def_component(&doc, &unlinked, b), a);
+    // A cylinder standing on that face by its link stays in the item's
+    // component too (mitcad#4306: it went into the face's component, which
+    // then held a body the item's history state does not).
+    let cylinder = json!({"type": "cylinder", "plane": {"body": body, "face": face},
+                          "center": [0, 0], "diameter": 4, "height": 3,
+                          "operation": "new_body",
+                          "links": {body.clone(): {"source": "O1", "target": "O2"}}});
+    assert_eq!(def_component(&doc, &cylinder, b), b);
+}
+
+/// A sketch of the root that the history does not keep as the root's
+/// (the root holds no bodies of its own, so the decoder's owner is
+/// dropped) follows Plate's extrusion into Plate, its frame moved from the
+/// root's coordinates into Plate's by Plate's placement (mitcad#3358: the
+/// texts drawn in a design's context on faces of two moved components came
+/// in 0.7 mm off those faces, and their cuts missed the bodies). One
+/// sketch, no copy: its linked curves can follow their edges.
+#[test]
+fn a_root_sketch_put_into_a_placed_component_moves_into_its_coordinates() {
+    let run = |sketch_owner: u64| {
+        let mut geometry = ComponentHistory {
+            items: HashMap::from([(1, vec![10])]),
+            with_history: Some(std::collections::HashSet::from([10])),
+        };
+        let mut doc = Document::new(MockKernel::default());
+        let report = import_design(
+            &mut doc,
+            &owned_dump(sketch_owner, 10),
+            &mut geometry,
+            &Options::default(),
+        );
+        assert_eq!(
+            report.items[1].outcome,
+            Outcome::Parametric,
+            "{}",
+            report.text()
+        );
+        let sketches = doc
+            .features()
+            .filter(|f| matches!(f.def, FeatureDef::Sketch(_)))
+            .count();
+        assert_eq!(sketches, 1, "{}", report.text());
+        let plate = doc.assembly().components[0].uid;
+        let (x, component) = extruded_sketch(&doc, &report);
+        (x, component == plate)
+    };
+    // The root's sketch: 5 cm back along X, Plate's placement.
+    assert_eq!(run(3), (-50.0, true));
+    // Plate's own sketch stays where the file has it.
+    assert_eq!(run(10), (0.0, true));
+}
+
+/// A copy and paste of a body of another component into the root
+/// (mitcad#4471): the copy is the root's new body where the body is in the
+/// design, a `derive` linked from the body's component's placement (5 cm
+/// along X), not a copy at the body's coordinates in its own component.
+/// The body stays where it was.
+#[test]
+fn a_copy_pasted_from_another_component_is_a_derive_where_the_body_is_seen() {
+    let mut items = vec![
+        rectangle_sketch(0),
+        extrude(1, 0, "NewBodyFeatureOperation", "d2"),
+    ];
+    for item in &mut items {
+        item["component"] = json!("Box");
+    }
+    let body = json!({"kind": "body", "objectType": "BRepBody",
+                      "_f3d": {"producer": 1, "body_index": 0}});
+    items.push(
+        json!({"index": 2, "name": "CopyPasteBodies1", "objectType": "CopyPasteBodies",
+               "component": "Assembly", "detail": {"sourceBody": [body]},
+               "_f3d": {"base_name": "CopyPasteBodies"}}),
+    );
+    let mut value = serde_json::to_value(timeline_dump(items)).unwrap();
+    value["document"] = json!({"root_component": "Assembly"});
+    value["components"] = json!([
+        {"name": "Assembly", "is_root": true, "_f3d": {"object_id": 3}},
+        {"name": "Box", "_f3d": {"object_id": 10}}]);
+    value["occurrences"] = json!([
+        {"component": "Box",
+         "transform": [[1.0, 0.0, 0.0, 5.0], [0.0, 1.0, 0.0, 0.0],
+                       [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+         "_f3d": {"component_object": 10}, "children": []}]);
+    let dump = Dump::from_json(&value.to_string()).unwrap();
+    let mut doc = Document::new(MockKernel::default());
+    let report = import_design(&mut doc, &dump, &mut NoGeometry, &Options::default());
+    assert_eq!(
+        report.items[2].outcome,
+        Outcome::Parametric,
+        "{}",
+        report.text()
+    );
+    let boxed = doc.assembly().components[0].uid;
+    let occurrence = doc.assembly().occurrences[0].uid;
+    let uid: FeatureUid = report.items[2].features[0].parse().unwrap();
+    let entry = doc.feature(uid).unwrap();
+    assert_eq!(entry.component, ComponentUid::ROOT);
+    let FeatureDef::Derive(def) = entry.def.clone() else {
+        panic!("a derive: {:?}", entry.def);
+    };
+    assert_eq!(def.bodies.len(), 1);
+    // The body copied stays the box's; the link sees it through the box's
+    // occurrence from the root.
+    assert_eq!(doc.body_component(def.bodies[0]), Some(boxed));
+    let link = &def.links[&def.bodies[0]];
+    assert_eq!(link.source.0, vec![occurrence]);
+    assert!(link.target.0.is_empty(), "{link:?}");
+    assert!(doc.features().all(|f| doc.status(f.uid).unwrap().is_ok()));
+    let copy = mitcad_model::BodyUid::new(uid, 0);
+    assert_eq!(doc.body_component(copy), Some(ComponentUid::ROOT));
+    let history = doc.body_shape(copy).unwrap().history.clone();
+    assert!(history.ends_with(",50,0,0,inst1)"), "{history}");
 }

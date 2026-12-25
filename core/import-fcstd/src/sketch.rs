@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! A FreeCAD sketch's geometry and constraints as the entities,
-//! constraints and dimensions of a MitCad sketch definition (`commands.md`,
+//! constraints and dimensions of a MitCad sketch definition (`reference/sketch-geometry.md`,
 //! *sketch*); the plane, the external geometry and the checks are
 //! [`super::sketches`]'.
 //!
@@ -887,7 +887,9 @@ impl Translator<'_> {
                         knots: flat.knots.clone(),
                     };
                     let (lo, hi) = nurbs.domain();
-                    let clamped = nurbs.piece(lo, hi);
+                    let clamped = nurbs
+                        .piece(lo, hi)
+                        .ok_or("its knots do not fit its poles")?;
                     let (s, e) = (self.at(g, Start)?, self.at(g, End)?);
                     let last = clamped.control.len() - 1;
                     let mut control = Vec::new();
@@ -1264,9 +1266,16 @@ impl Translator<'_> {
                     return Err("of a point and itself".to_owned());
                 }
                 if third.is_point() {
-                    // About a point: the middle of a construction line
-                    // between them.
                     let m = self.point(third)?;
+                    if m != a && m != b {
+                        // About a point: MitCad's Symmetry about a center
+                        // (mitcad#3455), no helper line.
+                        self.push(json!({"type": "symmetric", "a": p(a), "b": p(b), "axis": p(m)}));
+                        return Ok(());
+                    }
+                    // A center joined to one of the two points cannot be
+                    // the Symmetry's center: the middle of a construction
+                    // line between them, as before.
                     let l = self.alloc();
                     self.push_entity(
                         l,

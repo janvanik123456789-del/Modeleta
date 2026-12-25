@@ -457,8 +457,7 @@ fn draw_glyph(g: &mut Group, c: char, x: f64, y: f64, h: f64) {
                 height: 0.7 * h,
                 angle: 0.0,
                 anchor: Anchor::Middle,
-                text: letter.to_owned(),
-            });
+                text: letter.to_owned(), face: Default::default() });
         }
         _ => {}
     }
@@ -483,7 +482,7 @@ fn group_index(
     let mut g = Group::new(spec.class);
     g.id.clone_from(&spec.id);
     g.text_format = format;
-    g.color = color;
+    g.ink = color;
     groups.push((format, color, g));
     groups.len() - 1
 }
@@ -592,8 +591,7 @@ pub fn lay_out(spec: &BoxSpec<'_>) -> BoxLaid {
                     height: style.height,
                     angle: 0.0,
                     anchor: Anchor::Start,
-                    text,
-                });
+                    text, face: Default::default() });
             }
             Seg::Glyph { style, c, x, y } => {
                 let i = group_index(&mut groups, spec, TextFormat::default(), style.color);

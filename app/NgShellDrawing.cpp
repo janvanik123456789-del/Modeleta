@@ -4,7 +4,14 @@
 // shows (the kernel's Drawings folder), so the window works on that document's kernel and its Undo, Redo and Save are the document's.
 
 #include "NgShell.hpp"
+#include "NgPartDrawings.hpp"
+#include "NgShellRoles.hpp"
+#include "NgCommandSearch.hpp"
 #include <QSettings>
+#include "NgLog.hpp"
+#include <QUrl>
+#include <QMessageBox>
+#include <QDesktopServices>
 #include <QToolButton>
 
 #include "NgDimensionStyles.hpp"
@@ -21,7 +28,16 @@
 
 #include <QCoreApplication>
 #include <QCursor>
+#include <QAbstractButton>
+#include <QApplication>
+#include <QDir>
+#include <QFile>
+#include <QEventLoop>
+#include <QFileDialog>
+#include <QInputDialog>
+#include <QPushButton>
 #include <QFileInfo>
+#include <QStandardPaths>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -47,12 +63,6 @@
 #include <optional>
 
 namespace cadcat {
-
-namespace {
-// The tree rows carry their kind and the kernel uid in these roles (NgShell.cpp, TreeRole).
-constexpr int KindRole = Qt::UserRole;
-constexpr int UidRole = Qt::UserRole + 1;
-} // namespace
 
 namespace {
 
@@ -187,8 +197,8 @@ void NgShell::close_drawings_of(const Doc *owner) {
 void NgShell::rebuild_drawing_menu() {
     drawing_menu_->clear();
     Doc *doc = working_doc();
-    QAction *fresh = drawing_menu_->addAction(QCoreApplication::translate("cadcat", "&New Drawing"), this, [this] { new_drawing(); });
-    fresh->setEnabled(doc != nullptr);
+    // With nothing open a drawing still starts the work: in a file of its own, of a model chosen.
+    drawing_menu_->addAction(QCoreApplication::translate("cadcat", "&Drawing"), this, [this] { add_drawing(); });
     if (doc == nullptr) {
         return;
     }
@@ -210,16 +220,562 @@ void NgShell::rebuild_drawing_menu() {
     }
 }
 
-void NgShell::new_drawing() {
+namespace {
+
+// Where a new drawing file of `model` is offered: beside it, under its name, not over one already there.
+QString proposed_drawing_file(const QString &model) {
+    const QFileInfo info(model);
+    QString path = info.absoluteDir().filePath(info.completeBaseName() + QStringLiteral(".mldrw"));
+    for (int n = 2; QFileInfo::exists(path); ++n) {
+        path = info.absoluteDir().filePath(QStringLiteral("%1_%2.mldrw").arg(info.completeBaseName()).arg(n));
+    }
+    return path;
+}
+
+} // namespace
+
+// Drawing: a sheet at once; in a drawing file, one more drawing of it.
+void NgShell::add_drawing() {
+    Doc *doc = working_doc();
+    if (doc != nullptr && doc->document->drawing_file()) {
+        new_drawing();
+    } else {
+        new_sheet();
+    }
+}
+
+void NgShell::new_sheet() {
+    QString model;
+    if (Doc *doc = active_doc(); doc != nullptr) {
+        const QString path = QString::fromStdString(doc->document->path());
+        if (!path.isEmpty() && !in_session(path)) {
+            // The drawing shows the model as its file holds it.
+            if (doc->document->modified() && !save_doc(*doc, false)) {
+                return;
+            }
+            model = path;
+        }
+    }
+    // Kept with the session's files until the user says where (classic CAD: a new drawing is a window, not a file).
+    const QString folder = QDir(session_root()).filePath(QStringLiteral("drawing-%1").arg(++sheet_count_));
+    const QString name = model.isEmpty() ? QCoreApplication::translate("cadcat", "Drawing%1").arg(sheet_count_) : QFileInfo(model).completeBaseName();
+    const QString path = QDir(folder).filePath(name + QStringLiteral(".mldrw"));
+    QDir().mkpath(folder);
+    QString error;
+    if (!NgDocument::write_drawing_file(path, model, "[]", &error)) {
+        report_error(error);
+        return;
+    }
+    openPath(path);
+}
+
+void NgShell::add_part_drawings() {
+    Doc *doc = working_doc();
+    if (doc == nullptr || !doc->document->is_product() || doc->document->drawing_file()) {
+        return;
+    }
+    const QString model = QString::fromStdString(doc->document->path());
+    // The drawing shows the model as its file holds it.
+    if (model.isEmpty() || in_session(model) || (doc->document->modified() && !save_doc(*doc, false))) {
+        report_error(QCoreApplication::translate("cadcat", "Save the assembly first."));
+        return;
+    }
+    const QString folder = QDir(session_root()).filePath(QStringLiteral("drawing-%1").arg(++sheet_count_));
+    const QString path = QDir(folder).filePath(QFileInfo(model).completeBaseName() + QStringLiteral(".mldrw"));
+    QDir().mkpath(folder);
+    QString error;
+    if (!NgDocument::write_drawing_file(path, model, "[]", &error)) {
+        report_error(error);
+        return;
+    }
+    const QSettings settings;
+    QJsonObject add{{"projection", settings.value("drawing/projection", "first_angle").toString()},
+                    {"dimension_style", current_dimension_style()}};
+    const QString sheet_template = settings.value("drawing/template", "iso").toString();
+    if (sheet_template != QLatin1String("simple")) {
+        add.insert("template", sheet_template);
+    }
+    const QString author = settings.value("drawing/author").toString();
+    if (!author.isEmpty()) {
+        add.insert("title_block", QJsonObject{{"author", author}});
+    }
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    int sheets = 0;
+    try {
+        std::unique_ptr<NgDocument> drawing = NgDocument::open(path.toStdString());
+        sheets = make_part_drawings(*drawing, add, &error);
+        if (sheets > 0) {
+            drawing->save_as(path.toStdString());
+        }
+    } catch (const KernelError &failure) {
+        error = QString::fromStdString(failure.what());
+    }
+    QApplication::restoreOverrideCursor();
+    if (sheets == 0 || !error.isEmpty()) {
+        report_error(error);
+        return;
+    }
+    openPath(path);
+}
+
+void NgShell::merge_drawings_back() {
+    Doc *source = working_doc();
+    if (source == nullptr || !source->document->drawing_file() || source->document->model_path().empty()) {   // nothing to save into
+        return;
+    }
+    const QString model = QString::fromStdString(source->document->model_path());
+    const std::string drawings = source->document->drawings_json();
+    const QString file = QString::fromStdString(source->document->path());
+    Doc *target = model_window(model);
+    if (target == nullptr) {
+        return;
+    }
+    try {
+        target->document->merge_drawings(drawings);
+        source->document->command(R"({"cmd":"mark_saved"})");
+    } catch (const KernelError &failure) {
+        report_error(QString::fromStdString(failure.what()));
+        return;
+    }
+    if (!save_doc(*target, false)) {
+        return;   // the model holds them unsaved, the drawing window stays
+    }
+    // They live in the model now: the drawing file's windows go.
+    close_drawings_of(source);
+    drawing_docs_.erase(std::remove(drawing_docs_.begin(), drawing_docs_.end(), source), drawing_docs_.end());
+    delete source;
+    refresh_document(*target, false);
+    try {
+        const QJsonArray rows = QJsonDocument::fromJson(QByteArray::fromStdString(target->document->query(R"({"query":"drawings"})"))).array();
+        if (!rows.isEmpty()) {
+            open_drawing(*target, rows.last().toObject().value(QStringLiteral("drawing")).toString());
+        }
+    } catch (const KernelError &) {
+    }
+    hint_->setText(in_session(file)
+                       ? QCoreApplication::translate("cadcat", "The drawing was saved into %1.").arg(QFileInfo(model).fileName())
+                       : QCoreApplication::translate("cadcat", "The drawing was saved into %1. The file %2 stays on the disk.")
+                             .arg(QFileInfo(model).fileName(), QFileInfo(file).fileName()));
+}
+
+NgShell::Doc *NgShell::model_window(const QString &model) {
+    const auto opened = [this, &model]() -> Doc * {
+        for (Doc *doc : docs_) {
+            if (QFileInfo(QString::fromStdString(doc->document->path())) == QFileInfo(model)) {
+                return doc;
+            }
+        }
+        return nullptr;
+    };
+    Doc *found = opened();
+    if (found == nullptr && openPath(model)) {
+        found = opened();
+    }
+    return found;
+}
+
+bool NgShell::give_drawing_a_model(Doc &drawing) {
+    // The 3D files open beside the drawing come first; with none, a file is asked for.
+    std::vector<Doc *> open;
+    for (Doc *doc : docs_) {
+        const QString path = QString::fromStdString(doc->document->path());
+        if (!path.isEmpty() && !in_session(path)) {
+            open.push_back(doc);
+        }
+    }
+    Doc *chosen = open.size() == 1 ? open.front() : nullptr;
+    if (open.size() > 1) {
+        QStringList names;
+        for (const Doc *doc : open) {
+            names << doc->base_name;
+        }
+        bool ok = false;
+        const QString name = QInputDialog::getItem(this, QCoreApplication::translate("cadcat", "Model of the Drawing"),
+                                                   QCoreApplication::translate("cadcat", "Draw which of the open files?"), names, 0, false, &ok);
+        if (!ok) {
+            return false;
+        }
+        chosen = open[size_t(names.indexOf(name))];
+    }
+    QString model;
+    if (chosen != nullptr) {
+        // The drawing shows the model as its file holds it.
+        if (chosen->document->modified() && !save_doc(*chosen, false)) {
+            return false;
+        }
+        model = QString::fromStdString(chosen->document->path());
+    } else {
+        model = QFileDialog::getOpenFileName(this, QCoreApplication::translate("cadcat", "Model of the Drawing"),
+                                             QFileInfo(QString::fromStdString(drawing.document->path())).absolutePath(),
+                                             QCoreApplication::translate("cadcat", "Modeleta designs (*.mlpart *.mlasm *.mitpart *.mitproduct *.mitcad);;All files (*)"));
+        if (model.isEmpty()) {
+            return false;
+        }
+    }
+    QString error;
+    if (!drawing.document->attach_model(model, &error)) {
+        report_error(error);
+        return false;
+    }
+    hint_->setText(QCoreApplication::translate("cadcat", "The drawing now draws %1.").arg(QFileInfo(model).fileName()));
+    return true;
+}
+
+bool NgShell::open_drawing_file(const QString &path) {
+    const QFileInfo wanted(path);
+    for (const DrawingWindow &drawing : drawings_) {
+        if (drawing.owner->document->drawing_file() && QFileInfo(QString::fromStdString(drawing.owner->document->path())) == wanted) {
+            mdi_->setActiveSubWindow(drawing.window);
+            return true;
+        }
+    }
+    std::unique_ptr<NgDocument> document;
+    try {
+        document = NgDocument::open(path.toStdString());
+    } catch (const KernelError &error) {
+        QApplication::restoreOverrideCursor();
+        report_error(wanted.fileName() + QStringLiteral(": ") + QString::fromStdString(error.what()));
+        QApplication::setOverrideCursor(Qt::WaitCursor);
+        return false;
+    }
+    remember_recent(path);
+    auto *doc = new Doc;
+    doc->document = std::move(document);
+    doc->base_name = wanted.fileName();
+    drawing_docs_.push_back(doc);
+    show_start_page(false);
+    open_first_drawing(*doc);
+    if (std::none_of(drawings_.begin(), drawings_.end(), [doc](const DrawingWindow &drawing) { return drawing.owner == doc; })) {
+        drawing_docs_.pop_back();
+        delete doc;
+        if (docs_.empty() && drawings_.empty()) {
+            show_start_page(true);
+        }
+        return false;
+    }
+    update_titles();
+    show_document_name();
+    hint_->setText(QStringLiteral("%1 %2").arg(QCoreApplication::translate("cadcat", "Opened"), doc->base_name));
+    return true;
+}
+
+void NgShell::update_drawing_from_model() {
+    DrawingWindow *drawing = active_drawing();
+    if (drawing == nullptr) {
+        return;
+    }
+    Doc *owner = drawing->owner;
+    const bool reload = owner->document->drawing_file() && owner->document->model_stale();
+    if (reload) {
+        QApplication::setOverrideCursor(Qt::WaitCursor);
+        QString error;
+        const bool done = owner->document->reload_model(&error);
+        QApplication::restoreOverrideCursor();
+        if (!done) {
+            report_error(error);
+            return;
+        }
+    }
+    for (DrawingWindow &each : drawings_) {
+        if (each.owner == owner) {
+            each.content->refresh();
+        }
+    }
+    update_titles();
+    if (reload) {
+        hint_->setText(QCoreApplication::translate("cadcat", "The model was read again."));
+    }
+}
+
+bool NgShell::save_drawing(Doc &doc, bool as) {
+    QString path = QString::fromStdString(doc.document->path());
+    if (as || in_session(path)) {
+        if (in_session(path)) {   // never saved: offered beside its model, else among the documents
+            const QString model = QString::fromStdString(doc.document->model_path());
+            path = proposed_drawing_file(!model.isEmpty() ? model
+                                             : QDir(QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation)).filePath(doc.base_name));
+        }
+        path = qEnvironmentVariableIsSet("MODELETA_DEBUG_SAVE_AS")
+                   ? qEnvironmentVariable("MODELETA_DEBUG_SAVE_AS")
+                   : QFileDialog::getSaveFileName(this, QStringLiteral("Save"), path, QCoreApplication::translate("cadcat", "Drawing (*.mldrw)"));
+        if (path.isEmpty()) {
+            return false;
+        }
+    }
+    try {
+        doc.document->save_as(path.toStdString());
+    } catch (const KernelError &error) {
+        report_error(QString::fromStdString(error.what()));
+        return false;
+    }
+    doc.base_name = QFileInfo(path).fileName();
+    remember_recent(path);
+    hint_->setText(QCoreApplication::translate("cadcat", "Saved %1").arg(doc.base_name));
+    if (doc.document->model_changed()) {
+        const QString model = QString::fromStdString(doc.document->model_path());
+        report_error(model.isEmpty()
+                         ? QCoreApplication::translate("cadcat", "Only the drawings were saved. A drawing file does not keep a 3D model: make it in a part and draw that.")
+                         : QCoreApplication::translate("cadcat", "Only the drawings were saved. The changes of the model are not saved from a drawing file: make them in the file of the model, %1.")
+                               .arg(QFileInfo(model).fileName()));
+    }
+    for (DrawingWindow &drawing : drawings_) {
+        if (drawing.owner == &doc) {
+            drawing.title = doc.base_name;
+            drawing.content->set_title(QFileInfo(doc.base_name).completeBaseName());
+            drawing.content->refresh();
+        }
+    }
+    update_titles();
+    show_document_name();
+    return true;
+}
+
+void NgShell::open_first_drawing(Doc &doc) {
+    try {
+        const QJsonArray rows = QJsonDocument::fromJson(QByteArray::fromStdString(doc.document->query(R"({"query":"drawings"})"))).array();
+        if (!rows.isEmpty()) {
+            open_drawing(doc, rows.first().toObject().value(QStringLiteral("drawing")).toString());
+        } else {
+            new_drawing_in(doc);   // a drawing file is never an empty window
+        }
+    } catch (const KernelError &) {
+    }
+}
+
+bool NgShell::find_drawing_model(const QString &path) {
+    QString model;
+    std::string drawings;
+    QString error;
+    if (!NgDocument::read_drawing_file(path, &model, &drawings, &error)) {
+        report_error(QFileInfo(path).fileName() + QStringLiteral(": ") + error);
+        return false;
+    }
+    if (model.isEmpty() || QFileInfo::exists(model)) {
+        return true;
+    }
+    const QString found = QFileDialog::getOpenFileName(
+        this, QCoreApplication::translate("cadcat", "Where is the model %1?").arg(QFileInfo(model).fileName()),
+        QFileInfo(path).absolutePath(), QCoreApplication::translate("cadcat", "Modeleta designs (*.mlpart *.mlasm *.mitpart *.mitproduct *.mitcad);;All files (*)"));
+    if (found.isEmpty()) {
+        return false;
+    }
+    if (!NgDocument::write_drawing_file(path, found, drawings, &error)) {
+        report_error(error);
+        return false;
+    }
+    return true;
+}
+
+void NgShell::debug_drawing_file(const QString &file) {
+    const auto say = [](const QString &text) {
+        QFile out(qEnvironmentVariable("MODELETA_DEBUG_DRAWING_OUT"));
+        if (out.open(QIODevice::Append)) {
+            out.write((text + QLatin1Char('\n')).toUtf8());
+        }
+    };
+    const auto bytes = [](const QString &path) {
+        QFile in(path);
+        return in.open(QIODevice::ReadOnly) ? in.readAll() : QByteArray();
+    };
+    const auto count = [](Doc &doc, const char *query) {
+        return QJsonDocument::fromJson(QByteArray::fromStdString(doc.document->query(query))).array().size();
+    };
+    say(QStringLiteral("open %1").arg(openPath(file) ? 1 : 0));
+    if (qEnvironmentVariableIsSet("MODELETA_DEBUG_MENUS")) {
+        const std::function<void(QMenu *, int)> list = [&](QMenu *menu, int depth) {
+            emit menu->aboutToShow();
+            for (QAction *action : menu->actions()) {
+                if (action->isSeparator() || !action->isVisible()) {
+                    continue;
+                }
+                say(QString(depth * 2, QLatin1Char(' ')) + action->text() + (action->isEnabled() ? QString() : QStringLiteral("  (grey)")));
+                if (action->menu() != nullptr && depth < 2) {
+                    list(action->menu(), depth + 1);
+                }
+            }
+        };
+        for (QAction *top : menuBar()->actions()) {
+            if (top->isVisible() && top->menu() != nullptr) {
+                say(top->text());
+                if (top->menu() == app_tools_menu_ || top->menu() == help_menu_) {
+                    list(top->menu(), 1);
+                }
+            }
+        }
+    }
+    if (qEnvironmentVariableIsSet("MODELETA_DEBUG_PART_DRAWINGS")) {
+        add_part_drawings();
+        if (const Doc *set = working_doc()) {
+            say(QStringLiteral("set %1, drawing file %2").arg(set->base_name).arg(set->document->drawing_file()));
+        }
+    }
+    if (qEnvironmentVariableIsSet("MODELETA_DEBUG_NEW_SHEET")) {
+        new_sheet();
+        if (const Doc *sheet = working_doc()) {
+            say(QStringLiteral("sheet %1, unsaved %2").arg(sheet->base_name).arg(in_session(QString::fromStdString(sheet->document->path()))));
+        }
+    }
     Doc *doc = working_doc();
     if (doc == nullptr) {
         return;
     }
+    const QString model = QString::fromStdString(doc->document->model_path());
+    const QByteArray before = bytes(model);
+    say(QStringLiteral("3D documents %1, MDI windows %2").arg(docs_.size()).arg(mdi_->subWindowList().size()));
+    say(QStringLiteral("model %1, drawings %2, windows %3, changed %4").arg(QFileInfo(model).fileName())
+            .arg(count(*doc, R"({"query":"drawings"})")).arg(drawings_.size()).arg(doc->document->model_changed()));
+    {
+        QEventLoop loop;
+        QTimer::singleShot(12000, &loop, &QEventLoop::quit);
+        loop.exec();
+    }
+    if (count(*doc, R"({"query":"drawings"})") == 0) {
+        new_drawing();
+        doc->document->command(R"({"cmd":"add_drawing_annotation","drawing":"D1","sheet":0,"type":"text","at":[100,150],"text":"Test"})");
+        QEventLoop loop;
+        QTimer::singleShot(4000, &loop, &QEventLoop::quit);
+        loop.exec();
+    }
+    if (qEnvironmentVariableIsSet("MODELETA_DEBUG_DRAWING_COMMAND")) {
+        doc->document->command(qEnvironmentVariable("MODELETA_DEBUG_DRAWING_COMMAND").toStdString());
+        QEventLoop loop;
+        QTimer::singleShot(3000, &loop, &QEventLoop::quit);
+        loop.exec();
+    }
+    if (qEnvironmentVariableIsSet("MODELETA_DEBUG_DRAWING_MODEL")) {
+        const bool model_open = openPath(qEnvironmentVariable("MODELETA_DEBUG_DRAWING_MODEL"));
+        say(QStringLiteral("model opened %1, attached %2").arg(model_open).arg(give_drawing_a_model(*doc)));
+        say(QStringLiteral("model now %1, 3D documents %2").arg(QFileInfo(QString::fromStdString(doc->document->model_path())).fileName()).arg(docs_.size()));
+        for (DrawingWindow &drawing : drawings_) {
+            if (drawing.owner == doc) {
+                drawing.content->refresh();
+                mdi_->setActiveSubWindow(drawing.window);
+            }
+        }
+        const QByteArray made = QByteArray::fromStdString(doc->document->command(
+            R"({"cmd":"add_drawing_view","drawing":"D1","sheet":0,"type":"base","direction":"top","at":[100,180]})"));
+        say(QStringLiteral("view: %1").arg(QString::fromUtf8(made).left(160)));
+        for (DrawingWindow &drawing : drawings_) {
+            if (drawing.owner == doc) {
+                drawing.content->refresh();
+            }
+        }
+        QEventLoop loop;
+        QTimer::singleShot(5000, &loop, &QEventLoop::quit);
+        loop.exec();
+    }
+    if (qEnvironmentVariableIsSet("MODELETA_DEBUG_MODEL_SWAP")) {
+        // Another part written over the model, as a save in another window would do.
+        QFile out(QString::fromStdString(doc->document->model_path()));
+        const QByteArray other = bytes(qEnvironmentVariable("MODELETA_DEBUG_MODEL_SWAP"));
+        const bool stale_before = doc->document->model_stale();
+        if (!other.isEmpty() && out.open(QIODevice::WriteOnly)) {
+            out.write(other);
+            out.close();
+        }
+        say(QStringLiteral("stale before %1, after %2").arg(stale_before).arg(doc->document->model_stale()));
+        grab().save(file + QStringLiteral(".before.png"));
+        update_drawing_from_model();
+        say(QStringLiteral("updated, stale %1, modified %2").arg(doc->document->model_stale()).arg(doc->document->modified()));
+        QEventLoop loop;
+        QTimer::singleShot(5000, &loop, &QEventLoop::quit);
+        loop.exec();
+    }
+    grab().save(file + QStringLiteral(".png"));
+    if (qEnvironmentVariableIsSet("MODELETA_DEBUG_DRAWING_PROPS")) {
+        for (DrawingWindow &drawing : drawings_) {
+            if (drawing.owner == doc) {
+                drawing.content->workspace().showProperties();
+            }
+        }
+        QEventLoop loop;
+        QTimer::singleShot(3000, &loop, &QEventLoop::quit);
+        loop.exec();
+        grab().save(file + QStringLiteral(".props.png"));
+        if (auto *ok = findChild<QPushButton *>(QStringLiteral("drawingPanelOk"))) {
+            say(QStringLiteral("ok button visible %1").arg(ok->isVisible()));
+            ok->click();
+            say(QStringLiteral("after OK visible %1").arg(ok->isVisible()));
+        }
+    }
+    if (const QString tool = qEnvironmentVariable("MODELETA_DEBUG_DRAWING_TOOL"); !tool.isEmpty()) {
+        for (DrawingWindow &drawing : drawings_) {
+            if (drawing.owner == doc) {
+                drawing.content->workspace().startTool(tool);
+            }
+        }
+        QEventLoop loop;
+        QTimer::singleShot(2000, &loop, &QEventLoop::quit);
+        loop.exec();
+        if (auto *panel = findChild<QWidget *>(QStringLiteral("drawingPanel"))) {
+            say(QStringLiteral("tool %1 form visible %2").arg(tool).arg(panel->isVisible()));
+        }
+    }
+    if (qEnvironmentVariableIsSet("MODELETA_DEBUG_DRAWING_NORMAL")) {
+        if (QMdiSubWindow *window = mdi_->activeSubWindow() != nullptr ? mdi_->activeSubWindow() : mdi_->currentSubWindow()) {
+            window->showNormal();
+            window->resize(mdi_->viewport()->width() / 2, mdi_->viewport()->height());
+            QEventLoop loop;
+            QTimer::singleShot(3000, &loop, &QEventLoop::quit);
+            loop.exec();
+            grab().save(file + QStringLiteral(".half.png"));
+        }
+    }
+    if (qEnvironmentVariableIsSet("MODELETA_DEBUG_DRAWING_TABLE")) {
+        // The parts list's window pictured: the tool opens the table already there.
+        QTimer::singleShot(3000, this, [file] {
+            if (QWidget *window = QApplication::activeModalWidget()) {
+                window->grab().save(file + QStringLiteral(".table.png"));
+                window->close();
+            }
+        });
+        QStringList seen;
+        bool done = false;
+        for (QAbstractButton *button : findChildren<QAbstractButton *>()) {
+            const QString name = button->text() + QLatin1Char('|') + button->toolTip().left(30) + QLatin1Char('|') + button->objectName();
+            seen << name;
+            if (!done && (name.contains(QStringLiteral("Kusovn")) || name.contains(QStringLiteral("parts_list")))) {
+                done = true;
+                button->click();
+                break;   // the click may rebuild the panel and its buttons
+            }
+        }
+        if (!done) {
+            say(seen.join(QStringLiteral("; ")));
+        }
+        QEventLoop loop;
+        QTimer::singleShot(5000, &loop, &QEventLoop::quit);
+        loop.exec();
+    }
+    doc->document->command(R"({"cmd":"add_drawing_sheet","drawing":"D1"})");
+    say(QStringLiteral("edited: modified %1, model changed %2").arg(doc->document->modified()).arg(doc->document->model_changed()));
+    say(QStringLiteral("saved %1, model file same %2, modified %3").arg(save_doc(*doc, false)).arg(bytes(model) == before).arg(doc->document->modified()));
+    merge_drawings_back();
+    Doc *target = working_doc();
+    say(QStringLiteral("merged: window %1, drawings %2, model file same %3").arg(target == nullptr ? QString() : target->base_name)
+            .arg(target == nullptr ? -1 : count(*target, R"({"query":"drawings"})")).arg(bytes(model) == before));
+    for (const std::vector<Doc *> *list : {&docs_, &drawing_docs_}) {
+        for (Doc *open : *list) {
+            open->document->command(R"({"cmd":"mark_saved"})");
+        }
+    }
+}
+
+void NgShell::new_drawing() {
+    if (Doc *doc = working_doc(); doc != nullptr) {
+        new_drawing_in(*doc);
+    }
+}
+
+void NgShell::new_drawing_in(Doc &target) {
+    Doc *doc = &target;
     try {
         // What the Options page Drawing says: the format, the orientation, the projection, the standard, the author.
         const QSettings settings;
-        QJsonObject add{{"cmd", "add_drawing"}, {"size", settings.value("drawing/size", "A3").toString()},
-                        {"orientation", settings.value("drawing/orientation", "landscape").toString()},
+        const QString size = settings.value("drawing/size", "A3").toString();
+        const QString usual = size == QLatin1String("A4") ? QStringLiteral("portrait") : QStringLiteral("landscape");
+        QJsonObject add{{"cmd", "add_drawing"}, {"size", size},
+                        {"orientation", settings.value("drawing/orientation", usual).toString()},
                         {"projection", settings.value("drawing/projection", "first_angle").toString()},
                         {"dimension_style", current_dimension_style()}};
         const QString sheet_template = settings.value("drawing/template", "iso").toString();
@@ -268,13 +824,26 @@ void NgShell::open_drawing(Doc &doc, const QString &uid) {
         } else {
             owner->drawing_hidden.insert(uid, state);
         }
-        save_part_state(*owner);
+        if (!owner->document->drawing_file()) {
+            save_part_state(*owner);
+        }
     };
-    connect(window, &QObject::destroyed, this, [this, window] {
+    connect(window, &QObject::destroyed, this, [this, window, owner = &doc] {
+        if (orientation_.active && orientation_.window == window) {
+            cancel_orientation();
+        }
         drawings_.erase(std::remove_if(drawings_.begin(), drawings_.end(), [window](const DrawingWindow &drawing) { return drawing.window == window; }),
                         drawings_.end());
         // Later: while the program ends the windows go one by one and there is no start page to show.
-        QTimer::singleShot(0, this, [this] {
+        QTimer::singleShot(0, this, [this, owner] {
+            // A drawing file goes with its last drawing window.
+            const auto found = std::find(drawing_docs_.begin(), drawing_docs_.end(), owner);
+            if (found != drawing_docs_.end()
+                && std::none_of(drawings_.begin(), drawings_.end(), [owner](const DrawingWindow &other) { return other.owner == owner; })) {
+                delete *found;
+                drawing_docs_.erase(found);
+                show_document_name();
+            }
             if (drawings_.empty() && docs_.empty()) {
                 show_start_page(true);
             }
@@ -290,6 +859,7 @@ void NgShell::open_drawing(Doc &doc, const QString &uid) {
     }
     content->set_hidden_state(doc.drawing_hidden.value(uid).toObject());
     window->setWindowTitle(QStringLiteral("%1 - %2").arg(doc.base_name, content->name().isEmpty() ? uid : content->name()));
+    window->installEventFilter(this);   // closing a drawing file's last drawing asks to save it
 }
 
 bool NgShell::dump_drawing(const QString &path) {
@@ -373,15 +943,42 @@ bool NgShell::dump_drawing(const QString &path) {
 
 namespace cadcat {
 
-// The menu bar's Drawing: what is chosen for the whole drawing in focus.
+// The menu bar's Tools: what is no file, edit or view matter, its groups in submenus.
 void NgShell::add_drawing_actions() {
-    QMenu *menu = menuBar()->addMenu(QCoreApplication::translate("cadcat", "&Drawing"));
+    app_tools_menu_ = menuBar()->addMenu(tr("&Tools"));
+    QAction *find = app_tools_menu_->addAction(QCoreApplication::translate("cadcat", "Find Command...") + QStringLiteral("\tCtrl+K"), this,
+                                               [this] { ng_open_command_search(this); });
+    Q_UNUSED(find);
+    app_tools_menu_->addSeparator();
+    QMenu *menu = app_tools_menu_->addMenu(QCoreApplication::translate("cadcat", "&Drawing"));
+    QAction *set = menu->addAction(QCoreApplication::translate("cadcat", "Drawings of the &Parts"), this, [this] { add_part_drawings(); });
     QAction *hatching = menu->addAction(QCoreApplication::translate("cadcat", "Hatching by &Material..."), this, [this] {
         if (DrawingWindow *drawing = active_drawing(); drawing != nullptr) {
             drawing->content->workspace().editHatchMaterials();
         }
     });
-    connect(menu, &QMenu::aboutToShow, this, [this, hatching] { hatching->setEnabled(active_drawing() != nullptr); });
+    connect(menu, &QMenu::aboutToShow, this, [this, set, hatching] {
+        const Doc *doc = working_doc();
+        set->setEnabled(doc != nullptr && doc->document->is_product() && !doc->document->drawing_file());   // of an assembly
+        hatching->setEnabled(active_drawing() != nullptr);
+    });
+    app_tools_menu_->addSeparator();
+    app_tools_menu_->addAction(tr("&Options..."), this, [this] { open_options(); });
+}
+
+// The menu bar's Help, its last menu.
+void NgShell::add_help_menu() {
+    help_menu_ = menuBar()->addMenu(tr("&Help"));
+    help_menu_->addAction(tr("Open &Log Folder"), this, [] { QDesktopServices::openUrl(QUrl::fromLocalFile(log_folder())); });
+    help_menu_->addSeparator();
+    help_menu_->addAction(tr("&About Modeleta"), this, [this] {
+        QMessageBox::about(this, tr("&About Modeleta").remove(QLatin1Char('&')),
+                           tr("<h3>Modeleta %1</h3><p>A parametric 3D CAD: parts, assemblies and drawings.</p>"
+                              "<p>Its kernel started as a changed copy of Mitcad (MIT License). It is built with Qt and Open CASCADE Technology.</p>"
+                              "<p>MIT License.</p>")
+                               .arg(QCoreApplication::applicationVersion()));
+    });
+    help_menu_->addAction(tr("About &Qt"), qApp, &QApplication::aboutQt);
 }
 
 void NgShell::build_drawing_bar() {
@@ -480,13 +1077,12 @@ void NgShell::build_drawing_bar() {
     end_group();
     tool("drawing_hole_table", QCoreApplication::translate("cadcat", "Hole Table"), "drawing.hole_table");
     tool("drawing_parts_list", QCoreApplication::translate("cadcat", "Bill of Materials"), "drawing.parts_list");
+    tool("drawing_free_table", QCoreApplication::translate("cadcat", "Table"), "drawing.free_table");
     tool("drawing_balloon", QCoreApplication::translate("cadcat", "Balloon"), "drawing.balloon");
     end_group();
     grouping = false;
     add("drawing_view_delete", QCoreApplication::translate("cadcat", "Delete the selection"), [](NgDrawingStage &stage) { stage.remove_selected(); });
     drawing_bar_->addSeparator();
-    add("drawing_sheet", QCoreApplication::translate("cadcat", "Sheet Settings: format, orientation, projection, template, title block, standard"),
-        [](NgDrawingStage &stage) { stage.workspace().editSheetSettings(); });
     {
         auto *styles = new QToolButton;
         styles->setText(QCoreApplication::translate("cadcat", "Dimension style"));
@@ -533,7 +1129,8 @@ void NgShell::build_drawing_bar() {
         menu.exec(QCursor::pos());
     });
     add("drawing_print", QCoreApplication::translate("cadcat", "Print the sheet at its own size"), [](NgDrawingStage &stage) { stage.print_sheet(); });
-    add("drawing_update", QCoreApplication::translate("cadcat", "Update: project the views again from the model"), [](NgDrawingStage &stage) { stage.refresh(); });
+    add("drawing_update", QCoreApplication::translate("cadcat", "Update: project the views again from the model"),
+        [this](NgDrawingStage &) { update_drawing_from_model(); });
     add("drawing_fit", QCoreApplication::translate("cadcat", "Fit the sheet in the window"), [](NgDrawingStage &stage) { stage.fit(); });
 
     // Beside the graphic bar: which frames and layers the sheet shows (the choice is kept).
@@ -567,6 +1164,15 @@ void NgShell::sync_drawing_bars() {
         swap_action_->setEnabled(drawing != nullptr || part != nullptr);
         const QSignalBlocker block(swap_action_);
         swap_action_->setChecked(drawing != nullptr ? drawing->content->swapped() : (part != nullptr && part->swapped));
+    }
+    // A drawing keeps nothing of the 3D view in the bars: of the view's icons only hiding and the hidden space, no axes.
+    if (view_modeleta_bar_ != nullptr) {
+        for (QAction *action : view_modeleta_bar_->actions()) {
+            action->setVisible(drawing == nullptr || action == hide_action_ || action == swap_action_);
+        }
+    }
+    if (axis_bar_ != nullptr) {
+        axis_bar_->setVisible(drawing == nullptr);
     }
     if (drawing_frame_bar_ != nullptr) {
         drawing_frame_bar_->setVisible(drawing != nullptr);
@@ -619,41 +1225,133 @@ void NgShell::cancel_orientation() {
     orientation_ = OrientationWait();
 }
 
-// A body or an occurrence is what the view shows; the top of the tree takes the choice back; any other row (the plane picked for the
-// direction) leaves it.
-void NgShell::choose_view_subject(const QString &kind, const QString &uid, const QString &label) {
+namespace {
+
+// Every body of the occurrence and of those under it, each where it is placed: {"body", "occurrence": "O1/O4"}.
+void add_occurrence_bodies(const QJsonArray &occurrences, const QHash<QString, QJsonArray> &own, const QString &wanted, const QString &above, bool inside,
+                           QJsonArray &out) {
+    for (const QJsonValue &value : occurrences) {
+        const QJsonObject occurrence = value.toObject();
+        const QString uid = occurrence.value(QStringLiteral("uid")).toString();
+        const QString path = above.isEmpty() ? uid : above + QLatin1Char('/') + uid;
+        const bool mine = inside || uid == wanted;
+        if (mine) {
+            for (const QJsonValue &body : own.value(occurrence.value(QStringLiteral("component")).toString())) {
+                const QJsonObject placed{{"body", body.toString()}, {"occurrence", path}};
+                if (!out.contains(placed)) {
+                    out.append(placed);
+                }
+            }
+        }
+        add_occurrence_bodies(occurrence.value(QStringLiteral("children")).toArray(), own, wanted, path, mine, out);
+    }
+}
+
+} // namespace
+
+// The bodies and occurrences chosen in the tree are what the view shows; the top of the tree (or a click on nothing) takes the choice
+// back; any other row (the plane picked for the direction) leaves it. Before the command only a choice of several counts: a single row
+// left selected from earlier work would leave the rest of the assembly out unnoticed.
+void NgShell::choose_view_subject(const QModelIndexList &rows, const QModelIndex &clicked, bool waiting) {
     if (!orientation_.active) {
         return;
     }
-    const bool body = (kind == QLatin1String("body") || kind == QLatin1String("part_body")) && !uid.isEmpty() && !uid.startsWith(QLatin1Char('~'));
-    if (body) {
-        orientation_.subject = QJsonObject{{"type", "bodies"}, {"bodies", QJsonArray{QJsonObject{{"body", uid}}}}};
-        orientation_.subject_label = label;
-    } else if (kind == QLatin1String("occurrence") && !uid.isEmpty()) {
-        orientation_.subject = QJsonObject{{"type", "occurrence"}, {"occurrence", uid}};
-        orientation_.subject_label = label;
-    } else if (kind == QLatin1String("root") || kind == QLatin1String("component")) {
+    // A row under an occurrence (a body or a part of a linked file) carries no id of this design's: it stands for the bodies kept in it.
+    const auto inside = [](const QModelIndex &row) {
+        const QString top = row.data(AssemblyTopRole).toString();
+        return !top.isEmpty() && top != row.data(UidRole).toString() && !row.data(AssemblyBodiesRole).toStringList().isEmpty();
+    };
+    QModelIndexList parts;
+    for (const QModelIndex &row : rows) {
+        const QString kind = row.data(KindRole).toString();
+        const QString uid = row.data(UidRole).toString();
+        const bool body = (kind == QLatin1String("body") || kind == QLatin1String("part_body")) && !uid.startsWith(QLatin1Char('~'));
+        const bool part = kind == QLatin1String("body") || kind == QLatin1String("part_body") || kind == QLatin1String("occurrence")
+                          || kind == QLatin1String("component");
+        if ((part && inside(row)) || (!uid.isEmpty() && (body || kind == QLatin1String("occurrence")))) {
+            parts << row;
+        }
+    }
+    const QString kind = clicked.isValid() ? clicked.data(KindRole).toString() : QString();
+    const bool whole = kind == QLatin1String("root") || (kind == QLatin1String("component") && !inside(clicked));
+    if (whole || (waiting && parts.isEmpty() && !clicked.isValid())) {
+        orientation_.subject = QJsonObject();
+    } else if (parts.size() >= (waiting ? 1 : 2)) {
+        if (parts.size() == 1 && parts.first().data(KindRole).toString() == QLatin1String("occurrence") && !inside(parts.first())) {
+            orientation_.subject = QJsonObject{{"type", "occurrence"}, {"occurrence", parts.first().data(UidRole).toString()}};
+        } else {
+            QHash<QString, QJsonArray> own;
+            QJsonArray occurrences;
+            try {
+                const QJsonObject components =
+                    QJsonDocument::fromJson(QByteArray::fromStdString(orientation_.doc->document->query(R"({"query":"components"})"))).object();
+                for (const QJsonValue &value : components.value(QStringLiteral("components")).toArray()) {
+                    own.insert(value.toObject().value(QStringLiteral("uid")).toString(), value.toObject().value(QStringLiteral("bodies")).toArray());
+                }
+                occurrences = components.value(QStringLiteral("occurrences")).toArray();
+            } catch (const KernelError &error) {
+                report_error(QString::fromStdString(error.what()));
+                return;
+            }
+            QJsonArray bodies;
+            for (const QModelIndex &part : parts) {
+                const QString uid = part.data(UidRole).toString();
+                if (inside(part)) {
+                    QJsonArray under;
+                    add_occurrence_bodies(occurrences, own, part.data(AssemblyTopRole).toString(), QString(), false, under);
+                    const QStringList its = part.data(AssemblyBodiesRole).toStringList();
+                    for (const QJsonValue &each : under) {
+                        if (its.contains(each.toObject().value(QStringLiteral("body")).toString()) && !bodies.contains(each)) {
+                            bodies.append(each);
+                        }
+                    }
+                } else if (part.data(KindRole).toString() == QLatin1String("occurrence")) {
+                    add_occurrence_bodies(occurrences, own, uid, QString(), false, bodies);
+                } else {
+                    bodies.append(QJsonObject{{"body", uid}});
+                }
+            }
+            orientation_.subject = bodies.isEmpty() ? QJsonObject() : QJsonObject{{"type", "bodies"}, {"bodies", bodies}};
+        }
+        orientation_.subject_label = parts.size() == 1 ? parts.first().data(Qt::DisplayRole).toString()
+                                                       : QCoreApplication::translate("cadcat", "the chosen parts (%1)").arg(parts.size());
+    } else if (!waiting) {
         orientation_.subject = QJsonObject();
     }
-    hint_->setText((orientation_.subject.isEmpty() ? QCoreApplication::translate("cadcat", "The view shows everything (a body picked in the tree: only that one). ")
-                                                   : QCoreApplication::translate("cadcat", "The view shows only %1. ").arg(orientation_.subject_label))
-                   + QCoreApplication::translate("cadcat", "Pick a plane or a flat face, or two edges, an edge and a point, or three points"));
+    hint_->setText((orientation_.subject.isEmpty()
+                        ? QCoreApplication::translate("cadcat", "The view shows everything (parts clicked in the tree now: only those, Ctrl adds more). ")
+                        : QCoreApplication::translate("cadcat", "The view shows only %1. ").arg(orientation_.subject_label))
+                   + QCoreApplication::translate("cadcat", "Pick a plane or a flat face, or two edges, an edge and a point, or three points")
+                   + QCoreApplication::translate("cadcat", ". Right click: the view as the 3D window shows it"));
 }
 
 void NgShell::pick_view_orientation(DrawingWindow &drawing) {
     cancel_orientation();
     Doc *doc = drawing.owner;
+    Doc *const owner = drawing.owner;
+    NgDrawingStage *content = drawing.content;
+    QMdiSubWindow *sheet_window = drawing.window;
+    if (doc != nullptr && doc->document->drawing_file()) {
+        // A drawing file has no 3D of its own: the direction is picked in the window of its model.
+        const QString model = QString::fromStdString(doc->document->model_path());
+        if (model.isEmpty()) {
+            if (!give_drawing_a_model(*doc)) {
+                return;
+            }
+            content->refresh();
+        }
+        doc = model_window(QString::fromStdString(owner->document->model_path()));   // (drawing may move in the list from here on)
+    }
     if (doc == nullptr || doc->viewer == nullptr || doc->window == nullptr) {
         return;
     }
     orientation_.doc = doc;
-    orientation_.content = drawing.content;
-    orientation_.window = drawing.window;
+    orientation_.content = content;
+    orientation_.window = sheet_window;
     orientation_.active = true;
 
     // What the first view shows: a body or an occurrence chosen in the tree, before the command or while it waits for the direction (as
     // in classic CAD); nothing chosen is the whole design, every body shown. The hint names the choice: a selection is easily overlooked.
-    choose_view_subject(doc->sel_kind, doc->sel_uid, doc->sel_label);
     // The bodies of the choice (none: all): the first line picked is laid below their middle.
     const auto shown_uids = [this] {
         QStringList uids;
@@ -753,8 +1451,9 @@ void NgShell::pick_view_orientation(DrawingWindow &drawing) {
             }
         }
         std::array<double, 3> middle{};
+        std::array<double, 3> eye{};
         const bool known = doc->viewer->shown_center(shown_uids(), middle);
-        const std::optional<QJsonObject> direction = direction_from_picks(picks, &problem, known ? &middle : nullptr);
+        const std::optional<QJsonObject> direction = direction_from_picks(picks, &problem, known ? &middle : nullptr, doc->viewer->toward_eye(eye) ? &eye : nullptr);
         if (!direction) {
             if (!problem.isEmpty()) {
                 hint_->setText(problem);
@@ -782,6 +1481,45 @@ void NgShell::pick_view_orientation(DrawingWindow &drawing) {
         }
         return false;
     };
+    orientation_.menu = [this, doc, finish_with](const QPoint &at) {
+        std::array<double, 3> eye{}, up{};
+        if (!doc->viewer->toward_eye(eye) || !doc->viewer->screen_up(up)) {
+            return;
+        }
+        std::optional<NgPickedGeometry> edge;   // the edge picked last
+        for (const NgPickedGeometry &pick : doc->viewer->picked_geometry()) {
+            if (pick.edge) {
+                edge = pick;
+            }
+        }
+        QMenu menu(this);
+        QAction *upright = nullptr, *level = nullptr;
+        if (edge) {
+            upright = menu.addAction(QCoreApplication::translate("cadcat", "View from 3D: Picked Edge Upright"));
+            level = menu.addAction(QCoreApplication::translate("cadcat", "View from 3D: Picked Edge Level"));
+        }
+        QAction *plain = menu.addAction(QCoreApplication::translate("cadcat", "View from 3D as Turned"));
+        const QAction *chosen = menu.exec(at);
+        if (chosen == nullptr) {
+            return;
+        }
+        std::optional<QJsonObject> direction;
+        QString problem;
+        if (chosen == plain) {
+            direction = direction_from_view(eye, up, nullptr, false);
+        } else if (chosen == upright || chosen == level) {
+            const std::array<double, 3> line{edge->b[0] - edge->a[0], edge->b[1] - edge->a[1], edge->b[2] - edge->a[2]};
+            std::array<double, 3> normal{};
+            const bool faced = doc->viewer->facing_normal(eye, edge->a, edge->b, normal);
+            direction = direction_from_view(eye, up, &line, chosen == upright, faced ? &normal : nullptr, &problem);
+        }
+        if (direction) {
+            finish_with(*direction);
+        } else if (!problem.isEmpty()) {
+            hint_->setText(problem);
+        }
+    };
+
     // A flat face that is already selected gives the direction at once.
     if (take_face() || take_geometry()) {
         return;
@@ -802,20 +1540,21 @@ void NgShell::pick_view_orientation(DrawingWindow &drawing) {
         normal.a = *n;
         picks.push_back(normal);
         std::array<double, 3> middle{};
+        std::array<double, 3> eye{};
         const bool known = doc->viewer->shown_center(shown_uids(), middle);
-        if (const std::optional<QJsonObject> direction = direction_from_picks(picks, nullptr, known ? &middle : nullptr)) {
+        if (const std::optional<QJsonObject> direction = direction_from_picks(picks, nullptr, known ? &middle : nullptr, doc->viewer->toward_eye(eye) ? &eye : nullptr)) {
             finish_with(*direction);
         } else {
             finish(*n);
         }
     };
     orientation_.tree_connection = connect(doc->tree, &NgTreeOverlay::selection_changed, this, [this](const QModelIndex &row) {
-        if (row.isValid()) {
-            choose_view_subject(row.data(KindRole).toString(), row.data(UidRole).toString(), row.data(Qt::DisplayRole).toString());
+        if (orientation_.doc != nullptr && orientation_.doc->tree != nullptr) {
+            choose_view_subject(orientation_.doc->tree->selected_indexes(), row, true);
         }
     });
     mdi_->setActiveSubWindow(doc->window);
-    choose_view_subject(QString(), QString(), QString());   // (the hint)
+    choose_view_subject(doc->tree->selected_indexes(), QModelIndex(), false);
 }
 
 } // namespace cadcat

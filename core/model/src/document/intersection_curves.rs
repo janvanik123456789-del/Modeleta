@@ -20,7 +20,8 @@ impl<K: Kernel> Document<K> {
     /// nowhere). The Intersection Curve comes before the sketch in the
     /// timeline, in the sketch's component, or in another component through
     /// the link of `occurrence` (seen at `context`, mitcad#1417), as another
-    /// component's sketch geometry is projected.
+    /// component's sketch geometry is projected. With `construction`
+    /// (mitcad#2786) the new curves are construction geometry.
     #[allow(clippy::too_many_arguments)]
     pub fn project_feature_curve(
         &mut self,
@@ -30,6 +31,7 @@ impl<K: Kernel> Document<K> {
         section: bool,
         occurrence: Option<&[OccurrenceUid]>,
         context: Option<&[OccurrenceUid]>,
+        construction: bool,
     ) -> Result<EditReport, ModelError> {
         let fail = |e: String| invalid(format!("projection of {source}: {e}"));
         let target = self.projection_target(sketch, occurrence, context, &fail)?;
@@ -40,8 +42,9 @@ impl<K: Kernel> Document<K> {
             && self.datum(source).is_some();
         if !entry.def.makes_curve() && !datum_source {
             return Err(fail(format!(
-                "{} ({source}) makes no curve to project; pick an intersection curve or a \
-                 helix curve",
+                "{} ({source}) makes no curve to project; pick a curve feature (an \
+                 intersection, helix, equation, offset or composite curve and the other curve \
+                 tools), a cosmetic weld or a Move of curves",
                 entry.name
             )));
         }
@@ -126,6 +129,7 @@ impl<K: Kernel> Document<K> {
                 } else {
                     "Project to {sketch}"
                 },
+                construction,
             },
         )
     }

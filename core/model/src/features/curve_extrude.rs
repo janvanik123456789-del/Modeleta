@@ -216,8 +216,7 @@ impl<K: Kernel> Evaluate<K> for CurveExtrudeDef {
         let side = |distance: f64, taper: f64| ExtrudeSide {
             end: SideEnd::Distance(distance),
             taper,
-            thin: None,
-        };
+            thin: None, walls: Default::default() };
         let spec = ExtrudeFeatureSpec {
             feature: ctx.uid,
             // Only the start's offset reads the frame, and there is none.

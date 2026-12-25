@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Commands and queries of configuration tables and library parts
-//! (mitcad#64, mitcad#63; `commands.md`, "Libraries and configurations").
+//! (mitcad#64, mitcad#63; `reference/assemblies.md`, "Libraries and configurations").
 //! Inserting a library part is `insert_component` with `library`
 //! (`components.rs`).
 
@@ -27,13 +27,16 @@ pub(super) fn physical_material_column(key: &str) -> bool {
 }
 
 /// A library part in `insert_component`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LibraryInput {
     /// The library's id.
     id: String,
     #[serde(default)]
     url: String,
+    /// A commit or a tag; left out, the newest version on this computer
+    /// (mitcad#2691), whose commit is recorded.
+    #[serde(default)]
     rev: String,
     component: String,
     #[serde(default)]
@@ -42,6 +45,10 @@ pub(crate) struct LibraryInput {
     /// (mitcad#949, the Standard filter's: `DIN 912`).
     #[serde(default)]
     standard: String,
+    /// One part of a library design of several parts (mitcad#2909): its
+    /// id in the manifest's `parts`; every part when left out.
+    #[serde(default)]
+    part: Option<String>,
 }
 
 impl LibraryInput {
@@ -53,6 +60,7 @@ impl LibraryInput {
             component: self.component,
             config: self.config,
             standard: self.standard,
+            part: self.part,
         }
     }
 }
@@ -290,13 +298,26 @@ impl<K: Kernel> LibrariesCrateOps<K> for Document<K> {
             .collect();
         let mut parts = parts;
         // BUILD's library sources (mitcad#375), with the derived parts
-        // made from them.
-        for source in self.state().library_sources.iter() {
-            let uses: Vec<mitcad_model::ids::FeatureUid> = self
+        // made from them. A section of a sketch of the design (mitcad#5762)
+        // is no library's part: `build_parts` names it (`section`).
+        for source in self
+            .state()
+            .library_sources
+            .iter()
+            .filter(|s| s.section.is_none())
+        {
+            let mut uses: Vec<mitcad_model::ids::FeatureUid> = self
                 .features()
                 .filter(|f| matches!(&f.def, mitcad_model::features::FeatureDef::DerivedPart(d) if d.source == source.id))
                 .map(|f| f.uid)
                 .collect();
+            // The base features of designs linked with their components in
+            // options of this source (mitcad#2695).
+            uses.extend(a.components.iter().filter_map(|c| {
+                let link = c.link.as_ref()?;
+                let options = link.tree.as_ref()?.options.as_ref()?;
+                (options.source == source.id).then_some(link.feature)
+            }));
             let l = &source.library;
             parts.push(json!({
                 "source": source.id,
@@ -327,6 +348,7 @@ impl<K: Kernel> LibrariesCrateOps<K> for Document<K> {
         let list = self.parts_list();
         // The parts to buy for printable bearings (mitcad#577) follow.
         let purchased = self.purchased_rows(&list);
+        let drives = super::gear_drives::drive_members(self);
         let mut rows: Vec<Value> = list
             .into_iter()
             .map(|row| {
@@ -361,6 +383,11 @@ impl<K: Kernel> LibrariesCrateOps<K> for Document<K> {
                 value["kind"] = json!(self.component_kind(row.component, Some(&row)).as_str());
                 value["bom_structure"] =
                     json!(self.bom_structure(row.component, Some(&row)).as_str());
+                // A gear drive's member or housing (mitcad#2827): the
+                // drive's component it is placed in.
+                if let Some((frame, name)) = drives.get(&row.component) {
+                    value["gear_drive"] = json!({"component": frame, "name": name});
+                }
                 if !keys.is_empty() {
                     let mut properties = serde_json::Map::new();
                     for key in keys {
@@ -368,6 +395,20 @@ impl<K: Kernel> LibrariesCrateOps<K> for Document<K> {
                         properties.insert(key.clone(), json!(text));
                     }
                     value["properties"] = Value::Object(properties);
+                    // The same without thousands separators while the
+                    // design groups digits (mitcad#4791): what the CSV
+                    // export writes.
+                    if self.thousands_separator() {
+                        let plain: serde_json::Map<String, Value> = keys
+                            .iter()
+                            .map(|key| {
+                                let text =
+                                    self.component_property_text_plain(row.component, &row, key);
+                                (key.clone(), json!(text))
+                            })
+                            .collect();
+                        value["properties_plain"] = Value::Object(plain);
+                    }
                 }
                 value
             })
@@ -401,6 +442,13 @@ impl<K: Kernel> LibrariesCrateOps<K> for Document<K> {
             value["quantity"] = json!(row.part.quantity);
             value["body"] = json!(row.body);
             value["group_names"] = json!(row.names);
+            // A body listed on its own: its own Part number, Supplier and
+            // properties (mitcad#3538).
+            if let Some(body) = row.body {
+                value["part_number"] = json!(row.part.part_number);
+                value["supplier"] = json!(row.part.supplier);
+                add_body_values(self, &mut value, body, keys);
+            }
             // A row of one body says that body's kind; a row of bodies of
             // no listed component its component's (mitcad#1980).
             if let Some(body) = row.body {
@@ -466,6 +514,7 @@ impl<K: Kernel> LibrariesCrateOps<K> for Document<K> {
                     value["properties"][key.as_str()] = json!(text);
                 }
             }
+            add_edit_targets(self, &mut value, &row.owners, keys);
             rows.push(value);
         }
         // Purchased hardware has no shape and must not be geometry-grouped.
@@ -484,6 +533,7 @@ impl<K: Kernel> LibrariesCrateOps<K> for Document<K> {
         // A grouped row's members by name, as the list's tooltips have them
         // (mitcad#2215).
         use mitcad_model::ids::{BodyUid, ComponentUid};
+        use mitcad_model::properties::PropertyOwner;
         let member_name = |(component, body): &(ComponentUid, Option<BodyUid>)| match body {
             Some(body) => self.body_name(*body),
             None => legacy["rows"]
@@ -507,13 +557,21 @@ impl<K: Kernel> LibrariesCrateOps<K> for Document<K> {
                 // A body of the root's own: its name.
                 Some(body) => {
                     let name = self.body_name(body);
+                    // Its own Part number and Supplier (mitcad#3538).
+                    let own = |key: &str| {
+                        self.owner_property_text(PropertyOwner::Body(body), key)
+                            .unwrap_or_default()
+                    };
                     let mut value = json!({"component": row.component, "name": name,
                                            "designation": name, "body": body,
-                                           "kind": self.body_kind(body).as_str()});
+                                           "kind": self.body_kind(body).as_str(),
+                                           "part_number": own("Part number"),
+                                           "supplier": own("Supplier")});
                     if !keys.is_empty() {
                         let none: serde_json::Map<String, Value> =
                             keys.iter().map(|k| (k.clone(), Value::Null)).collect();
                         value["properties"] = Value::Object(none);
+                        add_body_values(self, &mut value, body, keys);
                     }
                     value
                 }
@@ -535,21 +593,38 @@ impl<K: Kernel> LibrariesCrateOps<K> for Document<K> {
             value["mass"] = json!(row.mass);
             value["volume"] = json!(row.volume);
             value["group_names"] = json!(row.members.iter().map(member_name).collect::<Vec<_>>());
+            // Whose properties it shows (mitcad#3538): each member's body
+            // or component, once.
+            let mut owners: Vec<PropertyOwner> = Vec::new();
+            for (component, body) in &row.members {
+                let owner = match body {
+                    Some(body) => PropertyOwner::Body(*body),
+                    None => PropertyOwner::Component(*component),
+                };
+                if !owners.contains(&owner) {
+                    owners.push(owner);
+                }
+            }
+            add_edit_targets(self, &mut value, &owners, keys);
             rows.push(value);
         }
         let mut quantity: usize = list.rows.iter().map(|r| r.quantity).sum();
-        // The hardware to buy for printable bearings (mitcad#577): parts
-        // too, each a Purchased item.
-        if view == mitcad_model::BomView::Parts {
-            let mut number = list.rows.iter().filter(|r| r.item.is_some()).count();
-            for mut row in purchased_hardware(&legacy) {
-                number += 1;
-                row["level"] = json!(1);
-                row["item"] = json!(number.to_string());
-                row["placed"] = row["quantity"].clone();
-                quantity += row["quantity"].as_u64().unwrap_or(0) as usize;
-                rows.push(row);
-            }
+        // The hardware to buy for printable bearings (mitcad#577) and the
+        // purchased items of designs (mitcad#2913): parts too, each a
+        // Purchased item numbered after the others; in the structured view
+        // right below the design, after its own rows (mitcad#2913).
+        let mut number = list
+            .rows
+            .iter()
+            .filter(|r| r.item.is_some() && (view == mitcad_model::BomView::Parts || r.level == 1))
+            .count();
+        for mut row in purchased_hardware(&legacy) {
+            number += 1;
+            row["level"] = json!(1);
+            row["item"] = json!(number.to_string());
+            row["placed"] = row["quantity"].clone();
+            quantity += row["quantity"].as_u64().unwrap_or(0) as usize;
+            rows.push(row);
         }
         let view = match view {
             mitcad_model::BomView::Structured => "structured",
@@ -613,6 +688,69 @@ impl<K: Kernel> LibrariesCrateOps<K> for Document<K> {
             })
             .collect();
         json!({ "parts": parts })
+    }
+}
+
+/// A bill of materials' row's owner and where its cells are set
+/// (mitcad#3538): with one owner, its id as `owner` (a component's `C3`, a
+/// body's listed on its own `F7.b0`) and `edit`: `part_number`, `supplier`
+/// and each property column's key in `properties`, each `{set, key}` the
+/// value is set as (`set_property`), or null where it is worked out or a
+/// library's alone. A row that combines several owners has `owners`, how
+/// many, and no `edit`: it is set row by row, with the rows shown
+/// separately.
+fn add_edit_targets<K: Kernel>(
+    doc: &Document<K>,
+    value: &mut Value,
+    owners: &[mitcad_model::properties::PropertyOwner],
+    keys: &[String],
+) {
+    let [owner] = owners else {
+        if owners.len() > 1 {
+            value["owners"] = json!(owners.len());
+        }
+        return;
+    };
+    let target = |key: &str| {
+        doc.bom_cell_target(*owner, key)
+            .map_or(Value::Null, |(set, key)| json!({"set": set, "key": key}))
+    };
+    let properties: serde_json::Map<String, Value> =
+        keys.iter().map(|key| (key.clone(), target(key))).collect();
+    value["owner"] = json!(owner.to_string());
+    value["edit"] = json!({
+        "part_number": target("Part number"),
+        "supplier": target("Supplier"),
+        "properties": properties,
+    });
+}
+
+/// A body row's own values (mitcad#3538): its Part number and Supplier
+/// (its component's Supplier while it has none, as the row has it) and
+/// the property columns it stores itself.
+fn add_body_values<K: Kernel>(
+    doc: &Document<K>,
+    value: &mut Value,
+    body: mitcad_model::ids::BodyUid,
+    keys: &[String],
+) {
+    use mitcad_model::properties::PropertyOwner;
+    let owner = PropertyOwner::Body(body);
+    for key in keys {
+        if let Some(text) = doc.owner_property_text(owner, key) {
+            if !value["properties"].is_object() {
+                value["properties"] = json!({});
+            }
+            value["properties"][key.as_str()] = json!(text);
+            // Ungrouped for the CSV export (mitcad#4791).
+            if doc.thousands_separator() {
+                if !value["properties_plain"].is_object() {
+                    value["properties_plain"] = json!({});
+                }
+                value["properties_plain"][key.as_str()] =
+                    json!(doc.owner_property_text_plain(owner, key));
+            }
+        }
     }
 }
 
@@ -711,4 +849,34 @@ pub(crate) fn library_source_json<K: Kernel>(
         "sha256": def.design.sha256.to_string(),
         "text": def.design.text(),
     }))
+}
+
+/// The `installed_libraries` query (mitcad#2691): the component libraries
+/// on this computer, each at its newest version, with their components,
+/// as the library resolver lists them without fetching anything: what
+/// `insert_component`'s `library` names. `libraries` is empty where no
+/// libraries are set up.
+pub(crate) fn installed_libraries_json<K: Kernel>(doc: &Document<K>) -> Result<Value, ApiError> {
+    let libraries = match doc.link_resolver() {
+        Some(resolver) => resolver.installed_libraries().map_err(ApiError)?,
+        None => Vec::new(),
+    };
+    let libraries: Vec<Value> = libraries
+        .iter()
+        .map(|library| {
+            let components: Vec<Value> = library
+                .components
+                .iter()
+                .map(|c| {
+                    json!({"id": c.id, "name": c.name, "category": c.category,
+                           "configurable": !c.options.is_empty() || !c.published.is_empty(),
+                           "options": c.options, "published": c.published, "rows": c.rows,
+                           "default_row": c.default_row})
+                })
+                .collect();
+            json!({"id": library.id, "name": library.name, "url": library.url,
+                   "rev": library.rev, "label": library.label, "components": components})
+        })
+        .collect();
+    Ok(json!({"libraries": libraries}))
 }

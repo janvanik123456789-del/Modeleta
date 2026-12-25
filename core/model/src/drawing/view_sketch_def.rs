@@ -236,8 +236,7 @@ impl ViewSketch {
                             id: take(entity.id.0),
                             from,
                             to,
-                            pen: pen_of(entity.id.0),
-                        });
+                            pen: pen_of(entity.id.0), rectangle: None, refs: Vec::new() });
                     }
                 }
                 EntityKind::Circle { center, radius, .. } => {
@@ -248,8 +247,7 @@ impl ViewSketch {
                             radius: *radius,
                             start: 0.0,
                             end: std::f64::consts::TAU,
-                            pen: pen_of(entity.id.0),
-                        });
+                            pen: pen_of(entity.id.0), refs: Vec::new() });
                     }
                 }
                 EntityKind::Arc { center, start, end } => {
@@ -262,8 +260,7 @@ impl ViewSketch {
                             radius: (s[0] - c[0]).hypot(s[1] - c[1]),
                             start: a,
                             end: if b > a { b } else { b + std::f64::consts::TAU },
-                            pen: pen_of(entity.id.0),
-                        });
+                            pen: pen_of(entity.id.0), refs: Vec::new() });
                     }
                 }
                 _ => {}

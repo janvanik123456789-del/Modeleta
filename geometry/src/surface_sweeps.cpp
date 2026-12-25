@@ -81,13 +81,22 @@
 #include <BRepProj_Projection.hxx>
 #include <ElSLib.hxx>
 #include <BRepAlgoAPI_Section.hxx>
+#include <BRepTools_WireExplorer.hxx>
 #include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
 #include <Bnd_Box.hxx>
 #include <Geom2d_Line.hxx>
+#include <GeomConvert.hxx>
+#include <Geom_BSplineCurve.hxx>
+#include <Geom_Curve.hxx>
 #include <Geom_CylindricalSurface.hxx>
+#include <Geom_Line.hxx>
 #include <Geom_Surface.hxx>
+#include <Geom_TrimmedCurve.hxx>
 #include <Precision.hxx>
+#include <ShapeBuild_ReShape.hxx>
+#include <ShapeFix_Shape.hxx>
+#include <ShapeFix_Wire.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Compound.hxx>
@@ -159,6 +168,220 @@ ChainWire chain_wire(const Path& chain) {
     }
     result.edges.emplace_back(edge, name);
   }
+  return result;
+}
+
+// An end of an edge of an open chain: the edge's place in the wire's
+// order, whether it is the edge's end along the wire (else its start),
+// whether that is its last parameter, and its point.
+struct ChainEnd {
+  std::size_t edge = 0;
+  bool wire_end = false;
+  bool at_last = false;
+  gp_Pnt point;
+  bool exact = false; // the end of a line: a sketch's own point
+};
+
+// The edges of a wire in its order.
+std::vector<TopoDS_Edge> ordered_edges(const TopoDS_Wire& wire) {
+  std::vector<TopoDS_Edge> ordered;
+  for (BRepTools_WireExplorer it(wire); it.More(); it.Next()) {
+    ordered.push_back(it.Current());
+  }
+  return ordered;
+}
+
+// Both ends of each edge of an open chain's wire, in the wire's order:
+// the chain's start first, its end last, and between them the ends that
+// meet at its inner joints (mitcad#2600).
+std::vector<ChainEnd> chain_ends(const TopoDS_Wire& wire) {
+  const std::vector<TopoDS_Edge> ordered = ordered_edges(wire);
+  if (ordered.empty()) {
+    throw std::invalid_argument("a chain has no curves");
+  }
+  const auto end = [](const TopoDS_Edge& edge, std::size_t index, bool start) {
+    ChainEnd result;
+    result.edge = index;
+    result.wire_end = !start;
+    double first = 0.0;
+    double last = 0.0;
+    const occ::handle<Geom_Curve> curve = BRep_Tool::Curve(edge, first, last);
+    // Along the wire a reversed edge starts at its last parameter.
+    result.at_last = (edge.Orientation() == TopAbs_REVERSED) == start;
+    result.point = curve->Value(result.at_last ? last : first);
+    occ::handle<Geom_Curve> basis = curve;
+    if (const occ::handle<Geom_TrimmedCurve> trimmed = occ::down_cast<Geom_TrimmedCurve>(basis)) {
+      basis = trimmed->BasisCurve();
+    }
+    result.exact = !occ::down_cast<Geom_Line>(basis).IsNull();
+    return result;
+  };
+  std::vector<ChainEnd> ends;
+  for (std::size_t k = 0; k < ordered.size(); ++k) {
+    ends.push_back(end(ordered[k], k, true));
+    ends.push_back(end(ordered[k], k, false));
+  }
+  return ends;
+}
+
+// The edge with the end at its last parameter (else its first) moved
+// exactly onto `target`, the rest of it as it was: a B-spline whose pole
+// there is the point (a line's own straight edge to it).
+TopoDS_Edge edge_ending_at(const TopoDS_Edge& edge, bool at_last, const gp_Pnt& target) {
+  double first = 0.0;
+  double last = 0.0;
+  const occ::handle<Geom_Curve> curve = BRep_Tool::Curve(edge, first, last);
+  occ::handle<Geom_BSplineCurve> spline =
+      GeomConvert::CurveToBSplineCurve(new Geom_TrimmedCurve(curve, first, last));
+  spline->SetPole(at_last ? spline->NbPoles() : 1, target);
+  BRepBuilderAPI_MakeEdge maker(spline);
+  if (!maker.IsDone()) {
+    throw std::runtime_error("the sections could not be lofted");
+  }
+  TopoDS_Edge result = maker.Edge();
+  result.Orientation(edge.Orientation());
+  return result;
+}
+
+// Open sections whose ends meet (within the loft's tolerance) made to meet
+// exactly (mitcad#2584): a fan's sections from one point. A sketch arc's
+// end is its circle's point at an angle, a rounding off the sketch's point
+// (7e-15 mm on Windows), and the loft then joins the ends by a side edge
+// that long on a surface that does not quite collapse there. Each meeting
+// is moved onto one point (a line's end where one ends there, those being
+// the sketch's own points), so the loft's side there has no length at all
+// and its surface collapses to the point (made a degenerated edge by
+// with_meeting_points). Sections that meet at an inner joint of each
+// (rails meeting between the strip's ends, mitcad#2600: two arcs through
+// a point and two lines through one above it, the loft's two faces fans
+// meeting there) are joined the same way at that joint, the ends of both
+// edges there moved, and the loft's side between the faces is the edge
+// of no length made degenerated. Whether any ends meet.
+bool join_meeting_ends(std::vector<ChainWire>& wires, double tolerance) {
+  // Every edge end of every wire, and the wire it is in.
+  std::vector<ChainEnd> ends;
+  std::vector<std::size_t> wire_of;
+  for (std::size_t i = 0; i < wires.size(); ++i) {
+    for (const ChainEnd& end : chain_ends(wires[i].wire)) {
+      ends.push_back(end);
+      wire_of.push_back(i);
+    }
+  }
+  // The ends of each wire's edges to move, and where to.
+  std::vector<std::vector<std::pair<std::size_t, std::pair<bool, gp_Pnt>>>> moves(wires.size());
+  std::vector<bool> taken(ends.size(), false);
+  bool any = false;
+  bool met = false;
+  for (std::size_t k = 0; k < ends.size(); ++k) {
+    if (taken[k]) {
+      continue;
+    }
+    // The ends at this point: those of other wires, and the end of the
+    // edge beside it in its own wire at an inner joint.
+    std::vector<std::size_t> meeting{k};
+    bool across = false;
+    for (std::size_t m = k + 1; m < ends.size(); ++m) {
+      if (!taken[m] && ends[k].point.Distance(ends[m].point) <= tolerance) {
+        meeting.push_back(m);
+        across = across || wire_of[m] != wire_of[k];
+      }
+    }
+    if (!across) {
+      continue;
+    }
+    met = true;
+    gp_Pnt target = ends[meeting.front()].point;
+    for (const std::size_t m : meeting) {
+      taken[m] = true;
+    }
+    for (const std::size_t m : meeting) {
+      if (ends[m].exact) {
+        target = ends[m].point;
+        break;
+      }
+    }
+    for (const std::size_t m : meeting) {
+      ChainEnd& end = ends[m];
+      if (end.point.X() == target.X() && end.point.Y() == target.Y() && end.point.Z() == target.Z()) {
+        continue;
+      }
+      end.point = target;
+      moves[wire_of[m]].push_back({end.edge, {end.wire_end, target}});
+      any = true;
+    }
+  }
+  if (!any) {
+    return met;
+  }
+  for (std::size_t i = 0; i < wires.size(); ++i) {
+    if (moves[i].empty()) {
+      continue;
+    }
+    // The edges in the wire's order, those at a moved end replaced.
+    std::vector<TopoDS_Edge> ordered = ordered_edges(wires[i].wire);
+    for (const auto& [index, move] : moves[i]) {
+      const auto& [at_wire_end, target] = move;
+      TopoDS_Edge& edge = ordered[index];
+      const bool reversed = edge.Orientation() == TopAbs_REVERSED;
+      // An edge's start along the wire is its first parameter unless
+      // reversed.
+      edge = edge_ending_at(edge, at_wire_end != reversed, target);
+    }
+    std::vector<std::pair<gp_Pnt, std::string>> middles;
+    for (const auto& [edge, name] : wires[i].edges) {
+      middles.emplace_back(middle_of(edge), name);
+    }
+    BRepBuilderAPI_MakeWire make;
+    for (const TopoDS_Edge& edge : ordered) {
+      make.Add(edge);
+      if (!make.IsDone()) {
+        throw std::runtime_error("the sections could not be lofted");
+      }
+    }
+    ChainWire joined;
+    joined.wire = make.Wire();
+    for (TopExp_Explorer it(joined.wire, TopAbs_EDGE); it.More(); it.Next()) {
+      const TopoDS_Edge& edge = TopoDS::Edge(it.Current());
+      const gp_Pnt middle = middle_of(edge);
+      double best = std::numeric_limits<double>::infinity();
+      std::string name;
+      for (const auto& [point, curve] : middles) {
+        const double d = point.Distance(middle);
+        if (d < best) {
+          best = d;
+          name = curve;
+        }
+      }
+      joined.edges.emplace_back(edge, name);
+    }
+    wires[i] = std::move(joined);
+  }
+  return met;
+}
+
+// The loft's side where open sections meet, an edge of no length on a
+// surface that collapses to the point there, made the degenerated edge of
+// one vertex that the point is (mitcad#2584): the offset of a thicken
+// leaves out a degenerated edge's point where it checks the surface's
+// normals, which the collapsed side has none of, and builds the offset
+// face's apex from it. The faces are those of the loft, repaired.
+TopoDS_Shape with_meeting_points(const TopoDS_Shape& loft, std::vector<std::pair<TopoDS_Shape, std::string>>& named) {
+  ShapeFix_Shape fix(loft);
+  fix.SetPrecision(Precision::Confusion());
+  fix.SetMaxTolerance(1.0e-5);
+  fix.FixWireTool()->ModifyTopologyMode() = true;
+  fix.Perform();
+  const TopoDS_Shape result = fix.Shape();
+  if (result.IsNull()) {
+    return loft;
+  }
+  std::vector<std::pair<TopoDS_Shape, std::string>> renamed;
+  for (const auto& [face, name] : named) {
+    for (TopExp_Explorer it(fix.Context()->Apply(face), TopAbs_FACE); it.More(); it.Next()) {
+      renamed.emplace_back(it.Current(), name);
+    }
+  }
+  named = std::move(renamed);
   return result;
 }
 
@@ -246,6 +469,11 @@ TopoDS_Shape pipe_of(const ChainWire& chain, const TopoDS_Wire& spine, const Pat
     const detail::PipeMode mode = detail::perpendicular_mode(measured, path);
     if (mode.kind == detail::PipeMode::Kind::Binormal) {
       pipe.SetMode(mode.binormal);
+    } else if (const std::optional<detail::PipeMode> carried = detail::carried_mode(measured)) {
+      // (mitcad#3489) Along a smooth open path in no plane that runs
+      // straight at a point, the frames carried along it, as a solid
+      // sweep's.
+      detail::set_mode(pipe, *carried);
     } else {
       pipe.SetMode(false);
     }
@@ -1199,7 +1427,8 @@ ShapePtr extract_faces(const std::string& feature, const Shape& body, const std:
     for (const std::string& name : names) {
       const std::vector<int> found = body.find_faces(name);
       if (found.empty()) {
-        throw std::invalid_argument("extract: the face " + name + " is not there any more");
+        throw std::invalid_argument(placed_error("extract: a face to take is not on the body any more",
+                                                 "extract: the face " + name + " is not there any more"));
       }
       for (const int index : found) {
         const int at = all.FindIndex(body.face(index));
@@ -3300,6 +3529,23 @@ ShapePtr loft_sheet(const std::string& feature, const std::vector<Path>& section
         wires[i].edges = merging[i].named.edges;
       }
     }
+    // Closed sections on planes at an angle (mitcad#3154): matched here,
+    // the same way round about their planes' normals turned along the way
+    // between them, where OCCT's matching could pair them mirrored. The
+    // first wire stays as it is (its edges name the faces).
+    if (!aligned && !open) {
+      std::vector<TopoDS_Wire> closed_wires;
+      for (const ChainWire& wire : wires) {
+        closed_wires.push_back(wire.wire);
+      }
+      if (detail::align_closed_sections(closed_wires)) {
+        aligned = true;
+        for (std::size_t i = 0; i < wires.size(); ++i) {
+          wires[i].wire = closed_wires[i];
+        }
+      }
+    }
+    const bool met = open && join_meeting_ends(wires, Precision::Confusion());
     BRepOffsetAPI_ThruSections loft(false, ruled, 1.0e-6);
     loft.CheckCompatibility(!aligned);
     for (const ChainWire& wire : wires) {
@@ -3312,13 +3558,17 @@ ShapePtr loft_sheet(const std::string& feature, const std::vector<Path>& section
     if (!loft.IsDone()) {
       throw std::runtime_error("the sections could not be lofted");
     }
-    SheetParts parts;
-    parts.add(loft.Shape());
+    std::vector<std::pair<TopoDS_Shape, std::string>> named;
     for (const auto& [edge, curve] : wires.front().edges) {
       const TopoDS_Shape face = loft.GeneratedFace(edge);
       if (!face.IsNull()) {
-        parts.name(face, face_name(feature, "side", curve));
+        named.emplace_back(face, face_name(feature, "side", curve));
       }
+    }
+    SheetParts parts;
+    parts.add(met ? with_meeting_points(loft.Shape(), named) : loft.Shape());
+    for (const auto& [face, name] : named) {
+      parts.name(face, name);
     }
     return parts.shape("surface loft");
   });

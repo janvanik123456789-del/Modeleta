@@ -491,7 +491,7 @@ fn the_dxf_and_svg_files_read_back_with_their_layers_and_sizes() {
     let svg = dir.join("parts.svg").to_string_lossy().into_owned();
     command(
         &mut doc,
-        json!({"cmd": "export_drawing", "drawing": "D1", "path": svg}),
+        json!({"cmd": "export_drawing", "text_as_lines": false, "drawing": "D1", "path": svg}),
     );
     let text = std::fs::read_to_string(&svg).unwrap();
     assert!(text.contains(r#"width="600mm" height="300mm" viewBox="0 0 600 300""#));

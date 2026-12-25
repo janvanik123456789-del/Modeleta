@@ -19,7 +19,9 @@
 //!   edit (`Document::apply`), so undo, the design file and every reader
 //!   see the value as if it were set by hand. A changed suppression
 //!   recomputes from that feature on, as `suppress_feature` does;
-//!   appearance, material and visibility recompute nothing.
+//!   appearance, material and visibility recompute nothing: an edit whose
+//!   parameters no feature's evaluation reads keeps the results and
+//!   evaluates no feature (mitcad#5094, `history_reuse.rs`).
 //! - A material that follows an expression gives the body the new
 //!   material's appearance by the rule of mitcad#640 (`materials.rs`):
 //!   unless the body's appearance was set by hand or follows an expression
@@ -107,8 +109,9 @@ fn text_of(state: &DocState, text: &str) -> Result<String, String> {
     }
 }
 
-/// Whether a condition holds.
-fn holds(state: &DocState, text: &str) -> Result<bool, String> {
+/// Whether a condition holds; also a form's conditions (mitcad#2691,
+/// `parameter_forms.rs`).
+pub(super) fn holds(state: &DocState, text: &str) -> Result<bool, String> {
     match evaluate(state, text)? {
         Value::Number(q) => Ok(q.value != 0.0),
         Value::Text(_) => Err(format!(
@@ -387,7 +390,9 @@ impl DocState {
                     .occurrence_visible_when
                     .values()
                     .map(String::as_str),
-            );
+            )
+            // And the purchased items' quantities and lengths (mitcad#2913).
+            .chain(self.purchased_items.iter().flat_map(|item| item.texts()));
         Self::expression_parameters(texts)
             .iter()
             .filter_map(|name| self.parameters.find(name))
@@ -435,6 +440,8 @@ impl DocState {
                 ));
             }
         }
+        // The purchased items (mitcad#2913).
+        users.extend(self.purchased_item_users(name));
         users
     }
 
@@ -465,6 +472,10 @@ impl DocState {
             .occurrence_visible_when
             .values_mut()
             .for_each(&mut edit);
+        // The purchased items' quantities and lengths (mitcad#2913).
+        for item in &mut self.purchased_items {
+            item.edit_texts(&mut edit);
+        }
     }
 
     /// A binding's expression as it is kept (trimmed, decimal points), or

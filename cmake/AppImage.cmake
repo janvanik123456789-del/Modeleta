@@ -2,7 +2,8 @@
 # Linux AppImage (mitcad#18): install rules and the target appimage. After a
 # build (a release build for a release),
 #   cmake --build --preset dev --target appimage
-# makes Mitcad-<version>-x86_64.AppImage in the build directory: one
+# makes Mitcad-<version>-x86_64.AppImage (on aarch64 Linux
+# Mitcad-<version>-aarch64.AppImage) in the build directory: one
 # executable file with Mitcad, mitcad-cli, the Qt and OCCT libraries, Qt's
 # plugins, the icon, a desktop file and the render worker mitcad-render
 # with its libraries, which runs on a Linux desktop
@@ -10,7 +11,7 @@
 # the tools of tools/dev-env/install-appimage-tools.sh).
 # docs/development.md#linux-appimage describes it, tools/appimage-test.sh
 # tests the result, and docs/updates.md#signing-a-release signs it for the
-# automatic updates (the asset linux-x64).
+# automatic updates (the asset linux-x64, on aarch64 linux-arm64).
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
   return()
 endif()
@@ -90,6 +91,9 @@ install(FILES "${PROJECT_SOURCE_DIR}/third_party/material-properties/LICENSE"
 # SolidCraft's format upgrade steps, adapted for the .solidcraft import (third_party/solidcraft).
 install(FILES "${PROJECT_SOURCE_DIR}/third_party/solidcraft/LICENSE-MIT"
   DESTINATION ${mitcad_doc_dir}/licenses/solidcraft)
+# CADCraft's drafting store, adapted for the drawings' 2D drafting (third_party/cadcraft, mitcad#4734).
+install(FILES "${PROJECT_SOURCE_DIR}/third_party/cadcraft/LICENSE-MIT"
+  DESTINATION ${mitcad_doc_dir}/licenses/cadcraft)
 # QtKeychain, linked statically (cmake/Keychain.cmake).
 install(FILES "${MITCAD_QTKEYCHAIN_LICENSE}" DESTINATION ${mitcad_doc_dir}/licenses/qtkeychain)
 set(mitcad_vcpkg_share "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/share")
@@ -115,7 +119,14 @@ install(FILES "${mitcad_render_install}/oidn/share/doc/OpenImageDenoise/LICENSE.
 
 set(MITCAD_APPIMAGE_TOOLS "$ENV{HOME}/appimage-tools" CACHE PATH
     "linuxdeploy, its Qt plugin, appimagetool and the AppImage runtime (tools/dev-env/install-appimage-tools.sh)")
-set(mitcad_appimage "Mitcad-${PROJECT_VERSION}-x86_64.AppImage")
+# The machine's architecture in AppImage's terms: x86_64, or aarch64 on
+# Linux on 64-bit ARM (packaging/linux/make-appimage.sh takes the same).
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+  set(mitcad_appimage_arch aarch64)
+else()
+  set(mitcad_appimage_arch x86_64)
+endif()
+set(mitcad_appimage "Mitcad-${MITCAD_VERSION_TEXT}-${mitcad_appimage_arch}.AppImage")
 add_custom_target(appimage
   COMMAND "${CMAKE_COMMAND}" -E env
           "CMAKE=${CMAKE_COMMAND}"
@@ -133,10 +144,37 @@ add_dependencies(appimage mitcad mitcad-cli mitcad-render mitcad-thumbnailer)
 # what it bundles, runs it with a clean environment on a hidden display and
 # updates it from a local manifest signed with a key made for the test. It
 # runs once the appimage target has made this build's AppImage; skipped
-# otherwise.
+# otherwise. Its tapered Extrudes of a reported design (mitcad#2881, when
+# the private test files have it) take minutes of the timeout.
 if(BUILD_TESTING)
   add_test(NAME app.appimage
     COMMAND bash "${PROJECT_SOURCE_DIR}/tools/appimage-test.sh" --skip-stale
             "${CMAKE_BINARY_DIR}/${mitcad_appimage}" "$<TARGET_FILE:mitcad>" "$<TARGET_FILE:mitcad-release>")
-  set_tests_properties(app.appimage PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+  set_tests_properties(app.appimage PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1200)
+endif()
+
+# --- System packages (prototype, mitcad#5282) ---------------------------------
+
+# A .deb and an .rpm (docs/linux-packages.md) from the AppDir the appimage
+# target left in appimage/AppDir: no second build, so the target depends on
+# nothing; run it after appimage. packaging/linux/make-linux-packages.sh
+# needs dpkg-dev, and rpmbuild for the .rpm. Wherever the target makes the
+# packages, it then checks what they hold, as the ctest app.linux-packages
+# does (mitcad#5340): a build that makes them never leaves them unchecked.
+add_custom_target(linux-packages
+  COMMAND bash "${PROJECT_SOURCE_DIR}/packaging/linux/make-linux-packages.sh"
+          --version "${MITCAD_VERSION_TEXT}" "${CMAKE_BINARY_DIR}/appimage/AppDir" "${CMAKE_BINARY_DIR}/linux-packages"
+  COMMAND bash "${PROJECT_SOURCE_DIR}/tools/linux-packages-test.sh" --contents-only
+          "${CMAKE_BINARY_DIR}/linux-packages"
+  WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
+  COMMENT "Making the Linux system packages of ${MITCAD_VERSION_TEXT} from appimage/AppDir"
+  VERBATIM
+  USES_TERMINAL)
+# What they hold (tools/linux-packages-test.sh without its clean systems);
+# skipped until the linux-packages target has made this build's packages.
+if(BUILD_TESTING)
+  add_test(NAME app.linux-packages
+    COMMAND bash "${PROJECT_SOURCE_DIR}/tools/linux-packages-test.sh" --skip-stale --contents-only
+            "${CMAKE_BINARY_DIR}/linux-packages" "$<TARGET_FILE:mitcad>")
+  set_tests_properties(app.linux-packages PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()

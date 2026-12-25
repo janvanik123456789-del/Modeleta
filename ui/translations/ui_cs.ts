@@ -838,14 +838,6 @@
         <translation>nejmenší</translation>
     </message>
     <message>
-        <source>Dark stripes</source>
-        <translation>Tmavé pruhy</translation>
-    </message>
-    <message>
-        <source>Light stripes</source>
-        <translation>Světlé pruhy</translation>
-    </message>
-    <message>
         <source>Lowest</source>
         <translation>Nejnižší</translation>
     </message>

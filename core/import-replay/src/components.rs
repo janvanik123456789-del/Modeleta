@@ -70,10 +70,26 @@ pub struct ComponentReport {
     /// placements it stores (mitcad#1892).
     #[serde(skip)]
     pub occurrence_objects: HashMap<u64, OccurrenceUid>,
+    /// The occurrences by their object ids in the file with their GUIDs,
+    /// and in turn those of the documents the components of other documents
+    /// were filled from, once the import has filled them: a design that
+    /// inserts this one names the levels of its paths deeper than this
+    /// design's own occurrences by those documents' object ids
+    /// (mitcad#2528, [`crate::references::ObjectGuids`]).
+    #[serde(skip)]
+    pub object_guids: std::sync::Arc<crate::references::ObjectGuids>,
     /// The captured positions of occurrences inside the components of other
     /// documents, which the replay leaves out (mitcad#196).
     #[serde(skip)]
     pub positions_inside: Vec<crate::InsidePosition>,
+    /// The occurrences inside the components of other documents that the
+    /// design hides (mitcad#2966, [`crate::references::hidden_inside`]).
+    #[serde(skip)]
+    pub hidden_inside: Vec<crate::references::HiddenInside>,
+    /// Of them, those hidden in the copies, and the paths left out (their
+    /// levels not found in the other document's import or in the copies).
+    pub hidden_inside_applied: usize,
+    pub hidden_inside_left_out: usize,
     /// The empty components that were filled from their documents'
     /// files ([`crate::references::Linker::fill`]), for the items that name
     /// things inside them ([`crate::prefill`]).
@@ -98,6 +114,15 @@ pub struct ComponentReport {
     /// derive names (mitcad#324); one body per copy of the document.
     #[serde(skip)]
     pub external_entities: HashMap<String, Vec<mitcad_model::BodyUid>>,
+    /// Bodies of derives made in a design being imported around this one,
+    /// hidden as copies of that design's own parts (mitcad#2966,
+    /// `Importer::hide_context_derives`).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub context_bodies_hidden: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// An empty component standing for a component of another document
@@ -122,8 +147,11 @@ pub struct InsertedComponent {
 pub struct Components {
     /// By the component's object id in the file (`_f3d.object_id`).
     by_object: HashMap<u64, ComponentUid>,
-    /// By the component's name.
+    /// By the component's name (the first of that name; for occurrences
+    /// that only name theirs).
     by_name: HashMap<String, ComponentUid>,
+    /// Each component's name in the file (several may share one).
+    names: HashMap<ComponentUid, String>,
     /// Timeline item index → its component.
     items: HashMap<i64, ComponentUid>,
     /// Items whose component the dump or the history gives (not inferred
@@ -131,6 +159,12 @@ pub struct Components {
     known: std::collections::HashSet<i64>,
     /// Items whose owning component the decoder gives (mitcad#37).
     owned: std::collections::HashSet<i64>,
+    /// Items the decoder gives the root component as their owner
+    /// (mitcad#3358: a sketch drawn in the design's context on a face of
+    /// a placed component, its frame in the root's coordinates), each with
+    /// the timeline index whose placements move it into another component:
+    /// its first user's (mitcad#86), else its own.
+    in_root: HashMap<i64, i64>,
     /// Occurrences by their object id in the file (`_f3d.object_id` of the
     /// occurrence tree; joint paths name them, mitcad#55).
     occurrences: HashMap<u64, OccurrenceUid>,
@@ -175,6 +209,13 @@ impl Components {
     /// its component is not a guess.
     pub fn is_owned(&self, index: i64) -> bool {
         self.owned.contains(&index)
+    }
+
+    /// For an item the decoder gives the root component as its owner (its
+    /// sketch's frame is then in the root's coordinates): the timeline
+    /// index whose placements move it into another component.
+    pub fn in_root_at(&self, index: i64) -> Option<i64> {
+        self.in_root.get(&index).copied()
     }
 
     /// The component of the file's component object `object`.
@@ -318,6 +359,7 @@ pub(crate) fn import_components<K: Kernel>(
                 out.by_object.insert(o, ComponentUid::ROOT);
             }
             if let Some(n) = name {
+                out.names.insert(ComponentUid::ROOT, n.clone());
                 out.by_name.insert(n, ComponentUid::ROOT);
             }
         }
@@ -447,10 +489,15 @@ impl<K: Kernel> Placer<'_, K> {
             return;
         }
         let world = parent_world.after(&local);
-        let known = object
-            .and_then(|o| self.out.by_object.get(&o))
-            .or_else(|| name.as_ref().and_then(|n| self.out.by_name.get(n)))
-            .copied();
+        // By the component's object id where the file gives it: components
+        // of one name are distinct (eight parts of an imported product all
+        // named alike, mitcad#3120); by the name only without it (external
+        // dumps).
+        let known = match object {
+            Some(o) => self.out.by_object.get(&o),
+            None => name.as_ref().and_then(|n| self.out.by_name.get(n)),
+        }
+        .copied();
         let made = match known {
             Some(c) if c.is_root() => return,
             Some(c) => self.doc.add_occurrence(c, parent, local).map(|o| (c, o)),
@@ -473,6 +520,7 @@ impl<K: Kernel> Placer<'_, K> {
             }
             if let Some(n) = &name {
                 self.out.by_name.entry(n.clone()).or_insert(component);
+                self.out.names.insert(component, n.clone());
             }
         }
         self.report.occurrences += 1;
@@ -658,6 +706,8 @@ pub(crate) fn assign_items<S: Clone>(
     let mut known: HashMap<i64, ComponentUid> = HashMap::new();
     // The component that owns each item, from the decoder (mitcad#37).
     let mut owners: HashMap<i64, ComponentUid> = HashMap::new();
+    // The items the decoder gives the root as their owner.
+    let mut in_root = std::collections::HashSet::new();
     // Only components whose bodies the history keeps apart own items: the
     // fallbacks put the bodies of the others where their blobs are, and
     // the items go where the bodies are, as without an owner.
@@ -665,6 +715,9 @@ pub(crate) fn assign_items<S: Clone>(
     for (position, item) in items.iter().enumerate() {
         let index = index_of(position);
         let decoded = item.f3d.as_ref().and_then(|f| f.component);
+        if decoded.and_then(|o| components.by_object.get(&o)) == Some(&ComponentUid::ROOT) {
+            in_root.insert(index);
+        }
         let owner = decoded
             .filter(|o| with_history.as_ref().is_none_or(|h| h.contains(o)))
             .and_then(|o| components.by_object.get(&o).copied());
@@ -700,10 +753,11 @@ pub(crate) fn assign_items<S: Clone>(
         }
         if crate::tracing() {
             eprintln!(
-                "import: item {index} {}: changed components {:?}, component {:?}",
+                "import: item {index} {}: changed components {:?}, component {:?}, owner {decoded:?}, result {:?}",
                 item.name().unwrap_or("?"),
                 oracle.item_components(index),
-                known.get(&index)
+                known.get(&index),
+                item.f3d.as_ref().and_then(|f| f.result_no)
             );
         }
     }
@@ -731,6 +785,10 @@ pub(crate) fn assign_items<S: Clone>(
             }
         }
     }
+    components.in_root = in_root
+        .into_iter()
+        .map(|i| (i, first_use.get(&i).copied().unwrap_or(i)))
+        .collect();
     // A sketch or construction item whose owner the decoder gives (its
     // geometry is in the owner's coordinates) goes there when no feature
     // uses it, or when its first user's component is placed elsewhere than
@@ -776,13 +834,12 @@ pub(crate) fn assign_items<S: Clone>(
         components.items.insert(index_of(position), c);
     }
     // The report counts items by the file's component names.
-    let names: HashMap<ComponentUid, String> = components
-        .by_name
-        .iter()
-        .map(|(n, c)| (*c, n.clone()))
-        .collect();
     for c in components.items.values() {
-        let name = names.get(c).cloned().unwrap_or_else(|| c.to_string());
+        let name = components
+            .names
+            .get(c)
+            .cloned()
+            .unwrap_or_else(|| c.to_string());
         *report.items.entry(name).or_default() += 1;
     }
 }

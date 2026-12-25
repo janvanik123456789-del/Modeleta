@@ -19,7 +19,12 @@
 //! The structure (components, occurrences, flags, the active component)
 //! is part of the definition state, so undo and the design file cover it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+#[cfg(feature = "testing")]
+use std::sync::Arc;
+#[cfg(feature = "testing")]
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{PoisonError, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -53,12 +58,32 @@ pub struct ComponentDef {
     /// cut list row and stock, kept by BUILD's cut list (opaque here; the
     /// cut list writes and reads it). None for other components.
     pub listed: Option<serde_json::Value>,
+    /// The referenced file an importer did not find, when this is the
+    /// empty component standing for it (mitcad#2658, the `.iam` import):
+    /// the file's path as the importing file saved it. Locate Missing File
+    /// fills the component from a file chosen later and clears it.
+    pub missing_file: Option<String>,
     /// The assembly around a design edited in place (mitcad#2321,
     /// `document/edit_in_place.rs`): shown for picks and measures only,
     /// never changed, saved or undone. Runtime only: a design file never
     /// has it.
     pub in_place: bool,
+    /// The purchased items of the design it was inserted from without
+    /// options, linked or copied, or of the component of that design it
+    /// stands for (mitcad#2941, `document/purchased_items.rs`): per
+    /// placement, as the design's parameters gave them when it was
+    /// inserted or its file last read. Empty for other components.
+    pub purchased: Vec<crate::document::PurchasedRow>,
+    /// The color chosen for it in the Browser (mitcad#3134): a slot of the
+    /// application's component palette, 0 to [`COMPONENT_COLORS`] - 1, so
+    /// that it follows the palette the user has chosen; None for the
+    /// automatic one (by its place among the components).
+    pub color: Option<u8>,
 }
+
+/// How many colors the application's component palette has (mitcad#3134):
+/// a component's chosen color is one of them.
+pub const COMPONENT_COLORS: u8 = 8;
 
 /// A component linked from another design file: its bodies are the
 /// file's, read again when the source has changed.
@@ -105,13 +130,172 @@ pub struct ExternalLink {
     /// warning.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unlinked: Vec<EnvelopeFrame>,
-    /// The whole design with its components, read only (mitcad#2209,
+    /// The design with its components, read only (mitcad#2209,
     /// `document/link_tree.rs`): the components, occurrences, joints and
-    /// rigid groups made for those of the design. None: the design's
-    /// bodies as one base feature (a design without components, chosen
-    /// parts, and every link saved before).
+    /// assembly relationships made for those of the design. None: the
+    /// design's bodies as one base feature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree: Option<LinkTree>,
+    /// A printed circuit board linked from its `.kicad_pcb` file
+    /// (mitcad#2648, `document/board_link.rs`): the options it is read
+    /// with, kept when the file is read again. None: a design file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<BoardLink>,
+    /// A design without bodies linked for its sketches and construction
+    /// geometry (mitcad#3537, `document/link_references.rs`): which
+    /// features of the linked component stand for which of the design's.
+    /// None: a design linked for its bodies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub references: Option<LinkReferences>,
+}
+
+/// The sketches and construction planes, axes and points of a linked
+/// design without bodies (mitcad#3537): each of the design's, by the
+/// occurrences it is seen through and its uid there, with the feature of
+/// the linked component that holds its geometry, fixed, in the linked
+/// component's coordinates. Reading the file again updates those features
+/// in place, so that what picks them keeps its picks.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkReferences {
+    /// Read in the coordinates of the design's one component
+    /// (mitcad#2429), not its root's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub top: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<LinkedReference>,
+}
+
+/// One sketch, construction plane, axis or point of a linked design without
+/// bodies (mitcad#3537).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkedReference {
+    /// The design's occurrences from its root to the component the feature
+    /// is in; empty for the root's (or the one component's) own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub occurrences: Vec<OccurrenceUid>,
+    /// The feature in the design.
+    pub source: FeatureUid,
+    /// The feature of the linked component that stands for it.
+    pub feature: FeatureUid,
+    /// The design no longer has it, or no longer has curves or points of
+    /// it, that features of this design use: it keeps its last geometry
+    /// until they are given other geometry or the design has it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gone: bool,
+    /// The driving dimensions of the design's sketch that measure one of
+    /// its circles or arcs, with their parameters' names (mitcad#5756):
+    /// what Edit Parameters names beside a driven dimension of a linked
+    /// projection of that curve. Read with the design (inserting it, Update
+    /// Link, Update All Links, opening this design), never saved; empty for
+    /// anything but a sketch.
+    #[serde(skip)]
+    pub dimensions: Vec<SourceDimension>,
+}
+
+/// What a driving dimension of a linked design's sketch measures, on which
+/// of its curves, and the name of the parameter that drives it
+/// (mitcad#5756, `document/link_parameter_names.rs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceDimension {
+    pub measure: SourceMeasure,
+    pub curve: crate::ids::EntityUid,
+    pub parameter: String,
+}
+
+/// The measures of one circle or arc that a linked projection keeps
+/// (mitcad#5756): a projection of a curve that comes out as a circle or an
+/// arc lies in a plane parallel to the source's, so these are the same on
+/// both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceMeasure {
+    Radius,
+    Diameter,
+    ArcLength,
+    ArcAngle,
+}
+
+/// How a linked printed circuit board is read (mitcad#2648): which holes
+/// are drilled, whether the outer copper and the silkscreen come in as
+/// thin bodies, whether stand-ins come in for footprints without a model
+/// that can be read, and whether parts left out of the bill of materials
+/// come in with their models (mitcad#3193). A board stored before the last
+/// two were asked for reads with stand-ins and without those parts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoardLink {
+    #[serde(default, skip_serializing_if = "BoardHoles::is_all")]
+    pub holes: BoardHoles,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub copper: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub silkscreen: bool,
+    /// A footprint of the bill of materials without a 3D model that can
+    /// be read has a stand-in 1 mm high of its outline; off: it does not
+    /// come in.
+    #[serde(default = "stand_ins_default", skip_serializing_if = "is_on")]
+    pub stand_ins: bool,
+    /// The footprints left out of the bill of materials (not those only of
+    /// the board) come in with their 3D models, not counted in its
+    /// quantities; those without a model that can be read stay out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bom_excluded: bool,
+}
+
+impl Default for BoardLink {
+    fn default() -> Self {
+        Self {
+            holes: BoardHoles::All,
+            copper: false,
+            silkscreen: false,
+            stand_ins: true,
+            bom_excluded: false,
+        }
+    }
+}
+
+fn stand_ins_default() -> bool {
+    true
+}
+
+fn is_on(value: &bool) -> bool {
+    *value
+}
+
+/// Which holes of a board are drilled through it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoardHoles {
+    /// Every hole: the pads' and the vias'.
+    #[default]
+    All,
+    /// The holes without copper and those of mounting hole footprints.
+    Mounting,
+    None,
+}
+
+impl BoardHoles {
+    fn is_all(&self) -> bool {
+        *self == Self::All
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Mounting => "mounting",
+            Self::None => "none",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "all" => Some(Self::All),
+            "mounting" => Some(Self::Mounting),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
 }
 
 /// A linked design kept with its components (mitcad#2209): what this
@@ -126,14 +310,66 @@ pub struct LinkTree {
     pub components: Vec<LinkedComponent>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub occurrences: Vec<LinkedOccurrence>,
-    /// The design's joints, as-built joints and rigid groups.
+    /// The design's joints, as-built joints, rigid groups, constraint sets
+    /// and motion links.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub features: Vec<LinkedFeature>,
+    /// Display envelopes of its occurrences, sharing a body at a given size.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub envelopes: Vec<TreeEnvelope>,
     /// The design's root holds nothing of its own and one component
     /// (mitcad#2429): the linked component stands for that component, not
     /// for the root. None: it stands for the design's root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top: Option<LinkTop>,
+    /// Linked with options (mitcad#2695, `document/link_tree_options.rs`):
+    /// the design read in a row with values of its options. None: read as
+    /// the file has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<TreeOptions>,
+}
+
+/// The options of a design linked with its components (mitcad#2695): the
+/// design kept as a source, the row and the values it is read with.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TreeOptions {
+    /// The file's design as the design keeps it (`library_sources`), so
+    /// that a change of options or of a parameter needs no file read.
+    pub source: crate::build::SourceId,
+    /// The row it starts from; None: the design's default row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<String>,
+    /// Values of the design's user parameters, by name: expressions of
+    /// this design's parameters or constants (`450 mm`, `'Black'`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parameters: BTreeMap<String, String>,
+    /// The values the expressions had when the design was last read in
+    /// them (numbers in mm or rad, texts as they are), to tell a change.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub values: BTreeMap<String, String>,
+    /// Why the design is not read in the values now (the rule a bound
+    /// value breaks, or why it cannot be configured); it keeps what it was
+    /// last read as.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TreeEnvelope {
+    /// Detail size in millimetres, finite and positive.
+    pub detail: f64,
+    pub feature: FeatureUid,
+    pub occurrences: BTreeSet<OccurrenceUid>,
+}
+
+impl Eq for TreeEnvelope {}
+
+impl TreeEnvelope {
+    pub fn body(&self) -> BodyUid {
+        BodyUid::new(self.feature, 0)
+    }
 }
 
 /// The one component of a design whose root holds nothing of its own (no
@@ -184,8 +420,8 @@ pub struct LinkedOccurrence {
     pub gone: bool,
 }
 
-/// A joint, as-built joint or rigid group of a linked design (mitcad#2209)
-/// and the read-only feature made for it.
+/// A joint, as-built joint, rigid group, constraint set or motion link of
+/// a linked design (mitcad#2209) and the read-only feature made for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LinkedFeature {
@@ -194,6 +430,18 @@ pub struct LinkedFeature {
 }
 
 impl LinkTree {
+    pub fn envelope(&self, occurrence: OccurrenceUid) -> Option<&TreeEnvelope> {
+        self.envelopes
+            .iter()
+            .find(|envelope| envelope.occurrences.contains(&occurrence))
+    }
+
+    pub fn is_envelope_body(&self, body: BodyUid) -> bool {
+        self.envelopes
+            .iter()
+            .any(|envelope| envelope.body() == body)
+    }
+
     /// Whether a component is one made for a component of the design.
     pub fn holds(&self, component: ComponentUid) -> bool {
         self.components.iter().any(|c| c.component == component)
@@ -276,7 +524,9 @@ pub fn same_parts(a: Option<&[LinkPart]>, b: Option<&[LinkPart]>) -> bool {
 impl Eq for ExternalLink {}
 
 /// What a linked design gave one body of a component linked with options
-/// (mitcad#1923): ids of the design's material and appearance.
+/// (mitcad#1923): ids of the design's material and appearance, and of the
+/// appearances of the faces painted in the design (mitcad#2940), by the
+/// part's face name (`<part>:part(<the design's name>)`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LinkLook {
@@ -284,6 +534,8 @@ pub struct LinkLook {
     pub material: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub appearance: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub faces: BTreeMap<String, String>,
 }
 
 /// A joint origin's frame on a linked design's geometry, kept while the
@@ -482,6 +734,12 @@ pub struct Assembly {
     pub root_policy: Policy,
     /// Part, Product or Mixed (CAD_CAT).
     pub kind: DesignKind,
+    /// Where occurrences are posed for this session (mitcad#3494,
+    /// `assembly_pose.rs`): never saved, and equal in every state.
+    pub poses: crate::assembly_pose::AssemblyPoses,
+    /// Where each occurrence is in `occurrences`, by its uid (mitcad#3721):
+    /// never saved, and no part of the state's value.
+    index: OccurrenceIndex,
 }
 
 impl Default for Assembly {
@@ -495,7 +753,97 @@ impl Default for Assembly {
             active: ComponentUid::ROOT,
             next_component: 1,
             next_occurrence: 1,
+            poses: crate::assembly_pose::AssemblyPoses::default(),
+            index: OccurrenceIndex::default(),
         }
+    }
+}
+
+/// The occurrences' places in [`Assembly::occurrences`] by their uids
+/// (mitcad#3721: a component pattern with thousands of copies looked each
+/// one up by going through all of them). `occurrences` is a public list
+/// that commands change in place, so the index trusts nothing it holds:
+/// a place is used only when the occurrence there has the uid looked up,
+/// and an occurrence it does not find where it says (moved, added or
+/// removed since) is looked for in the whole list and the index made
+/// again from it. A lookup is then as right as a search of the list, and
+/// reads one place while the list stays as it was.
+#[derive(Default)]
+struct OccurrenceIndex {
+    at: RwLock<HashMap<OccurrenceUid, usize>>,
+    /// How many occurrences the lookups read: shared by an assembly's
+    /// copies (the tests' operation counter, [`Assembly::lookups`]).
+    #[cfg(feature = "testing")]
+    lookups: Arc<AtomicU64>,
+}
+
+impl OccurrenceIndex {
+    /// Counts `n` occurrences read by a lookup (tests only).
+    #[cfg_attr(not(feature = "testing"), allow(unused_variables))]
+    fn count(&self, n: usize) {
+        #[cfg(feature = "testing")]
+        self.lookups.fetch_add(n as u64, Ordering::Relaxed);
+    }
+
+    /// Where `uid` is in `list`, if anywhere.
+    fn position(&self, list: &[Occurrence], uid: OccurrenceUid) -> Option<usize> {
+        let kept = self
+            .at
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&uid)
+            .copied();
+        if let Some(at) = kept.filter(|at| list.get(*at).is_some_and(|o| o.uid == uid)) {
+            self.count(1);
+            return Some(at);
+        }
+        self.count(list.len());
+        let at = list.iter().position(|o| o.uid == uid)?;
+        // The list changed since the index was made: made again from it.
+        self.count(list.len());
+        let mut index = self.at.write().unwrap_or_else(PoisonError::into_inner);
+        index.clear();
+        for (i, o) in list.iter().enumerate() {
+            index.entry(o.uid).or_insert(i);
+        }
+        Some(at)
+    }
+
+    /// Notes that `uid` was put at `at` (by [`Assembly::place`]).
+    fn placed(&mut self, uid: OccurrenceUid, at: usize) {
+        self.at
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(uid, at);
+    }
+}
+
+impl Clone for OccurrenceIndex {
+    fn clone(&self) -> Self {
+        Self {
+            at: RwLock::new(
+                self.at
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone(),
+            ),
+            #[cfg(feature = "testing")]
+            lookups: Arc::clone(&self.lookups),
+        }
+    }
+}
+
+/// An index is no part of the assembly's value: two assemblies with the
+/// same occurrences are equal whatever their indexes hold.
+impl PartialEq for OccurrenceIndex {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for OccurrenceIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OccurrenceIndex")
     }
 }
 
@@ -541,12 +889,79 @@ impl Assembly {
             .map_or_else(|| uid.to_string(), |c| c.name.clone())
     }
 
+    /// An occurrence by its uid, through the index (mitcad#3721).
     pub fn occurrence(&self, uid: OccurrenceUid) -> Option<&Occurrence> {
-        self.occurrences.iter().find(|o| o.uid == uid)
+        let at = self.index.position(&self.occurrences, uid)?;
+        self.occurrences.get(at)
     }
 
     pub fn occurrence_mut(&mut self, uid: OccurrenceUid) -> Option<&mut Occurrence> {
-        self.occurrences.iter_mut().find(|o| o.uid == uid)
+        let at = self.index.position(&self.occurrences, uid)?;
+        self.occurrences.get_mut(at)
+    }
+
+    /// How many occurrences the lookups of this assembly and of its copies
+    /// have read so far (mitcad#3721): one for a lookup by uid the index
+    /// answers, every occurrence for a search of the whole list or an
+    /// index made. The tests' operation counter: a design's lookups grow
+    /// with its occurrences, not with their square.
+    #[cfg(feature = "testing")]
+    pub fn lookups(&self) -> u64 {
+        self.index.lookups.load(Ordering::Relaxed)
+    }
+
+    /// The occurrences placed directly in each component, in the order of
+    /// `occurrences` (mitcad#3721): [`Assembly::children`] of every
+    /// component at once, for a walk through the whole tree.
+    pub fn children_by_parent(&self) -> BTreeMap<ComponentUid, Vec<&Occurrence>> {
+        self.index.count(self.occurrences.len());
+        let mut out: BTreeMap<ComponentUid, Vec<&Occurrence>> = BTreeMap::new();
+        for o in &self.occurrences {
+            out.entry(o.parent).or_default().push(o);
+        }
+        out
+    }
+
+    /// The copies a Rectangular, Circular or Path Pattern or a Mirror of
+    /// components `feature` placed (mitcad#3111), by their sources and
+    /// steps (mitcad#3721: a lookup per copy went through every
+    /// occurrence). The first one of a key, as a search of the list finds.
+    pub(crate) fn pattern_copies(
+        &self,
+        feature: FeatureUid,
+    ) -> HashMap<(&[OccurrenceUid], crate::features::component_pattern::Step), OccurrenceUid> {
+        self.index.count(self.occurrences.len());
+        let mut out = HashMap::new();
+        for o in &self.occurrences {
+            if let Some(p) = &o.pattern
+                && p.feature == feature
+                && p.target.is_none()
+                && let Some(step) = p.step
+            {
+                out.entry((p.source.0.as_slice(), step)).or_insert(o.uid);
+            }
+        }
+        out
+    }
+
+    /// The copies a Pattern at Points `feature` placed, by their sources
+    /// and targets (mitcad#3760: a lookup per copy went through every
+    /// occurrence). The first one of a key, as a search of the list finds.
+    pub(crate) fn point_copies(
+        &self,
+        feature: FeatureUid,
+    ) -> crate::features::point_pattern::PointMap<'_, OccurrenceUid> {
+        self.index.count(self.occurrences.len());
+        let mut out = crate::features::point_pattern::PointMap::default();
+        for o in &self.occurrences {
+            if let Some(p) = &o.pattern
+                && p.feature == feature
+                && let Some(target) = &p.target
+            {
+                out.insert(p.source.0.as_slice(), target, o.uid);
+            }
+        }
+        out
     }
 
     /// The linked component whose design `component` is a component of,
@@ -607,12 +1022,16 @@ impl Assembly {
     }
 
     /// The occurrences placed directly in a component.
+    /// A search of every occurrence: [`Assembly::children_by_parent`] for
+    /// many components.
     pub fn children(&self, parent: ComponentUid) -> impl Iterator<Item = &Occurrence> {
+        self.index.count(self.occurrences.len());
         self.occurrences.iter().filter(move |o| o.parent == parent)
     }
 
     /// The occurrences of a component.
     pub fn occurrences_of(&self, component: ComponentUid) -> impl Iterator<Item = &Occurrence> {
+        self.index.count(self.occurrences.len());
         self.occurrences
             .iter()
             .filter(move |o| o.component == component)
@@ -667,7 +1086,10 @@ impl Assembly {
             policy: Policy::GENERAL,
             build: None,
             listed: None,
+            missing_file: None,
             in_place: false,
+            purchased: Vec::new(),
+            color: None,
         });
         uid
     }
@@ -704,14 +1126,32 @@ impl Assembly {
         parent: ComponentUid,
         transform: Transform,
     ) -> OccurrenceUid {
-        let uid = OccurrenceUid(self.next_occurrence);
-        self.next_occurrence += 1;
-        let number = self
-            .occurrences_of(component)
+        let number = self.next_number(component);
+        self.place_numbered(component, parent, transform, number)
+    }
+
+    /// The number in the name of a component's next occurrence.
+    pub(crate) fn next_number(&self, component: ComponentUid) -> u32 {
+        self.occurrences_of(component)
             .map(|o| o.number)
             .max()
             .unwrap_or(0)
-            + 1;
+            + 1
+    }
+
+    /// [`Assembly::place`] with the number in the new occurrence's name
+    /// ([`Assembly::next_number`], counted on by the caller for many
+    /// occurrences at once: mitcad#3721).
+    pub(crate) fn place_numbered(
+        &mut self,
+        component: ComponentUid,
+        parent: ComponentUid,
+        transform: Transform,
+        number: u32,
+    ) -> OccurrenceUid {
+        let uid = OccurrenceUid(self.next_occurrence);
+        self.next_occurrence += 1;
+        self.index.placed(uid, self.occurrences.len());
         self.occurrences.push(Occurrence {
             uid,
             component,
@@ -783,7 +1223,19 @@ impl Assembly {
     ) -> Vec<Instance> {
         let mut out = Vec::new();
         let mut path = Vec::new();
-        self.walk(
+        let envelopes = self
+            .components
+            .iter()
+            .filter_map(|c| {
+                let tree = c.link.as_ref()?.tree.as_ref()?;
+                (!tree.envelopes.is_empty()).then_some((c.uid, tree))
+            })
+            .collect();
+        // Every component's occurrences at once: a search of the whole
+        // list for each component placed grew with the square of the
+        // occurrences (mitcad#3721).
+        let children = self.children_by_parent();
+        Self::walk(
             ComponentUid::ROOT,
             Transform::IDENTITY,
             true,
@@ -792,6 +1244,8 @@ impl Assembly {
                 crate::joints::flexed_step(flexed, path, o).unwrap_or_else(|| placement(o))
             },
             bodies,
+            &envelopes,
+            &children,
             &mut out,
         );
         out
@@ -799,16 +1253,29 @@ impl Assembly {
 
     #[allow(clippy::too_many_arguments)]
     fn walk(
-        &self,
         component: ComponentUid,
         transform: Transform,
         visible: bool,
         path: &mut Vec<OccurrenceUid>,
         placement: &dyn Fn(&[OccurrenceUid], OccurrenceUid) -> Transform,
         bodies: &dyn Fn(&[OccurrenceUid], ComponentUid) -> Vec<BodyUid>,
+        envelopes: &BTreeMap<ComponentUid, &LinkTree>,
+        children: &BTreeMap<ComponentUid, Vec<&Occurrence>>,
         out: &mut Vec<Instance>,
     ) {
-        for body in bodies(path, component) {
+        let tree = envelopes.get(&component).copied();
+        let owned = bodies(path, component);
+        let envelope = path
+            .last()
+            .and_then(|uid| tree.and_then(|tree| tree.envelope(*uid)))
+            .filter(|envelope| owned.contains(&envelope.body()));
+        for body in owned {
+            if !match envelope {
+                Some(envelope) => envelope.body() == body,
+                None => tree.is_none_or(|tree| !tree.is_envelope_body(body)),
+            } {
+                continue;
+            }
             out.push(Instance {
                 path: path.clone(),
                 component,
@@ -817,22 +1284,24 @@ impl Assembly {
                 visible,
             });
         }
-        if path.len() >= MAX_DEPTH {
+        if envelope.is_some() || path.len() >= MAX_DEPTH {
             return;
         }
-        for o in self.children(component) {
+        for o in children.get(&component).into_iter().flatten() {
             if path.contains(&o.uid) {
                 continue;
             }
             let placed = transform.after(&placement(path, o.uid));
             path.push(o.uid);
-            self.walk(
+            Self::walk(
                 o.component,
                 placed,
                 visible && o.visible,
                 path,
                 placement,
                 bodies,
+                envelopes,
+                children,
                 out,
             );
             path.pop();
@@ -918,9 +1387,20 @@ impl Assembly {
                     .iter()
                     .map(|c| c.feature)
                     .chain(t.features.iter().map(|f| f.feature))
+                    .chain(t.envelopes.iter().map(|envelope| envelope.feature))
                     .find(|f| !features.contains(f))
             }) {
                 return Err(format!("{}: feature {} does not exist", c.name, f));
+            }
+            if tree.is_some_and(|tree| {
+                tree.envelopes
+                    .iter()
+                    .any(|envelope| !(envelope.detail.is_finite() && envelope.detail > 0.0))
+            }) {
+                return Err(format!(
+                    "{}: the envelope detail size must be above zero",
+                    c.name
+                ));
             }
         }
         let mut numbers = BTreeMap::new();
@@ -1540,5 +2020,77 @@ mod tests {
             error,
             "Arm:2 would be placed by a transform that is not a rotation and a translation"
         );
+    }
+
+    /// The occurrence index (mitcad#3721) answers as a search of the list
+    /// does after the public list was changed in place: occurrences
+    /// removed, reordered and added without [`Assembly::place`], in the
+    /// assembly and in a copy of it.
+    #[test]
+    fn the_occurrence_index_follows_the_list_changed_in_place() {
+        let mut a = Assembly::default();
+        let part = a.create(None, None);
+        let placed: Vec<OccurrenceUid> = (0..6)
+            .map(|k| a.place(part, ComponentUid::ROOT, shift(f64::from(k))))
+            .collect();
+        let numbers: Vec<u32> = placed
+            .iter()
+            .map(|o| a.occurrence(*o).unwrap().number)
+            .collect();
+        assert_eq!(numbers, vec![1, 2, 3, 4, 5, 6]);
+        let agree = |a: &Assembly| {
+            for uid in (0..10).map(OccurrenceUid) {
+                assert_eq!(
+                    a.occurrence(uid),
+                    a.occurrences.iter().find(|o| o.uid == uid),
+                    "{uid}"
+                );
+            }
+        };
+        agree(&a);
+        a.occurrences.retain(|o| o.uid != placed[1]);
+        agree(&a);
+        a.occurrences.reverse();
+        agree(&a);
+        let mut moved = a.occurrences.remove(0);
+        moved.uid = OccurrenceUid(9);
+        a.occurrences.insert(2, moved);
+        agree(&a);
+        a.occurrence_mut(OccurrenceUid(9)).unwrap().transform = shift(90.0);
+        assert_eq!(
+            a.occurrences[2].transform,
+            shift(90.0),
+            "the occurrence the index found is the one in the list"
+        );
+        let mut copy = a.clone();
+        copy.occurrences.swap(0, 3);
+        copy.occurrences.truncate(4);
+        agree(&copy);
+        agree(&a);
+        assert_eq!(copy.next_number(part), 7);
+    }
+
+    /// [`Assembly::children_by_parent`] lists every component's
+    /// occurrences as [`Assembly::children`] does, in the same order.
+    #[test]
+    fn children_by_parent_lists_what_children_does() {
+        let mut a = Assembly::default();
+        let arm = a.create(None, None);
+        let pin = a.create(None, None);
+        a.place(arm, ComponentUid::ROOT, Transform::IDENTITY);
+        a.place(pin, arm, Transform::IDENTITY);
+        a.place(arm, ComponentUid::ROOT, Transform::IDENTITY);
+        a.place(pin, arm, shift(1.0));
+        let by_parent = a.children_by_parent();
+        for c in [ComponentUid::ROOT, arm, pin] {
+            let listed: Vec<OccurrenceUid> = by_parent
+                .get(&c)
+                .into_iter()
+                .flatten()
+                .map(|o| o.uid)
+                .collect();
+            let found: Vec<OccurrenceUid> = a.children(c).map(|o| o.uid).collect();
+            assert_eq!(listed, found, "{c}");
+        }
     }
 }

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
-//! A flange on several connected straight edges, its walls mitred where the
-//! edges meet (mitcad#1872, GitHub mitcad/Mitcad#337; commands.md, "A flange
-//! on several edges").
+//! A flange on several straight edges, its walls mitred where the edges
+//! meet (mitcad#1872, GitHub mitcad/Mitcad#337; reference/sheet-metal.md, "A flange on
+//! several edges"). Edges that meet none of the others (mitcad#4051) make
+//! groups of their own: each chain, loop or lone edge gets its walls, their
+//! free ends as a single flange's, in the one feature.
 //!
 //! Each edge gets one bend and one wall, as a single flange does (bend and
 //! wall slot `k` for the `k`-th edge, curves `100 k` on). Where two edges
@@ -39,18 +41,46 @@
 //! one corner too (mitcad#2098), its point where the two edges' lines come
 //! closest; the walls are mitred there exactly as at a touching corner.
 //! Each flange on several edges records the gap at each of its corners.
+//!
+//! A Contour Flange's cross-section of several lines (mitcad#3380) runs
+//! along the edges the same way: each edge gets a bend and a wall for each
+//! line (bend and wall slot `k + n s` for step `s` of the `k`-th of `n`
+//! edges, so the first step keeps a flange's slots). Every later wall and
+//! bend keeps to its corner's half-spaces as the first ones do: the same
+//! section on both edges of a corner of one face meets on the plane
+//! bisecting the corner, so that plane cuts each step (the step's own
+//! walls' root lines give its point, which lies on it). A later bend also
+//! keeps to the walls on either side of it, so that both cover it; the
+//! wall before it carries it on the part of its far end the bend covers
+//! (curve `51`), the rest of that end free (`54` before it, `57` after it).
+//! Walls of a later step that lie in one plane (the outward lips of a hat
+//! section) meet only on the bisecting plane: there a corner whose walls
+//! run past each other or end short for a weld bisects them. Trim to Bend
+//! and the rules' corner relief open the first bends, at the face.
+//!
+//! Edges that go on from each other in a line (mitcad#5746, [`runs`]): two
+//! picked edges next to each other in a loop of one panel, the second
+//! starting where the first ends and running on in its line (a straight
+//! side of the sheet split in two, as by a Face joined in the panel's plane
+//! whose side continues the panel's), make no corner. They are one edge of
+//! the flange: one bend and one wall along all of them, as a flange along a
+//! run of boundaries is (mitcad#2117), with no miter and no corner gap
+//! between them. The run takes the bend and wall slot of its edge first in
+//! the flange's list; the slots of its other edges stay unused.
 
 use std::f64::consts::{PI, TAU};
 
 use mitcad_vec3::{add, cross, dot, norm, scale, sub};
 
 use super::bends::{
-    BendMetrics, PortFrame, add_bend_strip, construction, coverage, cut_back, flange_steps, free,
-    outline_overreach, port_frame, side,
+    BendMetrics, Construction, FlangeStep, PortFrame, add_bend_strip, boundary_loop, construction,
+    coverage, cut_back, flange_steps, free, outline_overreach, outline_overreach_of, port_frame,
+    port_frame_between, side, wall_end_frame,
 };
 use super::*;
 use crate::features::sheet_folded::*;
 use crate::notice::{FeatureError, NoticePlace, PLACED_TAIL};
+use crate::sketch::geometry as g2;
 
 type V3 = [f64; 3];
 
@@ -63,6 +93,10 @@ const CLIP: f64 = 1e-9;
 /// The wall polygon's label of its root line before it is split into the
 /// bend's port and the free root beside it.
 const ROOT: u32 = u32::MAX;
+
+/// The label of a wall's far end before it is split into the next bend's
+/// port and the free end beside it (a cross-section's walls, mitcad#3380).
+const FAR: u32 = u32::MAX - 1;
 
 /// A half-space `normal . p >= offset` that the material of one flange's
 /// bend or wall keeps to.
@@ -100,13 +134,38 @@ struct EndRule {
     /// bend's keep of the bisecting plane, which it keeps to unless it may
     /// run further to the other bend's tangent line ([`Opened`]).
     opened: Option<Opened>,
+    /// At a Diagonal corner (mitcad#3520, [`Diagonal`]).
+    diagonal: Option<Diagonal>,
     /// Where a refusal about this end paints: the walls that meet there
     /// and the corner (mitcad#1877).
     places: Vec<NoticePlace>,
 }
 
+/// An end at a Diagonal corner (mitcad#3520; reference/sheet-metal.md, "Diagonal
+/// corners"): the wall ends square to the edge where all of it keeps to
+/// `mitre`, and the bend ends on the straight line, in its developed
+/// strip, from where its tangent line on the panel ends (keeping to
+/// `tangent`, as far as the panel's boundary goes) to the wall's end.
+///
+/// Walls in one plane (`flat`: lips on the top edges of a tray's walls,
+/// mitcad#3560) meet on the bisecting plane, half the gap off it, as such
+/// walls always do; the bend then ends where the wall's root does. Across a
+/// corner gap (`across`: the lips' edges lie on two walls that keep the
+/// gap) the bend also ends, at each angle, where its whole cross-section
+/// keeps to `mitre`, where the straight line would carry it further (a lip
+/// turned outward, whose bends would pass into each other at the corner).
+#[derive(Debug, Clone, Copy)]
+struct Diagonal {
+    /// The bisecting plane's keep, half the corner gap off it.
+    mitre: Keep,
+    /// The other bend's side of its tangent line.
+    tangent: Keep,
+    flat: bool,
+    across: bool,
+}
+
 /// The bend's end at a corner that the rules' corner relief opens
-/// (mitcad#2411; commands.md, "Corner relief at flange corners"): the bend
+/// (mitcad#2411; reference/sheet-metal.md, "Corner relief at flange corners"): the bend
 /// runs on to the other bend's tangent line, as a flange on the next edge's
 /// bend does, rather than ending where all its material clears the
 /// bisecting plane; the relief is then cut from there.
@@ -178,6 +237,32 @@ struct EdgeGeometry {
     bend: Option<CylinderEmbedding>,
 }
 
+/// The bends and walls of a flange's steps on the edge whose frame is
+/// `frame`, as if each ran along the whole edge from its start: step `s`'s
+/// bend and wall (its moving embedding), its axial coordinate the edge's
+/// from the edge's start. The first bend's tangent line lies `tangent` off
+/// the edge; each later bend starts at the far end of the wall before it,
+/// `walls[s - 1]` long.
+pub(super) fn section_chain(
+    frame: &PortFrame,
+    tangent: f64,
+    metrics: &[BendMetrics],
+    walls: &[f64],
+) -> Result<Vec<Construction>, String> {
+    let mut out: Vec<Construction> = Vec::with_capacity(metrics.len());
+    for (s, m) in metrics.iter().enumerate() {
+        let built = match out.last() {
+            None => construction(frame, tangent, 0.0, m),
+            Some(before) => {
+                let far = wall_end_frame(&before.moving, walls[s - 1], frame.width)?;
+                construction(&far, 0.0, 0.0, m)
+            }
+        };
+        out.push(built);
+    }
+    Ok(out)
+}
+
 impl EdgeGeometry {
     fn new(
         state: &SheetState,
@@ -185,24 +270,59 @@ impl EdgeGeometry {
         tangent: f64,
         metrics: &BendMetrics,
     ) -> Result<Self, String> {
+        let mut chain = Self::chain(state, edge, tangent, std::slice::from_ref(metrics), &[0.0])?;
+        Ok(chain.remove(0))
+    }
+    /// The geometry of each step of a flange's section on `edge`
+    /// (mitcad#3380): step `s`'s bend and wall where they start at the
+    /// edge's start ([`section_chain`]). The tangent line and the direction
+    /// into the bend are the first bend's on the panel (a later step's are
+    /// those of its bend on the wall before it; only the first's are
+    /// asked).
+    fn chain(
+        state: &SheetState,
+        edge: &BoundaryRef,
+        tangent: f64,
+        metrics: &[BendMetrics],
+        walls: &[f64],
+    ) -> Result<Vec<Self>, String> {
         let frame = port_frame(state, edge)?;
-        let built = construction(&frame, tangent, 0.0, metrics);
-        let bend = built.cylinder.clone();
-        let SheetEmbedding::Plane { front_frame, .. } = built.moving else {
-            return Err("a flange's wall is not planar".into());
-        };
-        Ok(Self {
-            origin: frame.origin,
-            e: frame.e,
-            width: frame.width,
-            wall_origin: front_frame.origin,
-            wall_normal: cross(front_frame.x_axis, front_frame.y_axis),
-            wall_x: front_frame.x_axis,
-            thickness: metrics.thickness,
-            tangent_line: add(frame.origin, scale(frame.m, tangent)),
-            into_bend: frame.m,
-            bend: Some(bend),
-        })
+        Self::chain_on(&frame, tangent, metrics, walls)
+    }
+    /// [`Self::chain`] on the edge whose port frame is `frame` (a straight
+    /// run of edges, mitcad#5746).
+    fn chain_on(
+        frame: &PortFrame,
+        tangent: f64,
+        metrics: &[BendMetrics],
+        walls: &[f64],
+    ) -> Result<Vec<Self>, String> {
+        let built = section_chain(frame, tangent, metrics, walls)?;
+        let mut out = Vec::with_capacity(built.len());
+        for (s, step) in built.iter().enumerate() {
+            let SheetEmbedding::Plane { front_frame, .. } = &step.moving else {
+                return Err("a flange's wall is not planar".into());
+            };
+            let (tangent_line, into_bend) = if s == 0 {
+                (add(frame.origin, scale(frame.m, tangent)), frame.m)
+            } else {
+                let far = wall_end_frame(&built[s - 1].moving, walls[s - 1], frame.width)?;
+                (far.origin, far.m)
+            };
+            out.push(Self {
+                origin: frame.origin,
+                e: frame.e,
+                width: frame.width,
+                wall_origin: front_frame.origin,
+                wall_normal: cross(front_frame.x_axis, front_frame.y_axis),
+                wall_x: front_frame.x_axis,
+                thickness: metrics[s].thickness,
+                tangent_line,
+                into_bend,
+                bend: Some(step.cylinder.clone()),
+            });
+        }
+        Ok(out)
     }
     /// Points of the flange's cross-section at the edge's end `end`, on
     /// both surfaces and in the middle of the thickness: across its bend,
@@ -295,6 +415,9 @@ struct EdgeEnds {
 }
 
 impl EdgeEnds {
+    /// The ends of one edge (the flange itself reads its edges by run,
+    /// [`Self::of_run`]).
+    #[cfg(test)]
     fn of(state: &SheetState, edge: &BoundaryRef) -> Result<Self, String> {
         let frame = port_frame(state, edge)?;
         Ok(Self {
@@ -303,6 +426,178 @@ impl EdgeEnds {
             e: frame.e,
         })
     }
+    /// [`Self::of`] the flange's edge made of `members` ([`runs`],
+    /// mitcad#5746): one edge, or a straight run of edges.
+    fn of_run(state: &SheetState, members: &[&BoundaryRef]) -> Result<Self, String> {
+        let [first, ..] = members else {
+            return Err("a flange's edge has no boundary".into());
+        };
+        let frame = edge_frame(state, members)?;
+        Ok(Self {
+            panel: first.panel,
+            points: [frame.origin, add(frame.origin, scale(frame.e, frame.width))],
+            e: frame.e,
+        })
+    }
+}
+
+/// Whether the edge `b` goes on from the edge `a` in a line (mitcad#5746):
+/// both of one panel, `b` next after `a` in one loop of it, starting where
+/// `a` ends and running on in `a`'s direction on its line.
+fn goes_on(state: &SheetState, a: &BoundaryRef, b: &BoundaryRef) -> bool {
+    if a.panel != b.panel {
+        return false;
+    }
+    let (Ok((edges, i)), Ok((others, j))) = (boundary_loop(state, a), boundary_loop(state, b))
+    else {
+        return false;
+    };
+    let n = edges.len();
+    std::ptr::eq(edges.as_ptr(), others.as_ptr())
+        && n > 1
+        && j == (i + 1) % n
+        && super::sides::continues(&edges[i], &edges[j]).is_some()
+}
+
+/// The flange's edges grouped by the straight runs they make (mitcad#5746):
+/// edges that go on from each other in a line ([`goes_on`]) are one group,
+/// in their order along the line; every other edge is a group of its own.
+/// The groups come in the order of their first edge in `edges`, so each
+/// group's smallest index is the bend and wall slot of its flange.
+fn runs(state: &SheetState, edges: &[&BoundaryRef]) -> Vec<Vec<usize>> {
+    let n = edges.len();
+    let next: Vec<Option<usize>> = (0..n)
+        .map(|i| (0..n).find(|&j| j != i && goes_on(state, edges[i], edges[j])))
+        .collect();
+    let mut taken = vec![false; n];
+    let mut groups = Vec::new();
+    for i in 0..n {
+        if taken[i] {
+            continue;
+        }
+        // Back to the run's first edge, then along the run.
+        let mut first = i;
+        for _ in 0..n {
+            match (0..n).find(|&b| next[b] == Some(first)) {
+                Some(b) if b != i && !taken[b] => first = b,
+                _ => break,
+            }
+        }
+        let mut group = Vec::new();
+        let mut at = Some(first);
+        while let Some(k) = at {
+            if taken[k] {
+                break;
+            }
+            taken[k] = true;
+            group.push(k);
+            at = next[k];
+        }
+        groups.push(group);
+    }
+    groups
+}
+
+/// What [`grouped`] gives.
+type Grouped<'a> = (Vec<Vec<&'a BoundaryRef>>, Vec<usize>, Vec<usize>);
+
+/// The flange's edges by run ([`runs`], mitcad#5746): each group's
+/// boundaries, each group's slot (its smallest index in `edges`), and the
+/// group of each of `edges`.
+fn grouped<'a>(state: &SheetState, edges: &[&'a BoundaryRef]) -> Grouped<'a> {
+    let groups = runs(state, edges);
+    let members = groups
+        .iter()
+        .map(|g| g.iter().map(|&i| edges[i]).collect())
+        .collect();
+    let slots = groups
+        .iter()
+        .map(|g| g.iter().copied().min().unwrap_or(0))
+        .collect();
+    let mut group_of = vec![0; edges.len()];
+    for (k, g) in groups.iter().enumerate() {
+        for &i in g {
+            group_of[i] = k;
+        }
+    }
+    (members, slots, group_of)
+}
+
+/// The port frame of the flange's edge made of `members` (mitcad#5746):
+/// one edge's, or that of the straight run of edges that go on from each
+/// other in a line ([`runs`]), from where the run starts to where it ends
+/// as the sheet now has them, in the first edge's direction.
+fn edge_frame(state: &SheetState, members: &[&BoundaryRef]) -> Result<PortFrame, String> {
+    let [first, rest @ ..] = members else {
+        return Err("a flange's edge has no boundary".into());
+    };
+    if rest.is_empty() {
+        return port_frame(state, first);
+    }
+    let (a, b) = line(boundary(state, first)?)?;
+    let dir = g2::unit(g2::sub(b, a));
+    let (mut lo, mut hi) = ((0.0, a), (g2::dot(g2::sub(b, a), dir), b));
+    for member in rest {
+        // (A member an earlier corner of the flange cut away adds nothing.)
+        let Ok((p, q)) = boundary(state, member).and_then(line) else {
+            continue;
+        };
+        for x in [p, q] {
+            let t = g2::dot(g2::sub(x, a), dir);
+            if t < lo.0 {
+                lo = (t, x);
+            }
+            if t > hi.0 {
+                hi = (t, x);
+            }
+        }
+    }
+    port_frame_between(state, first, lo.1, hi.1)
+}
+
+/// [`outline_overreach`] at the ends of the flange's edge made of
+/// `members`: one edge's, or its straight run's (mitcad#5746).
+fn edge_overreach(
+    state: &SheetState,
+    members: &[&BoundaryRef],
+    frame: &PortFrame,
+    tangent: f64,
+) -> Result<(f64, f64), String> {
+    let [first, rest @ ..] = members else {
+        return Ok((0.0, 0.0));
+    };
+    if rest.is_empty() {
+        return outline_overreach(state, first, frame, tangent);
+    }
+    let positions: Vec<usize> = members
+        .iter()
+        .filter_map(|m| boundary_loop(state, m).ok().map(|(_, at)| at))
+        .collect();
+    outline_overreach_of(state, first, frame, tangent, &positions)
+}
+
+/// `d` with its corners' own miters naming the flange's edges by group
+/// (`group_of` each listed edge's, [`grouped`], mitcad#5746). A miter
+/// between two edges of one run names no corner and is left out; one that
+/// names an edge the flange does not have keeps naming none.
+fn by_runs(d: &SheetFlangeDef<f64>, group_of: &[usize]) -> SheetFlangeDef<f64> {
+    let mut out = d.clone();
+    let group = |e: u32| {
+        group_of
+            .get(e as usize)
+            .and_then(|&k| u32::try_from(k).ok())
+            .unwrap_or(u32::MAX)
+    };
+    out.corner_miters = d
+        .corner_miters
+        .iter()
+        .filter_map(|c| {
+            let edges = c.edges.map(group);
+            (edges[0] != edges[1] || edges[0] == u32::MAX)
+                .then_some(SheetMiterCorner { edges, ..*c })
+        })
+        .collect();
+    out
 }
 
 /// Where a point lies on a bend's tangent line: its axial coordinate and
@@ -404,8 +699,16 @@ fn closest(p: V3, d: V3, q: V3, f: V3) -> Option<V3> {
 /// The corners of the flange's edges, each given by its two ends (by the
 /// edge's start and end, [`End`]): each pair of ends that meet, or that
 /// face each other across a recorded corner gap (mitcad#2098). Each end
-/// meets at most one other, and the edges make one chain or loop.
-fn corners(state: &SheetState, thickness: f64, ends: &[EdgeEnds]) -> Result<Vec<Corner>, String> {
+/// meets at most one other; more refuse the set in words, with the walls of
+/// `edges` that meet there and the corner as its places. Edges that meet
+/// none of the others are not refused (mitcad#4051): each chain, loop or
+/// lone edge gets walls of its own, its free ends as a single flange's.
+fn corners(
+    state: &SheetState,
+    thickness: f64,
+    ends: &[EdgeEnds],
+    edges: &[&BoundaryRef],
+) -> Result<Vec<Corner>, String> {
     let mut found = Vec::new();
     for i in 0..ends.len() {
         for j in i + 1..ends.len() {
@@ -432,38 +735,58 @@ fn corners(state: &SheetState, thickness: f64, ends: &[EdgeEnds]) -> Result<Vec<
             used[*edge][end.index()] += 1;
         }
     }
-    if used.iter().flatten().any(|n| *n > 1) {
-        return Err(
-            "More than two of the flange's edges meet at one corner; a flange's edges make one \
-             chain, each corner joining two of them."
-                .into(),
-        );
-    }
-    if ends.len() > 1 {
-        // One chain or loop: every edge reached from the first.
-        let mut reached = vec![false; ends.len()];
-        reached[0] = true;
-        let mut grew = true;
-        while grew {
-            grew = false;
-            for c in &found {
-                let [a, b] = c.edges;
-                if reached[a] != reached[b] {
-                    reached[a] = true;
-                    reached[b] = true;
-                    grew = true;
+    let crowded = used.iter().enumerate().find_map(|(edge, counts)| {
+        [End::Start, End::End]
+            .into_iter()
+            .find(|end| counts[end.index()] > 1)
+            .map(|end| (edge, end))
+    });
+    if let Some((edge, end)) = crowded {
+        // The edges whose ends meet there, and the corner.
+        let mut at: Vec<usize> = vec![edge];
+        for c in &found {
+            for (k, side) in [(0, 1), (1, 0)] {
+                if c.edges[k] == edge && c.ends[k] == end && !at.contains(&c.edges[side]) {
+                    at.push(c.edges[side]);
                 }
             }
         }
-        if reached.contains(&false) {
-            return Err(
-                "The flange's edges must be connected at their ends, at a common corner or across \
-                 the side of a bend between their faces; one of them meets none of the others."
-                    .into(),
-            );
-        }
+        let mut places: Vec<NoticePlace> = at
+            .iter()
+            .filter_map(|k| edges.get(*k).copied())
+            .map(edge_place)
+            .collect();
+        places.push(NoticePlace::point(ends[edge].points[end.index()]));
+        return Err(at_corner(
+            "More than two of the flange's edges meet at one corner; at a corner two walls meet, \
+             so leave out the edges that would make a third.",
+            &places,
+        ));
     }
     Ok(found)
+}
+
+/// Whether the edges make several groups that meet none of each other
+/// (mitcad#4051): chains, loops or lone edges, each with walls of its own.
+fn apart(count: usize, found: &[Corner]) -> bool {
+    if count < 2 {
+        return false;
+    }
+    let mut reached = vec![false; count];
+    reached[0] = true;
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for c in found {
+            let [a, b] = c.edges;
+            if reached[a] != reached[b] {
+                reached[a] = true;
+                reached[b] = true;
+                grew = true;
+            }
+        }
+    }
+    reached.contains(&false)
 }
 
 /// Where the corner `c` of the edges `ends` is: the middle of their two
@@ -485,19 +808,24 @@ fn corner_point(ends: &[EdgeEnds], c: &Corner) -> V3 {
 /// The corners a flange on `edges` of the sheet `state` would have (the
 /// `sheet_flange_corners` query, mitcad#1877: the Flange panel's Corners
 /// map a picked corner to its two edges): each pair of edges that meet, by
-/// their indices in `edges`, and where ([`corner_point`]).
+/// their indices in `edges`, and where ([`corner_point`]). Edges that go on
+/// from each other in a line make no corner (mitcad#5746): their run is
+/// one edge, named by its first index in `edges`.
 pub(crate) fn edge_corners(
     state: &SheetState,
     thickness: f64,
     edges: &[BoundaryRef],
 ) -> Result<Vec<([usize; 2], V3)>, String> {
-    let ends = edges
+    let all: Vec<&BoundaryRef> = edges.iter().collect();
+    let (members, slots, _) = grouped(state, &all);
+    let ends = members
         .iter()
-        .map(|edge| EdgeEnds::of(state, edge))
+        .map(|m| EdgeEnds::of_run(state, m))
         .collect::<Result<Vec<_>, String>>()?;
-    Ok(corners(state, thickness, &ends)?
+    let refs: Vec<&BoundaryRef> = members.iter().map(|m| m[0]).collect();
+    Ok(corners(state, thickness, &ends, &refs)?
         .into_iter()
-        .map(|c| (c.edges, corner_point(&ends, &c)))
+        .map(|c| (c.edges.map(|k| slots[k]), corner_point(&ends, &c)))
         .collect())
 }
 
@@ -510,6 +838,18 @@ fn miter_of(d: &SheetFlangeDef<f64>, a: usize, b: usize) -> SheetMiter {
             (x, y) == (a, b) || (x, y) == (b, a)
         })
         .map_or(d.miter.unwrap_or_default(), |c| c.miter)
+}
+
+/// The shape of the corner between edges `a` and `b` (mitcad#3125).
+fn shape_of(d: &SheetFlangeDef<f64>, a: usize, b: usize) -> SheetCornerShape {
+    d.corner_miters
+        .iter()
+        .find(|c| {
+            let [x, y] = c.edges.map(|e| e as usize);
+            (x, y) == (a, b) || (x, y) == (b, a)
+        })
+        .and_then(|c| c.shape)
+        .unwrap_or(d.corner_shape.unwrap_or_default())
 }
 
 /// Whether two walls lie in one plane (their slabs coincide).
@@ -589,6 +929,9 @@ fn corner_gap(
 /// The keeps of each edge's two ends from the corners between the edges
 /// (`edges` the flange's edges, for the places of a refusal); `opened` says
 /// of each corner whether the rules' corner relief opens it (mitcad#2411).
+/// `geometry` is one step of the section on each edge: the first, or a
+/// `later` one (mitcad#3380), whose walls in one plane are bisected
+/// whatever the corner's miter and shape.
 #[allow(clippy::too_many_arguments)]
 fn corner_rules(
     d: &SheetFlangeDef<f64>,
@@ -599,6 +942,7 @@ fn corner_rules(
     opened: &[bool],
     gap: f64,
     rules: &mut [[EndRule; 2]],
+    later: bool,
 ) -> Result<(), String> {
     for (c, &open) in corners.iter().zip(opened) {
         let [i, j] = c.edges;
@@ -630,6 +974,63 @@ fn corner_rules(
         rules[j][rj].mitred = true;
         rules[i][ri].places.extend(places.iter().cloned());
         rules[j][rj].places.extend(places.iter().cloned());
+        // A Diagonal corner (mitcad#3520): each wall ends square where all
+        // of it clears the bisecting plane, half the gap off it, and each
+        // bend ends on the straight line in its strip from where its
+        // tangent line ends to its wall's end (`edge_flange`).
+        if !(later && flat) && shape_of(d, i, j) == SheetCornerShape::Diagonal {
+            if later {
+                return Err(at_corner(
+                    "A Diagonal corner is for a flange with one bend on each edge; choose another \
+                     shape for that corner.",
+                    &places,
+                ));
+            }
+            if gap <= TOLERANCE {
+                return Err(at_corner(
+                    "A Diagonal corner needs a Corner Gap above 0; at 0 the walls would touch \
+                     along a line.",
+                    &places,
+                ));
+            }
+            // Walls in one plane meet on the bisecting plane (mitcad#3560).
+            if flat {
+                rules[i][ri].wall.push(keep_i);
+                rules[j][rj].wall.push(keep_j);
+            }
+            rules[i][ri].diagonal = Some(Diagonal {
+                mitre: keep_i,
+                tangent: gj.tangent_keep(),
+                flat,
+                across: c.gap,
+            });
+            rules[j][rj].diagonal = Some(Diagonal {
+                mitre: keep_j,
+                tangent: gi.tangent_keep(),
+                flat,
+                across: c.gap,
+            });
+            continue;
+        }
+        // A Trim Walls to Bend corner (mitcad#4385): each wall and its bend
+        // keep to the panel's side of the plane through the other bend's
+        // tangent line, square to the panel; nothing is mitred (`mitred`
+        // checks that the corner opens so).
+        if shape_of(d, i, j) == SheetCornerShape::TrimWallsToBend {
+            if later {
+                return Err(at_corner(
+                    "A Trim Walls to Bend corner is for a flange with one bend on each edge; \
+                     choose another shape for that corner.",
+                    &places,
+                ));
+            }
+            let (to_j, to_i) = (gj.tangent_keep(), gi.tangent_keep());
+            rules[i][ri].wall.push(to_j);
+            rules[i][ri].bend.push(to_j);
+            rules[j][rj].wall.push(to_i);
+            rules[j][rj].bend.push(to_i);
+            continue;
+        }
         // The bends clear the bisecting plane; where the rules' corner
         // relief opens the corner, each may run on to the other's tangent
         // line instead (mitcad#2411).
@@ -646,7 +1047,46 @@ fn corner_rules(
             rules[i][ri].bend.push(keep_i);
             rules[j][rj].bend.push(keep_j);
         }
-        let miter = miter_of(d, i, j);
+        // A later step's walls in one plane meet only on the bisecting
+        // plane (mitcad#3380).
+        let (miter, shape) = if later && flat {
+            (SheetMiter::Bisect, SheetCornerShape::Miter)
+        } else {
+            (miter_of(d, i, j), shape_of(d, i, j))
+        };
+        // A weld gap corner (mitcad#3125): each wall, and its bend, ends
+        // the corner gap short of the other wall's inner surface; the outer
+        // corner stays open for a weld.
+        if shape == SheetCornerShape::WeldGap {
+            if flat {
+                return Err(at_corner(
+                    "Walls of the flange that lie in one plane leave no corner to weld; choose \
+                     another shape for that corner.",
+                    &places,
+                ));
+            }
+            if gap <= TOLERANCE {
+                return Err(at_corner(
+                    "A Weld Gap corner needs a Corner Gap above 0; at 0 the walls would touch \
+                     along a line.",
+                    &places,
+                ));
+            }
+            let beside = || {
+                at_corner(
+                    "These two walls of the flange run side by side at their corner, so they \
+                     leave no gap to weld; choose another shape for that corner.",
+                    &places,
+                )
+            };
+            let short_i = short_of(gj, scale(ui, -1.0), gap).ok_or_else(beside)?;
+            let short_j = short_of(gi, scale(uj, -1.0), gap).ok_or_else(beside)?;
+            rules[i][ri].wall.push(short_i);
+            rules[i][ri].bend.push(short_i);
+            rules[j][rj].wall.push(short_j);
+            rules[j][rj].bend.push(short_j);
+            continue;
+        }
         if miter == SheetMiter::Bisect {
             if flat && gap <= TOLERANCE {
                 return Err(at_corner(
@@ -744,7 +1184,9 @@ fn flat_wall(
 /// that meets an existing flange across a bend does ([`existing_walls`]).
 /// Walls the flange stays clear of, by however little, are left as they
 /// are; the other wall is never cut. Walls of the flange itself and the
-/// edge's own panel are not asked.
+/// edge's own panel are not asked. `steps` are the section's steps on the
+/// edge (`edge` the first) with their walls' lengths: a cross-section's
+/// every bend and wall (mitcad#3380).
 #[allow(clippy::too_many_arguments)]
 fn walls_beside(
     state: &SheetState,
@@ -754,10 +1196,13 @@ fn walls_beside(
     edge: &EdgeGeometry,
     end: End,
     gap: f64,
-    length: f64,
+    steps: &[(&EdgeGeometry, f64)],
 ) -> Vec<(Keep, NoticePlace, bool)> {
     let toward = scale(edge.away(end), -1.0);
-    let section = edge.section(end, length);
+    let section: Vec<V3> = steps
+        .iter()
+        .flat_map(|(step, length)| step.section(end, *length))
+        .collect();
     let behind = edge.bend.as_ref().map_or(0.0, |c| c.inside_radius) + 2.0 * thickness + gap;
     let mut found = Vec::new();
     for patch in &state.charts {
@@ -874,7 +1319,7 @@ fn wall_beside<K: Kernel>(
                 &edge,
                 end,
                 gap,
-                steps[0].wall,
+                &[(&edge, steps[0].wall)],
             )
             .is_empty()
     }))
@@ -1052,6 +1497,223 @@ pub(super) fn bend_limit(c: &CylinderEmbedding, thickness: f64, keep: &Keep) -> 
     axial_limit(c, thickness, keep, least)
 }
 
+/// The axial limit (along the edge from `frame`'s origin) of the points of
+/// a bend's stationary tangent line on its panel, `tangent` off the edge,
+/// that keep to `keep` (a Diagonal corner's, mitcad#3520).
+fn tangent_line_limit(frame: &PortFrame, tangent: f64, keep: &Keep) -> Limit {
+    let p = add(frame.origin, scale(frame.m, tangent));
+    linear_limit(keep.offset - dot(keep.normal, p), dot(keep.normal, frame.e))
+}
+
+/// The axial limit (along `e` from the origin of `front`, the wall's front
+/// frame where it starts at the edge's start) of a wall `length` long that
+/// ends square to its edge where all of it, on both surfaces, keeps to
+/// `keep` (a Diagonal corner's, mitcad#3520): as `wall_cuts` cuts it.
+fn square_limit(front: &SketchFrame, e: V3, length: f64, thickness: f64, keep: &Keep) -> Limit {
+    let (o, x, y) = (front.origin, front.x_axis, front.y_axis);
+    let n = keep.normal;
+    let need = keep.offset - dot(n, o) + (thickness * dot(n, cross(x, y))).max(0.0)
+        - (dot(n, x) * length).min(0.0);
+    linear_limit(need, dot(n, e))
+}
+
+/// The axial limit of a bend on `c` whose cross-section at the angle
+/// `theta` from its stationary tangent line, radii `r` to `r + t`, keeps to
+/// `keep` (a Diagonal corner across a gap, mitcad#3560).
+fn angle_limit(c: &CylinderEmbedding, thickness: f64, keep: &Keep, theta: f64) -> Limit {
+    let n = keep.normal;
+    let least = dot(n, c.radial_start) * theta.cos() + dot(n, c.angular_direction) * theta.sin();
+    axial_limit(c, thickness, keep, least)
+}
+
+/// Stations a Diagonal bend's end across a gap is laid through
+/// ([`diagonal_end`]), besides its kinks.
+const END_STATIONS: usize = 16;
+
+/// The end of a Diagonal corner's bend across a corner gap (mitcad#3560)
+/// in the bend strip's chart: `u` across the strip (0 on the panel,
+/// `allowance` on the wall's root; the angle `u` over the neutral radius),
+/// `v` the edge's axial coordinate less `shift`. The straight line from
+/// `ends[0]` (at `u = 0`) to `ends[1]` (at `u = allowance`), but nowhere
+/// past where the bend's whole cross-section at the angle of `u` keeps to
+/// `keep` ([`angle_limit`]): for the end at the edge's start (`lower`, the
+/// bend lies above it) the greater of the two, else the lesser. A line
+/// where the straight line keeps to `keep` throughout; else a cubic
+/// B-spline through the end's points at even stations and at its kinks
+/// (where the two cross, where the cross-section's point nearest the plane
+/// passes to the other surface), straight where the line governs, within
+/// micrometres of the keep's curve where it does.
+fn diagonal_end(
+    c: &CylinderEmbedding,
+    thickness: f64,
+    keep: &Keep,
+    allowance: f64,
+    ends: [f64; 2],
+    lower: bool,
+    shift: f64,
+) -> SegmentGeometry {
+    let line = SegmentGeometry::Line {
+        start: [0.0, ends[0] - shift],
+        end: [allowance, ends[1] - shift],
+    };
+    let n = keep.normal;
+    let along = dot(n, c.axis);
+    // (A keep square to the axis, or one that limits the bend from its
+    // other side, gives this end nothing.)
+    if allowance <= TOLERANCE || along.abs() < 1e-9 || (along > 0.0) != lower {
+        return line;
+    }
+    let (a, b) = (dot(n, c.radial_start), dot(n, c.angular_direction));
+    let neutral = c.neutral_radius;
+    let angle = |u: f64| (u / neutral).clamp(0.0, c.angle_extent);
+    let least = |theta: f64| a * theta.cos() + b * theta.sin();
+    // The surface of the cross-section's point nearest the plane.
+    let rho = |l: f64| {
+        if l < 0.0 {
+            c.inside_radius + thickness
+        } else {
+            c.inside_radius
+        }
+    };
+    let base = keep.offset - dot(n, c.centre);
+    let mitre = |u: f64| {
+        let l = least(angle(u));
+        (base - rho(l) * l) / along
+    };
+    // Its slope at `u` with the nearest point on the surface `r`.
+    let mitre_slope = |u: f64, r: f64| {
+        let theta = u / neutral;
+        if !(0.0..=c.angle_extent).contains(&theta) {
+            return 0.0;
+        }
+        -r * (b * theta.cos() - a * theta.sin()) / (along * neutral)
+    };
+    let slope = (ends[1] - ends[0]) / allowance;
+    let straight = |u: f64| ends[0] + slope * u;
+    // How far the keep's limit lies past the straight line, into the bend.
+    let past = |u: f64| {
+        if lower {
+            mitre(u) - straight(u)
+        } else {
+            straight(u) - mitre(u)
+        }
+    };
+    let sign = if lower { 1.0 } else { -1.0 };
+    let end = |u: f64| straight(u) + sign * past(u).max(0.0);
+    let mut stations: Vec<f64> = (0..=END_STATIONS)
+        .map(|k| allowance * k as f64 / END_STATIONS as f64)
+        .collect();
+    // Where the nearest point passes to the other surface: `least` (a
+    // cosine of the angle less its phase) is 0.
+    let phase = b.atan2(a);
+    for k in [-3, -1, 1, 3, 5] {
+        let theta = phase + f64::from(k) * PI / 2.0;
+        if theta > 0.0 && theta < c.angle_extent && theta * neutral < allowance {
+            stations.push(theta * neutral);
+        }
+    }
+    // Where the keep's limit and the straight line cross.
+    let fine = 8 * END_STATIONS;
+    let at = |i: usize| allowance * i as f64 / fine as f64;
+    let beyond = |u: f64| past(u) > 1e-12;
+    for i in 0..fine {
+        let (mut x, mut y) = (at(i), at(i + 1));
+        if beyond(x) == beyond(y) {
+            continue;
+        }
+        let side = beyond(x);
+        for _ in 0..64 {
+            let m = 0.5 * (x + y);
+            if beyond(m) == side {
+                x = m;
+            } else {
+                y = m;
+            }
+        }
+        stations.push(0.5 * (x + y));
+    }
+    stations.sort_by(f64::total_cmp);
+    stations.dedup_by(|x, y| (*x - *y).abs() <= 1e-9);
+    // (A crossing at an end, where the two meet, is that end.)
+    let last = stations.len() - 1;
+    stations[0] = 0.0;
+    stations[last] = allowance;
+    let middles: Vec<f64> = stations.windows(2).map(|w| 0.5 * (w[0] + w[1])).collect();
+    if stations.iter().chain(&middles).all(|u| past(*u) <= 1e-9) {
+        return line;
+    }
+    // A cubic span between each two stations (its parameter `u`) through
+    // the end's points with the slopes of the one that governs it: a
+    // double knot where the slopes on either side agree (the curve is C1
+    // there), a triple one at a kink.
+    let point = |k: usize| {
+        let u = stations[k];
+        let v = match k {
+            0 => ends[0],
+            k if k == last => ends[1],
+            _ => end(u),
+        };
+        [u, v - shift]
+    };
+    // Each span's slopes at its two ends.
+    let slopes: Vec<[f64; 2]> = middles
+        .iter()
+        .enumerate()
+        .map(|(k, middle)| {
+            if past(*middle) > 0.0 {
+                let r = rho(least(angle(*middle)));
+                [mitre_slope(stations[k], r), mitre_slope(stations[k + 1], r)]
+            } else {
+                [slope, slope]
+            }
+        })
+        .collect();
+    let along_span = |k: usize, from: [f64; 2], d: f64, sign: f64| {
+        let third = sign * (stations[k + 1] - stations[k]) / 3.0;
+        [from[0] + third, from[1] + third * d]
+    };
+    let mut poles = vec![point(0), along_span(0, point(0), slopes[0][0], 1.0)];
+    let mut knots = vec![stations[0]];
+    let mut multiplicities = vec![4];
+    for k in 1..last {
+        let p = point(k);
+        let (incoming, outgoing) = (slopes[k - 1][1], slopes[k][0]);
+        poles.push(along_span(k - 1, p, incoming, -1.0));
+        let smooth = (incoming - outgoing).abs() <= 1e-9;
+        if !smooth {
+            poles.push(p);
+        }
+        poles.push(along_span(k, p, outgoing, 1.0));
+        knots.push(stations[k]);
+        multiplicities.push(if smooth { 2 } else { 3 });
+    }
+    poles.push(along_span(last - 1, point(last), slopes[last - 1][1], -1.0));
+    poles.push(point(last));
+    knots.push(stations[last]);
+    multiplicities.push(4);
+    SegmentGeometry::BSpline {
+        degree: 3,
+        poles,
+        weights: Vec::new(),
+        knots,
+        multiplicities,
+        periodic: false,
+    }
+}
+
+/// Where `along * v >= need` holds for the axial coordinate `v`.
+fn linear_limit(need: f64, along: f64) -> Limit {
+    if along > 1e-9 {
+        Limit::Lower(need / along)
+    } else if along < -1e-9 {
+        Limit::Upper(need / along)
+    } else if need <= TOLERANCE {
+        Limit::Free
+    } else {
+        Limit::Never
+    }
+}
+
 /// The axial limit of a bend on `c` whose moving tangent line, where its
 /// wall's root lies, keeps to `keep` (mitcad#2411): the wall keeps `keep`,
 /// so its root covers the bend only so far.
@@ -1174,7 +1836,11 @@ fn clip(polygon: &[Vertex], [a, b, c]: [f64; 3], label: u32) -> Vec<Vertex> {
 /// the wall's chart and its label): the bend's port on the root the curve
 /// `53`, the free root past the bend's ends `55` and `56`, the sides `50`
 /// and `52`, the far end `51` and the corners' lines `58` and `59` (each
-/// plus `base`). A refusal paints `places` (the wall's corners).
+/// plus `base`). Where the next bend of a cross-section starts at the far
+/// end (`far`: the part of the end it covers along the root, mitcad#3380)
+/// that part is the curve `51`, the rest of the end free, `54` below it
+/// and `57` above it. A refusal paints `places` (the wall's corners).
+#[allow(clippy::too_many_arguments)]
 fn wall_polygon(
     feature: FeatureUid,
     base: u32,
@@ -1182,11 +1848,12 @@ fn wall_polygon(
     width: f64,
     (from, to): (f64, f64),
     cuts: &[([f64; 3], u32)],
+    far: Option<(f64, f64)>,
     places: &[NoticePlace],
 ) -> Result<MaterialRegion, String> {
     let mut polygon: Vec<Vertex> = vec![
         ([0.0, from], 50),
-        ([length, from], 51),
+        ([length, from], if far.is_some() { FAR } else { 51 }),
         ([length, to], 52),
         ([0.0, to], ROOT),
     ];
@@ -1200,11 +1867,22 @@ fn wall_polygon(
             ));
         }
     }
-    // The root's ends where the bend's ends are, within the tolerance.
+    // The root's ends where the bend's ends are, within the tolerance; the
+    // far end's where the next bend's are.
     for (p, _) in &mut polygon {
         if p[0].abs() <= TOLERANCE {
             p[0] = 0.0;
             for at in [0.0, width] {
+                if (p[1] - at).abs() <= 1e-6 {
+                    p[1] = at;
+                }
+            }
+        }
+        if let Some((lo, hi)) = far
+            && (p[0] - length).abs() <= TOLERANCE
+        {
+            p[0] = length;
+            for at in [lo, hi] {
                 if (p[1] - at).abs() <= 1e-6 {
                     p[1] = at;
                 }
@@ -1220,8 +1898,35 @@ fn wall_polygon(
     };
     let mut segments = Vec::new();
     let mut port = false;
+    let mut far_port = far.is_none();
     for (i, &(p, label)) in polygon.iter().enumerate() {
         let q = polygon[(i + 1) % polygon.len()].0;
+        if label == FAR {
+            // The far end runs from `from` up to `to`; the next bend covers
+            // `lo` to `hi` of it.
+            let (lo, hi) = far.unwrap_or((p[1], q[1]));
+            let (bottom, top) = (p[1], q[1]);
+            if bottom > lo || top < hi {
+                return Err(at_corner(
+                    "At a corner a wall of the flange would not cover the whole of the bend after \
+                     it; make the Corner Gap smaller.",
+                    places,
+                ));
+            }
+            let mut start = p;
+            if lo - bottom > TOLERANCE {
+                start = [length, lo];
+                segments.push(line(54, p, start));
+            }
+            if top - hi > TOLERANCE {
+                segments.push(line(51, start, [length, hi]));
+                segments.push(line(57, [length, hi], q));
+            } else {
+                segments.push(line(51, start, q));
+            }
+            far_port = true;
+            continue;
+        }
         if label != ROOT {
             segments.push(line(label, p, q));
             continue;
@@ -1250,53 +1955,155 @@ fn wall_polygon(
             places,
         ));
     }
+    if !far_port {
+        return Err(at_corner(
+            "At a corner a wall of the flange would be cut off the bend after it; make the Corner \
+             Gap smaller.",
+            places,
+        ));
+    }
     MaterialRegion::from_legacy(&SheetRegion {
         loops: vec![SheetLoop { segments }],
     })
 }
 
-/// The flange on one edge `k` (its bend and wall slot `k`, curves from
-/// `100 k`): cut back, bend, wall, as the corners `ends` (by the input
-/// sheet's start and end of the edge) let it.
+/// An edge's two end rules in the order the edge now runs: as the input
+/// sheet had them (`along`), or the other way round.
+fn by_edge(rules: &[EndRule; 2], along: bool) -> (&EndRule, &EndRule) {
+    if along {
+        (&rules[0], &rules[1])
+    } else {
+        (&rules[1], &rules[0])
+    }
+}
+
+/// The cuts of a wall whose front frame is `front` by the keeps of its
+/// first and last ends (labels `58` and `59`), each a half-plane of its
+/// chart where the keep holds on both surfaces.
+fn wall_cuts(
+    front: &SketchFrame,
+    thickness: f64,
+    length: f64,
+    first: &EndRule,
+    last: &EndRule,
+) -> Result<Vec<([f64; 3], u32)>, String> {
+    // The wall's chart: `x` along the wall, `y` along the edge from the
+    // bend's start; its back a thickness along `-(x × y)`. A keep holds on
+    // both surfaces: a half-plane of the chart.
+    let (o, x, y) = (front.origin, front.x_axis, front.y_axis);
+    let normal = cross(x, y);
+    let mut cuts = Vec::new();
+    for (rule, label) in [(first, 58), (last, 59)] {
+        for keep in &rule.wall {
+            let n = keep.normal;
+            let (a, b) = (dot(n, x), dot(n, y));
+            let c = keep.offset - dot(n, o) + (thickness * dot(n, normal)).max(0.0);
+            let size = a.hypot(b);
+            if size < 1e-12 {
+                if c > TOLERANCE {
+                    return Err(at_corner(
+                        "At a corner the flange's wall would lie wholly past the corner; make the \
+                         Corner Gap smaller.",
+                        &rule.places,
+                    ));
+                }
+                continue;
+            }
+            cuts.push(([a / size, b / size, c / size], label));
+        }
+        // A Diagonal corner's end (mitcad#3520): square to the edge, where
+        // the whole wall, `length` long, keeps to the bisecting plane's keep
+        // (walls in one plane are cut on that plane, `rule.wall`).
+        if let Some(diagonal) = &rule.diagonal
+            && !diagonal.flat
+        {
+            let keep = diagonal.mitre;
+            let n = keep.normal;
+            let (a, b) = (dot(n, x), dot(n, y));
+            let c = keep.offset - dot(n, o) + (thickness * dot(n, normal)).max(0.0)
+                - (a * length).min(0.0);
+            if b.abs() < 1e-12 {
+                if c > TOLERANCE {
+                    return Err(at_corner(
+                        "At a corner the flange's wall would lie wholly past the corner; make the \
+                         Corner Gap smaller.",
+                        &rule.places,
+                    ));
+                }
+                continue;
+            }
+            cuts.push(([0.0, b.signum(), c / b.abs()], label));
+        }
+    }
+    Ok(cuts)
+}
+
+/// The flange on one edge `k` of `edges` (its bend and wall slot `k`,
+/// curves from `100 k`; a cross-section's later step `s` slot `k + edges
+/// s`, mitcad#3380): cut back, then each step's bend and wall, as the
+/// corners `rules` (each step's, by the input sheet's start and end of the
+/// edge) let them. `metrics` and `walls` are the steps' bends and walls'
+/// lengths. With `sizes` (the flange's own Angle and Length, on its first
+/// edge) it records where the panel draws them (mitcad#4727). The edge is
+/// `members`: one boundary, or a straight run of them that go on from each
+/// other in a line (mitcad#5746), the bend and wall along all of it.
 #[allow(clippy::too_many_arguments)]
 fn edge_flange<K: Kernel>(
     ctx: &mut EvalContext<'_, K>,
     state: &mut SheetState,
-    reference: &BoundaryRef,
-    k: usize,
-    metrics: &BendMetrics,
+    members: &[&BoundaryRef],
+    (k, edges): (usize, usize),
+    metrics: &[BendMetrics],
+    walls: &[f64],
     tangent: f64,
-    length: f64,
     gap: f64,
-    rules: &[EndRule; 2],
+    rules: &[&[EndRule; 2]],
+    sizes: Option<&SheetFlangeDef<f64>>,
 ) -> Result<(), String> {
-    let thickness = metrics.thickness;
-    let frame: PortFrame = port_frame(state, reference)?;
+    let [reference, ..] = members else {
+        return Err("a flange's edge has no boundary".into());
+    };
+    let reference: &BoundaryRef = reference;
+    let thickness = metrics[0].thickness;
+    let frame: PortFrame = edge_frame(state, members)?;
     let w = frame.width;
     // The input's ends of the edge as the edge now runs (an earlier edge's
     // corner may have shortened it).
     let ends = [frame.origin, add(frame.origin, scale(frame.e, w))];
-    let straight = norm(sub(rules[0].at, ends[0])) + norm(sub(rules[1].at, ends[1]));
-    let crossed = norm(sub(rules[0].at, ends[1])) + norm(sub(rules[1].at, ends[0]));
-    let (first, last) = if straight <= crossed {
-        (&rules[0], &rules[1])
-    } else {
-        (&rules[1], &rules[0])
-    };
+    let straight = norm(sub(rules[0][0].at, ends[0])) + norm(sub(rules[0][1].at, ends[1]));
+    let crossed = norm(sub(rules[0][0].at, ends[1])) + norm(sub(rules[0][1].at, ends[0]));
+    let along = straight <= crossed;
+    let (first, last) = by_edge(rules[0], along);
     // Where a refusal about both ends paints (mitcad#1877).
     let both: Vec<NoticePlace> = first.places.iter().chain(&last.places).cloned().collect();
+    // Each step's bend and wall as if along the whole edge (the axial
+    // coordinate the edge's).
+    let chain = section_chain(&frame, tangent, metrics, walls)?;
     // The bend's span along the edge: all of it as far as the corners let.
-    let at_start = construction(&frame, tangent, 0.0, metrics);
+    let at_start = &chain[0];
     let (mut lo, mut hi) = (0.0_f64, w);
     for rule in [first, last] {
         let opened = rule
             .opened
             .map(|open| opened_limit(&at_start.cylinder, thickness, &open, &rule.wall));
+        // A Diagonal corner's bend starts on the panel where its tangent
+        // line ends at the other bend's (mitcad#3520); across a corner gap
+        // no further than its cross-section there keeps to the bisecting
+        // plane's keep (mitcad#3560).
+        let diagonal = rule
+            .diagonal
+            .map(|diagonal| tangent_line_limit(&frame, tangent, &diagonal.tangent));
+        let across = rule
+            .diagonal
+            .filter(|diagonal| diagonal.across)
+            .map(|diagonal| angle_limit(&at_start.cylinder, thickness, &diagonal.mitre, 0.0));
         let limits = rule
             .bend
             .iter()
             .map(|keep| bend_limit(&at_start.cylinder, thickness, keep))
-            .chain(opened);
+            .chain(opened)
+            .chain(diagonal)
+            .chain(across);
         for limit in limits {
             match limit {
                 Limit::Lower(v) => lo = lo.max(v),
@@ -1321,7 +2128,7 @@ fn edge_flange<K: Kernel>(
     }
     // A free end follows the panel's side on to the setback line
     // (mitcad#1576), as a single flange's whole edge does.
-    let reach = outline_overreach(state, reference, &frame, tangent)?;
+    let reach = edge_overreach(state, members, &frame, tangent)?;
     let cut_lo = if first.mitred { lo } else { lo - reach.0 };
     let cut_hi = if last.mitred { hi } else { hi + reach.1 };
     let slot = 100 * k as u32;
@@ -1380,70 +2187,224 @@ fn edge_flange<K: Kernel>(
             80 + slot,
         )?;
     }
-    let width = w - start - end;
-    let mut axial = frame.to_operation;
-    axial.origin[1] -= start;
-    let stationary = side(chart(state, reference.panel)?, &tangent_piece, axial)?;
-    let built = construction(&frame, tangent, start, metrics);
-    let SheetEmbedding::Plane { front_frame, .. } = &built.moving else {
+    // Past a mitred end the walls may run on beyond the edge's end, as far
+    // as the corner lets them: the bounds along the edge of every wall.
+    let past = walls
+        .iter()
+        .zip(metrics)
+        .map(|(wall, m)| wall + m.radius + 2.0 * thickness)
+        .sum::<f64>()
+        + gap;
+    let bounds = (
+        if first.mitred { -past } else { start },
+        if last.mitred { w + past } else { w - end },
+    );
+    // At a Diagonal corner (mitcad#3520) the wall's root, and the bend's
+    // moving tangent line with it, ends where the wall's square end is; the
+    // bend's end runs from there to its stationary end (`start`, `w - end`)
+    // straight across its strip.
+    let SheetEmbedding::Plane {
+        front_frame: wall_front,
+        ..
+    } = &at_start.moving
+    else {
         return Err("a flange's wall is not planar".into());
     };
-    // The wall's chart: `x` along the wall, `y` along the edge from the
-    // bend's start; its back a thickness along `-(x × y)`. A keep holds on
-    // both surfaces: a half-plane of the chart.
-    let (o, x, y) = (front_frame.origin, front_frame.x_axis, front_frame.y_axis);
-    let normal = cross(x, y);
-    let mut cuts = Vec::new();
-    for (rule, label) in [(first, 58), (last, 59)] {
-        for keep in &rule.wall {
-            let n = keep.normal;
-            let (a, b) = (dot(n, x), dot(n, y));
-            let c = keep.offset - dot(n, o) + (thickness * dot(n, normal)).max(0.0);
-            let size = a.hypot(b);
-            if size < 1e-12 {
-                if c > TOLERANCE {
-                    return Err(at_corner(
-                        "At a corner the flange's wall would lie wholly past the corner; make the \
-                         Corner Gap smaller.",
-                        &rule.places,
-                    ));
-                }
-                continue;
-            }
-            cuts.push(([a / size, b / size, c / size], label));
+    // (Walls in one plane, cut on the bisecting plane, end their root
+    // where the root keeps to it, mitcad#3560.)
+    let moving_end = |rule: &EndRule, stationary: f64| -> Result<f64, String> {
+        let Some(diagonal) = &rule.diagonal else {
+            return Ok(stationary);
+        };
+        let limit = if diagonal.flat {
+            root_limit(&at_start.cylinder, thickness, &diagonal.mitre)
+        } else {
+            square_limit(wall_front, frame.e, walls[0], thickness, &diagonal.mitre)
+        };
+        match limit {
+            Limit::Lower(v) | Limit::Upper(v) => Ok(v),
+            Limit::Free => Ok(stationary),
+            Limit::Never => Err(at_corner(
+                "At a corner the flange's wall would lie wholly past the corner; make the Corner \
+                 Gap smaller.",
+                &rule.places,
+            )),
         }
+    };
+    let (moving_start, moving_stop) = (moving_end(first, start)?, moving_end(last, w - end)?);
+    if moving_stop - moving_start <= TOLERANCE {
+        return Err(at_corner(
+            "At a corner the Corner Gap leaves no room for the bend on one of the flange's \
+             edges; make the gap smaller or the edges longer.",
+            &both,
+        ));
     }
-    // Past a mitred end the wall may run on beyond the edge's end, as far
-    // as the corner lets it.
-    let past = length + metrics.radius + 2.0 * thickness + gap;
-    let from = if first.mitred { -start - past } else { 0.0 };
-    let to = if last.mitred {
-        width + end + past
-    } else {
-        width
-    };
-    let region = wall_polygon(ctx.uid, slot, length, width, (from, to), &cuts, &both)?;
-    let moving = SheetPatch {
-        domain: SheetDomainRef::Panel(PanelId {
-            feature: ctx.uid,
-            slot: k as u32,
-        }),
-        regions: vec![region],
-        embedding: built.moving.clone(),
-    };
-    let moving_side = side(&moving, &generated(ctx.uid, 53 + slot), Isometry2::IDENTITY)?;
-    add_bend_strip(
-        ctx,
-        state,
-        metrics,
-        built.cylinder.clone(),
-        vec![stationary],
-        vec![moving_side],
-        width,
-        None,
-        k as u32,
-    )?;
-    state.charts.push(moving);
+    // Where the panel draws the flange's Angle and Length (mitcad#4727):
+    // on its first edge, as one Angle and one Length apply to every edge;
+    // the bend from where its wall's root starts to where it ends. (Its
+    // offsets and own relief are a flange on one edge's, mitcad#3717.)
+    if let Some(d) = sizes {
+        ctx.flange_sizes = Some(super::flange_sizes::flange_sizes(
+            d,
+            &super::flange_sizes::FlangePlace {
+                frame: &frame,
+                metrics: &metrics[0],
+                tangent,
+                span: (moving_start, w - moving_stop),
+                wall: Some(walls[0]),
+                relief: None,
+            },
+        ));
+    }
+    let diagonal = first.diagonal.is_some() || last.diagonal.is_some();
+    // Each step's bend along the edge: the first's from `start` to `w -
+    // end` (on its moving tangent line, a Diagonal corner's ends); a later
+    // one's at a free end where the first ends, at a corner as far as its
+    // own keeps, the walls' on either side of it, let it (mitcad#3380).
+    let mut spans = vec![(moving_start, moving_stop)];
+    for s in 1..walls.len() {
+        let (f, l) = by_edge(rules[s], along);
+        let (fb, lb) = by_edge(rules[s - 1], along);
+        let (mut lo, mut hi) = bounds;
+        for (rule, before) in [(f, fb), (l, lb)] {
+            let keeps = rule.bend.iter().chain(&rule.wall).chain(&before.wall);
+            for keep in keeps {
+                match bend_limit(&chain[s].cylinder, thickness, keep) {
+                    Limit::Lower(v) => lo = lo.max(v),
+                    Limit::Upper(v) => hi = hi.min(v),
+                    Limit::Free => {}
+                    Limit::Never => {
+                        return Err(at_corner(
+                            "At a corner a further bend of the flange would lie wholly past the \
+                             corner; make the Corner Gap smaller.",
+                            &rule.places,
+                        ));
+                    }
+                }
+            }
+        }
+        if hi - lo <= TOLERANCE {
+            return Err(at_corner(
+                "At a corner the Corner Gap leaves no room for a further bend on one of the \
+                 flange's edges; make the gap smaller or the edges longer.",
+                &both,
+            ));
+        }
+        spans.push((lo, hi));
+    }
+    let mut axial = frame.to_operation;
+    axial.origin[1] -= moving_start;
+    let mut stationary = vec![side(chart(state, reference.panel)?, &tangent_piece, axial)?];
+    for (s, &(lo, hi)) in spans.iter().enumerate() {
+        let (f, l) = by_edge(rules[s], along);
+        let step_slot = (k + edges * s) as u32;
+        let base = 100 * step_slot;
+        let width = hi - lo;
+        // The first bend at the edge's tangent line; a later one at the far
+        // end of the wall before it, from `lo` along the edge.
+        let built = if s == 0 {
+            construction(&frame, tangent, moving_start, &metrics[0])
+        } else {
+            let far = wall_end_frame(&chain[s - 1].moving, walls[s - 1], w)?;
+            construction(&far, 0.0, lo, &metrics[s])
+        };
+        let SheetEmbedding::Plane { front_frame, .. } = &built.moving else {
+            return Err("a flange's wall is not planar".into());
+        };
+        let cuts = wall_cuts(front_frame, thickness, walls[s], f, l)?;
+        // The wall's chart runs along the edge from the bend's start `lo`;
+        // the next bend covers its far end from `next.0` to `next.1`.
+        let next = spans.get(s + 1).map(|&(a, b)| (a - lo, b - lo));
+        let region = wall_polygon(
+            ctx.uid,
+            base,
+            walls[s],
+            width,
+            (bounds.0 - lo, bounds.1 - lo),
+            &cuts,
+            next,
+            &both,
+        )?;
+        let moving = SheetPatch {
+            domain: SheetDomainRef::Panel(PanelId {
+                feature: ctx.uid,
+                slot: step_slot,
+            }),
+            regions: vec![region],
+            embedding: built.moving.clone(),
+        };
+        let moving_side = side(&moving, &generated(ctx.uid, 53 + base), Isometry2::IDENTITY)?;
+        // The next bend's port on the far end, its axial coordinate from
+        // that bend's start.
+        let far = match next {
+            Some((from, _)) => vec![side(
+                &moving,
+                &generated(ctx.uid, 51 + base),
+                Isometry2 {
+                    origin: [0.0, -from],
+                    x_axis: [1.0, 0.0],
+                    y_axis: [0.0, 1.0],
+                },
+            )?],
+            None => Vec::new(),
+        };
+        // A Diagonal corner's bend (mitcad#3520): its strip from the
+        // stationary span on the panel to the moving one on the wall's root,
+        // its ends straight across it (curves 40 and 42, as a rectangular
+        // strip's).
+        // Across a corner gap each end is no further than where the bend's
+        // cross-section at each angle keeps to the bisecting plane's keep
+        // (mitcad#3560, [`diagonal_end`]).
+        let strip = if s == 0 && diagonal {
+            let allowance = metrics[0].allowance;
+            let end_of = |rule: &EndRule, ends: [f64; 2], lower: bool| match rule.diagonal {
+                Some(d) if d.across => diagonal_end(
+                    &at_start.cylinder,
+                    thickness,
+                    &d.mitre,
+                    allowance,
+                    ends,
+                    lower,
+                    lo,
+                ),
+                _ => SegmentGeometry::Line {
+                    start: [0.0, ends[0] - lo],
+                    end: [allowance, ends[1] - lo],
+                },
+            };
+            Some(vec![super::region(
+                ctx.uid,
+                40 + base,
+                vec![
+                    end_of(f, [start, lo], true),
+                    SegmentGeometry::Line {
+                        start: [allowance, 0.0],
+                        end: [allowance, width],
+                    },
+                    end_of(l, [w - end, hi], false),
+                    SegmentGeometry::Line {
+                        start: [0.0, w - end - lo],
+                        end: [0.0, start - lo],
+                    },
+                ],
+            )?])
+        } else {
+            None
+        };
+        add_bend_strip(
+            ctx,
+            state,
+            &metrics[s],
+            built.cylinder.clone(),
+            stationary,
+            vec![moving_side],
+            width,
+            strip,
+            step_slot,
+        )?;
+        state.charts.push(moving);
+        stationary = far;
+    }
     Ok(())
 }
 
@@ -1454,21 +2415,38 @@ pub(crate) fn flange_edges<K: Kernel>(
     d: &SheetFlangeDef<f64>,
     ctx: &mut EvalContext<'_, K>,
 ) -> Result<FeatureOutput<K::Shape>, String> {
-    mitred(d, ctx).map_err(|e| {
-        if e.contains(PLACED_TAIL) {
-            FeatureError::from_text(&e)
-                .in_body(&d.body.to_string())
-                .text()
-        } else {
-            e
-        }
-    })
+    mitred(d, ctx, None).map_err(|e| in_body(d, e))
 }
 
-/// The flange of [`flange_edges`], its refusals' places of no body yet.
+/// A flange on several edges whose bends and walls are `steps` rather than
+/// its angle and length's (a Contour Flange's cross-section of several
+/// lines, mitcad#3380): each edge gets every step, each step mitred at the
+/// corners as the first is.
+pub(super) fn flange_edges_section<K: Kernel>(
+    d: &SheetFlangeDef<f64>,
+    ctx: &mut EvalContext<'_, K>,
+    steps: Vec<FlangeStep>,
+) -> Result<FeatureOutput<K::Shape>, String> {
+    mitred(d, ctx, Some(steps)).map_err(|e| in_body(d, e))
+}
+
+/// A refusal's places in the flange's body.
+fn in_body(d: &SheetFlangeDef<f64>, e: String) -> String {
+    if e.contains(PLACED_TAIL) {
+        FeatureError::from_text(&e)
+            .in_body(&d.body.to_string())
+            .text()
+    } else {
+        e
+    }
+}
+
+/// The flange of [`flange_edges`] (its steps `given`, or its angle and
+/// length's), its refusals' places of no body yet.
 fn mitred<K: Kernel>(
     d: &SheetFlangeDef<f64>,
     ctx: &mut EvalContext<'_, K>,
+    given: Option<Vec<FlangeStep>>,
 ) -> Result<FeatureOutput<K::Shape>, String> {
     let (mut state, rules) = read(ctx, d.body)?;
     let rules = rules.with_fold_allowance(d.allowance.as_ref());
@@ -1499,26 +2477,65 @@ fn mitred<K: Kernel>(
     if !gap.is_finite() || gap < 0.0 {
         return Err("The Corner Gap must not be negative.".into());
     }
-    let edges = d.edges();
-    for edge in &edges {
+    let all = d.edges();
+    for edge in &all {
         free(&state, edge)?;
     }
-    let metrics = BendMetrics::past_half_turn(d.angle, d.radius, &rules)?;
-    let steps = flange_steps(d, &rules)?;
-    let length = steps[0].wall;
-    if steps.len() != 1 || length <= 0.0 {
-        return Err(
-            "A flange on several edges needs a wall on each edge: a length longer than its \
-             setback."
-                .into(),
-        );
-    }
-    let tangent = metrics.offset(d.position)?;
+    // Edges that go on from each other in a line are one edge of the
+    // flange, one bend and one wall along the run (mitcad#5746): from here
+    // on an edge `k` is a run (`members[k]`, its boundaries; `edges[k]`, the
+    // first of them, where a refusal paints), its bend and wall slot
+    // `slots[k]`, and `count` the slots of each step.
+    let (members, slots, group_of) = grouped(&state, &all);
+    let edges: Vec<&BoundaryRef> = members.iter().map(|m| m[0]).collect();
+    let count = all.len();
+    let by_group = by_runs(d, &group_of);
+    let d = &by_group;
+    // Its own Angle and Length, not a cross-section's steps (whose angles
+    // and lengths are the section sketch's dimensions, mitcad#4052).
+    let own_steps = given.is_none();
+    // Each step's bend and the length of its wall: the flange's one, or a
+    // cross-section's each (mitcad#3380).
+    let (metrics, walls) = match given {
+        None => {
+            let metrics = BendMetrics::past_half_turn(d.angle, d.radius, &rules)?;
+            let steps = flange_steps(d, &rules)?;
+            if steps.len() != 1 || steps[0].wall <= 0.0 {
+                return Err(
+                    "A flange on several edges needs a wall on each edge: a length longer than \
+                     its setback."
+                        .into(),
+                );
+            }
+            (vec![metrics], vec![steps[0].wall])
+        }
+        Some(steps) => {
+            if steps.is_empty() || steps.iter().any(|s| s.wall <= TOLERANCE) {
+                return Err(
+                    "A flange on several edges needs a wall after each of its bends.".into(),
+                );
+            }
+            let metrics = steps
+                .iter()
+                .map(|s| BendMetrics::past_half_turn(s.angle, Some(s.radius), &rules))
+                .collect::<Result<Vec<_>, String>>()?;
+            (metrics, steps.iter().map(|s| s.wall).collect::<Vec<_>>())
+        }
+    };
+    let tangent = metrics[0].offset(d.position)?;
     let thickness = rules.thickness;
-    let geometry = edges
+    // Each step's geometry on each edge, `[step][edge]`.
+    let chains = members
         .iter()
-        .map(|edge| EdgeGeometry::new(&state, edge, tangent, &metrics))
+        .map(|m| EdgeGeometry::chain_on(&edge_frame(&state, m)?, tangent, &metrics, &walls))
         .collect::<Result<Vec<_>, String>>()?;
+    let mut steps_geometry: Vec<Vec<EdgeGeometry>> = (0..walls.len()).map(|_| Vec::new()).collect();
+    for chain in chains {
+        for (s, g) in chain.into_iter().enumerate() {
+            steps_geometry[s].push(g);
+        }
+    }
+    let geometry = &steps_geometry[0];
     let ends_of: Vec<EdgeEnds> = geometry
         .iter()
         .zip(&edges)
@@ -1528,7 +2545,7 @@ fn mitred<K: Kernel>(
             e: g.e,
         })
         .collect();
-    let found = corners(&state, thickness, &ends_of)?;
+    let found = corners(&state, thickness, &ends_of, &edges)?;
     for c in &d.corner_miters {
         let [a, b] = c.edges.map(|e| e as usize);
         if !found.iter().any(|f| f.edges == [a, b] || f.edges == [b, a]) {
@@ -1543,13 +2560,18 @@ fn mitred<K: Kernel>(
             ));
         }
     }
-    let mut ends: Vec<[EndRule; 2]> = geometry
-        .iter()
-        .map(|g| {
-            [End::Start, End::End].map(|end| EndRule {
-                at: g.point(end),
-                ..EndRule::default()
-            })
+    // Each step's end rules on each edge, `[step][edge]`.
+    let mut ends: Vec<Vec<[EndRule; 2]>> = (0..walls.len())
+        .map(|_| {
+            geometry
+                .iter()
+                .map(|g| {
+                    [End::Start, End::End].map(|end| EndRule {
+                        at: g.point(end),
+                        ..EndRule::default()
+                    })
+                })
+                .collect()
         })
         .collect();
     // The corners the rules' corner relief opens (mitcad#2411): touching
@@ -1566,41 +2588,109 @@ fn mitred<K: Kernel>(
     let flange = ctx.uid;
     let own = |k: usize| BendId {
         feature: flange,
-        slot: k as u32,
+        slot: slots[k] as u32,
     };
+    // A touching corner of two edges of one panel whose bends leave it on
+    // either side of the corner: one the bends may open.
+    let opens = |c: &Corner| {
+        let [i, j] = c.edges;
+        let (gi, gj) = (&geometry[i], &geometry[j]);
+        let toward = |g: &EdgeGeometry, end: End| scale(g.away(end), -1.0);
+        !c.gap
+            && ends_of[i].panel == ends_of[j].panel
+            && dot(gj.into_bend, toward(gi, c.ends[0])) > 1e-6
+            && dot(gi.into_bend, toward(gj, c.ends[1])) > 1e-6
+    };
+    // Trim to Bend corners (mitcad#3125): opened, with no relief cut.
+    let trimmed: Vec<bool> = found
+        .iter()
+        .map(|c| shape_of(d, c.edges[0], c.edges[1]) == SheetCornerShape::TrimToBend)
+        .collect();
+    for (c, _) in found.iter().zip(&trimmed).filter(|(_, trim)| **trim) {
+        if !opens(c) {
+            let [i, j] = c.edges;
+            return Err(at_corner(
+                "Trim to Bend needs a corner of two edges of one flat face whose bends leave the \
+                 face on either side of the corner; choose another shape for that corner.",
+                &[
+                    edge_place(edges[i]),
+                    edge_place(edges[j]),
+                    NoticePlace::point(corner_point(&ends_of, c)),
+                ],
+            ));
+        }
+    }
+    // Trim Walls to Bend corners (mitcad#4385): the same corners, each wall
+    // and bend ending at the other bend's tangent line (`corner_rules`),
+    // with no relief cut.
+    let walls_trimmed: Vec<bool> = found
+        .iter()
+        .map(|c| shape_of(d, c.edges[0], c.edges[1]) == SheetCornerShape::TrimWallsToBend)
+        .collect();
+    for (c, _) in found.iter().zip(&walls_trimmed).filter(|(_, trim)| **trim) {
+        if !opens(c) {
+            let [i, j] = c.edges;
+            return Err(at_corner(
+                "Trim Walls to Bend needs a corner of two edges of one flat face whose bends leave \
+                 the face on either side of the corner; choose another shape for that corner.",
+                &[
+                    edge_place(edges[i]),
+                    edge_place(edges[j]),
+                    NoticePlace::point(corner_point(&ends_of, c)),
+                ],
+            ));
+        }
+    }
+    // (A Diagonal corner, mitcad#3520, ends its bends itself: never opened
+    // or relieved; nor is a Trim Walls to Bend one.)
     let opened: Vec<bool> = found
         .iter()
-        .map(|c| {
+        .zip(&trimmed)
+        .zip(&walls_trimmed)
+        .map(|((c, trim), walls)| {
             let [i, j] = c.edges;
-            let (gi, gj) = (&geometry[i], &geometry[j]);
-            let toward = |g: &EdgeGeometry, end: End| scale(g.away(end), -1.0);
             let (a, b) = (own(i), own(j));
-            relieving
-                && !c.gap
-                && ends_of[i].panel == ends_of[j].panel
-                && dot(gj.into_bend, toward(gi, c.ends[0])) > 1e-6
-                && dot(gi.into_bend, toward(gj, c.ends[1])) > 1e-6
+            let diagonal = shape_of(d, i, j) == SheetCornerShape::Diagonal;
+            !trim
+                && !walls
+                && !diagonal
+                && relieving
+                && opens(c)
                 && !named.contains(&[a.min(b), a.max(b)])
         })
         .collect();
-    corner_rules(
-        d, &edges, &geometry, &ends_of, &found, &opened, gap, &mut ends,
-    )?;
+    let opened_or_trimmed: Vec<bool> = opened
+        .iter()
+        .zip(&trimmed)
+        .map(|(open, trim)| *open || *trim)
+        .collect();
+    // Each step's corners: the first's as a flange's, the later ones' with
+    // the bends open only at the face (mitcad#3380).
+    let shut = vec![false; found.len()];
+    for (s, (step, rules)) in steps_geometry.iter().zip(&mut ends).enumerate() {
+        let open = if s == 0 { &opened_or_trimmed } else { &shut };
+        corner_rules(d, &edges, step, &ends_of, &found, open, gap, rules, s > 0)?;
+    }
     // A free end that meets an existing flange of the sheet across a bend
-    // (mitcad#1877).
+    // (mitcad#1877); every step of a section keeps short of it.
     let is_flange = |uid: FeatureUid| {
         ctx.feature_entry(uid)
             .is_ok_and(|entry| matches!(entry.def, crate::features::FeatureDef::SheetFlange(_)))
     };
     for (k, g) in geometry.iter().enumerate() {
         for end in [End::Start, End::End] {
-            if ends[k][end.index()].mitred {
+            if ends[0][k][end.index()].mitred {
                 continue;
             }
             let mut met = existing_walls(&state, ctx.uid, &is_flange, thickness, g, end, gap);
             // Else a wall beside the end that the flange would pass into
             // (mitcad#2445: a lip on the top edge of a tray's wall).
             if met.is_empty() {
+                let section: Vec<(&EdgeGeometry, f64)> = steps_geometry
+                    .iter()
+                    .zip(&walls)
+                    .map(|(step, wall)| (&step[k], *wall))
+                    .collect();
                 met = walls_beside(
                     &state,
                     ctx.uid,
@@ -1609,45 +2699,67 @@ fn mitred<K: Kernel>(
                     g,
                     end,
                     gap,
-                    length,
+                    &section,
                 );
             }
-            let rule = &mut ends[k][end.index()];
             let mut flat = false;
-            for (keep, place, coplanar) in met {
-                rule.mitred = true;
-                rule.bend.push(keep);
-                rule.wall.push(keep);
-                rule.places.extend([edge_place(edges[k]), place]);
-                flat |= coplanar;
-            }
-            if rule.mitred {
-                rule.places.push(NoticePlace::point(rule.at));
+            for step in &mut ends {
+                let rule = &mut step[k][end.index()];
+                for (keep, place, coplanar) in &met {
+                    rule.mitred = true;
+                    rule.bend.push(*keep);
+                    rule.wall.push(*keep);
+                    rule.places.extend([edge_place(edges[k]), place.clone()]);
+                    flat |= *coplanar;
+                }
+                if rule.mitred {
+                    rule.places.push(NoticePlace::point(rule.at));
+                }
             }
             if flat && gap <= TOLERANCE {
                 return Err(at_corner(
                     "A wall of the flange that lies in one plane with an existing flange's wall \
                      needs a Corner Gap above 0 where they meet; at 0 they would touch over their \
                      cut faces.",
-                    &rule.places,
+                    &ends[0][k][end.index()].places,
                 ));
             }
         }
     }
-    for (k, edge) in edges.iter().enumerate() {
+    for (k, run) in members.iter().enumerate() {
+        let rules: Vec<&[EndRule; 2]> = ends.iter().map(|step| &step[k]).collect();
         edge_flange(
-            ctx, &mut state, edge, k, &metrics, tangent, length, gap, &ends[k],
+            ctx,
+            &mut state,
+            run,
+            (slots[k], count),
+            &metrics,
+            &walls,
+            tangent,
+            gap,
+            &rules,
+            (k == 0 && own_steps).then_some(d),
         )?;
     }
-    // The gap at each corner between the new walls (mitcad#2098), for a
-    // later flange on their edges.
-    let reach = length + metrics.radius + 2.0 * thickness + gap;
+    // The gap at each corner between the new walls of each step
+    // (mitcad#2098), for a later flange on their edges.
     let uid = ctx.uid;
-    state.gaps.extend(
-        found
-            .iter()
-            .filter_map(|c| corner_gap(uid, &geometry, &ends_of, c, (gap, reach))),
-    );
+    for (s, step) in steps_geometry.iter().enumerate() {
+        let reach = walls[s] + metrics[s].radius + 2.0 * thickness + gap;
+        let slot = (s * count) as u32;
+        state.gaps.extend(
+            found
+                .iter()
+                .filter_map(|c| corner_gap(uid, step, &ends_of, c, (gap, reach)))
+                .map(|mut g| {
+                    // (`corner_gap` names the walls by edge, here by slot.)
+                    for panel in &mut g.panels {
+                        panel.slot = slots[panel.slot as usize] as u32 + slot;
+                    }
+                    g
+                }),
+        );
+    }
     // The rules' corner relief at the corners between the flange's edges
     // that it opens (mitcad#2411; a corner across a recorded gap has no
     // junction of the two bends to relieve) and where its bends meet other
@@ -1656,7 +2768,7 @@ fn mitred<K: Kernel>(
     if relieving {
         let bend = |k: usize| BendId {
             feature: uid,
-            slot: k as u32,
+            slot: slots[k] as u32,
         };
         let mut pairs: Vec<[BendId; 2]> = found
             .iter()
@@ -1683,7 +2795,10 @@ fn mitred<K: Kernel>(
                 SheetDomainRef::Bend(b) if b.feature == uid => Some(b.slot as usize),
                 _ => None,
             };
-            slot.filter(|k| *k < edges.len())
+            // (A section's later steps on the edge `slot % count`; a run's
+            // slot is its first edge's, mitcad#5746.)
+            slot.filter(|k| *k < count * ends.len())
+                .map(|k| group_of[k % count])
         };
         let mut places: Vec<NoticePlace> = walls
             .iter()
@@ -1694,7 +2809,7 @@ fn mitred<K: Kernel>(
             .collect();
         let named = places.clone();
         for k in walls.iter().filter_map(edge_of) {
-            for rule in &ends[k] {
+            for rule in &ends[0][k] {
                 if named.iter().all(|p| rule.places.contains(p)) {
                     places.extend(rule.places.iter().cloned());
                 }
@@ -1705,19 +2820,86 @@ fn mitred<K: Kernel>(
     // A flange on one edge without a Corner Gap of its own came here for a
     // wall beside its end (mitcad#2445): the Flange panel shows it no
     // Corner Gap, so its refusal says what it does show.
-    let advice = if d.boundaries.is_empty() && d.corner_gap.is_none() {
+    // Edges in several groups that meet none of each other (mitcad#4051):
+    // walls of two groups that run into each other are no corner a Corner
+    // Gap opens.
+    // One edge: also the slot route, naming the other wall (mitcad#5004).
+    let one_edge = d.boundaries.is_empty() && d.corner_gap.is_none();
+    let own = ctx.feature_name(ctx.uid);
+    let advice = if one_edge {
         WALL_CLEARS
+    } else if apart(edges.len(), &found) {
+        ". Edges that do not meet at a corner get walls of their own, which must clear each \
+         other: change the flange's angle, length or position, or put those edges in flanges of \
+         their own; where walls meet at a corner, a larger Corner Gap opens it."
     } else {
         ". Make the Corner Gap larger, or change the flange's angle, length or position so that \
          its walls clear each other at the corners."
     };
-    publish_placed(ctx, state, &rules, None, &meeting).map_err(|e| advised(e, advice))
+    publish_placed(ctx, state, &rules, None, &meeting).map_err(|e| {
+        if one_edge {
+            wall_clears(e, &own)
+        } else {
+            advised(e, advice)
+        }
+    })
 }
 
 /// What a flange on one edge whose wall passes into another wall of the
 /// sheet changes (mitcad#2445).
 pub(super) const WALL_CLEARS: &str = ". Flip the flange, or make it shorter or narrower (its \
      Length or Width), so that its wall clears the sheet's other walls.";
+
+/// The refusal of a flange on one edge named `own` whose wall meets
+/// another wall of the sheet, with what to change ([`WALL_CLEARS`],
+/// mitcad#2445). Where it passes through a wall of another feature, a tab
+/// may be meant to go through a slot (mitcad#5004): the slot is cut in
+/// that wall, named, before this flange, or drawn as a hole in this
+/// flange's profile, as walls that pass through each other are refused
+/// whatever a later feature cuts (mitcad#1409). Other refusals as they are.
+pub(super) fn wall_clears(e: String, own: &str) -> String {
+    if !e.contains("pass through each other") {
+        return advised(e, WALL_CLEARS);
+    }
+    let error = FeatureError::from_text(&e);
+    let advice = match other_wall(&error.message, own) {
+        Some(other) => format!(
+            ". Flip the flange, or make it shorter or narrower (its Length or Width), so that \
+             its wall clears the sheet's other walls. Where a tab goes through a slot, cut the \
+             slot in {other} before this flange, or draw the slot as a hole in this flange's \
+             profile (Edit Profile)."
+        ),
+        None => WALL_CLEARS.to_owned(),
+    };
+    error.suffixed(&advice).text()
+}
+
+/// The wall of another feature in a refusal of two walls that pass through
+/// each other (`sheet walls SheetFlange1 and SheetFlange3 pass through
+/// each other`, the walls named as the timeline shows them): the one that
+/// is no wall or bend of the feature named `own` (`own`, `own (wall 2)`,
+/// `own (bend)`). None when the text names no such pair, or both walls or
+/// neither are `own`'s.
+fn other_wall<'a>(message: &'a str, own: &str) -> Option<&'a str> {
+    // (The refusal's words, put together: no message of their own.)
+    let named = ["sheet", "walls "].join(" ");
+    let start = message.find(&named)? + named.len();
+    let end = start + message[start..].find("pass through each other")?;
+    let pair = message[start..end].strip_suffix(' ')?;
+    let owned = |wall: &str| {
+        wall.strip_prefix(own)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(" ("))
+    };
+    // (A name may hold " and " itself: each split is tried.)
+    pair.match_indices(" and ").find_map(|(at, and)| {
+        let (first, second) = (&pair[..at], &pair[at + and.len()..]);
+        match (owned(first), owned(second)) {
+            (true, false) => Some(second),
+            (false, true) => Some(first),
+            _ => None,
+        }
+    })
+}
 
 /// A refusal of walls that meet (the kernel's `pass through each other`
 /// or `touch over a face`) with `advice` after it; other refusals as they
@@ -1733,3 +2915,8 @@ pub(super) fn advised(e: String, advice: &str) -> String {
 #[cfg(test)]
 #[path = "flange_edges_tests.rs"]
 mod tests;
+
+// Edges that go on from each other in a line (mitcad#5746).
+#[cfg(test)]
+#[path = "flange_edges_line_5746_tests.rs"]
+mod line_5746_tests;

@@ -236,7 +236,7 @@ pub(crate) fn piece_at(p: &Piece, k: usize, value: f64) -> Option<PXZ> {
 }
 
 /// A chain from pieces (joined end to start).
-fn chain_of(pieces: &[Piece]) -> Vec<PV> {
+pub(crate) fn chain_of(pieces: &[Piece]) -> Vec<PV> {
     let mut out: Vec<PV> = Vec::new();
     for p in pieces {
         if (p.a[0] - p.b[0]).abs() < EPS && (p.a[1] - p.b[1]).abs() < EPS {
@@ -296,6 +296,49 @@ fn merge_lines(chain: Vec<PV>) -> Vec<PV> {
         out.push(v);
     }
     out
+}
+
+/// A chain not past the radius `x` into the part (GitHub
+/// mitcad/Mitcad#834): on the outside (`inside` false) nowhere below it, in
+/// a bore nowhere above it. The pieces past it are split where they cross
+/// it and the stretches beyond are replaced by lines along it, so that the
+/// tool runs along the limit there and leaves that diameter whole. The
+/// chain itself (the design) is not changed; a chain nowhere past the
+/// limit comes back as it is.
+pub(crate) fn along_x(chain: &[PV], inside: bool, x: f64) -> Vec<PV> {
+    let s = if inside { -1.0 } else { 1.0 };
+    let ps = pieces(chain);
+    if ps
+        .iter()
+        .all(|p| s * (p.a[0] - x) >= -EPS && s * (p.b[0] - x) >= -EPS)
+    {
+        return chain.to_vec();
+    }
+    let mut kept: Vec<Piece> = Vec::with_capacity(ps.len() + 2);
+    for p in ps {
+        // Split where it crosses the limit, so that each half is on one
+        // side of it (pieces are monotone in X).
+        let crosses = (p.a[0] - x) * (p.b[0] - x) < 0.0
+            && (p.a[0] - x).abs() > EPS
+            && (p.b[0] - x).abs() > EPS;
+        let halves = match crosses.then(|| piece_at(&p, 0, x)).flatten() {
+            Some(q) => vec![Piece { b: q, ..p }, Piece { a: q, ..p }],
+            None => vec![p],
+        };
+        for h in halves {
+            if s * ((h.a[0] + h.b[0]) / 2.0 - x) < -EPS {
+                kept.push(Piece {
+                    a: [x, h.a[1]],
+                    b: [x, h.b[1]],
+                    center: None,
+                    ccw: false,
+                });
+            } else {
+                kept.push(h);
+            }
+        }
+    }
+    chain_of(&kept)
 }
 
 /// The envelope a tool cutting towards the chuck can follow: on the

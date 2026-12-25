@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use super::ast::Expr;
 use super::eval::{EvalContext, EvalError, Lookup, Value};
-use super::format::{format_value, value_to_expression};
-use super::limits::{self, Bounds, LimitError, LimitExprs, Limited, ParamLimits};
+use super::format::{format_number, format_value, value_to_expression};
+use super::limits::{self, Bounds, LimitError, LimitExprs, Limited, ParamLimits, ParamType};
 use super::lookups::{ColumnError, TableColumn};
 use super::parser::ParseError;
 use super::units::{Quantity, Unit};
@@ -220,6 +220,32 @@ impl Parameter {
         }
     }
 
+    /// The value as the parameters table shows it (mitcad#2672): the number
+    /// in the parameter's unit without the unit, which the table's Unit
+    /// column says (`12.5`); a text parameter's text as it is.
+    pub fn formatted_number(&self, max_decimals: usize) -> String {
+        match &self.text {
+            Some(text) => text.clone(),
+            None => format_number(self.value_in_unit(), max_decimals),
+        }
+    }
+
+    /// The expression as the parameters table shows it (mitcad#2672): the
+    /// number alone when the expression is one literal in the parameter's
+    /// own unit (`10` of `10 mm` in a millimetre parameter), as the Unit
+    /// column says the unit; else the expression as written (`1 in`,
+    /// `w + 1 mm`, a bare `10`). Only shown: the expression itself is
+    /// kept as written, so it evaluates as before when the unit changes.
+    pub fn shown_expression(&self) -> String {
+        if self.is_text() {
+            return self.expression.clone();
+        }
+        Expr::parse(&self.expression)
+            .ok()
+            .and_then(|expr| expr.number_in_unit(&self.expression, self.unit))
+            .unwrap_or_else(|| self.expression.clone())
+    }
+
     /// The parameters this one's expression and limits reference, each
     /// once.
     pub fn dependencies(&self) -> &[ParamId] {
@@ -250,6 +276,14 @@ impl Parameter {
     /// units or texts, in the order written; None without `values`.
     pub fn allowed_values(&self) -> Option<&[Value]> {
         self.allowed.as_deref()
+    }
+
+    /// Its type (mitcad#2691): the one set explicitly, else the one its
+    /// unit and limits give ([`ParamType::derived`]).
+    pub fn value_type(&self) -> ParamType {
+        self.limits.value_type.unwrap_or_else(|| {
+            ParamType::derived(self.unit, self.limit_exprs.has_values(), self.bounds.step)
+        })
     }
 
     /// The names its limit expressions reference, each once.
@@ -499,6 +533,12 @@ impl TableError {
                 limit.describe(),
                 error.message()
             ),
+            // A type that does not fit (mitcad#2691): `Holes is in mm: a
+            // boolean has no unit.`
+            Self::Limit {
+                parameter,
+                error: LimitError::Type(mismatch),
+            } => format!("{parameter} {mismatch}."),
             _ => return None,
         })
     }
@@ -1225,6 +1265,11 @@ impl ParameterTable {
             parameter: def.name.to_owned(),
             error,
         };
+        // The type set on it fits its unit and values (mitcad#2691).
+        if let Some(value_type) = def.limits.value_type() {
+            limits::check_type(value_type, def.unit, def.limits.has_values())
+                .map_err(|mismatch| limit_error(LimitError::Type(mismatch)))?;
+        }
         // A text parameter (mitcad#664): its expression's text, no limits
         // but allowed values (mitcad#798).
         if def.unit.is_text() {

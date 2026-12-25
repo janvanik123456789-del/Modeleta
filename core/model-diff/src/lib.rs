@@ -106,10 +106,19 @@ pub struct ParameterState {
     pub kind: &'static str,
     /// The feature whose dimension a model parameter is.
     pub owner: Option<FeatureUid>,
-    pub favorite: bool,
+    /// On the design's form (mitcad#2691; a favourite before it).
+    pub published: bool,
+    /// Its type (mitcad#2691): `number`, `integer`, `boolean`, `choice`
+    /// or `text`.
+    #[serde(rename = "type")]
+    pub value_type: &'static str,
     /// A user parameter's group (mitcad#2180); `""` for none.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub group: String,
+    /// Its other form properties (mitcad#2691): label, help, widget,
+    /// value labels and pictures, condition and formula; compared only.
+    #[serde(skip)]
+    pub form: mitcad_model::parameter_forms::FieldProperties,
 }
 
 /// A parameter that differs.
@@ -127,7 +136,7 @@ pub struct ParameterChange {
     pub from: Option<ParameterState>,
     pub to: Option<ParameterState>,
     /// What differs: `name`, `expression`, `unit`, `value`, `comment`,
-    /// `kind`, `owner`, `favorite`, `group`.
+    /// `kind`, `owner`, `published`, `type`, `group`, `form`.
     pub fields: Vec<&'static str>,
     pub text: String,
 }
@@ -552,12 +561,21 @@ impl<'a> Side<'a> {
                     comment: p.comment().to_owned(),
                     kind: p.kind().as_str(),
                     owner: parameters.owner(p.id()),
-                    favorite: state.favorites.contains(&p.id()),
+                    published: state.is_published(p.id()),
+                    value_type: p.value_type().as_str(),
                     group: state
                         .parameter_groups
                         .group_of(p.id())
                         .unwrap_or_default()
                         .to_owned(),
+                    form: state
+                        .parameter_forms
+                        .get(&p.id())
+                        .map(|form| mitcad_model::parameter_forms::FieldProperties {
+                            published: None,
+                            ..form.clone()
+                        })
+                        .unwrap_or_default(),
                 },
             })
             .collect();
@@ -818,11 +836,17 @@ fn parameter_changes(
                 if x.owner != y.owner {
                     fields.push("owner");
                 }
-                if x.favorite != y.favorite {
-                    fields.push("favorite");
+                if x.published != y.published {
+                    fields.push("published");
+                }
+                if x.value_type != y.value_type {
+                    fields.push("type");
                 }
                 if x.group != y.group {
                     fields.push("group");
+                }
+                if x.form != y.form {
+                    fields.push("form");
                 }
                 if fields.is_empty() {
                     continue;
@@ -862,6 +886,8 @@ struct Feature {
     visible: Option<bool>,
     /// How large a construction plane or axis is drawn (mitcad#1748).
     display_size: Option<f64>,
+    /// Drawn at a size on the screen (Keep Screen Size, mitcad#4634).
+    screen_size: bool,
     /// Its definition in the file form without `type`: parameters by name
     /// (through `rename`), B-rep data by SHA-256 and size.
     def: Value,
@@ -904,6 +930,7 @@ fn features(state: &DocState, rename: &dyn Fn(String) -> String) -> Vec<Feature>
                 component: entry.component,
                 visible: state.feature_visibility.get(&entry.uid).copied(),
                 display_size: state.datum_display_sizes.get(&entry.uid).copied(),
+                screen_size: state.datum_screen_sizes.contains(&entry.uid),
                 def: value,
             }
         })
@@ -997,6 +1024,13 @@ fn feature_changes(a: &Side, b: &Side, xs: &[Feature], ys: &[Feature]) -> Vec<Fe
                         "display_size",
                         json!(x.display_size),
                         json!(y.display_size),
+                    ));
+                }
+                if x.screen_size != y.screen_size {
+                    fields.push(field_change(
+                        "screen_size",
+                        json!(x.screen_size),
+                        json!(y.screen_size),
                     ));
                 }
                 let mut sketch = None;
@@ -1527,12 +1561,16 @@ fn body_changes(a: &DocState, b: &DocState) -> Vec<ItemChange> {
                                    "appearance": attributes.appearance,
                                    "face_appearances": attributes.face_appearances,
                                    "print_bed_face": attributes.print_bed_face,
+                                   // A print orientation's direction (mitcad#2910).
+                                   "print_down": attributes.print_down.map(|down| down.0),
                                    // Bindings (mitcad#800).
                                    "appearance_expr": attributes.appearance_expr,
                                    "material_expr": attributes.material_expr,
                                    "visible_when": attributes.visible_when,
                                    "face_appearance_exprs": attributes.face_appearance_exprs,
-                                   "transparent": attributes.transparent});
+                                   "transparent": attributes.transparent,
+                                   // A grain direction (mitcad#4366).
+                                   "grain": attributes.grain.map(|grain| grain.0)});
                 (uid, name, value)
             })
             .collect()

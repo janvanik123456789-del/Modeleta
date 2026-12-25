@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Data exchange tests: round trips through STEP, IGES, STL and OBJ.
-// Usage: test_geometry_io <directory for the test files>
+// Usage: test_geometry_base geometry_io [<directory for the test files> [<group>]]
+// (the groups: kIoCases at the end; one ctest geometry.io.<group> each).
 
 #include "mitcad/io/exchange.hpp"
 #include "mitcad/io/face_mesh.hpp"
@@ -8,6 +9,7 @@
 #include "mitcad/io/mesh_store.hpp"
 
 #include "../../tests/step_null_face_bound.hpp"
+#include "../src/step_names.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -41,6 +43,8 @@
 #include <BRepMesh_Context.hxx>
 #include <BRepMesh_FaceChecker.hxx>
 #include <BRepMesh_MeshAlgoFactory.hxx>
+#include <BRepMesh_ShapeTool.hxx>
+#include <BRepBuilderAPI_Transform.hxx>
 #include <BRepPrimAPI_MakePrism.hxx>
 #include <BRepTools.hxx>
 #include <BRepBndLib.hxx>
@@ -105,6 +109,9 @@
 #include <XCAFDoc_ShapeTool.hxx>
 #include <gp_Ax1.hxx>
 #include <gp_Dir.hxx>
+
+#include "bundled_test.hpp"
+#include "test_time_scale.hpp"
 
 // windows.h (which OCCT headers such as Message_ProgressIndicator.hxx may
 // bring in on Windows) defines near and far as empty macros, which would
@@ -664,6 +671,8 @@ std::vector<std::string> names_read_from_raw_bytes(const std::string& path,
 void test_step_name_code_pages(const std::string& dir) {
   // Names written as raw bytes (mitcad#1002). Each string literal below is
   // split where a hexadecimal escape would take the next character in.
+  // No language: the environment's would decide ties (mitcad#5274).
+  mitcad::io::set_step_name_language("");
 
   // GBK, UTF-8 and ASCII in one file: the UTF-8 name is read as UTF-8, the
   // one that is not UTF-8 as GBK, the first code page that decodes it.
@@ -691,8 +700,10 @@ void test_step_name_code_pages(const std::string& dir) {
     CHECK(shift_jis[1] == "\xE9\x83\xA8\xE5\x93\x81\xE8\xA1\xA8");
   }
 
-  // CP1252: GBK decodes only the second name and Shift-JIS only the first,
-  // CP1252 both, so it decodes the most.
+  // CP1252: GBK decodes neither name (the first's second byte is a digit,
+  // the second puts a character between two letters) and Shift-JIS only
+  // the first; CP1252 and CP1250 decode both with one letter foreign to
+  // their languages (Ø to German, Ř to German), and CP1252 is the earlier.
   const std::vector<std::string> cp1252 = names_read_from_raw_bytes(
       dir + "/names-cp1252.step", {"\xD8" "20 Rohr", "Gr\xF6\xDF" "e"});
   CHECK(cp1252.size() == 2);
@@ -700,6 +711,135 @@ void test_step_name_code_pages(const std::string& dir) {
     CHECK(cp1252[0] == "\xC3\x98" "20 Rohr");
     CHECK(cp1252[1] == "Gr\xC3\xB6\xC3\x9F" "e");
   }
+}
+
+// A STEP text with one product per name (raw bytes), recoded for
+// `language` (mitcad#5274).
+std::string recoded_names(const std::vector<std::string>& names, const std::string& language,
+                          mitcad::io::detail::StepNameRecoding& recoding) {
+  std::string text = "ISO-10303-21;\nHEADER;\nFILE_NAME('names.step','',(''),(''),'','','');\nENDSEC;\nDATA;\n";
+  for (std::size_t i = 0; i < names.size(); ++i) {
+    text += "#" + std::to_string(i + 1) + "=PRODUCT('" + names[i] + "','',$,());\n";
+  }
+  text += "ENDSEC;\nEND-ISO-10303-21;\n";
+  recoding = mitcad::io::detail::recode_step_names(text, language);
+  return text;
+}
+
+bool contains(const std::string& text, const std::string& part) {
+  return text.find(part) != std::string::npos;
+}
+
+void test_step_name_recoding() {
+  // The code page of names written as raw bytes (mitcad#5274), chosen by
+  // recode_step_names with and without the user's language. Each string
+  // literal below is split where a hexadecimal escape would take the next
+  // character in.
+  using mitcad::io::detail::describe;
+  mitcad::io::detail::StepNameRecoding recoding;
+
+  // Hungarian names in CP1250 (Zsámoly, Lépcső, Fűrész): GBK and
+  // Shift-JIS put a character between two letters; CP1252 reads á, é, õ and
+  // û, letters of no one of its languages, CP1250 Hungarian ones; with any
+  // language or none.
+  const std::vector<std::string> hungarian{"Zs\xE1" "moly", "L\xE9" "pcs\xF5", "F\xFB" "r\xE9" "sz"};
+  for (const char* language : {"", "hu_HU.UTF-8", "hu-HU", "de_DE.UTF-8", "zh_CN"}) {
+    const std::string text = recoded_names(hungarian, language, recoding);
+    CHECK(recoding.code_page == "CP1250");
+    CHECK(recoding.decoded == 3);
+    CHECK(contains(text, "'Zs\\X2\\00E1\\X0\\moly'"));
+    CHECK(contains(text, "'L\\X2\\00E9\\X0\\pcs\\X2\\0151\\X0\\'"));
+    CHECK(contains(text, "'F\\X2\\0171\\X0\\r\\X2\\00E9\\X0\\sz'"));
+    CHECK(describe(recoding) == "STEP names: CP1250 (3 of 4 names not ASCII)");
+  }
+
+  // A name both pages read as one language's ("Tõr", Portuguese, or "Tőr",
+  // Hungarian): the earlier page, unless the language names the other.
+  recoded_names({"T\xF5" "r"}, "", recoding);
+  CHECK(recoding.code_page == "CP1252");
+  for (const char* language : {"hu", "hu_HU.ISO-8859-2", "sr-Latn-RS", "sr_RS@latin", "pl_PL"}) {
+    const std::string text = recoded_names({"T\xF5" "r"}, language, recoding);
+    CHECK(recoding.code_page == "CP1250");
+    CHECK(contains(text, "'T\\X2\\0151\\X0\\r'"));
+  }
+
+  // Polish in ISO 8859-2 (Śląsk): CP1252 and CP1250 put a symbol between
+  // two letters ("¦l±sk").
+  {
+    const std::string text = recoded_names({"\xA6" "l\xB1" "sk"}, "", recoding);
+    CHECK(recoding.code_page == "ISO-8859-2");
+    CHECK(contains(text, "'\\X2\\015A\\X0\\l\\X2\\0105\\X0\\sk'"));
+  }
+
+  // Russian in CP1251 (Деталь) with the language.
+  {
+    const std::string text = recoded_names({"\xC4\xE5\xF2\xE0\xEB\xFC"}, "ru_RU.UTF-8", recoding);
+    CHECK(recoding.code_page == "CP1251");
+    CHECK(contains(text, "'\\X2\\0414043504420430043B044C\\X0\\'"));
+  }
+
+  // A Chinese name in GBK, whatever the language: no single-byte page
+  // reads it without symbols among letters.
+  for (const char* language : {"", "hu_HU", "de_DE", "zh_CN", "ja_JP"}) {
+    const std::string text = recoded_names({"\xB4\xF3\xCD\xB7\xB5\xE6\xC6\xAC" "-1.5"}, language, recoding);
+    CHECK(recoding.code_page == "GBK");
+    CHECK(contains(text, "'\\X2\\5927593457AB7247\\X0\\-1.5'"));
+  }
+
+  // Japanese names in Shift-JIS (half-width katakana before a hyphen is no
+  // GBK), whatever the language.
+  for (const char* language : {"", "hu_HU", "de_DE", "ja_JP"}) {
+    const std::string text =
+        recoded_names({"\xC5\xAF\xC4" "-M6", "\x95\x94\x95\x69\x95\x5C"}, language, recoding);
+    CHECK(recoding.code_page == "Shift-JIS");
+    CHECK(recoding.decoded == 2);
+    CHECK(contains(text, "'\\X2\\FF85FF6FFF84\\X0\\-M6'"));
+    CHECK(contains(text, "'\\X2\\90E854C18868\\X0\\'"));
+  }
+
+  // German names in CP1252 without a language or with a Western one.
+  for (const char* language : {"", "de_DE.UTF-8", "en-US"}) {
+    const std::string text = recoded_names({"\xD8" "20 Rohr", "Gr\xF6\xDF" "e"}, language, recoding);
+    CHECK(recoding.code_page == "CP1252");
+    CHECK(contains(text, "'\\X2\\00D8\\X0\\20 Rohr'"));
+    CHECK(contains(text, "'Gr\\X2\\00F600DF\\X0\\e'"));
+  }
+
+  // Files in UTF-8 and in STEP's escapes are kept as they are.
+  for (const char* language : {"", "hu_HU"}) {
+    std::string original = recoded_names({"Gr\xC3\xB6\xC3\x9F" "e"}, "", recoding);
+    const std::string utf8 = recoded_names({"Gr\xC3\xB6\xC3\x9F" "e"}, language, recoding);
+    CHECK(utf8 == original);
+    CHECK(recoding.code_page == "UTF-8");
+    CHECK(recoding.utf8 == 1);
+    CHECK(recoding.decoded == 0);
+    CHECK(describe(recoding) == "STEP names: UTF-8 (1 of 2 names not ASCII)");
+
+    original = recoded_names({"Gr\\X2\\00F600DF\\X0\\e", "\\S\\D"}, "", recoding);
+    const std::string escaped = recoded_names({"Gr\\X2\\00F600DF\\X0\\e", "\\S\\D"}, language, recoding);
+    CHECK(escaped == original);
+    CHECK(contains(escaped, "'Gr\\X2\\00F600DF\\X0\\e'"));
+    CHECK(recoding.code_page == "UTF-8");
+    CHECK(recoding.not_ascii == 0);
+    CHECK(recoding.decoded == 0);
+  }
+}
+
+void test_step_name_central_european(const std::string& dir) {
+  // A file of Hungarian names in CP1250 (mitcad#5274) reads them right
+  // with the Hungarian language and without a language.
+  for (const char* language : {"", "hu_HU.UTF-8"}) {
+    mitcad::io::set_step_name_language(language);
+    const std::vector<std::string> names = names_read_from_raw_bytes(
+        dir + "/names-cp1250.step", {"Zs\xE1" "moly", "L\xE9" "pcs\xF5", "F\xFB" "r\xE9" "sz"});
+    CHECK(names.size() == 3);
+    if (names.size() == 3) {
+      CHECK(names[0] == "Zs\xC3\xA1" "moly");
+      CHECK(names[1] == "L\xC3\xA9" "pcs\xC5\x91");
+      CHECK(names[2] == "F\xC5\xB1" "r\xC3\xA9" "sz");
+    }
+  }
+  mitcad::io::set_step_name_language("");
 }
 
 void test_step_null_face_bound(const std::string& dir) {
@@ -1834,7 +1974,8 @@ void test_abandoned_face() {
   std::printf("Endless face stopped: %.2f s; %s\n", seconds, report.line().c_str());
   CHECK(!done);
   CHECK(state.entered);
-  CHECK(seconds < mitcad::io::kMeshAbandonSeconds + 3.0);
+  CHECK(mitcad::test_time::within(seconds, mitcad::io::kMeshAbandonSeconds + 3.0,
+                                  "stopping the endless face's meshing"));
   CHECK(report.abandoned == 1);
   CHECK(report.line().find("; abandoned 1") != std::string::npos);
   // Its worker counts in the process's abandoned faces until it ends
@@ -1880,6 +2021,70 @@ void test_abandoned_face() {
   CHECK(mitcad::io::has_triangulation(plain));
   CHECK(plainReport.abandoned == 0 && plainReport.meshed == 3);
   CHECK(face_triangles(plain) == face_triangles(again));
+}
+
+// A meshing whose range is never stopped while a face's triangulation does
+// not end, with a time for each face (MeshOptions::face_seconds,
+// mitcad#3031: GitHub #1066's preview waited 78 s for such a face): it
+// returns as not stopped soon after that time, the face given up (counted
+// as overdue, not as abandoned) and left without a triangulation, the
+// other faces meshed. Once it ends, the face writes nothing into the shape.
+void test_overdue_face() {
+  mitcad::io::MeshOptions view{0.01, 5.0 * std::atan(1.0) / 45.0, false, 20000, false, false};
+  view.face_seconds = 0.5;
+  EndlessState state;
+  mitcad::io::use_face_algorithms_for_tests(new EndlessCylinders(state));
+  const TopoDS_Shape cylinder = BRepPrimAPI_MakeCylinder(10.0, 30.0).Shape();
+  const occ::handle<StopWhenStuck> never = new StopWhenStuck(state, 1000);
+  mitcad::io::MeshReport report;
+  const std::size_t abandonedBefore = mitcad::io::abandoned_faces();
+  const auto start = std::chrono::steady_clock::now();
+  const bool done = mitcad::io::mesh_in_place(cylinder, view, never->Start(), &report);
+  const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  std::printf("Endless face given up: %.2f s; %s\n", seconds, report.line().c_str());
+  CHECK(done);
+  CHECK(state.entered);
+  CHECK(mitcad::test_time::within(seconds, view.face_seconds + 3.0, "giving up the endless face"));
+  CHECK(report.overdue == 1);
+  CHECK(report.abandoned == 0);
+  CHECK(report.line().find("; overdue 1") != std::string::npos);
+  CHECK(mitcad::io::abandoned_faces() == abandonedBefore + 1);
+  int planes = 0;
+  TopoDS_Face round;
+  for (TopExp_Explorer it(cylinder, TopAbs_FACE); it.More(); it.Next()) {
+    const TopoDS_Face& face = TopoDS::Face(it.Current());
+    TopLoc_Location location;
+    if (BRepAdaptor_Surface(face, false).GetType() == GeomAbs_Cylinder) {
+      round = face;
+      CHECK(BRep_Tool::Triangulation(face, location).IsNull());
+    } else {
+      planes += BRep_Tool::Triangulation(face, location).IsNull() ? 0 : 1;
+    }
+  }
+  CHECK(planes == 2);
+  CHECK(!mitcad::io::has_triangulation(cylinder));
+  mitcad::io::use_face_algorithms_for_tests(occ::handle<IMeshTools_MeshAlgoFactory>());
+
+  state.release = true;
+  for (int i = 0; i < 2000 && !state.returned; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  CHECK(state.returned);
+  for (int i = 0; i < 2000 && mitcad::io::abandoned_faces() != abandonedBefore; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  CHECK(mitcad::io::abandoned_faces() == abandonedBefore);
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  TopLoc_Location location;
+  CHECK(!round.IsNull() && BRep_Tool::Triangulation(round, location).IsNull());
+
+  // Faces that end within their time are not affected: the same cylinder
+  // meshed whole, nothing overdue.
+  const TopoDS_Shape again = BRepPrimAPI_MakeCylinder(10.0, 30.0).Shape();
+  mitcad::io::MeshReport againReport;
+  CHECK(mitcad::io::mesh_in_place(again, view, never->Start(), &againReport));
+  CHECK(mitcad::io::has_triangulation(again));
+  CHECK(againReport.overdue == 0 && againReport.abandoned == 0);
 }
 
 // A stand-in for a face's triangulation that throws what OCCT's own
@@ -2160,7 +2365,10 @@ void test_rectangular_planes() {
 // for the faces and the edges that bound them; a cylinder of centimetres, and
 // a small bore through the large one with its edges, mesh as without the
 // bound. Meshed in place again, the triangulations are kept. Counts, not
-// times.
+// times. Four groups (mitcad#2892: the three parts in one process needed
+// about 3.7 GB at their peak; mitcad#2920: the floors and the counts alone
+// as much): the floors and the tank's counts here, the cone's counts, the
+// small faces and the meshing in place in the cases after it.
 void test_building_scale_round_faces() {
   using mitcad::io::MeshOptions;
   const MeshOptions view{0.01, 5.0 * std::atan(1.0) / 45.0, false, 20000, false, false};
@@ -2191,10 +2399,19 @@ void test_building_scale_round_faces() {
   }
   CHECK(round == 2);
 
-  // The tank and the cone in the view: far fewer triangles on the round
-  // faces and on the flat ends, whose triangles are their edges' too.
-  const auto tank_bounded = face_triangles(mitcad::io::triangulate(tank, view));
-  const auto tank_plain = face_triangles(mitcad::io::triangulate(tank, unlimited));
+  // The tank in the view: far fewer triangles on the round face and on the
+  // flat ends, whose triangles are their edges' too. Each meshing's faces
+  // and top circle counted from the one copy, which goes before the other
+  // meshing (the cone's counts: test_building_scale_cone_faces).
+  int tank_turn = 0;
+  int tank_plain_turn = 0;
+  const auto tank_counts = [&tank](const MeshOptions& options, int& turn) {
+    const TopoDS_Shape meshed = mitcad::io::triangulate(tank, options);
+    turn = circle_points(meshed);
+    return face_triangles(meshed);
+  };
+  const auto tank_bounded = tank_counts(view, tank_turn);
+  const auto tank_plain = tank_counts(unlimited, tank_plain_turn);
   CHECK(tank_bounded.size() == tank_plain.size());
   for (std::size_t i = 0; i < tank_bounded.size() && i < tank_plain.size(); ++i) {
     std::printf("Tank face %zu: %d triangles, %d without the bound\n", i, tank_bounded[i].second,
@@ -2205,11 +2422,28 @@ void test_building_scale_round_faces() {
       CHECK(tank_bounded[i].second <= 3000);
     }
   }
-  const int tank_turn = circle_points(mitcad::io::triangulate(tank, view));
-  const int tank_plain_turn = circle_points(mitcad::io::triangulate(tank, unlimited));
   std::printf("Tank's top circle: %d points, %d without the bound\n", tank_turn, tank_plain_turn);
   CHECK(tank_turn > 400 && tank_turn <= 1200);
   CHECK(tank_plain_turn >= 1500);
+}
+
+// The cone of test_building_scale_round_faces (6.8 m radius at its base,
+// 5 m tall) in the view: far fewer triangles on the round face. A group of
+// its own at 0.02 mm (mitcad#2920): without the bound, BRepMesh's grid on
+// the cone steps round it at the deviation asked for at a radius of 6.8 m,
+// and each of the grid's points goes in among the base circle's one by one;
+// at 0.01 mm (240 000 triangles, ten times the bound's 25 000) the group
+// it was in took about 3.7 GB and 40 s on one core, about twice the points
+// of 0.02 mm, at which the bound's floor (0.134 mm) still meshes the face
+// with about a fifth of the triangles. With the bound the round face meshes
+// at its floor at either deviation; the tank's meshing without the bound is light
+// (building_scale_small_faces meshes it so).
+void test_building_scale_cone_faces() {
+  using mitcad::io::MeshOptions;
+  const MeshOptions view{0.02, 5.0 * std::atan(1.0) / 45.0, false, 20000, false, false};
+  MeshOptions unlimited = view;
+  unlimited.face_triangles = 0;
+  const TopoDS_Shape roof = BRepPrimAPI_MakeCone(6800.0, 0.0, 5000.0).Shape();
   const auto roof_bounded = face_triangles(mitcad::io::triangulate(roof, view));
   const auto roof_plain = face_triangles(mitcad::io::triangulate(roof, unlimited));
   CHECK(roof_bounded.size() == roof_plain.size());
@@ -2222,14 +2456,28 @@ void test_building_scale_round_faces() {
       CHECK(roof_bounded[i].second * 3 < roof_plain[i].second);
     }
   }
+}
 
-  // Small ones: as without the bound, also a bore of 50 mm through the
-  // tank, whose edges lie on the large cylinder too.
+// A bore of 50 mm along x through the middle height of the tank of
+// test_building_scale_round_faces (5 m radius, 20 m tall), 1 m beyond it
+// at each end.
+TopoDS_Shape building_scale_bore() {
+  return BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(-6000.0, 0.0, 10000.0), gp::DX()), 50.0, 12000.0).Shape();
+}
+
+// Small round faces beside building-scale ones (test_building_scale_round_faces):
+// a can meshed as without the bound, also a bore of 50 mm through the
+// tank, whose edges lie on the large cylinder too.
+void test_building_scale_small_faces() {
+  using mitcad::io::MeshOptions;
+  const MeshOptions view{0.01, 5.0 * std::atan(1.0) / 45.0, false, 20000, false, false};
+  MeshOptions unlimited = view;
+  unlimited.face_triangles = 0;
+  const TopoDS_Shape tank = BRepPrimAPI_MakeCylinder(5000.0, 20000.0).Shape();
+  const TopoDS_Shape can = BRepPrimAPI_MakeCylinder(50.0, 100.0).Shape();
   CHECK(face_triangles(mitcad::io::triangulate(can, view)) ==
         face_triangles(mitcad::io::triangulate(can, unlimited)));
-  const TopoDS_Shape bore =
-      BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(-6000.0, 0.0, 10000.0), gp::DX()), 50.0, 12000.0).Shape();
-  const TopoDS_Shape drilled = BRepAlgoAPI_Cut(tank, bore).Shape();
+  const TopoDS_Shape drilled = BRepAlgoAPI_Cut(tank, building_scale_bore()).Shape();
   const auto bores = [](const TopoDS_Shape& meshed) {
     std::vector<int> counts;
     for (TopExp_Explorer it(meshed, TopAbs_FACE); it.More(); it.Next()) {
@@ -2246,14 +2494,22 @@ void test_building_scale_round_faces() {
   const std::vector<int> bore_bounded = bores(mitcad::io::triangulate(drilled, view));
   CHECK(!bore_bounded.empty());
   CHECK(bore_bounded == bores(mitcad::io::triangulate(drilled, unlimited)));
+}
 
-  // Meshed in place twice (the view's meshes on the model's thread, then
-  // the view's own check): the coarser edges meet the bound again, and
-  // every triangulation is kept.
-  const std::vector<TopoDS_Shape> shown{BRepPrimAPI_MakeCylinder(5000.0, 20000.0).Shape(),
-                                        BRepPrimAPI_MakeCone(6800.0, 0.0, 5000.0).Shape(),
-                                        BRepAlgoAPI_Cut(tank, bore).Shape()};
-  for (const TopoDS_Shape& made : shown) {
+// The building-scale shapes of test_building_scale_round_faces meshed in
+// place twice (the view's meshes on the model's thread, then the view's own
+// check): the coarser edges meet the bound again, and every triangulation
+// is kept. One shape and its triangulations at a time.
+void test_building_scale_meshed_in_place() {
+  using mitcad::io::MeshOptions;
+  const MeshOptions view{0.01, 5.0 * std::atan(1.0) / 45.0, false, 20000, false, false};
+  using Maker = TopoDS_Shape (*)();
+  const Maker makers[] = {
+      [] { return BRepPrimAPI_MakeCylinder(5000.0, 20000.0).Shape(); },
+      [] { return BRepPrimAPI_MakeCone(6800.0, 0.0, 5000.0).Shape(); },
+      [] { return BRepAlgoAPI_Cut(BRepPrimAPI_MakeCylinder(5000.0, 20000.0).Shape(), building_scale_bore()).Shape(); }};
+  for (const Maker make : makers) {
+    const TopoDS_Shape made = make();
     CHECK(mitcad::io::mesh_in_place(made, view));
     CHECK(mitcad::io::has_triangulation(made));
     const auto first = triangulation_pointers(made);
@@ -2926,6 +3182,81 @@ void test_close_wires() {
   }
 }
 
+// Two edges of one wire closer than their chords sag (mitcad#2954): a ring
+// 0.18 µm wide (the helmet's) opened by a slanted slot, so that its outer
+// arc (radius 3.234579, from 0.3 to 2 pi - 0.3 radians) and its inner arc
+// (0.18 µm smaller, from 0.37 to 2 pi - 0.37) are edges of the plane's one
+// wire, joined by two short lines, nowhere touching; extruded 1 mm. The
+// arcs span different angles, so their polygons' points do not line up and
+// the chords of one cross the other's at less than the 5 degrees BRepMesh's
+// check of a wire's own crossings passes over: the plane was left without a
+// triangulation. Its arcs are cut finely enough that they do not cross:
+// every face is triangulated at Low, Medium and High, in the exports' mesh
+// and in the 3D view's, and the mesh is closed.
+TopoDS_Shape slotted_ring() {
+  const double kTwoPi = 8.0 * std::atan(1.0);
+  const double outer = 3.234579;
+  const double inner = outer - 1.8e-4;
+  const gp_Ax2 axis(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 0.0, 1.0));
+  const gp_Circ big(axis, outer);
+  const gp_Circ small(axis, inner);
+  const auto at = [](double radius, double angle) {
+    return gp_Pnt(radius * std::cos(angle), radius * std::sin(angle), 0.0);
+  };
+  BRepBuilderAPI_MakeWire wire;
+  wire.Add(BRepBuilderAPI_MakeEdge(big, 0.3, kTwoPi - 0.3).Edge());
+  wire.Add(BRepBuilderAPI_MakeEdge(at(outer, kTwoPi - 0.3), at(inner, kTwoPi - 0.37)).Edge());
+  wire.Add(BRepBuilderAPI_MakeEdge(small, 0.37, kTwoPi - 0.37).Edge());
+  wire.Add(BRepBuilderAPI_MakeEdge(at(inner, 0.37), at(outer, 0.3)).Edge());
+  const TopoDS_Face face = BRepBuilderAPI_MakeFace(wire.Wire(), true).Face();
+  return BRepPrimAPI_MakePrism(face, gp_Vec(0.0, 0.0, 1.0)).Shape();
+}
+
+void test_close_edges_of_one_wire() {
+  using mitcad::io::MeshOptions;
+  using mitcad::io::Refinement;
+  const TopoDS_Shape shape = slotted_ring();
+  // The ring's two planes (the slot's walls are planes too, but 0.2 mm
+  // wide), each of one wire of its four edges.
+  int planes = 0;
+  for (TopExp_Explorer it(shape, TopAbs_FACE); it.More(); it.Next()) {
+    if (BRepAdaptor_Surface(TopoDS::Face(it.Current()), false).GetType() == GeomAbs_Plane &&
+        area(it.Current()) < 0.004) {
+      ++planes;
+      CHECK(count(it.Current(), TopAbs_WIRE) == 1);
+      CHECK(count(it.Current(), TopAbs_EDGE) == 4);
+    }
+  }
+  CHECK(planes == 2);
+  for (const Refinement refinement : {Refinement::Low, Refinement::Medium, Refinement::High}) {
+    const MeshOptions options = MeshOptions::from(refinement);
+    std::string error;
+    mitcad::io::IndexedMesh mesh;
+    try {
+      mesh = mitcad::io::indexed_mesh(shape, options);
+    } catch (const mitcad::io::Error& failure) {
+      error = failure.what();
+    }
+    std::fprintf(stderr, "slotted ring at %.3g mm: %zu triangles %s\n", options.linear_deflection,
+                 mesh.triangles.size(), error.c_str());
+    CHECK(error.empty());
+    CHECK(closed(mesh));
+    bool faces_meshed = true;
+    try {
+      const mitcad::io::FaceMeshes faces = mitcad::io::face_meshes(shape, options);
+      NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> all;
+      TopExp::MapShapes(shape, TopAbs_FACE, all);
+      faces_meshed = faces.face_triangles.size() == static_cast<std::size_t>(all.Extent()) &&
+                     std::all_of(faces.face_triangles.begin(), faces.face_triangles.end(),
+                                 [](std::uint32_t triangles) { return triangles > 0; });
+    } catch (const mitcad::io::Error& failure) {
+      std::fprintf(stderr, "slotted ring face meshes: %s\n", failure.what());
+      faces_meshed = false;
+    }
+    CHECK(faces_meshed);
+  }
+}
+
 // A face a meshing leaves without a triangulation is named in the error
 // (mitcad#1568): its index among the shape's faces and its surface's kind.
 void test_untriangulated_face_named() {
@@ -2997,6 +3328,36 @@ void test_obj(const std::string& dir) {
   if (plain.size() == 2 && sized.size() == 2 && read.size() == 2) {
     CHECK(near(bbox(plain[1].shape).max[0], bbox(read[1].shape).max[0] / 10.0, 1e-4));
     CHECK(same_box(bbox(sized[1].shape), bbox(read[1].shape), 1e-3));
+  }
+  // Bodies of one colour read back without faces of their own colour.
+  for (const Body& body : read) {
+    CHECK(body.face_colors.empty());
+  }
+  // A face of its own colour (mitcad#3837: Print Regions' colours): a grey
+  // block whose top is green is written with a material for each colour and
+  // reads back as one grey body with its top a green face.
+  const Color grey{0.5, 0.5, 0.5};
+  const Color green{0.0, 1.0, 0.0};
+  const Body colored{
+      "Block", BRepPrimAPI_MakeBox(10.0, 20.0, 30.0).Shape(), grey, {}, {mitcad::io::FaceColor{5, green}}};
+  const std::string colored_path = dir + "/face-colors.obj";
+  mitcad::io::write_obj(colored_path, {colored}, {mesh, mitcad::io::LengthUnit::Millimeter});
+  const std::vector<Body> back = mitcad::io::read_obj(colored_path);
+  CHECK(back.size() == 1);
+  if (back.size() == 1) {
+    CHECK(same_color(back[0].color, grey, 1e-2));
+    NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> faces;
+    TopExp::MapShapes(back[0].shape, TopAbs_FACE, faces);
+    std::size_t greens = 0;
+    for (const mitcad::io::FaceColor& face : back[0].face_colors) {
+      CHECK(same_color(face.color, green, 1e-2));
+      if (face.face < static_cast<std::size_t>(faces.Extent())) {
+        const Box top = bbox(faces(static_cast<int>(face.face) + 1));
+        CHECK(near(top.min[2], 30.0, 1e-3) && near(top.max[2], 30.0, 1e-3));
+        ++greens;
+      }
+    }
+    CHECK(greens == 1);
   }
 }
 
@@ -3305,52 +3666,700 @@ void test_face_colors(const std::string& dir) {
   }
 }
 
+// A design of its own bodies only, as a component tree (mitcad#2861): two
+// separate solids (the first red with a green top face, the second blue)
+// are one top-level product holding both solids directly, without an
+// assembly usage, in AP214 and AP242, named after the file; read back,
+// the two bodies with their names, colours, the face colour and their
+// places. In a coordinate system's frame (each body at the same placement,
+// a quarter turn about z and 100 mm along x) they are moved within the
+// same product, their shapes as they were. One solid is one product named
+// after it, also when moved. A sheet beside a solid shares the part
+// (mitcad#2897), and so does a body of two solids, read back as one body
+// (mitcad#2958), also alone. Two bodies of the same name are a top-level
+// product each (read back apart); a component's part of two bodies of
+// the same name still gives a body per solid.
+void test_step_tree_design_bodies(const std::string& dir) {
+  using mitcad::io::Placement;
+  using mitcad::io::StepTree;
+  const TopoDS_Shape left = BRepPrimAPI_MakeBox(10.0, 10.0, 10.0).Shape();
+  const TopoDS_Shape right = BRepPrimAPI_MakeBox(gp_Pnt(20.0, 0.0, 0.0), 10.0, 10.0, 5.0).Shape();
+  const Box left_box = bbox(left);
+  const Box right_box = bbox(right);
+  const Color red{1.0, 0.0, 0.0};
+  const Color blue{0.0, 0.0, 1.0};
+  const Color green{0.0, 1.0, 0.0};
+  const std::size_t top = 5;
+  const gp_Pnt top_center = face_center(left, top);
+  Placement frame;
+  frame.rotation = {{{0.0, -1.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}}};
+  frame.translation = {100.0, 0.0, 0.0};
+  const gp_Trsf frame_trsf = transformation(frame);
+  const auto moved_box = [&frame_trsf](const TopoDS_Shape& shape) {
+    return bbox(shape.Moved(TopLoc_Location(frame_trsf)));
+  };
+  const auto design = [&](const std::vector<Body>& bodies) {
+    StepTree tree;
+    tree.definitions.resize(1);
+    tree.definitions[0].bodies = bodies;
+    return tree;
+  };
+  const auto count = [](const std::string& text, const std::string& what) {
+    std::size_t n = 0;
+    for (std::size_t at = text.find(what); at != std::string::npos; at = text.find(what, at + 1)) {
+      ++n;
+    }
+    return n;
+  };
+
+  for (const bool framed : {false, true}) {
+    std::vector<Placement> placements;
+    if (framed) {
+      placements.push_back(frame);
+    }
+    const std::vector<Body> bodies = {Body{"Left", left, red, placements, {mitcad::io::FaceColor{top, green}}},
+                                      Body{"Right", right, blue, placements, {}}};
+    for (const mitcad::io::StepSchema schema : {mitcad::io::StepSchema::AP214, mitcad::io::StepSchema::AP242}) {
+      const bool ap242 = schema == mitcad::io::StepSchema::AP242;
+      const std::string name = std::string(framed ? "framed" : "roots") + (ap242 ? "242" : "214");
+      const std::string path = dir + "/" + name + ".step";
+      mitcad::io::write_step_tree(path, design(bodies), {schema, mitcad::io::LengthUnit::Millimeter});
+      const std::string text = read_text(path);
+      CHECK(count(text, "PRODUCT('") == 1);
+      CHECK(count(text, "PRODUCT('" + name + "'") == 1);
+      CHECK(count(text, "NEXT_ASSEMBLY_USAGE_OCCURRENCE") == 0);
+      CHECK(!mitcad::io::read_step_structured(path, true).assembly.has_value());
+      const std::vector<Body> read = mitcad::io::read_step(path);
+      CHECK(read.size() == 2);
+      const Body* read_left = with_box(read, framed ? moved_box(left) : left_box, 1e-6);
+      const Body* read_right = with_box(read, framed ? moved_box(right) : right_box, 1e-6);
+      CHECK(read_left != nullptr && read_right != nullptr);
+      if (read_left == nullptr || read_right == nullptr) {
+        std::fprintf(stderr, "%s: the bodies are not where they were written\n", name.c_str());
+        continue;
+      }
+      CHECK(read_left->name == "Left" && read_right->name == "Right");
+      CHECK(near(volume(read_left->shape), 1000.0, 1e-6) && near(volume(read_right->shape), 500.0, 1e-6));
+      CHECK(same_color(read_right->color, blue, 1e-2));
+      check_face_color(*read_left, red, framed ? top_center.Transformed(frame_trsf) : top_center, green,
+                       "a design's bodies as one part");
+    }
+  }
+  // The shapes written stay where they were.
+  CHECK(box_near(bbox(left), left_box, 1e-9) && box_near(bbox(right), right_box, 1e-9));
+  CHECK(left.Location().IsIdentity() && right.Location().IsIdentity());
+
+  // One solid: a product named after it, moved within it when framed.
+  for (const bool framed : {false, true}) {
+    std::vector<Placement> placements;
+    if (framed) {
+      placements.push_back(frame);
+    }
+    const std::string path = dir + (framed ? "/one-framed.step" : "/one.step");
+    mitcad::io::write_step_tree(path, design({Body{"Only", left, red, placements, {}}}));
+    const std::string text = read_text(path);
+    CHECK(count(text, "PRODUCT('") == 1);
+    CHECK(count(text, "PRODUCT('Only'") == 1);
+    CHECK(count(text, "NEXT_ASSEMBLY_USAGE_OCCURRENCE") == 0);
+    const std::vector<Body> read = mitcad::io::read_step(path);
+    CHECK(read.size() == 1);
+    if (read.size() == 1) {
+      CHECK(read[0].name == "Only");
+      CHECK(same_color(read[0].color, red, 1e-2));
+      CHECK(box_near(bbox(read[0].shape), framed ? moved_box(left) : left_box, 1e-6));
+    }
+  }
+
+  // A sheet beside a solid (mitcad#2897): one product holding both; read
+  // back, the closed solid and the open sheet with their names and colours
+  // (the solid named by its shell, as the reader labels a lone solid of a
+  // part only through it).
+  TopExp_Explorer faces(right, TopAbs_FACE);
+  const TopoDS_Shape sheet = faces.Current();
+  const Box sheet_box = bbox(sheet);
+  const std::string mixed = dir + "/sheet-and-solid.step";
+  mitcad::io::write_step_tree(mixed,
+                              design({Body{"Solid", left, red, {}, {}}, Body{"Sheet", sheet, blue, {}, {}}}));
+  {
+    const std::string text = read_text(mixed);
+    CHECK(count(text, "PRODUCT('") == 1);
+    CHECK(count(text, "PRODUCT('sheet-and-solid'") == 1);
+    CHECK(count(text, "NEXT_ASSEMBLY_USAGE_OCCURRENCE") == 0);
+    const std::vector<Body> read = mitcad::io::read_step(mixed);
+    CHECK(read.size() == 2);
+    const Body* read_solid = with_box(read, left_box, 1e-6);
+    const Body* read_sheet = with_box(read, sheet_box, 1e-6);
+    CHECK(read_solid != nullptr && read_sheet != nullptr);
+    if (read_solid != nullptr && read_sheet != nullptr) {
+      CHECK(read_solid->name == "Solid" && read_sheet->name == "Sheet");
+      CHECK(TopExp_Explorer(read_solid->shape, TopAbs_SOLID).More());
+      CHECK(!TopExp_Explorer(read_sheet->shape, TopAbs_SOLID).More());
+      CHECK(same_color(read_solid->color, red, 1e-2) && same_color(read_sheet->color, blue, 1e-2));
+    }
+  }
+
+  // A body of two solids beside a solid (mitcad#2958): one product holding
+  // the three solids; read back, the solid and the pair as one body of two
+  // solids, with their names and colours.
+  BRep_Builder builder;
+  TopoDS_Compound pair;
+  builder.MakeCompound(pair);
+  builder.Add(pair, right);
+  builder.Add(pair, BRepPrimAPI_MakeBox(gp_Pnt(40.0, 0.0, 0.0), 5.0, 5.0, 5.0).Shape());
+  const Box pair_box = bbox(pair);
+  const std::string shared = dir + "/pair-and-solid.step";
+  mitcad::io::write_step_tree(shared, design({Body{"Solid", left, red, {}, {}}, Body{"Pair", pair, blue, {}, {}}}));
+  {
+    const std::string text = read_text(shared);
+    CHECK(count(text, "PRODUCT('") == 1);
+    CHECK(count(text, "PRODUCT('pair-and-solid'") == 1);
+    CHECK(count(text, "NEXT_ASSEMBLY_USAGE_OCCURRENCE") == 0);
+    const std::vector<Body> read = mitcad::io::read_step(shared);
+    CHECK(read.size() == 2);
+    const Body* read_solid = with_box(read, left_box, 1e-6);
+    const Body* read_pair = with_box(read, pair_box, 1e-6);
+    CHECK(read_solid != nullptr && read_pair != nullptr);
+    if (read_solid != nullptr && read_pair != nullptr) {
+      CHECK(read_solid->name == "Solid" && read_pair->name == "Pair");
+      CHECK(near(volume(read_solid->shape), 1000.0, 1e-6));
+      CHECK(near(volume(read_pair->shape), 625.0, 1e-6));
+      CHECK(::count(read_pair->shape, TopAbs_SOLID) == 2);
+      CHECK(same_color(read_solid->color, red, 1e-2) && same_color(read_pair->color, blue, 1e-2));
+    }
+  }
+
+  // The pair alone (mitcad#2958): one product named after it, read back as
+  // one body of two solids.
+  const std::string alone = dir + "/pair-alone.step";
+  mitcad::io::write_step_tree(alone, design({Body{"Pair", pair, blue, {}, {}}}));
+  {
+    const std::string text = read_text(alone);
+    CHECK(count(text, "PRODUCT('") == 1);
+    CHECK(count(text, "PRODUCT('Pair'") == 1);
+    CHECK(count(text, "NEXT_ASSEMBLY_USAGE_OCCURRENCE") == 0);
+    const std::vector<Body> read = mitcad::io::read_step(alone);
+    CHECK(read.size() == 1);
+    if (read.size() == 1) {
+      CHECK(read[0].name == "Pair");
+      CHECK(::count(read[0].shape, TopAbs_SOLID) == 2);
+      CHECK(box_near(bbox(read[0].shape), pair_box, 1e-6));
+      CHECK(same_color(read[0].color, blue, 1e-2));
+    }
+  }
+
+  // Two bodies of the same name cannot share the part (read back, its
+  // pieces of one name would be one body): a top-level product each, read
+  // back as two bodies.
+  const std::string same_names = dir + "/same-names.step";
+  mitcad::io::write_step_tree(same_names,
+                              design({Body{"Block", left, red, {}, {}}, Body{"Block", right, blue, {}, {}}}));
+  {
+    const std::string text = read_text(same_names);
+    CHECK(count(text, "PRODUCT('") == 2);
+    CHECK(count(text, "NEXT_ASSEMBLY_USAGE_OCCURRENCE") == 0);
+    const std::vector<Body> read = mitcad::io::read_step(same_names);
+    CHECK(read.size() == 2);
+    CHECK(with_box(read, left_box, 1e-6) != nullptr && with_box(read, right_box, 1e-6) != nullptr);
+  }
+
+  // A component's part of two bodies of the same name keeps them apart as
+  // before: read back, a body per solid.
+  StepTree component;
+  component.definitions.resize(2);
+  component.definitions[0].instances = {StepTree::Instance{1, Placement{}}};
+  component.definitions[1].name = "Twins";
+  component.definitions[1].bodies = {Body{"Block", left, red, {}, {}}, Body{"Block", right, blue, {}, {}}};
+  const std::string twins = dir + "/component-same-names.step";
+  mitcad::io::write_step_tree(twins, component);
+  {
+    const std::vector<Body> read = mitcad::io::read_step(twins);
+    CHECK(read.size() == 2);
+    CHECK(with_box(read, left_box, 1e-6) != nullptr && with_box(read, right_box, 1e-6) != nullptr);
+  }
+  // The shapes written stay as they were.
+  CHECK(box_near(bbox(pair), pair_box, 1e-9) && pair.Location().IsIdentity());
+}
+
+// A design of its own bodies only with sheets among them (mitcad#2897):
+// two solids (the first red with a green top face, the second blue), an
+// open shell (a box without its top, yellow) and a single face (cyan) are
+// one top-level product holding all four directly, without an assembly
+// usage, in AP214 and AP242, named after the file; read back, four bodies
+// at their places, the two solids closed and the two sheets open, with
+// their names, colours and the face colour. In a coordinate system's frame
+// (a quarter turn about z and 100 mm along x) the sheets move with the
+// solids within the same product. The two sheets alone are one product as
+// well, read back as two open bodies. The shapes written stay as they
+// were. Bodies of several pieces share the product too (mitcad#2958; see
+// the last case).
+void test_step_tree_design_sheets(const std::string& dir) {
+  using mitcad::io::Placement;
+  using mitcad::io::StepTree;
+  const TopoDS_Shape left = BRepPrimAPI_MakeBox(10.0, 10.0, 10.0).Shape();
+  const TopoDS_Shape right = BRepPrimAPI_MakeBox(gp_Pnt(20.0, 0.0, 0.0), 10.0, 10.0, 5.0).Shape();
+  const TopoDS_Shape cup_box = BRepPrimAPI_MakeBox(gp_Pnt(40.0, 0.0, 0.0), 10.0, 10.0, 10.0).Shape();
+  NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> cup_faces;
+  TopExp::MapShapes(cup_box, TopAbs_FACE, cup_faces);
+  BRep_Builder builder;
+  TopoDS_Shell cup;
+  builder.MakeShell(cup);
+  // MakeBox's faces: x min and max, y min and max, z min and max; the
+  // shell leaves out the top.
+  for (int i = 1; i <= 5; ++i) {
+    builder.Add(cup, cup_faces(i));
+  }
+  cup.Closed(false);
+  const TopoDS_Shape patch = BRepBuilderAPI_MakeFace(gp_Pln(gp::XOY()), 0.0, 10.0, 30.0, 40.0).Face();
+  const Box left_box = bbox(left);
+  const Box right_box = bbox(right);
+  const Box cup_box_written = bbox(cup);
+  const Box patch_box = bbox(patch);
+  const Color red{1.0, 0.0, 0.0};
+  const Color blue{0.0, 0.0, 1.0};
+  const Color green{0.0, 1.0, 0.0};
+  const Color yellow{1.0, 1.0, 0.0};
+  const Color cyan{0.0, 1.0, 1.0};
+  const std::size_t top = 5;
+  const gp_Pnt top_center = face_center(left, top);
+  Placement frame;
+  frame.rotation = {{{0.0, -1.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}}};
+  frame.translation = {100.0, 0.0, 0.0};
+  const gp_Trsf frame_trsf = transformation(frame);
+  const auto design = [](const std::vector<Body>& bodies) {
+    StepTree tree;
+    tree.definitions.resize(1);
+    tree.definitions[0].bodies = bodies;
+    return tree;
+  };
+  const auto occurrences = [](const std::string& text, const std::string& what) {
+    std::size_t n = 0;
+    for (std::size_t at = text.find(what); at != std::string::npos; at = text.find(what, at + 1)) {
+      ++n;
+    }
+    return n;
+  };
+  // The body read back at the box of `shape` (moved into the frame when
+  // `framed`), closed (a solid) or open as asked, named and coloured so.
+  const auto check_body = [&](const std::vector<Body>& read, const TopoDS_Shape& shape, bool framed,
+                              const std::string& name, bool closed, const Color& color,
+                              const std::string& file) -> const Body* {
+    const Box box = framed ? bbox(shape.Moved(TopLoc_Location(frame_trsf))) : bbox(shape);
+    const Body* found = with_box(read, box, 1e-6);
+    CHECK(found != nullptr);
+    if (found == nullptr) {
+      std::fprintf(stderr, "%s: %s is not where it was written\n", file.c_str(), name.c_str());
+      return nullptr;
+    }
+    CHECK(found->name == name);
+    CHECK(TopExp_Explorer(found->shape, TopAbs_SOLID).More() == closed);
+    CHECK(TopExp_Explorer(found->shape, TopAbs_FACE).More());
+    CHECK(same_color(found->color, color, 1e-2));
+    return found;
+  };
+
+  for (const bool framed : {false, true}) {
+    std::vector<Placement> placements;
+    if (framed) {
+      placements.push_back(frame);
+    }
+    const std::vector<Body> bodies = {Body{"Left", left, red, placements, {mitcad::io::FaceColor{top, green}}},
+                                      Body{"Right", right, blue, placements, {}},
+                                      Body{"Cup", cup, yellow, placements, {}},
+                                      Body{"Patch", patch, cyan, placements, {}}};
+    const std::vector<Body> sheets = {bodies[2], bodies[3]};
+    for (const mitcad::io::StepSchema schema : {mitcad::io::StepSchema::AP214, mitcad::io::StepSchema::AP242}) {
+      const bool ap242 = schema == mitcad::io::StepSchema::AP242;
+      const std::string name = std::string(framed ? "framed-mixed" : "mixed") + (ap242 ? "242" : "214");
+      const std::string path = dir + "/" + name + ".step";
+      mitcad::io::write_step_tree(path, design(bodies), {schema, mitcad::io::LengthUnit::Millimeter});
+      const std::string text = read_text(path);
+      CHECK(occurrences(text, "PRODUCT('") == 1);
+      CHECK(occurrences(text, "PRODUCT('" + name + "'") == 1);
+      CHECK(occurrences(text, "NEXT_ASSEMBLY_USAGE_OCCURRENCE") == 0);
+      CHECK(!mitcad::io::read_step_structured(path, true).assembly.has_value());
+      const std::vector<Body> read = mitcad::io::read_step(path);
+      CHECK(read.size() == 4);
+      const Body* read_left = check_body(read, left, framed, "Left", true, red, name);
+      const Body* read_right = check_body(read, right, framed, "Right", true, blue, name);
+      const Body* read_cup = check_body(read, cup, framed, "Cup", false, yellow, name);
+      const Body* read_patch = check_body(read, patch, framed, "Patch", false, cyan, name);
+      if (read_left != nullptr) {
+        CHECK(near(volume(read_left->shape), 1000.0, 1e-6));
+        check_face_color(*read_left, red, framed ? top_center.Transformed(frame_trsf) : top_center, green,
+                         "a solid beside sheets in one part");
+      }
+      if (read_right != nullptr) {
+        CHECK(near(volume(read_right->shape), 500.0, 1e-6));
+      }
+      if (read_cup != nullptr) {
+        CHECK(count(read_cup->shape, TopAbs_FACE) == 5);
+        CHECK(near(area(read_cup->shape), 500.0, 1e-6));
+      }
+      if (read_patch != nullptr) {
+        CHECK(count(read_patch->shape, TopAbs_FACE) == 1);
+        CHECK(near(area(read_patch->shape), 100.0, 1e-6));
+      }
+
+      // The sheets alone: one product, two open bodies.
+      const std::string sheets_name = std::string(framed ? "framed-sheets" : "sheets") + (ap242 ? "242" : "214");
+      const std::string sheets_path = dir + "/" + sheets_name + ".step";
+      mitcad::io::write_step_tree(sheets_path, design(sheets), {schema, mitcad::io::LengthUnit::Millimeter});
+      const std::string sheets_text = read_text(sheets_path);
+      CHECK(occurrences(sheets_text, "PRODUCT('") == 1);
+      CHECK(occurrences(sheets_text, "PRODUCT('" + sheets_name + "'") == 1);
+      CHECK(occurrences(sheets_text, "NEXT_ASSEMBLY_USAGE_OCCURRENCE") == 0);
+      const std::vector<Body> read_sheets = mitcad::io::read_step(sheets_path);
+      CHECK(read_sheets.size() == 2);
+      check_body(read_sheets, cup, framed, "Cup", false, yellow, sheets_name);
+      check_body(read_sheets, patch, framed, "Patch", false, cyan, sheets_name);
+    }
+  }
+  // The shapes written stay as they were.
+  CHECK(box_near(bbox(left), left_box, 1e-9) && box_near(bbox(right), right_box, 1e-9));
+  CHECK(box_near(bbox(cup), cup_box_written, 1e-9) && box_near(bbox(patch), patch_box, 1e-9));
+  CHECK(cup.Location().IsIdentity() && patch.Location().IsIdentity());
+  CHECK(patch.ShapeType() == TopAbs_FACE && count(cup, TopAbs_FACE) == 5);
+
+  // Bodies of several pieces among them (mitcad#2958): a single solid (red,
+  // its top face green), a body of two solids (blue, the top face of its
+  // second solid green), the open shell (yellow) and a sheet body of two
+  // separate shells (cyan) are one top-level product holding every piece
+  // directly, without an assembly usage, in AP214 and AP242, also in the
+  // frame; read back, four bodies at their places with their names,
+  // colours and face colours, each body of several pieces one body.
+  TopoDS_Compound pair;
+  builder.MakeCompound(pair);
+  builder.Add(pair, right);
+  builder.Add(pair, BRepPrimAPI_MakeBox(gp_Pnt(60.0, 0.0, 0.0), 5.0, 5.0, 5.0).Shape());
+  // MapShapes numbers the pair's faces: the first solid's six, then the
+  // second's, whose top is the last.
+  const std::size_t pair_top = 11;
+  const gp_Pnt pair_top_center = face_center(pair, pair_top);
+  TopoDS_Compound two_shells;
+  builder.MakeCompound(two_shells);
+  for (const double x : {20.0, 40.0}) {
+    TopoDS_Shell shell;
+    builder.MakeShell(shell);
+    builder.Add(shell, BRepBuilderAPI_MakeFace(gp_Pln(gp::XOY()), x, x + 10.0, 30.0, 40.0).Face());
+    shell.Closed(false);
+    builder.Add(two_shells, shell);
+  }
+  const Box pair_box = bbox(pair);
+  const Box two_shells_box = bbox(two_shells);
+  for (const bool framed : {false, true}) {
+    std::vector<Placement> placements;
+    if (framed) {
+      placements.push_back(frame);
+    }
+    const std::vector<Body> bodies = {
+        Body{"Single", left, red, placements, {mitcad::io::FaceColor{top, green}}},
+        Body{"Pair", pair, blue, placements, {mitcad::io::FaceColor{pair_top, green}}},
+        Body{"Cup", cup, yellow, placements, {}}, Body{"Sheets", two_shells, cyan, placements, {}}};
+    for (const mitcad::io::StepSchema schema : {mitcad::io::StepSchema::AP214, mitcad::io::StepSchema::AP242}) {
+      const bool ap242 = schema == mitcad::io::StepSchema::AP242;
+      const std::string name = std::string(framed ? "framed-pieces" : "pieces") + (ap242 ? "242" : "214");
+      const std::string path = dir + "/" + name + ".step";
+      mitcad::io::write_step_tree(path, design(bodies), {schema, mitcad::io::LengthUnit::Millimeter});
+      const std::string text = read_text(path);
+      CHECK(occurrences(text, "PRODUCT('") == 1);
+      CHECK(occurrences(text, "PRODUCT('" + name + "'") == 1);
+      CHECK(occurrences(text, "NEXT_ASSEMBLY_USAGE_OCCURRENCE") == 0);
+      CHECK(!mitcad::io::read_step_structured(path, true).assembly.has_value());
+      const std::vector<Body> read = mitcad::io::read_step(path);
+      CHECK(read.size() == 4);
+      const Body* read_single = check_body(read, left, framed, "Single", true, red, name);
+      const Body* read_pair = check_body(read, pair, framed, "Pair", true, blue, name);
+      const Body* read_cup = check_body(read, cup, framed, "Cup", false, yellow, name);
+      const Body* read_sheets = check_body(read, two_shells, framed, "Sheets", false, cyan, name);
+      if (read_single != nullptr) {
+        CHECK(near(volume(read_single->shape), 1000.0, 1e-6));
+        check_face_color(*read_single, red, framed ? top_center.Transformed(frame_trsf) : top_center, green,
+                         "a solid beside bodies of several pieces");
+      }
+      if (read_pair != nullptr) {
+        CHECK(count(read_pair->shape, TopAbs_SOLID) == 2);
+        CHECK(near(volume(read_pair->shape), 625.0, 1e-6));
+        check_face_color(*read_pair, blue, framed ? pair_top_center.Transformed(frame_trsf) : pair_top_center,
+                         green, "a body of two solids in one part");
+      }
+      if (read_cup != nullptr) {
+        CHECK(count(read_cup->shape, TopAbs_FACE) == 5);
+      }
+      if (read_sheets != nullptr) {
+        CHECK(count(read_sheets->shape, TopAbs_SHELL) == 2);
+        CHECK(count(read_sheets->shape, TopAbs_FACE) == 2);
+        CHECK(near(area(read_sheets->shape), 200.0, 1e-6));
+      }
+    }
+  }
+  CHECK(box_near(bbox(pair), pair_box, 1e-9) && box_near(bbox(two_shells), two_shells_box, 1e-9));
+  CHECK(pair.Location().IsIdentity() && two_shells.Location().IsIdentity());
+}
+
+// A cylinder meshed coarsely, one of its end faces without a triangulation
+// (mitcad#3490): the faces a body shares with the body before a feature,
+// meshed for the view, beside the faces the feature made anew.
+struct TornCylinder {
+  TopoDS_Shape shape;
+  TopoDS_Face end; // left without a triangulation
+};
+
+TornCylinder cylinder_without_end(const mitcad::io::MeshOptions& options) {
+  TornCylinder made;
+  made.shape = BRepPrimAPI_MakeCylinder(10.0, 30.0).Shape();
+  CHECK(mitcad::io::mesh_in_place(made.shape, options));
+  CHECK(mitcad::io::torn_edges(made.shape) == 0);
+  for (TopExp_Explorer it(made.shape, TopAbs_FACE); it.More(); it.Next()) {
+    const TopoDS_Face& face = TopoDS::Face(it.Current());
+    if (BRepAdaptor_Surface(face).GetType() == GeomAbs_Plane) {
+      made.end = face;
+      break;
+    }
+  }
+  CHECK(!made.end.IsNull());
+  BRepMesh_ShapeTool::NullifyFace(made.end);
+  CHECK(!mitcad::io::has_triangulation(made.shape));
+  return made;
+}
+
+// A face kept with its triangulation must meet its edges as the meshing
+// cuts them (mitcad#3490, cloud report #1190: a Circular Pattern's fins
+// joined to a revolved base showed gaps at their roots, a render and the
+// exported mesh solid). A coarsely meshed cylinder's end face takes a
+// finely meshed copy's triangulation (reuse_triangulations, as a face a
+// command left as it was takes the shown body's): the end's polygon for
+// its circle is then finer than the side's, both within the coarse
+// deviation, and the edge between them is torn. BRepMesh takes the edge's
+// points from the finer polygon and kept the side as it was, with its
+// coarse boundary along the circle; the side is triangulated again now, on
+// the end's points, and the faces meet.
+void test_kept_face_meets_its_edges() {
+  using mitcad::io::MeshOptions;
+  const double degree = std::atan(1.0) / 45.0;
+  const MeshOptions coarse{0.1, 20.0 * degree, false, 20000, false, false};
+  const MeshOptions fine{0.002, 5.0 * degree, false, 20000, false, false};
+  const TornCylinder cylinder = cylinder_without_end(coarse);
+  const TopoDS_Shape donor = BRepBuilderAPI_Copy(cylinder.shape, false, false).Shape();
+  CHECK(mitcad::io::mesh_in_place(donor, fine));
+  CHECK(mitcad::io::reuse_triangulations(cylinder.shape, {donor}) == 1);
+  CHECK(mitcad::io::has_triangulation(cylinder.shape));
+  const std::size_t before = mitcad::io::torn_edges(cylinder.shape);
+  CHECK(before == 1);
+  mitcad::io::MeshReport report;
+  CHECK(mitcad::io::mesh_in_place(cylinder.shape, coarse, Message_ProgressRange(), &report));
+  const std::size_t after = mitcad::io::torn_edges(cylinder.shape);
+  std::printf("Kept face beside a finer one: %zu torn edges before the meshing, %zu after; %s\n", before, after,
+              report.line().c_str());
+  CHECK(after == 0);
+  CHECK(report.torn == 1 && report.meshed == 1 && report.kept == 2);
+  CHECK(mitcad::io::has_triangulation(cylinder.shape));
+  // A meshing again keeps every face: they meet now.
+  mitcad::io::MeshReport again;
+  CHECK(mitcad::io::mesh_in_place(cylinder.shape, coarse, Message_ProgressRange(), &again));
+  CHECK(again.torn == 0 && again.meshed == 0 && again.kept == 3);
+  CHECK(mitcad::io::torn_edges(cylinder.shape) == 0);
+  // The boundary helpers themselves.
+  const std::vector<gp_Pnt> line{gp_Pnt(0, 0, 0), gp_Pnt(1, 0, 0), gp_Pnt(2, 0, 0)};
+  const std::vector<gp_Pnt> back{gp_Pnt(2, 0, 0), gp_Pnt(1, 0, 0), gp_Pnt(0, 0, 0)};
+  const std::vector<gp_Pnt> moved{gp_Pnt(0, 0, 0), gp_Pnt(1, 1e-5, 0), gp_Pnt(2, 0, 0)};
+  CHECK(mitcad::io::same_boundary(line, line) && mitcad::io::same_boundary(line, back));
+  CHECK(!mitcad::io::same_boundary(line, moved));
+  CHECK(!mitcad::io::same_boundary(line, {gp_Pnt(0, 0, 0), gp_Pnt(2, 0, 0)}));
+  CHECK(!mitcad::io::same_boundary({}, {}));
+}
+
+// Stored display meshes given to a shape some of whose faces have their
+// own (mitcad#3490: a body sharing faces with one meshed before, giveRemeshed
+// and the meshing beside an open's recompute): a face whose stored polygon
+// would not meet such a face's along their edge is left without a
+// triangulation, and the meshing that follows triangulates it on that
+// face's points. One stored from the same meshing as the face beside it
+// meets it and is given.
+void test_restore_meets_meshed_faces() {
+  using mitcad::io::MeshOptions;
+  const double degree = std::atan(1.0) / 45.0;
+  const MeshOptions coarse{0.1, 20.0 * degree, false, 20000, false, false};
+  const MeshOptions fine{0.002, 5.0 * degree, false, 20000, false, false};
+  for (const bool bytes : {true, false}) {
+    const TornCylinder cylinder = cylinder_without_end(coarse);
+    const TopoDS_Shape donor = BRepBuilderAPI_Copy(cylinder.shape, false, false).Shape();
+    CHECK(mitcad::io::mesh_in_place(donor, fine));
+    const std::size_t given = bytes ? mitcad::io::restore_triangulations(cylinder.shape,
+                                                                         mitcad::io::triangulation_bytes(donor))
+                                    : mitcad::io::restore_triangulations(cylinder.shape,
+                                                                         *mitcad::io::capture_triangulations(donor));
+    CHECK(given == 0);
+    CHECK(!mitcad::io::has_triangulation(cylinder.shape));
+    CHECK(mitcad::io::torn_edges(cylinder.shape) == 0);
+    mitcad::io::MeshReport report;
+    CHECK(mitcad::io::mesh_in_place(cylinder.shape, coarse, Message_ProgressRange(), &report));
+    std::printf("Restore beside a coarser face (%s): %zu faces given; %s\n", bytes ? "bytes" : "capture", given,
+                report.line().c_str());
+    CHECK(report.meshed == 1 && report.kept == 2 && report.torn == 0);
+    CHECK(mitcad::io::has_triangulation(cylinder.shape));
+    CHECK(mitcad::io::torn_edges(cylinder.shape) == 0);
+  }
+  // Stored from a meshing like the one the faces beside it have: given.
+  const TornCylinder cylinder = cylinder_without_end(coarse);
+  const TopoDS_Shape twin = BRepBuilderAPI_Copy(cylinder.shape, false, false).Shape();
+  CHECK(mitcad::io::mesh_in_place(twin, coarse));
+  CHECK(mitcad::io::restore_triangulations(cylinder.shape, mitcad::io::triangulation_bytes(twin)) == 1);
+  CHECK(mitcad::io::has_triangulation(cylinder.shape));
+  CHECK(mitcad::io::torn_edges(cylinder.shape) == 0);
+}
+
+// A hub revolved from a rectangle with thin fins revolved beside it and
+// joined round it (mitcad#3490, the shape of cloud report #1190's design:
+// Revolve, Revolve joined, Circular Pattern joined), meshed as the view
+// meshes a command's result: the body with its first fin meshed and shown,
+// then the body with every fin given that body's triangulations of the
+// faces the pattern left as they were and meshed in place. Its faces meet
+// along every edge, the fins' roots included, as a fresh meshing's do.
+void test_joined_fins_meet_base() {
+  using mitcad::io::MeshOptions;
+  const double degree = std::atan(1.0) / 45.0;
+  MeshOptions view{0.01, 12.0 * degree, false, 20000, true, true};
+  view.size_deviation = 1e-3;
+  view.size_deviation_max = 0.5;
+  view.interior_angle = 15.0 * degree;
+  view.hold_face_triangles = true;
+  view.small_circle_segments = 12;
+  const gp_Ax1 axis(gp_Pnt(0, 0, 0), gp::DZ());
+  const auto revolved = [&axis](double inner, double outer, double low, double high, double angle) {
+    BRepBuilderAPI_MakePolygon profile(gp_Pnt(inner, 0, low), gp_Pnt(outer, 0, low), gp_Pnt(outer, 0, high),
+                                       gp_Pnt(inner, 0, high), true);
+    return BRepPrimAPI_MakeRevol(BRepBuilderAPI_MakeFace(profile.Wire(), true).Face(), axis, angle).Shape();
+  };
+  const TopoDS_Shape hub = revolved(5.0, 20.0, 0.0, 10.0, 8.0 * std::atan(1.0));
+  const TopoDS_Shape fin = revolved(20.0, 45.0, 2.0, 8.0, 4.0 * degree);
+  BRepAlgoAPI_Fuse first(hub, fin);
+  CHECK(first.IsDone());
+  if (!first.IsDone()) {
+    return;
+  }
+  const TopoDS_Shape before = first.Shape();
+  CHECK(mitcad::io::mesh_in_place(before, view));
+  CHECK(mitcad::io::torn_edges(before) == 0);
+  TopoDS_Shape joined = before;
+  for (int i = 1; i < 6; ++i) {
+    gp_Trsf turn;
+    turn.SetRotation(axis, i * 60.0 * degree);
+    BRepAlgoAPI_Fuse next(joined, BRepBuilderAPI_Transform(fin, turn, true).Shape());
+    CHECK(next.IsDone());
+    if (!next.IsDone()) {
+      return;
+    }
+    joined = next.Shape();
+  }
+  CHECK(count(joined, TopAbs_SOLID) == 1);
+  const std::size_t reused = mitcad::io::reuse_triangulations(joined, {before});
+  mitcad::io::MeshReport report;
+  CHECK(mitcad::io::mesh_in_place(joined, view, Message_ProgressRange(), &report));
+  const std::size_t torn = mitcad::io::torn_edges(joined);
+  std::printf("Fins joined round a hub: %zu faces reused, %zu torn edges after the meshing; %s\n", reused, torn,
+              report.line().c_str());
+  CHECK(mitcad::io::has_triangulation(joined));
+  CHECK(torn == 0);
+  const TopoDS_Shape fresh = BRepBuilderAPI_Copy(joined, false, false).Shape();
+  CHECK(mitcad::io::mesh_in_place(fresh, view));
+  CHECK(mitcad::io::has_triangulation(fresh));
+  CHECK(mitcad::io::torn_edges(fresh) == 0);
+}
+
+// The cases by group (mitcad#2845): each ctest geometry.io.<group> runs one
+// group in a process of its own, so that no single test holds the memory of
+// every format's cases (the whole file needed about 4 GB at its peak; the
+// building-scale meshings are groups of their own). Without a group every
+// case runs, in this order; a group runs its cases in the same order.
+struct IoCase {
+  const char* group;
+  void (*run)(const std::string& dir);
+};
+
+const IoCase kIoCases[] = {
+    {"step", [](const std::string& dir) { test_step(dir); }},
+    {"step", [](const std::string& dir) { test_step_units(dir); }},
+    {"step", [](const std::string&) { test_step_multi_solid_part(); }},
+    {"step", [](const std::string& dir) { test_step_name_code_pages(dir); }},
+    {"step", [](const std::string& dir) { test_step_null_face_bound(dir); }},
+    {"step", [](const std::string& dir) { test_step_assembly_structure(dir); }},
+    {"step", [](const std::string& dir) { test_step_tree(dir); }},
+    {"iges", [](const std::string& dir) { test_iges(dir); }},
+    {"mesh", [](const std::string&) { test_triangulate_keeps_original(); }},
+    {"building_scale_sphere", [](const std::string& dir) { test_building_scale_sphere(dir); }},
+    {"mesh", [](const std::string&) { test_mesh_all_in_place(); }},
+    {"read_stopped", [](const std::string& dir) { test_reads_stopped_in_transfer(dir); }},
+    {"mesh", [](const std::string&) { test_mesh_report_and_fast_planes(); }},
+    {"mesh_reuse", [](const std::string&) { test_reuse_triangulations(); }},
+    {"mesh_reuse", [](const std::string&) { test_reuse_moved_face(); }},
+    {"mesh_reuse", [](const std::string&) { test_reuse_join_on_end(); }},
+    {"mesh_reuse", [](const std::string&) { test_display_mesh_bytes(); }},
+    {"mesh_compare", [](const std::string&) { test_compare_meshing(); }},
+    {"mesh", [](const std::string&) { test_checked_planes(); }},
+    {"mesh_stopped", [](const std::string&) { test_abandoned_face(); }},
+    {"mesh_stopped", [](const std::string&) { test_throwing_face(); }},
+    {"mesh", [](const std::string&) { test_nearly_cocircular_planes(); }},
+    {"mesh", [](const std::string&) { test_face_checker_wire_boxes(); }},
+    {"mesh", [](const std::string&) { test_rectangular_planes(); }},
+    {"building_scale_round_faces", [](const std::string&) { test_building_scale_round_faces(); }},
+    {"building_scale_cone_faces", [](const std::string&) { test_building_scale_cone_faces(); }},
+    {"building_scale_small_faces", [](const std::string&) { test_building_scale_small_faces(); }},
+    {"building_scale_meshed_in_place", [](const std::string&) { test_building_scale_meshed_in_place(); }},
+    {"mesh", [](const std::string&) { test_shape_deviation(); }},
+    {"mesh_compare", [](const std::string&) { test_small_circles(); }},
+    {"mesh_reuse", [](const std::string&) { test_held_face_triangles(); }},
+    {"stl", [](const std::string& dir) { test_stl(dir); }},
+    {"stl", [](const std::string& dir) { test_indexed_mesh(dir); }},
+    {"stl", [](const std::string& dir) { test_face_meshes(dir); }},
+    {"mesh", [](const std::string&) { test_close_wires(); }},
+    {"mesh", [](const std::string&) { test_untriangulated_face_named(); }},
+    {"obj", [](const std::string& dir) { test_obj(dir); }},
+    {"placements", [](const std::string& dir) { test_placements(dir); }},
+    {"placements", [](const std::string& dir) { test_dispatch(dir); }},
+    {"face_colors", [](const std::string& dir) { test_face_colors(dir); }},
+    {"step", [](const std::string& dir) { test_step_tree_design_bodies(dir); }},
+    {"step", [](const std::string& dir) { test_step_tree_design_sheets(dir); }},
+    {"mesh", [](const std::string&) { test_close_edges_of_one_wire(); }},
+    {"mesh_stopped", [](const std::string&) { test_overdue_face(); }},
+    {"mesh_reuse", [](const std::string&) { test_kept_face_meets_its_edges(); }},
+    {"mesh_reuse", [](const std::string&) { test_restore_meets_meshed_faces(); }},
+    {"mesh_reuse", [](const std::string&) { test_joined_fins_meet_base(); }},
+    {"step", [](const std::string&) { test_step_name_recoding(); }},
+    {"step", [](const std::string& dir) { test_step_name_central_european(dir); }},
+};
+
 } // namespace
 
-int main(int argc, char** argv) {
+// Usage: test_geometry_base geometry_io [<directory for the test files> [<group>]]
+MITCAD_BUNDLED_TEST_ARGS(geometry_io) {
   const std::string dir =
       argc > 1 ? argv[1]
                : (std::filesystem::temp_directory_path() / "mitcad-test-geometry-io").string();
+  const std::string group = argc > 2 ? argv[2] : "";
+  bool known = group.empty();
+  for (const IoCase& one : kIoCases) {
+    known = known || group == one.group;
+  }
+  if (!known) {
+    std::fprintf(stderr, "no case of the group '%s'; the groups:", group.c_str());
+    std::string listed;
+    for (const IoCase& one : kIoCases) {
+      if (listed.find(std::string(" ") + one.group + " ") == std::string::npos) {
+        listed += std::string(" ") + one.group + " ";
+        std::fprintf(stderr, " %s", one.group);
+      }
+    }
+    std::fprintf(stderr, "\n");
+    return 2;
+  }
   std::filesystem::create_directories(dir);
   mitcad::io::silence_occt_messages();
   try {
-    test_step(dir);
-    test_step_units(dir);
-    test_step_multi_solid_part();
-    test_step_name_code_pages(dir);
-    test_step_null_face_bound(dir);
-    test_step_assembly_structure(dir);
-    test_step_tree(dir);
-    test_iges(dir);
-    test_triangulate_keeps_original();
-    test_building_scale_sphere(dir);
-    test_mesh_all_in_place();
-    test_reads_stopped_in_transfer(dir);
-    test_mesh_report_and_fast_planes();
-    test_reuse_triangulations();
-    test_reuse_moved_face();
-    test_reuse_join_on_end();
-    test_display_mesh_bytes();
-    test_compare_meshing();
-    test_checked_planes();
-    test_abandoned_face();
-    test_throwing_face();
-    test_nearly_cocircular_planes();
-    test_face_checker_wire_boxes();
-    test_rectangular_planes();
-    test_building_scale_round_faces();
-    test_shape_deviation();
-    test_small_circles();
-    test_held_face_triangles();
-    test_stl(dir);
-    test_indexed_mesh(dir);
-    test_face_meshes(dir);
-    test_close_wires();
-    test_untriangulated_face_named();
-    test_obj(dir);
-    test_placements(dir);
-    test_dispatch(dir);
-    test_face_colors(dir);
+    for (const IoCase& one : kIoCases) {
+      if (group.empty() || group == one.group) {
+        one.run(dir);
+      }
+    }
   } catch (const std::exception& error) {
     std::fprintf(stderr, "unexpected exception: %s\n", error.what());
     return 1;
@@ -3359,6 +4368,10 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "%d check(s) failed\n", failures);
     return 1;
   }
-  std::printf("all geometry io tests passed\n");
+  if (group.empty()) {
+    std::printf("all geometry io tests passed\n");
+  } else {
+    std::printf("geometry io tests of the group %s passed\n", group.c_str());
+  }
   return 0;
 }

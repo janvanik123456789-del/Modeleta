@@ -28,8 +28,8 @@ use mitcad_vec3::vec2::{add as add2, dot as dot2, norm as len2, scale as mul2, s
 
 use super::P2;
 use super::annotate::{
-    AnnotationType, Frame, Seen, ViewAnnotation, corner, linear_axes, mid, moved, ordinate_axes,
-    placed_at, unit2,
+    AnnotationType, Frame, Seen, ViewAnnotation, angle_rays, linear_axes, mid, moved,
+    ordinate_axes, placed_at, unit2,
 };
 use super::compose::Bounds;
 
@@ -103,7 +103,7 @@ pub fn gauge(annotation: &ViewAnnotation, seen: &[Seen], frame: &Frame<'_>) -> O
             if seen.len() < 2 {
                 return None;
             }
-            let (c, r1, r2) = corner(seen).ok()?;
+            let (c, r1, r2) = angle_rays(annotation, seen).ok()?;
             Some(Gauge {
                 family: Family::Arc,
                 value: radius,
@@ -284,7 +284,7 @@ pub fn snap_move(
     spacing_of: impl FnMut(Family) -> Option<f64>,
 ) -> Option<Snap> {
     let mut placed = annotation.clone();
-    moved(&mut placed, seen, frame, delta);
+    moved(&mut placed, seen, frame, None, delta);
     let g = gauge(&placed, seen, frame)?;
     snap(g, g.grow, delta, spacing_of)
 }
@@ -334,6 +334,9 @@ mod tests {
             view_box,
             text: 3.5,
             standard: crate::Standard::Iso,
+            separator: crate::DecimalSeparator::Point,
+            extension_gap: crate::compose::EXTENSION_GAP,
+            marks: &[],
         }
     }
 
@@ -424,7 +427,7 @@ mod tests {
         let s = snap_move(&d, &seen, &frame, [3.0, 9.0], |_| Some(10.0)).unwrap();
         assert!(near2(s.to, [3.0, 10.0]), "{s:?}");
         assert_eq!(s.multiple, 2);
-        moved(&mut d, &seen, &frame, s.to);
+        moved(&mut d, &seen, &frame, None, s.to);
         assert_eq!(d.line_offset, Some(30.0));
         assert_eq!(d.text_offset, Some([3.0, 0.0]));
     }
@@ -477,7 +480,7 @@ mod tests {
             Some(6.0)
         })
         .unwrap();
-        moved(&mut placed, &edges, &frame, s.to);
+        moved(&mut placed, &edges, &frame, None, s.to);
         assert!(near(placed.line_offset.unwrap(), 18.0), "{placed:?}");
 
         // A radius of a circle of 5 seen end on, its centre (120, 110):

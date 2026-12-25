@@ -111,7 +111,7 @@ impl<P> SketchDef<P> {
 
     /// The points and curves a dimension refers to (an equal spacing's
     /// dimension: its constraint's).
-    fn dimension_refs(&self, d: &Dimension<P>) -> Vec<Ref> {
+    pub(crate) fn dimension_refs(&self, d: &Dimension<P>) -> Vec<Ref> {
         match d.kind {
             DimensionKind::Spacing { constraint } => self
                 .constraints
@@ -157,6 +157,8 @@ impl<P> SketchDef<P> {
             if let PatternKind::Circular { center, .. } = &p.kind {
                 ids.push(*center);
             }
+            // Guided copies move with their guide (mitcad#3525).
+            ids.extend(p.guide().map(|g| g.curve));
             groups.join(&unsettled(ids, settled));
         }
         for o in &self.offsets {

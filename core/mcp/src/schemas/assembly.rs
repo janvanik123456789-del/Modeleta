@@ -45,17 +45,34 @@ pub(super) const COMMANDS: &[&str] = &[
     "rename_body_folder",
     // An occurrence's place among its siblings (mitcad#2104).
     "reorder_occurrence",
+    // A library's component in its model form (mitcad#2691).
+    "insert_component",
+    // Values an occurrence of an inserted component keeps of its own
+    // (mitcad#2691).
+    "set_occurrence_parameters",
+    // A component's chosen color of the component palette (mitcad#3134).
+    "set_component_color",
+    // Update Assembly Projections (mitcad#3496).
+    "update_assembly_projections",
+    // Re-attach's Use Proposed (mitcad#3643).
+    "reattach_feature",
 ];
+
+/// MCP's form of `insert_component` (`command_class_with` in
+/// `core/model-api/src/classes.rs`, mitcad#2691): a component of a library
+/// installed on this computer, no design file.
+const INSTALLED_LIBRARY_ONLY: &str = "MCP runs it only with library, a component of a library installed in MitCad (read from this computer, never fetched); path, base, copy_into_project and parts read a design file and are refused, and a library that is not installed is refused: install it in MitCad first.";
 
 /// The design policy's settings (`Setting::key`).
 const POLICY_SETTINGS: &str = "sketches, features, components, attach_to_others, attachments_from_others, first_sketch_attaches, first_sketch_attachments_from_others, reference_others, references_from_others";
 
 /// A placement (`TransformInput`): rows of a rotation and a translation, or
 /// a translation with an optional rotation about an axis through the
-/// origin (applied first).
-fn transform(description: &str) -> Value {
+/// origin (applied first). Its `angle` is a number in radians or a text
+/// with an angle unit (mitcad#4403). Also `pose_occurrence`'s `by`.
+pub(super) fn transform(description: &str) -> Value {
     json!({
-        "description": format!("{description}: 3 or 4 rows of 4 numbers (a rotation and a translation in mm), or {{\"translation\": [x, y, z] (mm, default 0), \"rotation\": {{\"axis\": [x, y, z], \"angle\": radians, right-handed}}}} (the rotation about an axis through the origin, applied first)"),
+        "description": format!("{description}: 3 or 4 rows of 4 numbers (a rotation and a translation in mm), or {{\"translation\": [x, y, z] (mm, default 0), \"rotation\": {{\"axis\": [x, y, z], \"angle\": a number in radians or a text with an angle unit (\"90 deg\"), right-handed}}}} (the rotation about an axis through the origin, applied first)"),
         "oneOf": [
             {"type": "array", "minItems": 3, "maxItems": 4,
              "items": {"type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "number"}}},
@@ -65,7 +82,8 @@ fn transform(description: &str) -> Value {
                  "rotation": {"type": "object",
                               "properties": {
                                   "axis": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
-                                  "angle": {"type": "number"}
+                                  "angle": {"type": ["number", "string"],
+                                            "description": "Radians, or a text with an angle unit (\"90 deg\", \"1.5 rad\"), read once"}
                               },
                               "required": ["axis", "angle"],
                               "additionalProperties": false}
@@ -128,7 +146,7 @@ fn components(name: &str) -> Option<Value> {
                 "name": text("Its name; default the next Component<n>"),
                 "transform": transform("Where its occurrence is placed; default where it is"),
                 "activate": flag(true, "Activate the new component"),
-                "policy": {"type": ["string", "object"], "description": format!("Its design policy: a preset (hybrid, part or assembly) or an object of settings (true or false) over the general defaults: {POLICY_SETTINGS}; the general defaults when left out")}
+                "policy": {"type": ["string", "object"], "description": format!("Its design policy: a preset (hybrid, part or assembly) or an object of settings (true or false) over the general defaults: {POLICY_SETTINGS}, and movement (free, joints or play); the general defaults when left out")}
             },
             "required": [],
             "examples": [{"cmd": "create_component", "name": "Bracket"},
@@ -152,13 +170,17 @@ fn components(name: &str) -> Option<Value> {
             "examples": [{"cmd": "activate_component", "component": "C2"}]
         }),
         "rename_component" => json!({
-            "description": "Renames a component; its only body, default-named, is renamed with it. Result: renamed_body (uid, name) or null.",
+            "description": "Renames a component, by a name or by a text formula (one of the two). With a name, its only body, default-named, is renamed with it and the component's formula is taken off; a formula's value becomes the name and follows its parameters. Result: renamed_body (uid, name) or null, and with a formula name.",
             "properties": {
                 "component": component(),
-                "name": {"type": "string", "minLength": 1, "description": "Its new name (unique)"}
+                "name": {"type": "string", "minLength": 1, "description": "Its new name (unique); leave out with formula"},
+                "formula": text("A text formula giving the name, e.g. 'Panel ' & Width: refused when it cannot be evaluated, gives an empty name or one another component has; leave out with name")
             },
-            "required": ["component", "name"],
-            "examples": [{"cmd": "rename_component", "component": "C2", "name": "Bracket"}]
+            "required": ["component"],
+            "examples": [
+                {"cmd": "rename_component", "component": "C2", "name": "Bracket"},
+                {"cmd": "rename_component", "component": "C2", "formula": "'Panel ' & Width"}
+            ]
         }),
         "set_design_kind" => json!({
             "description": "Sets the kind of the design file: a part (bodies, no components), a product (components, no bodies of its own) or mixed (not restricted; the default). One undo step.",
@@ -237,14 +259,23 @@ fn components(name: &str) -> Option<Value> {
                          {"cmd": "reparent_occurrence", "occurrence": "O1/O4", "with": ["O1/O5"]}]
         }),
         "set_component_parameters" => json!({
-            "description": "Sets an inserted (library or linked) component's options. Result: component, name, part, moves, refused and its options as the library_parts query gives them.",
+            "description": "Sets an inserted (library or linked) component's options, in all its occurrences (and its variants, which differ only in values kept per occurrence), or with occurrence in that one only: it moves to the component of those values, one the design has or a new one, and a component left without occurrences goes. Result: component, name, part, moves, refused and its options as the library_parts query gives them; with occurrence also occurrence, reused and removed.",
             "properties": {
                 "component": component(),
-                "parameters": {"type": "object", "default": {}, "additionalProperties": {"type": ["number", "string", "null"]}, "description": "{option: an expression of this design's parameters or a number}; null removes the component's own value, so the configuration row's holds"},
-                "config": text("Another configuration row to start from (not for a BUILD part: build_edit sets its row)")
+                "parameters": {"type": "object", "default": {}, "additionalProperties": {"type": ["number", "string", "boolean", "null"]}, "description": "{option: an expression of this design's parameters or a number; true or false for a boolean option}; null removes the component's own value, so the configuration row's holds"},
+                "config": text("Another configuration row to start from (not for a BUILD part: build_edit sets its row)"),
+                "occurrence": text("One occurrence of the component only (uid, name or path); component may then be left out")
             },
-            "required": ["component"],
-            "examples": [{"cmd": "set_component_parameters", "component": "Shelf board", "parameters": {"length": "600 mm", "holes": null}}]
+            "examples": [{"cmd": "set_component_parameters", "component": "Shelf board", "parameters": {"length": "600 mm", "holes": null}}, {"cmd": "set_component_parameters", "occurrence": "Shelf board:2", "parameters": {"length": "800 mm"}}]
+        }),
+        "set_occurrence_parameters" => json!({
+            "description": "Sets the values an occurrence of an inserted component keeps of its own: its source's user parameters marked per_occurrence (a label's text). The occurrence moves to the variant of its component in those values (one the design has, else a new one named after them); a component left without occurrences goes. Result: as set_component_parameters' with occurrence.",
+            "properties": {
+                "occurrence": occurrence(),
+                "parameters": {"type": "object", "additionalProperties": {"type": ["number", "string", "boolean", "null"]}, "description": "{per-occurrence option: an expression of this design's parameters or a number (a text as 'Shelf A'); true or false for a boolean}; null gives it the component's row's value"}
+            },
+            "required": ["occurrence", "parameters"],
+            "examples": [{"cmd": "set_occurrence_parameters", "occurrence": "Cable box:2", "parameters": {"Label": "'Shelf A'"}}]
         }),
         "set_occurrence_transparent" => json!({
             "description": "Draws an occurrence, with what it contains, see-through or opaque.",
@@ -317,6 +348,74 @@ fn components(name: &str) -> Option<Value> {
             "examples": [{"cmd": "reorder_occurrence", "occurrence": "Arm:2", "index": 0},
                          {"cmd": "reorder_occurrence", "occurrence": "O3", "with": ["O4"], "index": 1}]
         }),
+        "insert_component" => json!({
+            "description": "Inserts a library's component into the active component, linked (read only, default) or as an editable copy, with its options set by parameters and placed by transform or on a mount frame. One undo step, Insert <name>. The installed_libraries query lists the libraries and components it can name. Result: component, occurrence, name, bodies, frames, joint and joint_name (a mount placement's), mount; with parameters also moves and refused. The configure query with library reads its options before; after it, set_component_parameters changes them and configure with component reads them.",
+            "properties": {
+                "library": {
+                    "type": "object",
+                    "description": "The library's component: the library's id, its version and the component's id (as the library lists them), and a configuration row",
+                    "properties": {
+                        "id": text("The library's id"),
+                        "url": text("The library's address; left out: any installed library of that id"),
+                        "rev": text("A version: a tag or a commit; left out: the newest installed"),
+                        "component": text("The component's id in the library"),
+                        "config": text("The configuration row to start from; left out: the design's default row"),
+                        "standard": text("The standard the part is named by when its row names several")
+                    },
+                    "required": ["id", "component"],
+                    "additionalProperties": false
+                },
+                "parameters": {"type": "object", "additionalProperties": {"type": ["number", "string", "boolean"]}, "description": "Its options by name: a number (mm or rad), true or false for a boolean, a text option's text, or an expression of this design's parameters, so that the component follows them; {} still makes a component whose options can be set later"},
+                "link": flag(true, "Linked (read only, its bodies read again from the version recorded); false: a copy of its design with its history"),
+                "transform": transform("Where it is placed; default at the origin"),
+                "name": text("The component's name; default its designation"),
+                "mount": {"type": "object", "description": "Placed by one of its mount frames instead of transform: {\"frame\", \"at\": {\"occurrence\", \"geometry\", \"point\", \"toward\"}, \"rotate\", \"offset\", \"flip\"}; model_reference {\"section\": \"Mount frames\"}. The mount_preview query with the same fields shows the placement first"},
+                "path": text("A design file instead of library (refused through MCP)"),
+                "base": text("The folder of a relative path (refused through MCP)"),
+                "copy_into_project": flag(false, "A design file copied into the project first (refused through MCP)"),
+                "parts": {"type": "object", "description": "Chosen parts of a linked design file (refused through MCP)"},
+                "config": text("The configuration row of a linked design file (path) to start from (refused through MCP); a library's row is library.config"),
+                "show_origins": {"type": "boolean", "description": "The new component's origin and joint origins shown; left out: hidden for a library's component, shown for a design file's"}
+            },
+            "required": [],
+            "examples": [
+                {"cmd": "insert_component", "library": {"id": "example-boxes", "rev": "v1.0.0", "component": "cable-box"}, "parameters": {"Width": "120 mm", "Lid": true}},
+                {"cmd": "insert_component", "library": {"id": "example-boxes", "component": "cable-box", "config": "Small"}, "link": false, "name": "Spare box", "transform": {"translation": [0, 0, 100]}}
+            ],
+            "restrictions": [INSTALLED_LIBRARY_ONLY]
+        }),
+        "set_component_color" => json!({
+            "description": "Gives a component (not the root) one of the application's eight component palette colors, which its Browser rows, timeline band, Component Colors and section caps take, or the automatic color again. Result: component, color.",
+            "properties": {
+                "component": component(),
+                "color": {"type": ["integer", "null"], "minimum": 0, "maximum": 7, "description": "The palette's color, 0 to 7; null or left out: the automatic one"}
+            },
+            "required": ["component"],
+            "examples": [{"cmd": "set_component_color", "component": "C2", "color": 3},
+                         {"cmd": "set_component_color", "component": "C2", "color": null}]
+        }),
+        // Update Assembly Projections (mitcad#3496).
+        "update_assembly_projections" => json!({
+            "description": "Moves the entities of the design's assembly projections linked to an assembly to the curves its document gave (the assembly_projection_sources query of that assembly, its requests from this design's assembly_projections query), one undo step; with repair, another file takes the place of a moved or missing assembly, refused unless every source is there under the same names. Result: updated, messages, label, kept.",
+            "properties": {
+                "assembly": {"type": "string", "description": "The assembly's path as the projections record it"},
+                "file": {"type": "string", "description": "The file the assembly's document was read from; with repair, the file that takes its place"},
+                "repair": {"type": "boolean", "default": false, "description": "file takes the place of a moved or missing assembly"},
+                "sources": {"type": "array", "items": {"type": "object"}, "description": "The sources array of assembly_projection_sources"},
+                "base": {"type": "string", "description": "The design's folder; left out: the design file's"}
+            },
+            "required": ["assembly", "file", "sources"],
+            "examples": [{"cmd": "update_assembly_projections", "assembly": "holder.mitcad", "file": "/designs/holder.mitcad", "sources": []}]
+        }),
+        // Re-attach's Use Proposed (mitcad#3643).
+        "reattach_feature" => json!({
+            "description": "Re-attach: a feature (a joint, a constraint, any feature) whose faces a linked design read again could not find takes the faces proposed for them (the reattach_proposal query), everything else of it kept, one undo step; refused when none of its faces has a proposal. Result: uid.",
+            "properties": {
+                "uid": feature_uid("The feature to re-attach")
+            },
+            "required": ["uid"],
+            "examples": [{"cmd": "reattach_feature", "uid": "F12"}]
+        }),
         _ => return None,
     };
     Some(spec)
@@ -382,7 +481,7 @@ fn others(name: &str) -> Option<Value> {
             "properties": {
                 "component": component(),
                 "preset": choice(&["hybrid", "defaults", "part", "assembly"], "A preset applied first (defaults is hybrid)"),
-                "policy": {"type": "object", "additionalProperties": {"type": "boolean"}, "description": format!("Settings to change, each true or false: {POLICY_SETTINGS}")}
+                "policy": {"type": "object", "additionalProperties": {"type": ["boolean", "string"]}, "description": format!("Settings to change, each true or false: {POLICY_SETTINGS}; and movement, how its components may be moved and kept moved: free (default), joints (only along their joints, assembly constraints and rigid groups) or play (no kept moves, poses only)")}
             },
             "required": [],
             "examples": [{"cmd": "set_policy", "preset": "part"},

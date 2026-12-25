@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -14,7 +15,9 @@
 #include <gp_Vec.hxx>
 
 #include "bridge/sweeps.hpp"
+#include "mitcad/geometry/curve_on_face.hpp"
 #include "mitcad/geometry/intersection_curve.hpp"
+#include "mitcad/geometry/iso_curve.hpp"
 #include "mitcad_bridge/kernel/intersection_curve.h"
 
 namespace mitcad::bridge {
@@ -171,6 +174,96 @@ rust::Vec<CrossingCurve> shape_section(const ShapeList& first, rust::Slice<const
                                        rust::Slice<const std::size_t> second_counts) {
   return converted(geometry::shape_section(section_side(first, first_faces, first_counts),
                                            section_side(second, second_faces, second_counts)));
+}
+
+rust::Vec<CrossingCurve> iso_curves(const geometry::Shape& shape, rust::Str face, bool hold_u,
+                                    rust::Slice<const double> fractions, rust::Slice<const double> through,
+                                    rust::Vec<std::size_t>& curves) {
+  std::optional<gp_Pnt> point;
+  if (through.size() == 3) {
+    point = gp_Pnt(through[0], through[1], through[2]);
+  } else if (!through.empty()) {
+    throw std::invalid_argument("the point of an isoparametric curve needs three coordinates");
+  }
+  const std::vector<double> places(fractions.begin(), fractions.end());
+  const std::vector<geometry::IsoCurve> found =
+      geometry::iso_curves(shape, std::string(face), hold_u ? geometry::IsoParameter::U : geometry::IsoParameter::V,
+                           places, point);
+  rust::Vec<CrossingCurve> result;
+  for (std::size_t i = 0; i < found.size(); ++i) {
+    for (const geometry::ModelCurve& piece : found[i].pieces) {
+      result.push_back(convert(piece));
+      curves.push_back(i);
+    }
+  }
+  return result;
+}
+
+CrossingCurve curve_on_face(const geometry::Shape& shape, rust::Str face, rust::Slice<const double> points) {
+  if (points.size() % 3 != 0) {
+    throw std::invalid_argument("the points of a curve on a face need three coordinates each");
+  }
+  std::vector<gp_Pnt> through;
+  for (std::size_t i = 0; i + 2 < points.size(); i += 3) {
+    through.emplace_back(points[i], points[i + 1], points[i + 2]);
+  }
+  return convert(geometry::curve_on_face(shape, std::string(face), through));
+}
+
+rust::Vec<CrossingCurve> offset_curve_on_face(const geometry::Shape& shape, rust::Str face,
+                                              rust::Slice<const SweepCurve> source, double distance) {
+  return converted(geometry::offset_curve_on_face(shape, std::string(face), chain(source), distance));
+}
+
+namespace {
+
+// The points of a curve on a face, three values each.
+std::vector<gp_Pnt> face_curve_points(rust::Slice<const double> points) {
+  if (points.size() % 3 != 0) {
+    throw std::invalid_argument("the points of a curve on a face need three coordinates each");
+  }
+  std::vector<gp_Pnt> through;
+  for (std::size_t i = 0; i + 2 < points.size(); i += 3) {
+    through.emplace_back(points[i], points[i + 1], points[i + 2]);
+  }
+  return through;
+}
+
+// One held end of a curve on a face from `at` of `ends`, as
+// intersection_curve.rs's held_end writes them: the hold (0 free, 1 at its
+// point, 2 tangent, 3 curvature), the direction, the curvature.
+geometry::CurveOnFaceEnd face_curve_end(rust::Slice<const double> ends, std::size_t at) {
+  if (ends.size() != 14) {
+    throw std::invalid_argument("a curve on a face has two ends of seven values each");
+  }
+  geometry::CurveOnFaceEnd end;
+  const double hold = ends[at];
+  end.hold = hold > 2.5   ? geometry::CurveOnFaceEnd::Hold::Curvature
+             : hold > 1.5 ? geometry::CurveOnFaceEnd::Hold::Tangent
+             : hold > 0.5 ? geometry::CurveOnFaceEnd::Hold::Point
+                          : geometry::CurveOnFaceEnd::Hold::Free;
+  end.tangent = gp_Vec(ends[at + 1], ends[at + 2], ends[at + 3]);
+  end.curvature = gp_Vec(ends[at + 4], ends[at + 5], ends[at + 6]);
+  return end;
+}
+
+} // namespace
+
+CrossingCurve curve_on_face_with_ends(const geometry::Shape& shape, rust::Str face, rust::Slice<const double> points,
+                                      rust::Slice<const double> ends) {
+  const std::vector<gp_Pnt> through = face_curve_points(points);
+  return convert(geometry::curve_on_face(shape, std::string(face), through, face_curve_end(ends, 0),
+                                         face_curve_end(ends, 7)));
+}
+
+CrossingCurve curve_on_faces(const geometry::Shape& shape, rust::Slice<const rust::String> faces,
+                             rust::Slice<const double> points, rust::Slice<const double> ends) {
+  std::vector<std::string> names;
+  for (const rust::String& face : faces) {
+    names.push_back(std::string(face));
+  }
+  const std::vector<gp_Pnt> through = face_curve_points(points);
+  return convert(geometry::curve_on_faces(shape, names, through, face_curve_end(ends, 0), face_curve_end(ends, 7)));
 }
 
 } // namespace mitcad::bridge

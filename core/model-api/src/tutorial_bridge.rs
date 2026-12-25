@@ -7,10 +7,13 @@
 //! queries, each answer cut to what a lesson checks:
 //!
 //! - `sketch`: the open sketch, or one by `name` (its name or uid): its
-//!   plane, degrees of freedom, dimensions, curves and profiles;
+//!   plane, degrees of freedom, dimensions, curves, each point and curve by
+//!   its id with its place (mitcad#3254: what a guide step names as its
+//!   exact entity) and profiles with their keys;
 //! - `feature`: one by `name`, else the last one before the timeline
 //!   marker (of a `type` when given): its type, status, operation, extent
-//!   and definition with the values in mm and radians;
+//!   and definition with the values in mm and radians, cut to what a lesson
+//!   checks (no names, paths, files, addresses or texts, mitcad#2615);
 //! - `bodies`: their count, how many are solids, and each one's kind and
 //!   volume.
 //!
@@ -152,7 +155,7 @@ fn is_sketch(def: &FeatureDef) -> bool {
 }
 
 /// The sketch `name` (its name or uid), else the open one: its plane,
-/// degrees of freedom, dimensions, curves and profiles.
+/// degrees of freedom, dimensions, curves, entities and profiles.
 fn sketch<K: Kernel>(
     doc: &Document<K>,
     name: Option<&str>,
@@ -224,6 +227,15 @@ fn sketch<K: Kernel>(
         let count = curves.entry(kind.to_owned()).or_insert(json!(0));
         *count = json!(count.as_u64().unwrap_or(0) + 1);
     }
+    // Each point and curve by its id, where it is (mitcad#3254): a lesson
+    // finds the rectangle's right side among its lines, and a guide step
+    // names it as its exact entity.
+    let entities: Vec<Value> = full["entities"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(lesson_entity)
+        .collect();
     let profiles: Vec<Value> = full["regions"]
         .as_array()
         .into_iter()
@@ -232,6 +244,10 @@ fn sketch<K: Kernel>(
             let mut value = json!({"area": region["area"], "centroid": region["centroid"]});
             if region.get("perimeter").is_some() {
                 value["perimeter"] = region["perimeter"].clone();
+            }
+            // Its key, a guide step's region (mitcad#3254).
+            if let Some(key) = region["key"].as_str() {
+                value["key"] = json!(key);
             }
             value
         })
@@ -251,8 +267,43 @@ fn sketch<K: Kernel>(
         "dimensions": dimensions,
         "curves": curves,
         "construction_curves": construction,
+        "entities": entities,
         "profiles": profiles,
     }))
+}
+
+/// A sketch entity as a lesson reads it (mitcad#3254): its `id`, `type`,
+/// `construction` (a construction curve, or a line that stands for a sketch
+/// axis), and a point's solved `at` or a curve's solved `geometry` (mm,
+/// radians; numbers only); `None` for an entry without an id.
+fn lesson_entity(entity: &Value) -> Option<Value> {
+    let id = entity["id"].as_str()?;
+    let kind = entity["type"].as_str().unwrap_or_default();
+    let mut value = json!({"id": id, "type": kind});
+    if kind == "point" {
+        value["at"] = entity["at"].clone();
+    } else {
+        value["construction"] =
+            json!(entity["construction"].as_bool().unwrap_or(false) || !entity["axis"].is_null());
+        value["geometry"] = lesson_geometry(&entity["geometry"]);
+    }
+    Some(value)
+}
+
+/// A curve's solved geometry, its numbers only (no ids, words or texts).
+fn lesson_geometry(geometry: &Value) -> Value {
+    match geometry {
+        Value::Number(_) => geometry.clone(),
+        Value::Array(items) => Value::Array(items.iter().map(lesson_geometry).collect()),
+        Value::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .filter(|(_, field)| field.is_number() || field.is_array() || field.is_object())
+                .map(|(key, field)| (key.clone(), lesson_geometry(field)))
+                .collect::<Map<String, Value>>(),
+        ),
+        _ => Value::Null,
+    }
 }
 
 /// The feature `name` (its name or uid), else the last one before the
@@ -305,6 +356,7 @@ fn feature<K: Kernel>(
         .map_params(&mut |_: &str, id: &ParamId| Ok::<_, ()>(params.value(*id).unwrap_or(f64::NAN)))
         .ok()
         .and_then(|valued| serde_json::to_value(valued).ok())
+        .and_then(|full| lesson_value(&full, 0))
         .unwrap_or(Value::Null);
     let mut value = json!({
         "uid": uid,
@@ -322,6 +374,61 @@ fn feature<K: Kernel>(
     }
     value["def"] = def;
     Ok(value)
+}
+
+/// How deep, how long and how many: the definition a lesson reads.
+const LESSON_DEPTH: usize = 4;
+const LESSON_WORD: usize = 64;
+const LESSON_LIST: usize = 64;
+
+/// A feature's definition as a lesson checks it (mitcad#2615): numbers,
+/// true and false, short words (an operation, an extent's type, a plane, a
+/// face's or edge's reference) and the objects and short lists of them. No
+/// text with spaces or path separators, no field of a name, path, file,
+/// address, source, link or text, and nothing deeper than four levels: a
+/// tutorial page, which may come from anyone, reads the geometry's values
+/// and not a linked file's path, a text feature's words or an import's
+/// source. `None` for a value left out.
+fn lesson_value(value: &Value, depth: usize) -> Option<Value> {
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => Some(value.clone()),
+        Value::String(text) => (text.chars().count() <= LESSON_WORD
+            && !text.contains(['/', '\\'])
+            && !text.chars().any(char::is_whitespace))
+        .then(|| value.clone()),
+        Value::Array(items) => (depth < LESSON_DEPTH && items.len() <= LESSON_LIST).then(|| {
+            Value::Array(
+                items
+                    .iter()
+                    .filter_map(|item| lesson_value(item, depth + 1))
+                    .collect(),
+            )
+        }),
+        Value::Object(fields) => (depth < LESSON_DEPTH).then(|| {
+            Value::Object(
+                fields
+                    .iter()
+                    .filter(|(key, _)| !private_field(key))
+                    .filter_map(|(key, field)| {
+                        lesson_value(field, depth + 1).map(|kept| (key.clone(), kept))
+                    })
+                    .collect::<Map<String, Value>>(),
+            )
+        }),
+    }
+}
+
+/// A field a lesson never reads: one whose name has a word of a name, a
+/// path, a file, an address, a source, a link or a text (`file_path`,
+/// `linked_design`; not `profiles`).
+fn private_field(key: &str) -> bool {
+    const PRIVATE: [&str; 16] = [
+        "name", "names", "path", "paths", "file", "files", "filename", "url", "urls", "source",
+        "sources", "link", "links", "linked", "text", "texts",
+    ];
+    key.to_ascii_lowercase()
+        .split(['_', '-', '.'])
+        .any(|word| PRIVATE.contains(&word))
 }
 
 /// The bodies at the timeline marker: their count, the solids among them,
@@ -350,4 +457,48 @@ fn bodies<K: Kernel>(doc: &Document<K>) -> Result<Value, ApiError> {
         .collect();
     let solids = bodies.iter().filter(|b| b["solid"] == json!(true)).count();
     Ok(json!({"count": bodies.len(), "solids": solids, "bodies": bodies}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{lesson_value, private_field};
+    use serde_json::json;
+
+    #[test]
+    fn a_lesson_reads_the_values_and_not_paths_names_or_texts() {
+        let def = json!({
+            "type": "extrude",
+            "operation": "cut",
+            "extent": {"type": "distance", "distance": 10.0},
+            "profiles": ["F2:side(c1[c4,c2])"],
+            "direction": [0.0, 0.0, 1.0],
+            "taper": 0.0,
+            "flip": false,
+            "file_path": "/home/someone/designs/secret.step",
+            "linked_design": "Customer housing",
+            "label": "Customer housing rev B",
+            "source": "C:\\work\\part.mitcad",
+            "font": "Sans",
+            "deep": {"a": {"b": {"c": {"d": 1}}}}
+        });
+        let read = lesson_value(&def, 0).unwrap();
+        assert_eq!(read["operation"], "cut");
+        assert_eq!(read["extent"]["distance"], json!(10.0));
+        assert_eq!(read["profiles"], json!(["F2:side(c1[c4,c2])"]));
+        assert_eq!(read["direction"], json!([0.0, 0.0, 1.0]));
+        assert_eq!(read["flip"], json!(false));
+        assert_eq!(read["font"], "Sans");
+        // Paths, names and texts with spaces are left out.
+        for key in ["file_path", "linked_design", "label", "source"] {
+            assert!(read.get(key).is_none(), "{key}: {read}");
+        }
+        // Nothing deeper than four levels.
+        assert!(read["deep"]["a"]["b"].get("c").is_none(), "{read}");
+        // A word with a path separator, and a long one.
+        assert!(lesson_value(&json!("designs/a.mitcad"), 0).is_none());
+        assert!(lesson_value(&json!("x".repeat(65)), 0).is_none());
+        assert!(
+            private_field("fileName") && private_field("source_url") && !private_field("profile")
+        );
+    }
 }

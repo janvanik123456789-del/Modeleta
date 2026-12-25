@@ -22,6 +22,15 @@
 //! Anything else (material added, a cut in a bend that does not go through
 //! the material, a panel's walls not normal to it) is refused with a reason,
 //! and the sheet meaning is lost as before.
+//!
+//! A cut that chooses its walls (mitcad#3088, `sheet_walls`: an Extrude, a
+//! Combine, a Hole or a Revolve cut, mitcad#3377): `square` also removes
+//! what each flat face and each bend lost on its back surface (each
+//! surface's loss must meet the other's: a through-cut; where one holds
+//! the other, that one alone), and the rebuilt sheet is the body wherever it
+//! differs from the feature's result, flat faces included, without a
+//! warning; `cutter` keeps the feature's result and refuses any rebuild
+//! that differs from it.
 
 use std::collections::BTreeMap;
 
@@ -39,11 +48,17 @@ pub(super) fn across_bends<K: Kernel>(
     rules: &crate::features::sheet::SheetRulesDef<f64>,
     before: &K::Shape,
     shape: &K::Shape,
+    walls: Option<SheetWalls>,
 ) -> Result<Option<Derived<K::Shape>>, Failure> {
     let thickness = rules.thickness;
     let mut slot = 2_000_000;
-    // The material each folded bend lost on its front surface.
+    // Walls square to the material (mitcad#3088): what each chart lost on
+    // its back surface is removed too.
+    let square = walls == Some(SheetWalls::Square);
+    // The material each folded bend lost on its front surface (and, square,
+    // on its back).
     let mut lost: Vec<(SheetDomainRef, Vec<MaterialRegion>)> = Vec::new();
+    let mut lost_back: Vec<(SheetDomainRef, Vec<MaterialRegion>)> = Vec::new();
     for patch in &state.charts {
         let SheetEmbedding::Cylinder(c) = &patch.embedding else {
             continue;
@@ -62,8 +77,20 @@ pub(super) fn across_bends<K: Kernel>(
         if !regions.is_empty() {
             lost.push((patch.domain, regions));
         }
+        if square {
+            let footprint = cylinder_footprint(ctx, shape, c, thickness, true, &mut slot)?;
+            let base = if state.overlays.is_empty() {
+                patch.regions.clone()
+            } else {
+                cylinder_footprint(ctx, before, c, thickness, true, &mut slot)?
+            };
+            let back = difference(ctx, patch.domain, base, &footprint, &mut slot)?;
+            if !back.is_empty() {
+                lost_back.push((patch.domain, back));
+            }
+        }
     }
-    if lost.is_empty() {
+    if lost.is_empty() && lost_back.is_empty() {
         return Ok(None);
     }
     let name = ctx.feature_name(ctx.uid);
@@ -80,14 +107,44 @@ pub(super) fn across_bends<K: Kernel>(
     }
     // In a bend it cuts through the material: what it removed on the front
     // surface it also removed on the back.
-    let touched: Vec<BendId> = lost
-        .iter()
-        .filter_map(|(d, _)| match d {
-            SheetDomainRef::Bend(b) => Some(*b),
-            SheetDomainRef::Panel(_) => None,
-        })
-        .collect();
-    for (domain, front) in &lost {
+    let mut touched: Vec<BendId> = Vec::new();
+    for (d, _) in lost.iter().chain(&lost_back) {
+        if let SheetDomainRef::Bend(b) = d
+            && !touched.contains(b)
+        {
+            touched.push(*b);
+        }
+    }
+    if square {
+        // Square (mitcad#3088): each surface's loss meets the other's (a
+        // through-cut), and what either lost goes, in a bend as on a flat
+        // face (mitcad#3377): a cutter square to the face beside a bend
+        // takes more of the bend's inner surface than of its outer one, and
+        // the front's loss alone left a sliver of the back inside the
+        // cutter. (Both surfaces' footprints are in the bend's developed
+        // coordinates, the angle times the neutral radius, so one point of
+        // the chart is one radial line through the thickness.)
+        let mut squared = Vec::new();
+        for bend in &touched {
+            let domain = SheetDomainRef::Bend(*bend);
+            let of = |list: &[(SheetDomainRef, Vec<MaterialRegion>)]| -> Vec<MaterialRegion> {
+                list.iter()
+                    .filter(|(d, _)| *d == domain)
+                    .flat_map(|(_, r)| r.iter().cloned())
+                    .collect()
+            };
+            let (front, back) = (of(lost.as_slice()), of(lost_back.as_slice()));
+            super::through_both(ctx, domain, &front, &back, &mut slot)?;
+            squared.push((
+                domain,
+                super::square_loss(ctx, domain, front, back, &mut slot)?,
+            ));
+        }
+        // Only bends are in the lists so far.
+        lost = squared;
+        lost_back.clear();
+    }
+    for (domain, front) in lost.iter().filter(|_| !square) {
         let patch = state
             .charts
             .iter()
@@ -153,7 +210,21 @@ pub(super) fn across_bends<K: Kernel>(
         } else {
             front_outline(ctx, &before_faces, before, front_frame, f, &mut slot)?
         };
-        let regions = difference(ctx, patch.domain, base, &footprint, &mut slot)?;
+        let mut regions = difference(ctx, patch.domain, base, &footprint, &mut slot)?;
+        if square && state.overlays.is_empty() {
+            // Square (mitcad#3088): what the back surface lost goes too.
+            let back = super::back_frame(front_frame, f, thickness);
+            let back_footprint = front_outline(ctx, &faces, shape, &back, f, &mut slot)?;
+            let back_regions = difference(
+                ctx,
+                patch.domain,
+                patch.regions.clone(),
+                &back_footprint,
+                &mut slot,
+            )?;
+            super::through_both(ctx, patch.domain, &regions, &back_regions, &mut slot)?;
+            regions = super::square_loss(ctx, patch.domain, regions, back_regions, &mut slot)?;
+        }
         if !regions.is_empty() {
             lost.push((patch.domain, regions));
         }
@@ -249,6 +320,19 @@ pub(super) fn across_bends<K: Kernel>(
     };
     if same {
         return Ok(Some(derived));
+    }
+    match walls {
+        // Square to the material everywhere (mitcad#3088): the rebuilt
+        // sheet is the body, as the person chose (no warning); it only
+        // removes material (checked above).
+        Some(SheetWalls::Square) => {
+            derived.shape = Some(rebuilt);
+            return Ok(Some(derived));
+        }
+        // The cutter's own walls: kept, and no sheet where they are not
+        // square to the material.
+        Some(SheetWalls::Cutter) => return Err(super::CUTTER_WALLS.into()),
+        None => {}
     }
     // Where they differ: only inside the bends it cut.
     for (from, less) in [(shape, &rebuilt), (&rebuilt, shape)] {
@@ -369,7 +453,7 @@ fn difference<K: Kernel>(
 /// The lost regions of several charts as one set of tools: regions that
 /// meet at a seam become one region crossing it, as a Sheet Cut profile
 /// does.
-fn merged<K: Kernel>(
+pub(super) fn merged<K: Kernel>(
     ctx: &EvalContext<'_, K>,
     domain: SheetDomainRef,
     tools: Vec<MaterialRegion>,
@@ -430,4 +514,235 @@ fn merged<K: Kernel>(
         }
     }
     Ok(out)
+}
+
+/// The holes and pockets inside the folded bends of a converted sheet
+/// (mitcad#3886), cut through it: [`holes_in_bends`].
+pub(crate) struct BendHoles {
+    /// The sheet with each hole cut through the thickness, normal to the
+    /// material.
+    pub state: SheetState,
+    /// Per bend the area (mm²) the holes take from its front and its back
+    /// cylinder, as the body's faces there have them.
+    pub areas: Vec<(BendId, [f64; 2])>,
+    /// The material (mm³) the cuts through the thickness take: their
+    /// developed areas through the bends' walls.
+    pub volume: f64,
+}
+
+/// The loops of the faces of `shape` on the cylinder of `radius` about the
+/// folded bend `patch` (its chart `c`) that lie inside the bend's material,
+/// clear of its edges: the holes and pockets inside it (mitcad#3886), each
+/// a region of its own in the bend's chart. Only those loops need to close:
+/// a face's outline along the bend's edges (which may be stored as
+/// approximated curves whose ends meet only within their tolerance) holds
+/// no hole and is left out.
+fn hole_loops<K: Kernel>(
+    ctx: &EvalContext<'_, K>,
+    shape: &K::Shape,
+    patch: &SheetPatch,
+    c: &CylinderEmbedding,
+    radius: f64,
+    slot: &mut u32,
+) -> Result<Vec<MaterialRegion>, Failure> {
+    use crate::sketch::geometry::dist;
+    let mut out = Vec::new();
+    for face in kernel(
+        ctx.kernel
+            .sheet_cylinder_footprint(shape, c, radius, RECOGNITION),
+    )? {
+        let mut edges = Vec::new();
+        for e in face {
+            let bounded = BoundedCurve2::from_geometry(e.geometry.clone())?;
+            let ends = bounded.ends()?;
+            edges.push((e.geometry, bounded, ends));
+        }
+        // Chain the edges by their ends (closed curves are loops of their
+        // own), as `regions` does; a chain that does not close is no hole.
+        let mut used = vec![false; edges.len()];
+        for first in 0..edges.len() {
+            if used[first] {
+                continue;
+            }
+            used[first] = true;
+            let (start, mut end) = edges[first].2;
+            let mut chain = vec![first];
+            let mut closed = true;
+            while dist(start, end) > RECOGNITION {
+                let next = (0..edges.len()).find(|&k| {
+                    !used[k]
+                        && (dist(edges[k].2.0, end) <= RECOGNITION
+                            || dist(edges[k].2.1, end) <= RECOGNITION)
+                });
+                let Some(k) = next else {
+                    closed = false;
+                    break;
+                };
+                used[k] = true;
+                end = if dist(edges[k].2.0, end) <= RECOGNITION {
+                    edges[k].2.1
+                } else {
+                    edges[k].2.0
+                };
+                chain.push(k);
+            }
+            if !closed {
+                continue;
+            }
+            // Inside the bend's material and clear of its edges: every
+            // point of the loop strictly within a chord of the chart.
+            let mut inside = true;
+            'points: for &k in &chain {
+                let curve = &edges[k].1;
+                let (t0, t1) = (curve.range.first, curve.range.last);
+                for i in 0..=16 {
+                    let p = curve.point(t0 + (t1 - t0) * f64::from(i) / 16.0)?;
+                    let clear = super::super::folded::develop::chord(&patch.regions, p[0])?
+                        .iter()
+                        .any(|v| v[0] + TOLERANCE < p[1] && p[1] < v[1] - TOLERANCE);
+                    if !clear {
+                        inside = false;
+                        break 'points;
+                    }
+                }
+            }
+            if !inside {
+                continue;
+            }
+            let mut segments = Vec::new();
+            for &k in &chain {
+                segments.push(SheetSegment {
+                    id: SheetCurveId::Generated {
+                        feature: ctx.uid,
+                        slot: *slot,
+                    },
+                    geometry: edges[k].0.clone(),
+                });
+                *slot += 1;
+            }
+            let mut region = MaterialRegion::from_legacy(&SheetRegion {
+                loops: vec![SheetLoop { segments }],
+            })?;
+            super::super::folded::develop::orient(&mut region)?;
+            out.push(region);
+        }
+    }
+    Ok(out)
+}
+
+/// Holes and pockets inside a converted sheet's folded bends (mitcad#3886):
+/// the closed loops of the faces of the body `shape` on each bend's front
+/// and back cylinders that lie inside the bend (a hole drilled into the
+/// bend, through it or blind; a loop that reaches the bend's edges is no
+/// hole of it and stays out, [`hole_loops`]), in
+/// the bend's developed coordinates (the angle times the neutral radius, so
+/// one point of the chart is one radial line through the thickness), are
+/// cut through the sheet as an ordinary cut across a bend is with its walls
+/// square to the material (what either surface lost goes, through the whole
+/// thickness), each bend opened beside a panel it joins. None where no bend
+/// has a hole, or where the kernel cannot read the faces.
+pub(crate) fn holes_in_bends<K: Kernel>(
+    ctx: &mut EvalContext<'_, K>,
+    state: &SheetState,
+    thickness: f64,
+    shape: &K::Shape,
+) -> Result<Option<BendHoles>, String> {
+    let reason = |f: Failure| match f {
+        Failure::Unsupported => "the geometry kernel cannot read the body's faces".to_string(),
+        Failure::Reason(reason) => reason,
+    };
+    // Curves of their own, apart from the conversion's outlines and cuts.
+    let mut slot = 3_000_000;
+    let mut holed: Vec<(SheetDomainRef, Vec<MaterialRegion>)> = Vec::new();
+    let mut areas = Vec::new();
+    let mut volume = 0.0;
+    for patch in &state.charts {
+        let (SheetDomainRef::Bend(bend), SheetEmbedding::Cylinder(c)) =
+            (patch.domain, &patch.embedding)
+        else {
+            continue;
+        };
+        let mut tools = Vec::new();
+        let mut taken = [0.0; 2];
+        for (k, back) in [false, true].into_iter().enumerate() {
+            let radius = c.inside_radius
+                + if back == c.inner_is_front {
+                    thickness
+                } else {
+                    0.0
+                };
+            let holes = match hole_loops(ctx, shape, patch, c, radius, &mut slot) {
+                Ok(holes) => holes,
+                Err(Failure::Unsupported) => return Ok(None),
+                Err(other) => return Err(reason(other)),
+            };
+            for tool in holes {
+                let area = region_area(&tool)?;
+                if area <= super::SQUARE_MINIMUM_AREA {
+                    continue;
+                }
+                taken[k] += area * radius / c.neutral_radius;
+                tools.push(tool);
+            }
+        }
+        if tools.is_empty() {
+            continue;
+        }
+        // A hole through the bend has a loop on each surface: one opening.
+        let tools = merged(ctx, patch.domain, tools, &mut slot).map_err(reason)?;
+        let mut developed = 0.0;
+        for tool in &tools {
+            developed += region_area(tool)?;
+        }
+        // The wall between the two cylinders over the developed area.
+        volume += developed * thickness * (c.inside_radius + thickness / 2.0) / c.neutral_radius;
+        areas.push((bend, taken));
+        holed.push((patch.domain, tools));
+    }
+    if holed.is_empty() {
+        return Ok(None);
+    }
+    let mut state = state.clone();
+    for (domain, regions) in holed {
+        let SheetDomainRef::Bend(bend) = domain else {
+            continue;
+        };
+        let stationary = stationary_panel(&state, &[(domain, Vec::new())])
+            .ok_or("a bend with a hole joins no panel")?;
+        let mut work = state.clone();
+        let targets: BTreeMap<BendId, bool> = [(bend, true)].into_iter().collect();
+        reconfigure(&mut work, thickness, stationary, &targets)?;
+        let embedding = |d: SheetDomainRef| {
+            work.charts
+                .iter()
+                .find(|p| p.domain == d)
+                .map(|p| p.embedding.clone())
+        };
+        let (Some(opened), Some(fixed)) = (
+            embedding(domain),
+            embedding(SheetDomainRef::Panel(stationary)),
+        ) else {
+            return Err("a bend with a hole has no chart".into());
+        };
+        let map = planar_map(&opened, &fixed)?;
+        let tools = mapped_regions(&regions, map);
+        let outcome = developed_cut(
+            ctx,
+            &state,
+            thickness,
+            stationary,
+            &[bend],
+            &tools,
+            "the hole in a bend",
+        )?;
+        if !outcome.used_tools {
+            return Err("a hole in a bend does not reach the bend's material".into());
+        }
+        state = outcome.state;
+    }
+    Ok(Some(BendHoles {
+        state,
+        areas,
+        volume,
+    }))
 }

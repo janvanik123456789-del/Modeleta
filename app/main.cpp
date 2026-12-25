@@ -307,7 +307,7 @@ int main(int argc, char *argv[]) {
     }
     QApplication::setApplicationName(window_tests ? QStringLiteral("ModeletaTest") : QStringLiteral("Modeleta"));
     QApplication::setOrganizationName(window_tests ? QStringLiteral("ModeletaTest") : QStringLiteral("Modeleta"));
-    QApplication::setApplicationVersion(QStringLiteral("0.1"));   // the program's version, shown in its titles
+    QApplication::setApplicationVersion(QStringLiteral("0.2.0"));   // the program's version, shown in its titles
     // Modeleta (2026-12-13): no icons in the menus either - the classic-pattern icons go; Modeleta's own come back one by one.
     QApplication::setAttribute(Qt::AA_DontShowIconsInMenus, true);
     {
@@ -506,8 +506,17 @@ int main(int argc, char *argv[]) {
     }
 
     shell.show();
+    if (qEnvironmentVariableIsSet("MODELETA_DEBUG_SECTION")) {   // a check of Section Analysis on a part or an assembly
+        QTimer::singleShot(2500, &shell, [&shell] { shell.debug_section(qEnvironmentVariable("MODELETA_DEBUG_SECTION")); QCoreApplication::exit(0); });
+    }
+    if (qEnvironmentVariableIsSet("MODELETA_DEBUG_INSERT")) {   // a check of Insert Part
+        QTimer::singleShot(2500, &shell, [&shell] { shell.debug_insert(qEnvironmentVariable("MODELETA_DEBUG_INSERT")); QCoreApplication::exit(0); });
+    }
     if (qEnvironmentVariableIsSet("MODELETA_CHAT_TRIAL")) {   // a check: a message to the chat, its panel to MODELETA_CHAT_SHOT
         QTimer::singleShot(6000, &shell, [&shell] { shell.chat_trial(qEnvironmentVariable("MODELETA_CHAT_TRIAL"), qEnvironmentVariable("MODELETA_CHAT_SHOT")); });
+    }
+    if (qEnvironmentVariableIsSet("MODELETA_DEBUG_DRAWING_FILE")) {
+        QTimer::singleShot(3000, &shell, [&shell] { shell.debug_drawing_file(qEnvironmentVariable("MODELETA_DEBUG_DRAWING_FILE")); QCoreApplication::exit(0); });
     }
     if (qEnvironmentVariableIsSet("MODELETA_DEBUG_OPEN")) {   // a check: a file opened once the window stands, as from the menu
         QTimer::singleShot(3000, &shell, [&shell] { shell.openPath(qEnvironmentVariable("MODELETA_DEBUG_OPEN")); });

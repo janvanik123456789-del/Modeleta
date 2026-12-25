@@ -62,6 +62,9 @@ pub struct DesignWriter {
     pub top: Vec<usize>,
     /// The part's parameter table.
     pub table: usize,
+    /// The sketches features' labels list, hidden by
+    /// [`DesignWriter::finish`].
+    consumed: Vec<usize>,
 }
 
 impl DesignWriter {
@@ -73,6 +76,7 @@ impl DesignWriter {
             node: 100,
             top: Vec::new(),
             table: 1,
+            consumed: Vec::new(),
         };
         let mut doc = w.header(None);
         doc.extend_from_slice(&r(1));
@@ -191,6 +195,24 @@ impl DesignWriter {
         self.push(INTEGER, b)
     }
 
+    /// Sets or clears the flag of record `i`'s header that the browser's
+    /// light bulb is (`design::SHOWN`, mitcad#2649). Records start shown;
+    /// [`DesignWriter::finish`] hides the sketches a feature's label lists,
+    /// as the files keep them.
+    pub fn set_shown(&mut self, i: usize, on: bool) {
+        let b = &mut self.records[i].1;
+        let Some(word) = b.get(10..14) else {
+            return;
+        };
+        let mut flags = u32::from_le_bytes(word.try_into().expect("four bytes"));
+        if on {
+            flags |= crate::design::SHOWN;
+        } else {
+            flags &= !crate::design::SHOWN;
+        }
+        b[10..14].copy_from_slice(&flags.to_le_bytes());
+    }
+
     /// A label of `owner` with the records shown under it.
     pub fn label(
         &mut self,
@@ -199,6 +221,16 @@ impl DesignWriter {
         children: &[usize],
         class: [u8; 16],
     ) -> usize {
+        let is_sketch = |records: &[([u8; 16], Vec<u8>)], i: usize| {
+            records.get(i).is_some_and(|(t, _)| *t == SKETCH)
+        };
+        if !is_sketch(&self.records, owner) {
+            for &c in children {
+                if is_sketch(&self.records, c) {
+                    self.consumed.push(c);
+                }
+            }
+        }
         let mut b = vec![0u8; 4];
         b.extend_from_slice(&7u16.to_le_bytes());
         b.extend_from_slice(&[0; 8]);
@@ -589,6 +621,11 @@ impl DesignWriter {
 
     /// The records, with the document's label listing the top-level ones.
     pub fn finish(mut self) -> Vec<([u8; 16], Vec<u8>)> {
+        // A sketch a feature lists under it is hidden, as the files keep
+        // it (mitcad#2649).
+        for sketch in std::mem::take(&mut self.consumed) {
+            self.set_shown(sketch, false);
+        }
         let top = std::mem::take(&mut self.top);
         self.label(0, "Part", &top, [0; 16]);
         self.records
@@ -677,6 +714,94 @@ pub fn block_design(major: u8) -> Vec<([u8; 16], Vec<u8>)> {
     w.finish()
 }
 
+/// [`block_design`] with the block stored as a 2021 part stores one that
+/// was not moved (mitcad#3069): the instance ends after its definition
+/// with the reference to its group of points and two u32, no placement, so
+/// the 1 cm square stays where its definition lays it out (x and y from 0
+/// to 1 cm). The sketch sees the square's left and bottom sides as block
+/// points, and a free point at (-0.5, -0.5) cm is 5 mm from each of them:
+/// `d2` to the left side, `d3` to the bottom one. The extrusion of the
+/// square by `d0` = 1 cm makes a new body.
+pub fn unmoved_block_design(major: u8) -> Vec<([u8; 16], Vec<u8>)> {
+    let mut w = DesignWriter::new(major);
+    let length = w.unit(LENGTH, 1.0);
+    let mm = w.unit(METRE, 1e-3);
+    let n = w.number(1.0, mm);
+    let d0 = w.parameter("d0", length, n, 1.0);
+    let angle = w.unit(ANGLE, 1.0);
+    let deg = w.unit(DEGREE, 1.0);
+    let n = w.number(0.0, deg);
+    let taper = w.parameter("d1", angle, n, 0.0);
+    let n = w.number(0.5, mm);
+    let d2 = w.parameter("d2", length, n, 0.5);
+    let n = w.number(0.5, mm);
+    let d3 = w.parameter("d3", length, n, 0.5);
+
+    let sketch = w.sketch();
+    let definition = w.push(crate::sketch::BLOCK_DEFINITION, Vec::new());
+    let corners = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    let points: Vec<usize> = corners
+        .iter()
+        .map(|&c| w.sketch_point(definition, c))
+        .collect();
+    let lines: Vec<usize> = (0..4)
+        .map(|i| w.sketch_line(definition, points[i], points[(i + 1) % 4], 0))
+        .collect();
+    let mut members = points.clone();
+    members.extend(&lines);
+    let mut b = w.header(None);
+    b.extend_from_slice(&3i32.to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes());
+    b.extend_from_slice(&list(8, &members));
+    b.extend_from_slice(&[0; 4]);
+    w.records[definition].1 = b;
+    // The group of the instance and its points, written once they are.
+    let group = w.push(crate::sketch::BLOCK_GROUP, Vec::new());
+    let mut rest = r(definition).to_vec();
+    rest.extend_from_slice(&r(group));
+    rest.extend_from_slice(&0x00EE_0111u32.to_le_bytes());
+    rest.extend_from_slice(&1u32.to_le_bytes());
+    let instance = w.entity(crate::sketch::BLOCK_INSTANCE, sketch, 0, &rest);
+    let seen: Vec<usize> = [lines[3], lines[0]]
+        .iter()
+        .map(|&line| {
+            let rest = [r(instance), r(line)].concat();
+            w.entity(crate::sketch::BLOCK_POINT, sketch, 0, &rest)
+        })
+        .collect();
+    let mut b = w.header(None);
+    b.extend_from_slice(&w.prefix());
+    b.extend_from_slice(&0u32.to_le_bytes());
+    b.extend_from_slice(&r(sketch));
+    for &e in std::iter::once(&instance).chain(&seen) {
+        b.extend_from_slice(&r(e));
+    }
+    w.records[group].1 = b;
+    let free = w.sketch_point(sketch, [-0.5, -0.5]);
+    let left = w.sketch_constraint(DISTANCE, Some(d2), &[None, Some(free), Some(seen[0])]);
+    let bottom = w.sketch_constraint(DISTANCE, Some(d3), &[None, Some(free), Some(seen[1])]);
+    let identity = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let transform = w.transform(identity);
+    let normal = w.direction([0.0, 0.0, 1.0]);
+    w.finish_sketch(
+        sketch,
+        &[free, instance, seen[0], seen[1], group, left, bottom],
+        transform,
+        normal,
+    );
+    w.label(sketch, "Sketch1", &[], [0; 16]);
+    let (extrusion, node) = w.extrusion(1, 1, d0, taper, [0.0, 0.0, 1.0], false, &[]);
+    w.label(extrusion, "Extrusion1", &[sketch], EXTRUSION);
+    w.top.push(extrusion);
+    w.states(&[(node, 2, 1)]);
+    w.finish()
+}
+
 /// The cube's design extruded on two sides: 10 mm along the direction and
 /// `d4` = `second` (cm) the other way (slots 27 to 29).
 pub fn two_sided_cube_design(major: u8, second: f64) -> Vec<([u8; 16], Vec<u8>)> {
@@ -690,6 +815,20 @@ fn cube_design_with(
     extent: u16,
     second: Option<f64>,
 ) -> Vec<([u8; 16], Vec<u8>)> {
+    cube_writer(major, flags, selected, extent, second)
+        .0
+        .finish()
+}
+
+/// The cube's design of [`cube_design_with`] not yet finished, and its
+/// sketch.
+fn cube_writer(
+    major: u8,
+    flags: u32,
+    selected: usize,
+    extent: u16,
+    second: Option<f64>,
+) -> (DesignWriter, usize) {
     let mut w = DesignWriter::new(major);
     let length = w.unit(LENGTH, 1.0);
     let mm = w.unit(METRE, 1e-3);
@@ -777,6 +916,51 @@ fn cube_design_with(
     w.label(extrusion, "Extrusion1", &[sketch], EXTRUSION);
     w.top.push(extrusion);
     w.states(&[(node, 2, 1)]);
+    (w, sketch)
+}
+
+/// The cube's design with the browser's light bulbs (mitcad#2649): the
+/// cube's sketch (`Sketch1`) under its extrusion, hidden as the files keep
+/// it or shown with `used_shown`; then at the top of the browser two
+/// sketches of a line no feature uses, `Sketch2` shown and `Sketch3`
+/// hidden, and two work planes through three work points, `Work Plane1`
+/// (z = 1 cm) hidden and `Work Plane2` (z = 2 cm) shown.
+pub fn light_bulbs_design(major: u8, used_shown: bool) -> Vec<([u8; 16], Vec<u8>)> {
+    use crate::features::PLANE_THREE_POINTS;
+    let (mut w, cube_sketch) = cube_writer(major, 0, 0, 1, None);
+    let identity = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let lone = |w: &mut DesignWriter, name: &str, shown: bool| {
+        let sketch = w.sketch();
+        let transform = w.transform(identity);
+        let normal = w.direction([0.0, 0.0, 1.0]);
+        let a = w.sketch_point(sketch, [0.0, 0.0]);
+        let b = w.sketch_point(sketch, [1.0, 2.0]);
+        let line = w.sketch_line(sketch, a, b, 0);
+        w.finish_sketch(sketch, &[a, b, line], transform, normal);
+        w.set_shown(sketch, shown);
+        w.label(sketch, name, &[], [0; 16]);
+        w.top.push(sketch);
+    };
+    lone(&mut w, "Sketch2", true);
+    lone(&mut w, "Sketch3", false);
+    let (x, y) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    for (name, z, shown) in [("Work Plane1", 1.0, false), ("Work Plane2", 2.0, true)] {
+        let plane = w.work_plane([0.0, 0.0, z], x, y);
+        w.set_shown(plane, shown);
+        w.label(plane, name, &[], [0; 16]);
+        w.top.push(plane);
+        let points = [[0.0, 0.0, z], [1.0, 0.0, z], [0.0, 1.0, z]].map(|p| w.work_point(p));
+        w.plane_definition(PLANE_THREE_POINTS, plane, &points);
+    }
+    if used_shown {
+        // Not hidden by finish, as the extrusion uses it.
+        w.consumed.retain(|&s| s != cube_sketch);
+    }
     w.finish()
 }
 
@@ -785,6 +969,18 @@ fn cube_design_with(
 /// pair of neighbouring sides, and the distance `d0` = 2.5 mm between the
 /// first side and its offset. The sketch is the only item.
 pub fn offset_design(major: u8) -> Vec<([u8; 16], Vec<u8>)> {
+    offset_design_as(major, [0, 1, 2, 3], 0)
+}
+
+/// [`offset_design`] with the offset records in the order of `records`
+/// (the record `k` joins the pairs of sides `k` and `k + 1`) and the
+/// offset sides flagged `result_flags` (0x40000, as the files flag the
+/// curves an offset made, mitcad#2831).
+pub fn offset_design_as(
+    major: u8,
+    records: [usize; 4],
+    result_flags: u32,
+) -> Vec<([u8; 16], Vec<u8>)> {
     let mut w = DesignWriter::new(major);
     let length = w.unit(LENGTH, 1.0);
     let mm = w.unit(METRE, 1e-3);
@@ -799,19 +995,19 @@ pub fn offset_design(major: u8) -> Vec<([u8; 16], Vec<u8>)> {
     ];
     let transform = w.transform(identity);
     let normal = w.direction([0.0, 0.0, 1.0]);
-    let square = |w: &mut DesignWriter, a: f64, b: f64| -> (Vec<usize>, Vec<usize>) {
+    let square = |w: &mut DesignWriter, a: f64, b: f64, flags: u32| -> (Vec<usize>, Vec<usize>) {
         let corners = [[a, a], [b, a], [b, b], [a, b]];
         let points: Vec<usize> = corners.iter().map(|&c| w.sketch_point(sketch, c)).collect();
         let sides = (0..4)
-            .map(|i| w.sketch_line(sketch, points[i], points[(i + 1) % 4], 0))
+            .map(|i| w.sketch_line(sketch, points[i], points[(i + 1) % 4], flags))
             .collect();
         (points, sides)
     };
-    let (outer_points, outer) = square(&mut w, 0.0, 2.0);
-    let (inner_points, inner) = square(&mut w, 0.25, 1.75);
+    let (outer_points, outer) = square(&mut w, 0.0, 2.0, 0);
+    let (inner_points, inner) = square(&mut w, 0.25, 1.75, result_flags);
     let mut entities: Vec<usize> = outer_points.iter().chain(&inner_points).copied().collect();
     entities.extend(outer.iter().chain(&inner));
-    for k in 0..4 {
+    for k in records {
         let next = (k + 1) % 4;
         entities.push(w.sketch_constraint(
             crate::groups::OFFSET,
@@ -2031,5 +2227,100 @@ pub fn feature_pattern_design(
     w.label(pattern, "Rectangular Pattern1", &[], RECTANGULAR_PATTERN);
     w.top.push(pattern);
     w.states(&[(node, 2, 1), (pattern_node, 3, 2)]);
+    w.finish()
+}
+
+/// An ASM file with a wire body of id 4: an open polyline through `points`
+/// (cm), one straight edge per segment, as a sweep's path selection keeps
+/// it (records: header, body, lump, shell, wire 4, then the coedges, edges,
+/// vertices, points and curves).
+pub fn open_wire(points: &[[f64; 3]]) -> Vec<u8> {
+    use mitcad_asm::asm::writer::Writer;
+    let n = i32::try_from(points.len().saturating_sub(1)).expect("a short wire");
+    let (coedge, edge) = (5, 5 + n);
+    let (vertex, point) = (edge + n, edge + 2 * n + 1);
+    let curve = point + n + 1;
+    let mut w = Writer::new(2, 2);
+    w.record("asmheader")
+        .ptr(-1)
+        .int(-1)
+        .str("225.5.0.65535")
+        .end();
+    w.record("body")
+        .ptr(-1)
+        .int(4)
+        .ptr(-1)
+        .ptr(2)
+        .ptr(-1)
+        .ptr(-1)
+        .end();
+    w.record("lump").head().ptr(-1).ptr(3).ptr(1).end();
+    w.record("shell")
+        .head()
+        .ptr(-1)
+        .ptr(-1)
+        .ptr(-1)
+        .ptr(4)
+        .ptr(2)
+        .end();
+    w.record("wire")
+        .head()
+        .ptr(-1)
+        .ptr(coedge)
+        .ptr(3)
+        .ptr(-1)
+        .end();
+    for k in 0..n {
+        w.record("coedge")
+            .head()
+            .ptr(if k + 1 < n { coedge + k + 1 } else { -1 })
+            .ptr(if k > 0 { coedge + k - 1 } else { -1 })
+            .ptr(-1)
+            .ptr(edge + k)
+            .bool(false)
+            .ptr(4)
+            .int(0)
+            .ptr(-1)
+            .end();
+    }
+    // Each line from its start along its unit direction, its parameter the
+    // distance.
+    let length =
+        |a: [f64; 3], b: [f64; 3]| (0..3).map(|i| (b[i] - a[i]).powi(2)).sum::<f64>().sqrt();
+    for (k, pair) in (0..n).zip(points.windows(2)) {
+        w.record("edge")
+            .head()
+            .ptr(vertex + k)
+            .dbl(0.0)
+            .ptr(vertex + k + 1)
+            .dbl(length(pair[0], pair[1]))
+            .ptr(coedge + k)
+            .ptr(curve + k)
+            .bool(false)
+            .str("unknown")
+            .end();
+    }
+    for k in 0..=n {
+        w.record("vertex")
+            .head()
+            .ptr(edge + k.min(n - 1))
+            .int(0)
+            .ptr(point + k)
+            .end();
+    }
+    for &p in points {
+        w.record("point").head().pos(p).end();
+    }
+    for pair in points.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let l = length(a, b);
+        w.record("straight-curve")
+            .head()
+            .pos(a)
+            .vec([0, 1, 2].map(|i| (b[i] - a[i]) / l))
+            .bool(false)
+            .bool(false)
+            .end();
+    }
     w.finish()
 }

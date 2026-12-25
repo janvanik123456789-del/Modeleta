@@ -54,10 +54,16 @@ constexpr double kSmoothSeamAngle = 1.0e-2;
 constexpr double kOneSurfaceLength = 1.0e-3;
 constexpr double kOneSurfaceAngle = 1.0e-5;
 
+// Whether the face has a surface (not a mesh face, mitcad#3047). OCCT's
+// BRepLib::ContinuityOfFaces reads both faces' surfaces without checking
+// them: its callers check first.
+bool has_surface(const TopoDS_Face& face);
+
 // Whether the faces at the edge meet smoothly across it (first == second
 // for a seam): its stored continuity between them when one is coded,
 // else OCCT's (BRepLib::ContinuityOfFaces) at least G1 within
-// kSmoothSeamAngle. False when it cannot be worked out.
+// kSmoothSeamAngle. False when it cannot be worked out, also when a face
+// has no surface (has_surface; mitcad#3047), so that the edge is drawn.
 bool smooth_across(const TopoDS_Edge& edge, const TopoDS_Face& first, const TopoDS_Face& second);
 
 // Whether the two faces lie on analytic surfaces (plane, cylinder, cone,
@@ -80,7 +86,8 @@ bool different_analytic_surfaces(const TopoDS_Face& first, const TopoDS_Face& se
 // `named`, when given, is the Shape whose occt() `shape` is (its face
 // names); null for a shape of the view's own (a highlight's faces), which
 // is judged by its seams and surfaces only. Free edges and edges of three
-// or more faces are never in it.
+// or more faces are never in it. The edges are judged on all cores, each
+// on its own (mitcad#5649), and listed in TopExp order.
 ShapeMap smooth_seams(const TopoDS_Shape& shape, const Shape* named = nullptr);
 
 // A surface number for each face of `shape`, by face index (mitcad#2148,

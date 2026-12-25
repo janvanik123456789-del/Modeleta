@@ -3,7 +3,7 @@
 //! `print_thickness`, `print_estimate` and `print_min_gap` (mitcad#1519)
 //! on bodies at the timeline marker, worked out in Rust (`mitcad_model::print_analysis`) on the meshes and
 //! measures the kernel already gives (`Kernel::triangle_mesh`,
-//! `Kernel::physical_properties`). See `commands.md`, "Print analysis".
+//! `Kernel::physical_properties`). See `reference/printing.md`, "Print analysis".
 //!
 //! A body that is gone, a bed face that cannot be found or a mesh the
 //! kernel cannot make answers `{"error": ...}` (the application shows the
@@ -33,6 +33,16 @@ use mitcad_model::kernel::{BoundingBox, Kernel};
 use mitcad_model::print_analysis::{self, Bed, EstimateSettings};
 use mitcad_model::transform::Transform;
 use mitcad_model::{Document, DraftAnalysis, ModelError};
+// Minimum Radius (mitcad#2518).
+use mitcad_model::internal::document::check_min_radius_limit;
+use mitcad_model::{FaceName, MinRadiusAnalysis};
+// Thickness Analysis (mitcad#2639).
+use mitcad_model::{ThicknessAnalysis, ThicknessScale, check_thickness_limits};
+// Symmetry Check (mitcad#3867).
+use mitcad_model::kernel::{FaceSymmetry, SymmetryClass};
+use mitcad_model::{
+    DEFAULT_SYMMETRY_TOLERANCE, SymmetryAnalysis, SymmetryPlaneMode, check_symmetry_tolerance,
+};
 
 fn default_angle() -> f64 {
     print_analysis::DEFAULT_ANGLE
@@ -72,8 +82,9 @@ pub(super) struct OverhangsQuery {
     /// Empty for all bodies at the marker.
     #[serde(default)]
     bodies: Vec<BodyUid>,
-    /// Towards the bed (any length); the design's −Z when neither this
-    /// nor `bed_face` is given.
+    /// Towards the bed (any length); when neither this nor `bed_face` is
+    /// given, the one body's print orientation if it is a direction
+    /// (mitcad#2910), else the design's −Z.
     #[serde(default)]
     down: Option<Vec3>,
     /// A planar face lying on the bed: its outward normal is down.
@@ -175,18 +186,19 @@ pub(super) struct MinGapQuery {
 }
 
 /// A body to analyse: its shape, the identity of the shape and where it
-/// is printed from.
-struct PrintBody<'a, S> {
-    uid: BodyUid,
-    name: String,
-    shape: &'a S,
-    version: u128,
-    placement: Transform,
+/// is printed from. The surface quality analyses (mitcad#2517,
+/// `surface_quality.rs`) take their bodies so too.
+pub(super) struct PrintBody<'a, S> {
+    pub(super) uid: BodyUid,
+    pub(super) name: String,
+    pub(super) shape: &'a S,
+    pub(super) version: u128,
+    pub(super) placement: Transform,
 }
 
 /// The mesh tolerance: the 3MF export's default (the mesh a slicer gets),
 /// with the deviation given.
-fn print_tolerance(deviation: Option<f64>) -> Result<MeshTolerance, ApiError> {
+pub(super) fn print_tolerance(deviation: Option<f64>) -> Result<MeshTolerance, ApiError> {
     let preset = Refinement::default().tolerance();
     match deviation {
         None => Ok(preset),
@@ -203,7 +215,7 @@ fn print_tolerance(deviation: Option<f64>) -> Result<MeshTolerance, ApiError> {
 /// The cache key of a body's result: what it is of, the body's shape and
 /// placement, the mesh tolerance and the settings (shared with
 /// `model_render`'s overlay, mitcad#1488).
-fn result_key<S>(
+pub(super) fn result_key<S>(
     tag: &str,
     body: &PrintBody<'_, S>,
     tolerance: &MeshTolerance,
@@ -220,7 +232,7 @@ fn result_key<S>(
 }
 
 /// Sets the body's uid and name (the name may change without the shape).
-fn named<S>(value: &Value, body: &PrintBody<'_, S>) -> Value {
+pub(super) fn named<S>(value: &Value, body: &PrintBody<'_, S>) -> Value {
     let mut value = value.clone();
     value["body"] = json!(body.uid);
     value["name"] = json!(body.name);
@@ -275,7 +287,17 @@ impl<K: Kernel> PrintOps<K> for Document<K> {
                 Ok((down, point)) => (down, Bed::Through(point)),
                 Err(error) => return Ok(json!({"error": error})),
             },
-            None => (given.unwrap_or([0.0, 0.0, -1.0]), Bed::Lowest),
+            // Neither given: the one body's print orientation when it is a
+            // direction (mitcad#2910), else the design's −Z.
+            None => (
+                given
+                    .or_else(|| {
+                        let uids: Vec<BodyUid> = bodies.iter().map(|b| b.uid).collect();
+                        self.print_analysis_down(&uids)
+                    })
+                    .unwrap_or([0.0, 0.0, -1.0]),
+                Bed::Lowest,
+            ),
         };
         let bed_point = match bed {
             Bed::Lowest => Value::Null,
@@ -709,10 +731,10 @@ fn placed_box(found: &BoundingBox, placement: &Transform) -> BoundingBox {
     )
 }
 
-/// The document's methods used only in this module, as an
-/// extension trait (mitcad#777): the api can then live in a crate above
-/// the model.
-trait PrintLocal<K: Kernel> {
+/// The document's methods used only in this module and by the surface
+/// quality analyses (mitcad#2517), as an extension trait (mitcad#777): the
+/// api can then live in a crate above the model.
+pub(super) trait PrintLocal<K: Kernel> {
     /// The bodies (all at the marker when none are named), or why one is
     /// not there.
     fn print_bodies(&self, uids: &[BodyUid]) -> Result<Vec<PrintBody<'_, K::Shape>>, String>;
@@ -1003,6 +1025,691 @@ impl<K: Kernel> DraftOps<K> for Document<K> {
             "bodies": results,
         });
         draft_areas(&mut answer, area, areas);
+        Ok(answer)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Minimum Radius (mitcad#2518): `min_radius_analysis`, the smallest radius
+// of curvature of the faces of bodies and of faces picked, where it is,
+// and the faces under a limit, on the exact faces
+// (`Kernel::face_curvatures`); the faces under the limit drawn with the
+// triangles Print Analysis meshes them into.
+
+/// `min_radius_analysis`: the fields of a minimum radius analysis'
+/// definition, and the mesh's deviation and whether the triangles are
+/// wanted.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MinRadiusQuery {
+    /// With no `faces` either: every body at the marker.
+    #[serde(default)]
+    bodies: Vec<BodyUid>,
+    /// Face references of any body, analysed besides `bodies`' faces.
+    #[serde(default)]
+    faces: Vec<GeomRef>,
+    /// Faces whose smallest radius is under this (mm) are marked.
+    #[serde(default)]
+    limit: Option<f64>,
+    #[serde(default)]
+    deviation: Option<f64>,
+    /// The marked faces' triangles per body; false answers the numbers
+    /// only.
+    #[serde(default = "default_triangles")]
+    triangles: bool,
+}
+
+/// One body's faces measured: the count, the smallest radius with its
+/// place (design coordinates) and face, and the faces under the limit with
+/// their area (the exact faces') and their triangles (design coordinates).
+fn min_radius_of<K: Kernel>(
+    doc: &Document<K>,
+    body: &PrintBody<'_, K::Shape>,
+    faces: &[FaceName],
+    limit: Option<f64>,
+    tolerance: &MeshTolerance,
+) -> Result<Value, String> {
+    let kernel = doc.kernel();
+    let found = kernel
+        .face_curvatures(body.shape, faces)
+        .map_err(|e| format!("{}: {e}", body.name))?;
+    // Names and exact areas, by the faces' order; none known without them.
+    let infos = kernel.faces(body.shape).unwrap_or_default();
+    let name_of = |i: usize| infos.get(i).and_then(|f| f.names.first()).cloned();
+    let area_of = |i: usize| infos.get(i).map_or(0.0, |f| f.area);
+    let largest = found
+        .iter()
+        .filter(|f| f.curvature > 0.0)
+        .max_by(|a, b| a.curvature.total_cmp(&b.curvature));
+    let under: Vec<usize> = match limit {
+        Some(limit) => found
+            .iter()
+            .filter(|f| f.curvature > 0.0 && 1.0 / f.curvature < limit)
+            .map(|f| f.face)
+            .collect(),
+        None => Vec::new(),
+    };
+    let mut triangles = Vec::new();
+    if !under.is_empty() {
+        let mesh = kernel
+            .triangle_mesh_faces(body.shape, tolerance)
+            .map_err(|e| format!("{}: {e}", body.name))?;
+        let placed = print_analysis::placed(&mesh.mesh, &body.placement);
+        for (t, face) in mesh.faces.iter().enumerate() {
+            if usize::try_from(*face).is_ok_and(|face| under.contains(&face)) {
+                triangles.push(print_analysis::flat(&placed, t));
+            }
+        }
+    }
+    let under_faces: Vec<String> = under
+        .iter()
+        .map(|&i| name_of(i).unwrap_or_default())
+        .collect();
+    Ok(json!({
+        "faces": found.len(),
+        "smallest": largest.map(|f| 1.0 / f.curvature),
+        "at": largest.map(|f| body.placement.apply_point(f.at)),
+        "face": largest.and_then(|f| name_of(f.face)),
+        "under_count": under.len(),
+        "under_faces": under_faces,
+        "under_area": under.iter().map(|&i| area_of(i)).sum::<f64>(),
+        "triangles": triangles,
+    }))
+}
+
+/// The document's method of Minimum Radius, as an extension trait
+/// (mitcad#777).
+pub(super) trait MinRadiusOps<K: Kernel> {
+    /// `min_radius_analysis`: per body and in all the smallest radius of
+    /// curvature and where it is, and with a limit the faces under it, their
+    /// area and (per body) their triangles in design coordinates.
+    fn min_radius_analysis_json(&self, query: &MinRadiusQuery) -> Result<Value, ApiError>;
+}
+
+impl<K: Kernel> MinRadiusOps<K> for Document<K> {
+    fn min_radius_analysis_json(&self, query: &MinRadiusQuery) -> Result<Value, ApiError> {
+        if let Some(limit) = query.limit {
+            check_min_radius_limit(limit).map_err(ApiError)?;
+        }
+        if let Some(face) = query
+            .faces
+            .iter()
+            .find(|face| !matches!(face, GeomRef::Face { .. }))
+        {
+            return Err(ApiError(
+                face.error(|what| format!("{what} is not a face of a body")),
+            ));
+        }
+        let tolerance = print_tolerance(query.deviation)?;
+        let bodies = if query.bodies.is_empty() && query.faces.is_empty() {
+            self.bodies().iter().map(|b| b.uid).collect()
+        } else {
+            query.bodies.clone()
+        };
+        let def = MinRadiusAnalysis {
+            bodies,
+            faces: query.faces.clone(),
+            limit: query.limit,
+        };
+        if let Err(error) = self.min_radius_check(&def) {
+            return Ok(json!({"error": error}));
+        }
+        let targets = def.targets();
+        let uids: Vec<BodyUid> = targets.iter().map(|(body, _)| *body).collect();
+        let printed = if uids.is_empty() {
+            Vec::new()
+        } else {
+            match self.print_bodies(&uids) {
+                Ok(bodies) => bodies,
+                Err(error) => return Ok(json!({"error": error})),
+            }
+        };
+        let mut results = Vec::with_capacity(printed.len());
+        // The smallest of all: its radius, then its body and place.
+        let mut smallest: Option<(f64, Value)> = None;
+        let (mut under_count, mut under_area) = (0, 0.0);
+        for (body, (_, faces)) in printed.iter().zip(&targets) {
+            self.print_stop()?;
+            let names: Vec<String> = faces.iter().map(ToString::to_string).collect();
+            let settings = json!({"faces": names, "limit": query.limit});
+            let key = result_key("min-radius-v1", body, &tolerance, &settings);
+            let value = match self.print_cache().result(key) {
+                Some(value) => value,
+                None => {
+                    let value = match min_radius_of(self, body, faces, query.limit, &tolerance) {
+                        Ok(value) => Arc::new(value),
+                        Err(error) => return Ok(json!({"error": error})),
+                    };
+                    self.print_cache().keep_result(key, Arc::clone(&value));
+                    value
+                }
+            };
+            if let Some(radius) = value["smallest"].as_f64()
+                && smallest.as_ref().is_none_or(|(least, _)| radius < *least)
+            {
+                let place = json!({
+                    "at": value["at"],
+                    "body": body.uid,
+                    "body_name": body.name,
+                    "face": value["face"],
+                });
+                smallest = Some((radius, place));
+            }
+            under_count += value["under_count"].as_u64().unwrap_or_default();
+            under_area += value["under_area"].as_f64().unwrap_or_default();
+            let mut value = named(&value, body);
+            if !query.triangles
+                && let Some(fields) = value.as_object_mut()
+            {
+                fields.remove("triangles");
+            }
+            results.push(value);
+        }
+        let mut answer = json!({
+            "limit": query.limit,
+            "smallest": Value::Null,
+            "at": Value::Null,
+            "body": Value::Null,
+            "body_name": Value::Null,
+            "face": Value::Null,
+            "under_count": under_count,
+            "under_area": under_area,
+            "bodies": results,
+        });
+        if let Some((radius, place)) = smallest {
+            answer["smallest"] = json!(radius);
+            for field in ["at", "body", "body_name", "face"] {
+                answer[field] = place[field].clone();
+            }
+        }
+        Ok(answer)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Thickness Analysis (mitcad#2639): `thickness_analysis`, the walls of every
+// face of bodies on a colour scale from the rays Print Analysis casts
+// (`print_analysis::thickness_map`), the thinnest and the thickest spot and
+// the walls under a minimum and over a maximum.
+
+fn yes() -> bool {
+    true
+}
+
+/// `thickness_analysis`: the fields of a thickness analysis' definition,
+/// and the mesh's deviation and whether the pieces are wanted.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ThicknessAnalysisQuery {
+    /// Empty for all bodies at the marker.
+    #[serde(default)]
+    bodies: Vec<BodyUid>,
+    #[serde(default)]
+    minimum: Option<f64>,
+    #[serde(default)]
+    maximum: Option<f64>,
+    /// Limits left out are the Plastic Rules'.
+    #[serde(default = "yes")]
+    rules: bool,
+    #[serde(default)]
+    scale: ThicknessScale,
+    #[serde(default)]
+    deviation: Option<f64>,
+    /// Each body's pieces with their walls and its thin pieces; false
+    /// answers the numbers only.
+    #[serde(default = "default_triangles")]
+    triangles: bool,
+}
+
+/// A spot of the walls: the wall, where it is and its other side (design
+/// coordinates), and the body.
+struct WallSpot {
+    wall: f64,
+    at: Vec3,
+    to: Vec3,
+    body: BodyUid,
+    name: String,
+}
+
+impl WallSpot {
+    fn write(spot: Option<&WallSpot>, prefix: &str, answer: &mut Value) {
+        let (wall, at, to, body, name) = match spot {
+            Some(s) => (
+                json!(s.wall),
+                json!(s.at),
+                json!(s.to),
+                json!(s.body),
+                json!(s.name),
+            ),
+            None => (
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ),
+        };
+        answer[prefix] = wall;
+        answer[format!("{prefix}_at")] = at;
+        answer[format!("{prefix}_to")] = to;
+        answer[format!("{prefix}_body")] = body;
+        answer[format!("{prefix}_body_name")] = name;
+    }
+}
+
+/// One body's walls in the answer's words: its numbers and, as asked, its
+/// pieces (9 numbers each, `mesh.positions`) with their walls
+/// (`mesh.values`, null where no ray met the other side) and its thin
+/// pieces (`thin`).
+fn thickness_body_json(
+    mesh: &TriangleMesh,
+    map: &print_analysis::ThicknessMap,
+    maximum: Option<f64>,
+) -> Value {
+    let found = &map.thickness;
+    let thick = maximum.map(|maximum| print_analysis::thick_walls(mesh, map, maximum));
+    let mut positions = Vec::with_capacity(map.pieces.len() * 9);
+    let mut values = Vec::with_capacity(map.pieces.len());
+    for piece in &map.pieces {
+        positions.extend(print_analysis::flat_corners(&piece.corners));
+        values.push(piece.ray.map(|ray| ray.distance));
+    }
+    let thin: Vec<[f64; 9]> = found
+        .pieces
+        .iter()
+        .map(print_analysis::flat_corners)
+        .collect();
+    json!({
+        "area": map.area(),
+        "thinnest": found.thinnest,
+        "thinnest_at": found.at,
+        "thinnest_to": found.to,
+        "thickest": map.thickest.map(|r| r.distance),
+        "thickest_at": map.thickest.map(|r| r.from),
+        "thickest_to": map.thickest.map(|r| r.to),
+        "thin_area": found.thin_area(),
+        "thin_regions": found.regions,
+        "thin_pieces": found.pieces.len(),
+        "thick_area": thick.map_or(0.0, |t| t.area),
+        "thick_regions": thick.map_or(0, |t| t.regions),
+        "thick_pieces": thick.map_or(0, |t| t.pieces),
+        "pieces": map.pieces.len(),
+        "mesh": {"positions": positions, "values": values},
+        "thin": thin,
+    })
+}
+
+/// The document's method of Thickness Analysis, as an extension trait
+/// (mitcad#777).
+pub(super) trait ThicknessOps<K: Kernel> {
+    /// `thickness_analysis`: the limits as used and where they come from,
+    /// the colour scale's ends, per body and in all the thinnest and the
+    /// thickest wall with where they are and the area and regions under the
+    /// minimum and over the maximum, and per body its pieces with their
+    /// walls and its thin pieces in design coordinates.
+    fn thickness_analysis_json(&self, query: &ThicknessAnalysisQuery) -> Result<Value, ApiError>;
+}
+
+impl<K: Kernel> ThicknessOps<K> for Document<K> {
+    fn thickness_analysis_json(&self, query: &ThicknessAnalysisQuery) -> Result<Value, ApiError> {
+        check_thickness_limits(query.minimum, query.maximum).map_err(ApiError)?;
+        let tolerance = print_tolerance(query.deviation)?;
+        let bodies = match self.print_bodies(&query.bodies) {
+            Ok(bodies) => bodies,
+            Err(error) => return Ok(json!({"error": error})),
+        };
+        let def = ThicknessAnalysis {
+            bodies: bodies.iter().map(|b| b.uid).collect(),
+            minimum: query.minimum,
+            maximum: query.maximum,
+            rules: query.rules,
+            scale: query.scale,
+        };
+        let limits = self.thickness_limits(&def);
+        let minimum = limits.minimum;
+        check_minimum_wall(minimum).map_err(ApiError)?;
+        let monitor = self.monitor().cloned();
+        let cancelled = move || monitor.as_ref().is_some_and(|m| m.is_cancelled());
+        let map_settings = json!({"minimum": minimum});
+        let settings = json!({"minimum": minimum, "maximum": limits.maximum});
+        let mut results = Vec::with_capacity(bodies.len());
+        let (mut thinnest, mut thickest): (Option<WallSpot>, Option<WallSpot>) = (None, None);
+        let (mut area, mut thin_area, mut thick_area) = (0.0, 0.0, 0.0);
+        let (mut thin_regions, mut thick_regions) = (0, 0);
+        for body in &bodies {
+            self.print_stop()?;
+            let key = result_key("thickness-analysis-v1", body, &tolerance, &settings);
+            let value = match self.print_cache().result(key) {
+                Some(value) => value,
+                None => {
+                    let mesh = match self.print_mesh(body, &tolerance) {
+                        Ok(mesh) => mesh,
+                        Err(error) => return Ok(json!({"error": error})),
+                    };
+                    self.print_stop()?;
+                    let mesh = print_analysis::placed(&mesh, &body.placement);
+                    // The rays once per minimum: the limits and the scale
+                    // change none (`PrintCache::map`).
+                    let map_key = result_key(
+                        print_analysis::THICKNESS_MAP_TAG,
+                        body,
+                        &tolerance,
+                        &map_settings,
+                    );
+                    let map = match self.print_cache().map(map_key) {
+                        Some(map) => map,
+                        None => {
+                            let map = print_analysis::thickness_map(&mesh, minimum, &cancelled)
+                                .map_err(|_| ApiError::from(ModelError::Cancelled))?;
+                            let map = Arc::new(map);
+                            self.print_cache().keep_map(map_key, Arc::clone(&map));
+                            map
+                        }
+                    };
+                    let value = Arc::new(thickness_body_json(&mesh, &map, limits.maximum));
+                    self.print_cache().keep_result(key, Arc::clone(&value));
+                    value
+                }
+            };
+            let spot = |prefix: &str| -> Option<WallSpot> {
+                let wall = value[prefix].as_f64()?;
+                let point = |field: String| -> Option<Vec3> {
+                    let n: Vec<f64> = value[field]
+                        .as_array()?
+                        .iter()
+                        .filter_map(Value::as_f64)
+                        .collect();
+                    match n.as_slice() {
+                        [x, y, z] => Some([*x, *y, *z]),
+                        _ => None,
+                    }
+                };
+                Some(WallSpot {
+                    wall,
+                    at: point(format!("{prefix}_at"))?,
+                    to: point(format!("{prefix}_to"))?,
+                    body: body.uid,
+                    name: body.name.clone(),
+                })
+            };
+            if let Some(found) = spot("thinnest")
+                && thinnest.as_ref().is_none_or(|t| found.wall < t.wall)
+            {
+                thinnest = Some(found);
+            }
+            if let Some(found) = spot("thickest")
+                && thickest.as_ref().is_none_or(|t| found.wall > t.wall)
+            {
+                thickest = Some(found);
+            }
+            area += value["area"].as_f64().unwrap_or_default();
+            thin_area += value["thin_area"].as_f64().unwrap_or_default();
+            thick_area += value["thick_area"].as_f64().unwrap_or_default();
+            thin_regions += value["thin_regions"].as_u64().unwrap_or_default();
+            thick_regions += value["thick_regions"].as_u64().unwrap_or_default();
+            let mut value = named(&value, body);
+            if !query.triangles
+                && let Some(fields) = value.as_object_mut()
+            {
+                fields.remove("mesh");
+                fields.remove("thin");
+            }
+            results.push(value);
+        }
+        // The scale's ends: the walls found, or the limits (the thickest
+        // found above a minimum without a maximum).
+        let found_low = thinnest.as_ref().map(|t| t.wall);
+        let found_high = thickest.as_ref().map(|t| t.wall);
+        let (low, high) = match query.scale {
+            ThicknessScale::Found => (found_low, found_high),
+            ThicknessScale::Limits => (
+                Some(minimum),
+                limits.maximum.or(found_high).map(|high| high.max(minimum)),
+            ),
+        };
+        let mut answer = json!({
+            "minimum": minimum,
+            "minimum_from": limits.minimum_from.name(),
+            "maximum": limits.maximum,
+            "maximum_from": limits.maximum_from.name(),
+            "scale": query.scale.name(),
+            "low": low,
+            "high": high,
+            "area": area,
+            "thin_area": thin_area,
+            "thin_regions": thin_regions,
+            "thick_area": thick_area,
+            "thick_regions": thick_regions,
+            "bodies": results,
+        });
+        WallSpot::write(thinnest.as_ref(), "thinnest", &mut answer);
+        WallSpot::write(thickest.as_ref(), "thickest", &mut answer);
+        Ok(answer)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Symmetry Check (mitcad#3867): `symmetry_check`, each face of solid bodies
+// by how its mirror image in a plane lies on the same body's faces, decided
+// on the exact faces (`Kernel::symmetry_faces`); the areas are the faces'
+// triangles as Print Analysis meshes them, the classes drawn with them.
+
+fn default_symmetry_tolerance() -> f64 {
+    DEFAULT_SYMMETRY_TOLERANCE
+}
+
+/// `symmetry_check`: the fields of a symmetry check's definition, and the
+/// mesh's deviation and whether the triangles are wanted.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SymmetryQuery {
+    /// Empty for every solid body at the marker.
+    #[serde(default)]
+    bodies: Vec<BodyUid>,
+    #[serde(default)]
+    mode: SymmetryPlaneMode,
+    references: Vec<GeomRef>,
+    #[serde(default)]
+    occurrences: Vec<Option<mitcad_model::features::OccurrencePath>>,
+    /// mm.
+    #[serde(default = "default_symmetry_tolerance")]
+    tolerance: f64,
+    #[serde(default)]
+    deviation: Option<f64>,
+    /// Each class' triangles per body; false answers the faces and areas
+    /// only.
+    #[serde(default = "default_triangles")]
+    triangles: bool,
+}
+
+/// The symmetry classes in the answers' words, in their order.
+const SYMMETRY_CLASSES: [SymmetryClass; 3] = [
+    SymmetryClass::Symmetric,
+    SymmetryClass::Asymmetric,
+    SymmetryClass::Unique,
+];
+
+/// The areas and shares of the classes, `<class>_area` and
+/// `<class>_share`, with `area`: the class areas add up to it.
+fn symmetry_areas(value: &mut Value, area: f64, areas: [f64; 3]) {
+    value["area"] = json!(area);
+    for (class, part) in SYMMETRY_CLASSES.iter().zip(areas) {
+        value[format!("{}_area", class.name())] = json!(part);
+        value[format!("{}_share", class.name())] =
+            json!(if area > 0.0 { part / area } else { 0.0 });
+    }
+}
+
+/// The area of a triangle of 9 numbers.
+fn triangle_area(t: &[f64; 9]) -> f64 {
+    let u = [t[3] - t[0], t[4] - t[1], t[5] - t[2]];
+    let v = [t[6] - t[0], t[7] - t[1], t[8] - t[2]];
+    0.5 * mitcad_vec3::norm(mitcad_vec3::cross(u, v))
+}
+
+/// One body's faces classed, their triangles (design coordinates) and the
+/// class areas.
+fn symmetry_of<K: Kernel>(
+    doc: &Document<K>,
+    body: &PrintBody<'_, K::Shape>,
+    classes: &[FaceSymmetry],
+    tolerance: &MeshTolerance,
+) -> Result<Value, String> {
+    let kernel = doc.kernel();
+    let mesh = kernel
+        .triangle_mesh_faces(body.shape, tolerance)
+        .map_err(|e| format!("{}: {e}", body.name))?;
+    let placed = print_analysis::placed(&mesh.mesh, &body.placement);
+    // Names by the faces' order; none known without them.
+    let infos = kernel.faces(body.shape).unwrap_or_default();
+    let class_of = |face: usize| classes.iter().find(|f| f.face == face).map(|f| f.class);
+    let slot = |class: SymmetryClass| {
+        SYMMETRY_CLASSES
+            .iter()
+            .position(|c| *c == class)
+            .unwrap_or(2)
+    };
+    let mut face_areas = vec![0.0; classes.iter().map(|f| f.face + 1).max().unwrap_or(0)];
+    let mut triangles: [Vec<[f64; 9]>; 3] = Default::default();
+    let mut areas = [0.0; 3];
+    for (t, face) in mesh.faces.iter().enumerate() {
+        let Ok(face) = usize::try_from(*face) else {
+            continue;
+        };
+        let Some(class) = class_of(face) else {
+            continue;
+        };
+        let flat = print_analysis::flat(&placed, t);
+        let area = triangle_area(&flat);
+        if let Some(sum) = face_areas.get_mut(face) {
+            *sum += area;
+        }
+        areas[slot(class)] += area;
+        triangles[slot(class)].push(flat);
+    }
+    let faces: Vec<Value> = classes
+        .iter()
+        .map(|f| {
+            json!({
+                "face": infos.get(f.face).and_then(|info| info.names.first()),
+                "class": f.class.name(),
+                "area": face_areas.get(f.face).copied().unwrap_or(0.0),
+            })
+        })
+        .collect();
+    let symmetric =
+        !classes.is_empty() && classes.iter().all(|f| f.class == SymmetryClass::Symmetric);
+    let [symmetric_t, asymmetric_t, unique_t] = triangles;
+    let mut value = json!({
+        "faces": faces,
+        "symmetric": symmetric,
+        "triangles": {
+            "symmetric": symmetric_t,
+            "asymmetric": asymmetric_t,
+            "unique": unique_t,
+        },
+    });
+    symmetry_areas(&mut value, areas.iter().sum(), areas);
+    Ok(value)
+}
+
+/// The document's method of Symmetry Check, as an extension trait
+/// (mitcad#777).
+pub(super) trait SymmetryOps<K: Kernel> {
+    /// `symmetry_check`: the plane (design coordinates) and the tolerance,
+    /// per body its faces' classes and areas, each class' area and share,
+    /// whether it is symmetric within the tolerance and each class'
+    /// triangles, and the same areas, shares and status over all the
+    /// bodies; or why it cannot be answered (`error`, in words).
+    fn symmetry_check_json(&self, query: &SymmetryQuery) -> Result<Value, ApiError>;
+}
+
+impl<K: Kernel> SymmetryOps<K> for Document<K> {
+    fn symmetry_check_json(&self, query: &SymmetryQuery) -> Result<Value, ApiError> {
+        check_symmetry_tolerance(query.tolerance).map_err(ApiError)?;
+        let tolerance = print_tolerance(query.deviation)?;
+        let uids: Vec<BodyUid> = if query.bodies.is_empty() {
+            self.bodies()
+                .iter()
+                .filter(|body| {
+                    !self
+                        .kernel()
+                        .body_kind(body.shape)
+                        .is_ok_and(|kind| kind != mitcad_model::exchange::BodyKind::Solid)
+                })
+                .map(|body| body.uid)
+                .collect()
+        } else {
+            query.bodies.clone()
+        };
+        if uids.is_empty() {
+            return Ok(json!({"error": "there is no solid body to check"}));
+        }
+        let bodies = match self.print_bodies(&uids) {
+            Ok(bodies) => bodies,
+            Err(error) => return Ok(json!({"error": error})),
+        };
+        let def = SymmetryAnalysis {
+            bodies: uids,
+            mode: query.mode,
+            references: query.references.clone(),
+            occurrences: query.occurrences.clone(),
+            tolerance: query.tolerance,
+        };
+        let plane = match self.symmetry_plane(&def) {
+            Ok(plane) => plane,
+            Err(error) => return Ok(json!({"error": error})),
+        };
+        let settings = json!({"plane": plane.json(), "tolerance": query.tolerance});
+        let mut results = Vec::with_capacity(bodies.len());
+        let (mut area, mut areas) = (0.0, [0.0; 3]);
+        let mut symmetric = true;
+        for body in &bodies {
+            self.print_stop()?;
+            let classes =
+                match self.symmetry_classes(body.uid, &body.placement, &plane, query.tolerance) {
+                    Ok(classes) => classes,
+                    Err(error) => {
+                        self.print_stop()?;
+                        return Ok(json!({"error": format!("{}: {error}", body.name)}));
+                    }
+                };
+            self.print_stop()?;
+            let key = result_key("symmetry-check-v1", body, &tolerance, &settings);
+            let value = match self.print_cache().result(key) {
+                Some(value) => value,
+                None => {
+                    let value = match symmetry_of(self, body, &classes, &tolerance) {
+                        Ok(value) => value,
+                        Err(error) => return Ok(json!({"error": error})),
+                    };
+                    let value = Arc::new(value);
+                    self.print_cache().keep_result(key, Arc::clone(&value));
+                    value
+                }
+            };
+            area += value["area"].as_f64().unwrap_or_default();
+            for (class, sum) in SYMMETRY_CLASSES.iter().zip(areas.iter_mut()) {
+                *sum += value[format!("{}_area", class.name())]
+                    .as_f64()
+                    .unwrap_or_default();
+            }
+            symmetric &= value["symmetric"].as_bool().unwrap_or(false);
+            let mut value = named(&value, body);
+            if !query.triangles
+                && let Some(fields) = value.as_object_mut()
+            {
+                fields.remove("triangles");
+            }
+            results.push(value);
+        }
+        let mut answer = json!({
+            "plane": plane.json(),
+            "tolerance": query.tolerance,
+            "bodies": results,
+            "symmetric": symmetric,
+        });
+        symmetry_areas(&mut answer, area, areas);
         Ok(answer)
     }
 }

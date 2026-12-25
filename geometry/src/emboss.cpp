@@ -5,7 +5,9 @@
 #include <cmath>
 #include <cstdio>
 #include <functional>
+#include <map>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -17,9 +19,11 @@
 #include <BRepBuilderAPI_Sewing.hxx>
 #include <BRepBuilderAPI_MakeWire.hxx>
 #include <BRepFill.hxx>
+#include <BRepLProp_CLProps.hxx>
 #include <BRepLib.hxx>
 #include <BRepOffsetAPI_ThruSections.hxx>
 #include <BRepTools.hxx>
+#include <BRepTools_History.hxx>
 #include <BRepTools_WireExplorer.hxx>
 #include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
@@ -40,6 +44,10 @@
 #include <NCollection_Array1.hxx>
 #include <NCollection_HArray1.hxx>
 #include <NCollection_DataMap.hxx>
+#include <NCollection_IndexedDataMap.hxx>
+#include <NCollection_List.hxx>
+#include <NCollection_Map.hxx>
+#include <ShapeUpgrade_UnifySameDomain.hxx>
 #include <TopExp.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopTools_ShapeMapHasher.hxx>
@@ -99,12 +107,12 @@ gp_Pnt2d cone_uv(const Wrap& wrap, const gp_Pnt2d& p) {
   return gp_Pnt2d(std::atan2(p.X(), along) / wrap.sin_angle, std::hypot(p.X(), along) - wrap.rho0);
 }
 
-// The sketch's frame in flat coordinates: s across the axis (along the
-// frame's Y direction, axis × radial), z along it, 0.
-Frame flat_frame(const Frame& frame, const gp_Ax3& cylinder) {
-  const gp_Vec across(cylinder.YDirection());
-  const gp_Vec along(cylinder.Direction());
-  const gp_Vec origin(cylinder.Location(), frame.origin);
+// The sketch's frame in flat coordinates: s along `across_dir`, t along
+// `along_dir`, measured from `from`, and 0.
+Frame flat_frame(const Frame& frame, const gp_Pnt& from, const gp_Dir& across_dir, const gp_Dir& along_dir) {
+  const gp_Vec across(across_dir);
+  const gp_Vec along(along_dir);
+  const gp_Vec origin(from, frame.origin);
   const auto flat = [&](const gp_Dir& d) {
     return gp_Dir(gp_Vec(d).Dot(across), gp_Vec(d).Dot(along), 0.0);
   };
@@ -113,6 +121,53 @@ Frame flat_frame(const Frame& frame, const gp_Ax3& cylinder) {
   result.x_axis = flat(frame.x_axis);
   result.y_axis = flat(frame.y_axis);
   return result;
+}
+
+// On a cylinder: s across the axis (along the frame's Y direction, axis ×
+// radial), z along it.
+Frame flat_frame(const Frame& frame, const gp_Ax3& cylinder) {
+  return flat_frame(frame, cylinder.Location(), cylinder.YDirection(), cylinder.Direction());
+}
+
+// How a sketch plane lies against a cone of `angle` about `axis` whose
+// circle at the sketch origin's height has its centre at `centre`
+// (mitcad#5404): the wrap frame's radial direction and the direction the
+// development's t runs along on the plane. A plane parallel to the axis
+// (its normal within 1e-6 of right angles to it) faces the side towards
+// its origin from the axis (through the axis, the side its normal points
+// to), and t runs along the axis, as before. A plane tangent to the cone
+// (its normal within 1e-6 of the half angle from right angles to the
+// axis, as the cone's normals are) touches it along the generator whose
+// radial direction is the normal's part across the axis, and t runs along
+// that generator: the plane is the development there, so a length or an
+// angle drawn on it is one on the cone. Any other plane: none.
+struct ConeLay {
+  gp_Dir radial;
+  gp_Dir along;
+};
+
+std::optional<ConeLay> cone_lay(const Frame& frame, const gp_Dir& axis_dir, double angle, const gp_Pnt& centre) {
+  const gp_Vec axis(axis_dir);
+  gp_Vec normal(frame.normal());
+  const double across = normal.Dot(axis);
+  if (std::abs(across) <= 1.0e-6) {
+    if (gp_Vec(centre, frame.origin).Dot(normal) < 0.0) {
+      normal.Reverse();
+    }
+    normal -= axis * normal.Dot(axis);
+    return ConeLay{gp_Dir(normal), axis_dir};
+  }
+  const double sine = std::sin(angle);
+  if (std::abs(std::abs(across) - sine) > 1.0e-6) {
+    return std::nullopt;
+  }
+  // The cone's normal away from the axis, cos(angle) radial - sin(angle)
+  // axis, whichever way the sketch's normal points.
+  if (across > 0.0) {
+    normal.Reverse();
+  }
+  const gp_Dir radial(normal - axis * normal.Dot(axis));
+  return ConeLay{radial, gp_Dir(gp_Vec(radial) * sine + axis * std::cos(angle))};
 }
 
 // A curve in the cylinders' (angle, height) parameters over its range.
@@ -639,10 +694,13 @@ void trace_events(const std::string& what) {
 // at the top development's parameters of (x, y), on which the untapered
 // emboss's walls lie (space_map.hpp). Its foot and top lie on the two
 // surfaces exactly; at the top its loops are those moved by the shift,
-// with mitred corners, as tapered_tops moves them. Rethrows the collapse
-// when the taper closes the whole profile before the top (the emboss's
-// own refusal, as mitcad#1851's); throws in words when this cannot be
-// built (the reason in the detail, the foot's edges as places).
+// with mitred corners, as tapered_tops moves them. When the taper closes
+// the whole profile before the top, throws the emboss's own refusal (as
+// mitcad#1851's), which asks for a smaller Depth or a Taper Angle closer
+// to zero (taper_closes_emboss, mitcad#3868: the collapse naming the
+// region in the detail, the foot's edges as places); throws in words when
+// this cannot be built (the reason in the detail, the foot's edges as
+// places).
 ShapePtr wrapped_events(const std::string& feature, const Wrap& wrap, const detail::SweepFace& profile,
                         const EdgeMap& edges, const std::string& collapse) {
   trace_events("the top's loops collapse: " + error_message(collapse));
@@ -674,9 +732,9 @@ ShapePtr wrapped_events(const std::string& feature, const Wrap& wrap, const deta
     throw;
   } catch (const std::invalid_argument& error) {
     // The whole profile closes: the emboss's own refusal (as mitcad#1851's
-    // projected one).
+    // projected one), saying what to change (mitcad#3868).
     trace_events("the flat taper refused: " + error_message(error.what()));
-    throw std::invalid_argument(collapse);
+    throw std::invalid_argument(detail::taper_closes_emboss(why, places));
   } catch (const std::exception& error) {
     if (std::string(error.what()).find("out of memory") != std::string::npos) {
       throw;
@@ -688,14 +746,18 @@ ShapePtr wrapped_events(const std::string& feature, const Wrap& wrap, const deta
   // an extrusion's taper builds it): the emboss would not reach its top.
   if (!straight || straight->occt().IsNull()) {
     trace_events("the flat taper built nothing");
-    throw std::invalid_argument(detail::taper_closes_part(why, places));
+    throw std::invalid_argument(detail::taper_closes_emboss(why, places));
   }
   const double reached = detail::bounds_of(straight->occt()).CornerMax().Z();
   trace_events("the flat taper: " + std::to_string(straight->face_count()) + " faces, " +
                (detail::is_valid(straight->occt()) ? "valid" : "INVALID") + ", reaching " + std::to_string(reached) +
                " of " + std::to_string(wrap.depth));
   if (reached < wrap.depth * (1.0 - 1.0e-7) - wrap.tolerance) {
-    throw std::invalid_argument(collapse); // (the emboss's own refusal, as #1851)
+    // (The emboss's own refusal, as #1851's, saying what to change.)
+    throw std::invalid_argument(detail::taper_closes_emboss(
+        why + "; the profile closes " + std::to_string(reached) + " mm from the face, before the depth " +
+            std::to_string(wrap.depth) + " mm",
+        places));
   }
   // The point h / depth of the way from the foot to the top.
   const Wrap* on = &wrap;
@@ -892,6 +954,240 @@ void require_taper(double taper) {
   }
 }
 
+// Two pieces of one sketch curve meeting at a vertex continue each other
+// when their tangents there lie within this (radians): the curve was cut
+// there, not turned.
+constexpr double kPieceAngle = 1.0e-6;
+// ... and their curvatures there within this of each other (relative, and
+// absolute below 1/mm): the two sides of a cut of one spline agree to
+// rounding, two splines of a letter's outline meeting smoothly (a font's
+// quadratic pieces) differ by far more.
+constexpr double kPieceCurvature = 1.0e-5;
+
+// The sketch curve the wall named `name` grows from: of
+// "<feature>:side(<segment>)" the segment's curve (t24.g6.c0 of
+// t24.g6.c0[c19,c20]#1, c3 of c3[c1,c2]); empty for any other name. A face
+// edge's curve, b{...}, keeps the brackets inside its braces.
+std::string side_curve(const std::string& feature, const std::string& name) {
+  const std::string prefix = feature + ":side(";
+  if (name.size() <= prefix.size() + 1 || name.compare(0, prefix.size(), prefix) != 0 || name.back() != ')') {
+    return {};
+  }
+  const std::string segment = name.substr(prefix.size(), name.size() - prefix.size() - 1);
+  int depth = 0;
+  for (std::size_t i = 0; i < segment.size(); ++i) {
+    const char c = segment[i];
+    if (c == '{') {
+      ++depth;
+    } else if (c == '}') {
+      --depth;
+    } else if (depth == 0 && (c == '[' || c == '#')) {
+      return segment.substr(0, i);
+    }
+  }
+  return segment;
+}
+
+using VertexEdges = NCollection_IndexedDataMap<TopoDS_Shape, NCollection_List<TopoDS_Shape>, TopTools_ShapeMapHasher>;
+
+// The merged face of regions that touched (mitcad#5615) with the pieces of
+// one sketch curve that now meet end to end joined into one edge: where a
+// curve between the regions crossed a curve round them (the projected rim
+// of a cone across a letter), the letter's outline was cut in two there;
+// with the curve between them gone, the outline runs on as the sketch
+// draws it, and its wall is one face, not two. Only a vertex where exactly
+// two edges meet, two pieces of the same curve (other names) whose
+// tangents and curvatures continue each other, goes (OCCT's
+// ShapeUpgrade_UnifySameDomain on edges, the pieces' B-splines
+// concatenated); the joints between the parts of one piece (a letter's
+// splines) stay, as the outline is drawn. A loop of pieces of one closed
+// curve keeps one vertex, where its edge starts and ends. Each joined edge
+// carries the names of all its pieces.
+detail::SweepFace joined_pieces(const std::string& feature, const detail::SweepFace& face) {
+  // The names and the curves of each edge.
+  ShapeMap named;
+  std::vector<std::set<std::string>> names;
+  std::vector<std::set<std::string>> curves;
+  for (const auto& [edge, name] : face.edges) {
+    const std::size_t index = static_cast<std::size_t>(named.Add(edge));
+    if (index > curves.size()) {
+      names.resize(index);
+      curves.resize(index);
+    }
+    names[index - 1].insert(name);
+    curves[index - 1].insert(side_curve(feature, name));
+  }
+  const auto curve_of = [&](const TopoDS_Shape& edge) -> std::string {
+    const int index = named.FindIndex(edge);
+    if (index == 0) {
+      return {};
+    }
+    const std::set<std::string>& of = curves[static_cast<std::size_t>(index - 1)];
+    return of.size() == 1 ? *of.begin() : std::string();
+  };
+  // Two pieces of the curve, not two parts of one piece: a piece of a
+  // letter's outline is drawn as several parts (its splines), all named
+  // after the piece, and the walls of the parts stay apart as they are
+  // drawn.
+  const auto other_pieces = [&](const TopoDS_Shape& a, const TopoDS_Shape& b) {
+    const std::set<std::string>& one = names[static_cast<std::size_t>(named.FindIndex(a) - 1)];
+    const std::set<std::string>& two = names[static_cast<std::size_t>(named.FindIndex(b) - 1)];
+    return std::none_of(one.begin(), one.end(), [&two](const std::string& n) { return two.count(n) > 0; });
+  };
+  // Cut from one curve where they meet, not two of its parts joined there
+  // (a cut a hair's breadth past a joint of a letter's splines moves to the
+  // joint): the curvature runs on, as on the two sides of a cut of one
+  // spline, where two splines of a letter's outline meeting there turn
+  // apart in it, if not in their tangents.
+  const auto cut_there = [](const TopoDS_Edge& a, const TopoDS_Edge& b, const TopoDS_Vertex& at) {
+    const BRepAdaptor_Curve ca(a);
+    const BRepAdaptor_Curve cb(b);
+    if (ca.GetType() == GeomAbs_Line && cb.GetType() == GeomAbs_Line) {
+      return true;
+    }
+    BRepLProp_CLProps pa(ca, BRep_Tool::Parameter(at, a), 2, 1.0e-9);
+    BRepLProp_CLProps pb(cb, BRep_Tool::Parameter(at, b), 2, 1.0e-9);
+    if (!pa.IsTangentDefined() || !pb.IsTangentDefined()) {
+      return false;
+    }
+    const double ka = std::abs(pa.Curvature());
+    const double kb = std::abs(pb.Curvature());
+    return std::abs(ka - kb) <= kPieceCurvature * std::max(1.0, std::max(ka, kb));
+  };
+  VertexEdges vertex_edges;
+  TopExp::MapShapesAndUniqueAncestors(face.face, TopAbs_VERTEX, TopAbs_EDGE, vertex_edges);
+  NCollection_Map<TopoDS_Shape, TopTools_ShapeMapHasher> keep;
+  ShapeMap joins;
+  for (int v = 1; v <= vertex_edges.Extent(); ++v) {
+    const NCollection_List<TopoDS_Shape>& edges = vertex_edges(v);
+    bool join = edges.Extent() == 2 && !edges.First().IsSame(edges.Last()) &&
+                !BRep_Tool::Degenerated(TopoDS::Edge(edges.First())) &&
+                !BRep_Tool::Degenerated(TopoDS::Edge(edges.Last()));
+    if (join) {
+      const std::string curve = curve_of(edges.First());
+      join = !curve.empty() && curve == curve_of(edges.Last()) && other_pieces(edges.First(), edges.Last()) &&
+             cut_there(TopoDS::Edge(edges.First()), TopoDS::Edge(edges.Last()),
+                       TopoDS::Vertex(vertex_edges.FindKey(v)));
+    }
+    if (join) {
+      joins.Add(vertex_edges.FindKey(v));
+    } else {
+      keep.Add(vertex_edges.FindKey(v));
+    }
+  }
+  if (joins.IsEmpty()) {
+    return face;
+  }
+  for (TopExp_Explorer w(face.face, TopAbs_WIRE); w.More(); w.Next()) {
+    TopoDS_Shape first;
+    bool all = true;
+    for (TopExp_Explorer v(w.Current(), TopAbs_VERTEX); v.More() && all; v.Next()) {
+      if (first.IsNull()) {
+        first = v.Current();
+      }
+      all = joins.Contains(v.Current());
+    }
+    if (all && !first.IsNull()) {
+      keep.Add(first);
+    }
+  }
+  ShapeUpgrade_UnifySameDomain unify(face.face, true, false, true);
+  unify.KeepShapes(keep);
+  unify.SetAngularTolerance(kPieceAngle);
+  unify.Build();
+  TopoDS_Face joined;
+  int faces = 0;
+  for (TopExp_Explorer f(unify.Shape(), TopAbs_FACE); f.More(); f.Next()) {
+    joined = TopoDS::Face(f.Current());
+    ++faces;
+  }
+  if (faces != 1) {
+    throw std::runtime_error("the pieces of the profiles' curves could not be joined");
+  }
+  ShapeMap after;
+  TopExp::MapShapes(joined, TopAbs_EDGE, after);
+  detail::SweepFace result{joined, {}, face.regions};
+  const occ::handle<BRepTools_History> history = unify.History();
+  for (const auto& [edge, name] : face.edges) {
+    NCollection_List<TopoDS_Shape> images = history->Modified(edge);
+    if (images.IsEmpty() && !history->IsRemoved(edge)) {
+      images.Append(edge);
+    }
+    for (const TopoDS_Shape& image : images) {
+      const int index = after.FindIndex(image);
+      if (index > 0) {
+        result.edges.emplace_back(TopoDS::Edge(after(index)), name);
+      }
+    }
+  }
+  return result;
+}
+
+// The faces of the regions to wrap (mitcad#5615): regions that share a
+// piece of a sketch curve (a letter's pieces between the curves that cross
+// it, all of them selected) merged into one face, the edges between them
+// gone and the pieces of one curve that then meet joined (joined_pieces),
+// so that the emboss's walls follow the profile's outline as one region's
+// do; regions apart from the others as they are.
+std::vector<detail::SweepFace> wrapped_faces(const std::string& feature, const Frame& flat,
+                                             const std::vector<Region>& regions) {
+  std::vector<detail::SweepFace> faces = detail::region_faces(feature, flat, regions);
+  if (faces.size() < 2) {
+    return faces;
+  }
+  // Faces sharing an edge's name share that piece of a curve.
+  std::vector<std::size_t> group(faces.size());
+  for (std::size_t i = 0; i < group.size(); ++i) {
+    group[i] = i;
+  }
+  const auto root = [&group](std::size_t i) {
+    while (group[i] != i) {
+      group[i] = group[group[i]];
+      i = group[i];
+    }
+    return i;
+  };
+  std::map<std::string, std::size_t> owner;
+  bool touching = false;
+  for (std::size_t i = 0; i < faces.size(); ++i) {
+    for (const auto& edge : faces[i].edges) {
+      const auto found = owner.emplace(edge.second, i);
+      const std::size_t a = root(i);
+      const std::size_t b = root(found.first->second);
+      if (a != b) {
+        group[std::max(a, b)] = std::min(a, b);
+        touching = true;
+      }
+    }
+  }
+  if (!touching) {
+    return faces;
+  }
+  std::vector<detail::SweepFace> result;
+  for (std::size_t i = 0; i < faces.size(); ++i) {
+    if (root(i) != i) {
+      continue;
+    }
+    std::vector<detail::SweepFace> together;
+    for (std::size_t j = i; j < faces.size(); ++j) {
+      if (root(j) == i) {
+        together.push_back(faces[j]);
+      }
+    }
+    if (together.size() == 1) {
+      result.push_back(std::move(together.front()));
+      continue;
+    }
+    // Merged with the edges left as they are: the fuse's own joining would
+    // join every two edges whose tangents continue, the splines a letter's
+    // outline is drawn with as well; joined_pieces joins only the cut ones.
+    for (const detail::SweepFace& merged : detail::merged(together, false)) {
+      result.push_back(joined_pieces(feature, merged));
+    }
+  }
+  return result;
+}
+
 // The profiles developed onto a cone (EmbossWrapSpec, mitcad#473).
 ShapePtr wrapped_cone(const EmbossWrapSpec& spec) {
   const double angle = spec.half_angle;
@@ -907,21 +1203,17 @@ ShapePtr wrapped_cone(const EmbossWrapSpec& spec) {
     throw std::invalid_argument("the emboss reaches the cone's axis");
   }
   const gp_Dir axis = spec.axis.Direction();
-  gp_Vec normal(spec.frame.normal());
-  if (std::abs(normal.Dot(gp_Vec(axis))) > 1.0e-6) {
-    throw std::invalid_argument("to wrap onto a cone, the sketch plane must be parallel to its axis");
+  const gp_Pnt apex = spec.axis.Location();
+  const double height = gp_Vec(apex, spec.frame.origin).Dot(gp_Vec(axis));
+  const gp_Pnt centre = apex.Translated(gp_Vec(axis) * height);
+  const std::optional<ConeLay> lay = cone_lay(spec.frame, axis, angle, centre);
+  if (!lay) {
+    throw std::invalid_argument(
+        "to wrap onto a cone, the sketch plane must be parallel to its axis or tangent to the cone");
   }
   return detail::run("emboss", [&] {
-    const gp_Pnt apex = spec.axis.Location();
-    // Towards the sketch plane from the axis.
-    const double height = gp_Vec(apex, spec.frame.origin).Dot(gp_Vec(axis));
-    const gp_Pnt centre = apex.Translated(gp_Vec(axis) * height);
-    if (gp_Vec(centre, spec.frame.origin).Dot(normal) < 0.0) {
-      normal.Reverse();
-    }
-    normal -= gp_Vec(axis) * normal.Dot(gp_Vec(axis));
     Wrap wrap;
-    wrap.frame = gp_Ax3(centre, axis, gp_Dir(normal));
+    wrap.frame = gp_Ax3(centre, axis, lay->radial);
     wrap.radius = spec.radius;
     wrap.to = spec.to_radius;
     wrap.tolerance = 1.0e-7 * std::max(1.0, std::max(spec.radius, std::abs(offset)));
@@ -939,9 +1231,12 @@ ShapePtr wrapped_cone(const EmbossWrapSpec& spec) {
     shifted.SetLocation(centre.Translated(gp_Vec(axis) * (-offset * wrap.sin_angle)));
     wrap.top = new Geom_ConicalSurface(shifted, angle, spec.radius + offset * std::cos(angle));
 
-    const Frame flat = flat_frame(spec.frame, wrap.frame);
+    // From the cone's point on the reference circle under the sketch: s
+    // round the cone, t along the axis or the tangent generator.
+    const gp_Pnt on_cone = centre.Translated(gp_Vec(lay->radial) * spec.radius);
+    const Frame flat = flat_frame(spec.frame, on_cone, wrap.frame.YDirection(), lay->along);
     std::vector<ShapePtr> parts;
-    for (const detail::SweepFace& face : detail::region_faces(spec.feature, flat, spec.regions)) {
+    for (const detail::SweepFace& face : wrapped_faces(spec.feature, flat, spec.regions)) {
       Bnd_Box box;
       BRepBndLib::Add(face.face, box);
       double xmin = 0.0, ymin = 0.0, zmin = 0.0, xmax = 0.0, ymax = 0.0, zmax = 0.0;
@@ -1006,7 +1301,7 @@ ShapePtr wrapped_emboss(const EmbossWrapSpec& spec) {
 
     const Frame flat = flat_frame(spec.frame, wrap.frame);
     std::vector<ShapePtr> parts;
-    for (const detail::SweepFace& face : detail::region_faces(spec.feature, flat, spec.regions)) {
+    for (const detail::SweepFace& face : wrapped_faces(spec.feature, flat, spec.regions)) {
       Bnd_Box box;
       BRepBndLib::Add(face.face, box);
       double xmin = 0.0, ymin = 0.0, zmin = 0.0, xmax = 0.0, ymax = 0.0, zmax = 0.0;
@@ -1043,23 +1338,22 @@ ShapePtr wrapped_curves(const WrappedCurvesSpec& spec) {
     throw std::invalid_argument("the curves' band reaches the face's axis");
   }
   const gp_Dir axis = spec.axis.Direction();
-  gp_Vec normal(spec.frame.normal());
-  if (std::abs(normal.Dot(gp_Vec(axis))) > 1.0e-6) {
-    throw std::invalid_argument("the curves' plane must be parallel to the face's axis");
+  gp_Pnt centre = spec.axis.Location();
+  if (cone) {
+    const double height = gp_Vec(centre, spec.frame.origin).Dot(gp_Vec(axis));
+    centre = centre.Translated(gp_Vec(axis) * height);
+  }
+  // A cylinder (an angle of 0) takes a plane parallel to its axis; a cone
+  // one parallel to its axis or tangent to it (mitcad#5404), as an
+  // emboss's profiles.
+  const std::optional<ConeLay> lay = cone_lay(spec.frame, axis, cone ? angle : 0.0, centre);
+  if (!lay) {
+    throw std::invalid_argument(cone ? "the curves' plane must be parallel to the face's axis or tangent to the cone"
+                                     : "the curves' plane must be parallel to the face's axis");
   }
   return detail::run("curves on the face", [&] {
-    gp_Pnt centre = spec.axis.Location();
-    if (cone) {
-      const double height = gp_Vec(centre, spec.frame.origin).Dot(gp_Vec(axis));
-      centre = centre.Translated(gp_Vec(axis) * height);
-    }
-    // Towards the curves' plane from the axis.
-    if (gp_Vec(centre, spec.frame.origin).Dot(normal) < 0.0) {
-      normal.Reverse();
-    }
-    normal -= gp_Vec(axis) * normal.Dot(gp_Vec(axis));
     Wrap wrap;
-    wrap.frame = gp_Ax3(centre, axis, gp_Dir(normal));
+    wrap.frame = gp_Ax3(centre, axis, lay->radial);
     wrap.tolerance =
         1.0e-7 * std::max(1.0, spec.radius + std::max(std::abs(spec.inner), std::abs(spec.outer)));
     if (cone) {
@@ -1086,7 +1380,10 @@ ShapePtr wrapped_curves(const WrappedCurvesSpec& spec) {
       wrap.base = new Geom_CylindricalSurface(wrap.frame, wrap.radius);
       wrap.top = new Geom_CylindricalSurface(wrap.frame, wrap.to);
     }
-    const Frame flat = flat_frame(spec.frame, wrap.frame);
+    // From the face's point under the curves' origin: s round the face, t
+    // along the axis or a cone's tangent generator.
+    const gp_Pnt on_face = centre.Translated(gp_Vec(lay->radial) * spec.radius);
+    const Frame flat = flat_frame(spec.frame, on_face, wrap.frame.YDirection(), lay->along);
     BRep_Builder builder;
     TopoDS_Compound bands;
     builder.MakeCompound(bands);

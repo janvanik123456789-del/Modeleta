@@ -18,6 +18,12 @@ pub enum ToolShape {
     /// A V-bit (engraving, chamfers) with its included angle (degrees) and
     /// the diameter of its flat tip (0 for a sharp point).
     VBit { angle: f64, tip_diameter: f64 },
+    /// A shaped woodworking router bit (mitcad#2604, step 7): its cutter
+    /// seen from below (`RouterBit::heights_below`, the last sample at the
+    /// tool's radius). Only the Router Edge operation cuts with it.
+    Router {
+        below: [f32; crate::router::BELOW_SAMPLES],
+    },
 }
 
 impl ToolShape {
@@ -97,6 +103,28 @@ impl Tool {
 
     pub fn radius(&self) -> f64 {
         self.diameter / 2.0
+    }
+
+    /// The width across which the end cuts a flat floor (mm): the
+    /// diameter of a flat end mill, a bull nose's diameter less twice its
+    /// corner radius, a V-bit's tip; zero for a ball end mill and a drill
+    /// (mitcad#2591).
+    pub fn flat_width(&self) -> f64 {
+        match self.shape {
+            ToolShape::FlatEndMill => self.diameter,
+            ToolShape::BullNose { corner_radius } => (self.diameter - 2.0 * corner_radius).max(0.0),
+            ToolShape::VBit { tip_diameter, .. } => tip_diameter.clamp(0.0, self.diameter),
+            ToolShape::BallEndMill | ToolShape::Drill { .. } => 0.0,
+            // Across the samples level with the tip.
+            ToolShape::Router { below } => {
+                let flat = below.iter().take_while(|h| **h <= 1e-9).count();
+                if flat == 0 {
+                    0.0
+                } else {
+                    self.diameter * (flat - 1) as f64 / (below.len() - 1) as f64
+                }
+            }
+        }
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -210,5 +238,17 @@ mod tests {
         let mut b = Tool::flat_end_mill(5, 6.0);
         b.shape = ToolShape::BullNose { corner_radius: 4.0 };
         assert!(b.validate().is_err());
+    }
+
+    #[test]
+    fn flat_width_is_the_diameter_less_the_corners() {
+        let mut t = Tool::flat_end_mill(1, 6.0);
+        assert_eq!(t.flat_width(), 6.0);
+        t.shape = ToolShape::BullNose { corner_radius: 1.0 };
+        assert_eq!(t.flat_width(), 4.0);
+        t.shape = ToolShape::BullNose { corner_radius: 3.0 };
+        assert_eq!(t.flat_width(), 0.0);
+        t.shape = ToolShape::BallEndMill;
+        assert_eq!(t.flat_width(), 0.0);
     }
 }

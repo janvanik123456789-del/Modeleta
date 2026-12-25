@@ -7,10 +7,17 @@
 //! inserting, editing, showing, hiding, renaming and deleting one is an
 //! undo step that recomputes nothing.
 //!
-//! A decal lies on a planar, cylindrical or conical face, which it follows
+//! A decal lies on a planar, cylindrical or conical face, or on a general
+//! cone or cylinder (a face whose straight lines meet in one point or run
+//! side by side, mitcad#4312, in its development as a sketch on it has it:
+//! the origin on the face's middle), which it follows
 //! by the face's topological name: the face is found again at the timeline
 //! marker whenever the decal is asked for, and when it is gone the decal
-//! says why instead of where it lies. Its place on the face is its centre
+//! says why instead of where it lies. The face's occurrence path, from the
+//! design root, follows the edits that move occurrences or bodies
+//! (`DocState::follow`, mitcad#2527): Reparent Occurrence, Move into
+//! Component, a link that comes back with its root (mitcad#2441) and Save
+//! Component as Design with Replace. Its place on the face is its centre
 //! in the face's coordinates (mm), an angle about the face's normal and a
 //! flip (mirrored left to right); its size is its width and height (mm),
 //! kept in the image's proportions while Lock Aspect is on.
@@ -22,7 +29,11 @@
 //! (`mitcad_model::developed`, as a sketch on such a face has it), `x`
 //! around the axis and `y` along it from the face's low end, so that the
 //! decal wraps onto the face keeping its width along the developed face.
-//! Seen from outside the material, a decal that is not flipped reads as
+//! These start from the component's origin and axes, so Move Features
+//! into an existing component placed elsewhere (mitcad#2555), which
+//! rebuilds the bodies in the destination's coordinates, rewrites the
+//! centres and angles of their decals (`Document::decals_rebased`) and
+//! the decals lie where they lay. Seen from outside the material, a decal that is not flipped reads as
 //! its image does in a picture viewer.
 //!
 //! The `decals` query gives each decal's corners and a grid of points on
@@ -50,10 +61,12 @@ use serde_json::{Value, json};
 
 use super::image_references::{EmbeddedImage, ImageSource};
 use super::{Document, ModelError, invalid};
+use crate::assembly::inverse;
 use crate::datum::{DatumPlane, SurfaceGeometry, Vec3};
 use crate::developed::{DevelopedSurface, Development};
 use crate::features::geom_ref::{GeomRef, Resolver};
 use crate::features::{OccurrencePath, is_false};
+use crate::ids::{BodyUid, OccurrenceUid};
 use crate::kernel::Kernel;
 use crate::topo::TopoName;
 use crate::transform::Transform;
@@ -165,6 +178,11 @@ pub enum DecalSurface {
     Plane,
     Cylinder,
     Cone,
+    /// A face whose straight lines meet in one point (mitcad#4312), as a
+    /// sketch's `general_cone`.
+    GeneralCone,
+    /// A face whose straight lines run side by side (mitcad#4312).
+    GeneralCylinder,
 }
 
 impl DecalSurface {
@@ -173,6 +191,8 @@ impl DecalSurface {
             Self::Plane => "plane",
             Self::Cylinder => "cylinder",
             Self::Cone => "cone",
+            Self::GeneralCone => "general_cone",
+            Self::GeneralCylinder => "general_cylinder",
         }
     }
 }
@@ -228,11 +248,17 @@ impl DecalMesh {
 }
 
 /// A face's coordinates in the design: a plane's frame with its normal out
-/// of the material, or a curved face's development.
+/// of the material, or a curved face's development; a general cone's or
+/// cylinder's (mitcad#4312) in the body's coordinates, `placed` taking
+/// them into the design's.
 #[derive(Debug, Clone)]
 enum FaceMap {
     Plane(DatumPlane),
     Curved(Development),
+    General {
+        development: Development,
+        placed: Transform,
+    },
 }
 
 impl FaceMap {
@@ -242,6 +268,12 @@ impl FaceMap {
             Self::Curved(d) => match d.surface {
                 DevelopedSurface::Cylinder { .. } => DecalSurface::Cylinder,
                 DevelopedSurface::Cone { .. } => DecalSurface::Cone,
+                // (A general one is FaceMap::General's.)
+                DevelopedSurface::Ruled(_) => DecalSurface::Plane,
+            },
+            Self::General { development, .. } => match development.surface.ruled() {
+                Some(ruled) if ruled.apex_image().is_some() => DecalSurface::GeneralCone,
+                _ => DecalSurface::GeneralCylinder,
             },
         }
     }
@@ -254,6 +286,10 @@ impl FaceMap {
                 add(scale(plane.x_axis, p[0]), scale(plane.y_axis, p[1])),
             ),
             Self::Curved(d) => d.point(p),
+            Self::General {
+                development,
+                placed,
+            } => placed.apply_point(development.point(p)),
         }
     }
 
@@ -262,6 +298,10 @@ impl FaceMap {
         match self {
             Self::Plane(plane) => plane.normal(),
             Self::Curved(d) => d.outward(p),
+            Self::General {
+                development,
+                placed,
+            } => placed.apply_vector(development.outward(p)),
         }
     }
 
@@ -273,6 +313,10 @@ impl FaceMap {
                 Some([dot(d, plane.x_axis), dot(d, plane.y_axis)])
             }
             Self::Curved(d) => d.sketch_point_of(point, None),
+            Self::General {
+                development,
+                placed,
+            } => development.sketch_point_of(inverse(placed).apply_point(point), None),
         }
     }
 
@@ -282,21 +326,46 @@ impl FaceMap {
         match self {
             Self::Plane(_) => self.coordinates_of(point),
             Self::Curved(d) => d.sketch_point_of(point, Some(near)),
+            Self::General {
+                development,
+                placed,
+            } => development.sketch_point_of(inverse(placed).apply_point(point), Some(near)),
         }
     }
 
     /// The length of a piece of the grid on a curved face (mm); none on a
     /// plane, which needs no pieces.
-    fn piece(&self, center: [f64; 2]) -> Option<f64> {
+    fn piece(&self, placement: &Placement) -> Option<f64> {
         match self {
             Self::Plane(_) => None,
             Self::Curved(d) => {
                 // The radius at the decal's centre: a cone's grows along it.
-                let at = d.point(center);
+                let at = d.point(placement.center);
                 let height = dot(sub(at, d.origin), d.axis);
                 let radial = sub(sub(at, d.origin), scale(d.axis, height));
                 let radius = mitcad_vec3::norm(radial).max(1e-3);
                 Some(radius * PIECE_ANGLE)
+            }
+            Self::General { development, .. } => {
+                // The tightest bend under the decal (mitcad#4312): the
+                // radius across the face's lines, a cone's at the distance
+                // from its apex.
+                let ruled = development.surface.ruled()?;
+                let mut radius = f64::INFINITY;
+                for j in 0..=4 {
+                    for i in 0..=4 {
+                        let p = placement.at([i as f64 / 4.0, j as f64 / 4.0]);
+                        let rate = ruled.turn_rate(ruled.across(p)).abs();
+                        let length = match ruled.apex_image() {
+                            Some(apex) => (p[0] - apex[0]).hypot(p[1] - apex[1]),
+                            None => 1.0,
+                        };
+                        if rate > 1e-12 {
+                            radius = radius.min(length / rate);
+                        }
+                    }
+                }
+                Some(radius.clamp(1e-3, 1e6) * PIECE_ANGLE)
             }
         }
     }
@@ -317,6 +386,13 @@ impl FaceMap {
                 d.frame.y_axis = t.apply_vector(d.frame.y_axis);
                 Self::Curved(d)
             }
+            Self::General {
+                development,
+                placed,
+            } => Self::General {
+                development,
+                placed: t.after(&placed),
+            },
         }
     }
 }
@@ -374,18 +450,33 @@ fn developed_apex(d: &crate::developed::Development, half_angle: f64) -> [f64; 2
     ]
 }
 
+/// Why a decal goes more than once around a cylinder whose developed face
+/// is `circumference` wide around it, if it does: the corners' extent
+/// around it.
+fn once_around_cylinder(circumference: f64, placement: &Placement) -> Result<(), String> {
+    let around: Vec<f64> = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+        .iter()
+        .map(|&uv| placement.at(uv)[0])
+        .collect();
+    let low = around.iter().copied().fold(f64::INFINITY, f64::min);
+    let high = around.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if high - low > circumference * (1.0 + 1e-9) {
+        return Err(format!(
+            "the decal is {:.3} mm wide around the cylindrical face, more than once around it ({circumference:.3} mm)",
+            high - low
+        ));
+    }
+    Ok(())
+}
+
 /// Why a decal goes more than once around a cone whose developed face is a
-/// fan about `apex` (face coordinates), if it does: its angle about the
-/// apex, given along the developed face at its widest row (the row seen at
-/// the widest angle from the apex). Otherwise the face point in the middle
-/// of that angle, at the decal's centre's distance from the apex.
-fn once_around_cone(
-    apex: [f64; 2],
-    half_angle: f64,
-    placement: &Placement,
-) -> Result<[f64; 2], String> {
+/// fan of the angle `fan` about `apex` (face coordinates), if it does: its
+/// angle about the apex, given along the developed face at its widest row
+/// (the row seen at the widest angle from the apex). Otherwise the face
+/// point in the middle of that angle, at the decal's centre's distance
+/// from the apex.
+fn once_around_cone(apex: [f64; 2], fan: f64, placement: &Placement) -> Result<[f64; 2], String> {
     const ROWS: usize = 64;
-    let fan = TAU * half_angle.sin();
     let rel = |p: [f64; 2]| [p[0] - apex[0], p[1] - apex[1]];
     let cross = |a: [f64; 2], b: [f64; 2]| a[0] * b[1] - a[1] * b[0];
     let dot2 = |a: [f64; 2], b: [f64; 2]| a[0] * b[0] + a[1] * b[1];
@@ -439,14 +530,14 @@ fn decal_mesh(
     placement: &Placement,
     runs: &[Vec<Vec3>],
 ) -> Result<DecalMesh, String> {
-    let (columns, rows) = match map.piece(placement.center) {
+    let (columns, rows) = match map.piece(placement) {
         None => (1, 1),
         Some(piece) => {
             // Along the image's right and up: where the face curves, the
             // pieces it takes there (a cylinder curves only around it).
             let pieces = |along: [f64; 2], length: f64| {
                 let across = match map.surface() {
-                    DecalSurface::Cylinder => along[0].abs(),
+                    DecalSurface::Cylinder | DecalSurface::GeneralCylinder => along[0].abs(),
                     _ => 1.0,
                 };
                 ((length * across / piece).ceil() as usize).clamp(1, MAX_PIECES)
@@ -460,26 +551,31 @@ fn decal_mesh(
     if let FaceMap::Curved(d) = map
         && let DevelopedSurface::Cylinder { radius } = d.surface
     {
-        // Once around at most: the corners' extent around the axis.
-        let around: Vec<f64> = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
-            .iter()
-            .map(|&uv| placement.at(uv)[0])
-            .collect();
-        let low = around.iter().copied().fold(f64::INFINITY, f64::min);
-        let high = around.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let circumference = std::f64::consts::TAU * radius;
-        if high - low > circumference * (1.0 + 1e-9) {
-            return Err(format!(
-                "the decal is {:.3} mm wide around the cylindrical face, more than once around it ({circumference:.3} mm)",
-                high - low
-            ));
-        }
+        once_around_cylinder(std::f64::consts::TAU * radius, placement)?;
     }
     // How the face unrolls about the decal's middle; once around a cone
     // at most.
     let (unrolled, middle) = match map {
         FaceMap::Plane(_) => (Unrolled::Flat, placement.center),
+        // A general cone or cylinder (mitcad#4312): flat unless it closes
+        // round on itself, then once round it at most.
+        FaceMap::General { development, .. } => match development.surface.ruled() {
+            Some(ruled) => match (ruled.period(), ruled.apex_image()) {
+                (None, _) => (Unrolled::Flat, placement.center),
+                (Some(period), None) => {
+                    once_around_cylinder(period, placement)?;
+                    (Unrolled::Around { period }, placement.center)
+                }
+                (Some(fan), Some(apex)) => {
+                    let middle = once_around_cone(apex, fan, placement)?;
+                    (Unrolled::Fan { apex, angle: fan }, middle)
+                }
+            },
+            None => (Unrolled::Flat, placement.center),
+        },
         FaceMap::Curved(d) => match d.surface {
+            // (Not a decal's face, mitcad#4290.)
+            DevelopedSurface::Ruled(_) => (Unrolled::Flat, placement.center),
             DevelopedSurface::Cylinder { radius } => (
                 Unrolled::Around {
                     period: TAU * radius,
@@ -488,7 +584,7 @@ fn decal_mesh(
             ),
             DevelopedSurface::Cone { half_angle } => {
                 let apex = developed_apex(d, half_angle);
-                let middle = once_around_cone(apex, half_angle, placement)?;
+                let middle = once_around_cone(apex, TAU * half_angle.sin(), placement)?;
                 (
                     Unrolled::Fan {
                         apex,
@@ -737,11 +833,32 @@ impl<K: Kernel> Document<K> {
         face: &GeomRef,
         occurrence: Option<&OccurrencePath>,
     ) -> Result<(FaceMap, Vec<Vec<Vec3>>), String> {
+        self.decal_face_rebased(face, occurrence, &Transform::IDENTITY)
+    }
+
+    /// [`Self::decal_face`] as the face's component would have the face's
+    /// coordinates with its body rebuilt in other coordinates, `rebase`
+    /// taking the component's coordinates to them, the face staying where
+    /// it is in the design (Move Features into an existing component
+    /// placed elsewhere, mitcad#2555): a planar face's origin and a curved
+    /// face's reference direction and end start from that component's own
+    /// origin and axes.
+    fn decal_face_rebased(
+        &self,
+        face: &GeomRef,
+        occurrence: Option<&OccurrencePath>,
+        rebase: &Transform,
+    ) -> Result<(FaceMap, Vec<Vec<Vec3>>), String> {
         let GeomRef::Face { body, face: name } = face else {
             return Err("a decal goes on a face of a body".to_owned());
         };
         let path = self.analysis_occurrence(face, occurrence, "decal's face")?;
         let transform = self.path_transform(&path.0);
+        let placed = if *rebase == Transform::IDENTITY {
+            transform
+        } else {
+            transform.after(&inverse(rebase))
+        };
         let mut resolver = self.resolver();
         let shape = resolver.shape(*body)?;
         let found = crate::features::renamed::face_for(&mut resolver, &shape, name)?;
@@ -755,10 +872,15 @@ impl<K: Kernel> Document<K> {
                     Ok(plane) if dot(plane.normal, *normal) < 0.0 => scale(*normal, -1.0),
                     _ => *normal,
                 };
-                FaceMap::Plane(DatumPlane::on_plane(*origin, outward))
+                FaceMap::Plane(DatumPlane::on_plane(
+                    rebase.apply_point(*origin),
+                    rebase.apply_vector(outward),
+                ))
             }
             Ok(SurfaceGeometry::Cylinder { .. } | SurfaceGeometry::Cone { .. }) | Err(_) => {
-                match curved(kernel, &shape, &found) {
+                match curved(kernel, &shape, &found, rebase)
+                    .or_else(|| general(kernel, &shape, &found, rebase))
+                {
                     Some(map) => map?,
                     None => {
                         return Err(match &geometry {
@@ -774,19 +896,24 @@ impl<K: Kernel> Document<K> {
                     }
                 }
             }
-            Ok(other) => {
-                return Err(format!(
-                    "a decal goes on a planar, cylindrical or conical face; face {name} is a {}",
-                    other.kind()
-                ));
-            }
+            // A general cone or cylinder (mitcad#4312), or why the face is
+            // none.
+            Ok(other) => match general(kernel, &shape, &found, rebase) {
+                Some(map) => map?,
+                None => {
+                    return Err(format!(
+                        "a decal goes on a planar, cylindrical or conical face; face {name} is a {}",
+                        other.kind()
+                    ));
+                }
+            },
         };
         let planar = matches!(map, FaceMap::Plane(_));
         let runs = boundary_runs(kernel, &shape, &found, planar)
             .into_iter()
             .map(|run| run.into_iter().map(|p| transform.apply_point(p)).collect())
             .collect();
-        Ok((map.moved(&transform), runs))
+        Ok((map.moved(&placed), runs))
     }
 
     /// A decal's grid on its face at the marker, or why it has none.
@@ -794,6 +921,83 @@ impl<K: Kernel> Document<K> {
         let (map, runs) = self.decal_face(&decal.face, decal.occurrence.as_ref())?;
         let mesh = decal_mesh(&map, &decal.placement(), &runs)?;
         Ok((map.surface(), mesh))
+    }
+
+    /// The new centres and angles (by name) of the decals on faces of
+    /// `bodies` placed through `from` (a path from the root) that keep them
+    /// where they lie in the design once those bodies are rebuilt in other
+    /// coordinates, `rebase` taking their component's coordinates to the
+    /// new ones (Move Features into an existing component placed
+    /// elsewhere, mitcad#2555). A face's coordinates start from its
+    /// component's origin and axes (a planar face's origin, a curved face's
+    /// reference direction and the end it is measured from), so the same
+    /// face seen from another component's coordinates has its coordinates
+    /// shifted and turned. Decals whose coordinates stay and decals whose
+    /// face is not there at the marker are not listed.
+    pub(crate) fn decals_rebased(
+        &self,
+        bodies: &[BodyUid],
+        from: &[OccurrenceUid],
+        rebase: &Transform,
+    ) -> Vec<(String, [f64; 2], f64)> {
+        let mut rebased = Vec::new();
+        for decal in &self.state.decals {
+            let GeomRef::Face { body, .. } = &decal.face else {
+                continue;
+            };
+            if !bodies.contains(body) {
+                continue;
+            }
+            let occurrence = decal.occurrence.as_ref();
+            if !self
+                .analysis_occurrence(&decal.face, occurrence, "decal's face")
+                .is_ok_and(|path| path.0 == from)
+            {
+                continue;
+            }
+            let (Ok((old, _)), Ok((new, _))) = (
+                self.decal_face(&decal.face, occurrence),
+                self.decal_face_rebased(&decal.face, occurrence, rebase),
+            ) else {
+                continue;
+            };
+            if old.surface() != new.surface() {
+                continue;
+            }
+            // The decal's centre and a point 1 mm along its columns (its
+            // angle's direction), where they lie in the design, read in
+            // the new coordinates: a face's coordinates in two frames
+            // differ by a shift and a turn.
+            let [x, y] = decal.center;
+            let Some(center) = new.coordinates_near(old.point(decal.center), decal.center) else {
+                continue;
+            };
+            let (sin, cos) = decal.angle.to_radians().sin_cos();
+            let Some(ahead) = new.coordinates_near(old.point([x + cos, y + sin]), center) else {
+                continue;
+            };
+            let center = if (center[0] - x).abs() < 1e-9 && (center[1] - y).abs() < 1e-9 {
+                decal.center
+            } else {
+                center
+            };
+            let turned = (ahead[1] - center[1])
+                .atan2(ahead[0] - center[0])
+                .to_degrees();
+            let mut turn = turned - decal.angle;
+            turn -= 360.0 * (turn / 360.0).round();
+            let angle = if turn.abs() < 1e-9 {
+                decal.angle
+            } else {
+                let mut angle = decal.angle + turn;
+                angle -= 360.0 * (angle / 360.0).round();
+                angle
+            };
+            if center != decal.center || angle != decal.angle {
+                rebased.push((decal.name.clone(), center, angle));
+            }
+        }
+        rebased
     }
 
     /// The `decals` query: each decal's settings without its bytes, with
@@ -1080,17 +1284,19 @@ fn curved<K: Kernel>(
     kernel: &K,
     shape: &K::Shape,
     face: &crate::topo::FaceName,
+    rebase: &Transform,
 ) -> Option<Result<FaceMap, String>> {
     use crate::features::emboss::counted;
     if let Ok(cylinder) = kernel.face_cylinder(shape, face) {
-        let Some(along) = unit(cylinder.axis.direction) else {
+        let Some(along) = unit(rebase.apply_vector(cylinder.axis.direction)) else {
             return Some(Err("the cylindrical face has no axis".to_owned()));
         };
+        let origin = rebase.apply_point(cylinder.axis.origin);
         let up = counted(along);
         let start = if dot(up, along) > 0.0 {
-            cylinder.axis.origin
+            origin
         } else {
-            add(cylinder.axis.origin, scale(along, cylinder.length))
+            add(origin, scale(along, cylinder.length))
         };
         return Some(
             Development::new(
@@ -1110,7 +1316,11 @@ fn curved<K: Kernel>(
         );
     }
     if let Ok(cone) = kernel.face_cone(shape, face) {
-        let up = counted(cone.axis);
+        // Heights along the axis from the apex are the same in any
+        // coordinates; the apex and the axis are taken into `rebase`'s.
+        let apex = rebase.apply_point(cone.apex);
+        let axis = rebase.apply_vector(cone.axis);
+        let up = counted(axis);
         let curves = match kernel.curves_of(shape, &TopoName::Face(face.clone())) {
             Ok(curves) => curves,
             Err(e) => return Some(Err(format!("the conical face: {e}"))),
@@ -1128,7 +1338,7 @@ fn curved<K: Kernel>(
             ));
         }
         let size = high.abs().max(1.0);
-        let (first, other) = if dot(up, cone.axis) > 0.0 {
+        let (first, other) = if dot(up, axis) > 0.0 {
             (low, high)
         } else {
             (high, low)
@@ -1139,8 +1349,8 @@ fn curved<K: Kernel>(
                 DevelopedSurface::Cone {
                     half_angle: cone.half_angle,
                 },
-                cone.apex,
-                cone.axis,
+                apex,
+                axis,
                 cone.internal,
                 start,
                 crate::datum::default_x_axis(up),
@@ -1152,6 +1362,68 @@ fn curved<K: Kernel>(
         );
     }
     None
+}
+
+/// The development of a general cone or cylinder (mitcad#4312) as a sketch
+/// on it has it (`features/developed.rs`, `ruled_development`), in the
+/// body's coordinates, `rebase` taking them to the component's: the
+/// origin on the face's middle, `y` along its straight line there (away
+/// from a cone's apex, up a cylinder's lines counted as Along Axis counts),
+/// `x` across them. None when the kernel does not say how the face is made
+/// of straight lines; an error in words for a face that does not unroll
+/// flat.
+fn general<K: Kernel>(
+    kernel: &K,
+    shape: &K::Shape,
+    face: &crate::topo::FaceName,
+    rebase: &Transform,
+) -> Option<Result<FaceMap, String>> {
+    use crate::developed::Lines;
+    use crate::features::emboss::counted;
+    use crate::kernel::FaceRulingKind;
+    let rulings = kernel.face_rulings(shape, face).ok()?;
+    let (lines, up) = match rulings.kind {
+        FaceRulingKind::Cone { apex } => (Lines::Cone { apex }, [0.0, 0.0, 1.0]),
+        FaceRulingKind::Cylinder { direction } => {
+            (Lines::Cylinder { direction }, counted(direction))
+        }
+        FaceRulingKind::Plane => return None,
+        FaceRulingKind::Bent => {
+            return Some(Err(
+                "a decal goes on a face that unrolls flat; this face bends in two directions"
+                    .to_owned(),
+            ));
+        }
+        FaceRulingKind::Twisted => {
+            return Some(Err(
+                "a decal goes on a face that unrolls flat; this face twists along its straight \
+                 lines"
+                    .to_owned(),
+            ));
+        }
+        FaceRulingKind::Tangent => {
+            return Some(Err(
+                "a decal goes on a face whose straight lines meet in one point or run side by \
+                 side; this face's do neither"
+                    .to_owned(),
+            ));
+        }
+    };
+    Some(
+        Development::ruled(
+            lines,
+            rulings.across,
+            [rulings.point, rulings.normal, up],
+            None,
+        )
+        .map(|development| FaceMap::General {
+            development,
+            placed: *rebase,
+        })
+        .ok_or_else(|| {
+            "the decal's face is too small or runs into its apex where its middle is".to_owned()
+        }),
+    )
 }
 
 /// The unit normal of the plane through three points, for tests.
@@ -1434,7 +1706,7 @@ mod tests {
         let apex = developed_apex(
             match &cone {
                 FaceMap::Curved(d) => d,
-                FaceMap::Plane(_) => unreachable!(),
+                FaceMap::Plane(_) | FaceMap::General { .. } => unreachable!(),
             },
             half_angle,
         );

@@ -118,7 +118,8 @@ pub struct ExportBody<'a, S> {
     pub placements: &'a [BodyPlacement],
     /// The faces with appearances of their own, in their appearances'
     /// colours (mitcad#2313): STEP and IGES write them as the faces'
-    /// colours beside the body's; the other formats leave them out.
+    /// colours beside the body's, OBJ as the faces' materials
+    /// (mitcad#3837); the other formats leave them out.
     pub face_colors: &'a [FaceColor],
 }
 
@@ -506,6 +507,12 @@ pub struct ExportDefinition<'a, S> {
     /// own bodies, mitcad#1775) or once as it is without placements.
     pub bodies: Vec<ExportBody<'a, S>>,
     pub instances: Vec<ExportInstance>,
+    /// Its one body, named, is a part of its own named after the body,
+    /// placed in the component's, rather than the component's part taking
+    /// the component's name (mitcad#3441): a Reference Geometry body alone
+    /// in a component keeps its name. False for the design and for every
+    /// other component, whose structure stays as it was.
+    pub body_product: bool,
 }
 
 /// An instance of [`ExportTree::definitions`]`[definition]` in its parent

@@ -97,6 +97,7 @@
 #include "DrawingTools.hpp"
 #include "TitleBlockEditor.hpp"
 
+class QPushButton;
 class QAction;
 class QComboBox;
 class QFormLayout;
@@ -142,6 +143,10 @@ public:
   // shows it (the Drawing workspace's Drawings card, mitcad#1990).
   int sheet() const { return m_sheet; }
   void chooseSheet(int index) { switchSheet(index); }
+  // The sheet tab's menu (rename, delete…), for the drawing's tree.
+  void openSheetMenu(int index, const QPoint& at) { sheetMenu(index, at); }
+  // CADCAT: the properties of the sheet, view or annotation selected, in a form over the drawing until OK.
+  void showProperties();
   // CADCAT: the sheets of the drawing shown (their names, for the tree).
   QJsonArray sheets() const { return m_answer.value(QStringLiteral("sheets")).toArray(); }
   // The model changed (a command, undo, another design): the sheet is
@@ -189,7 +194,6 @@ public:
   // with setRibbonTools, else the bar's button; a cut sheet's Material…
   // stays the bar's): the sheet's size, projection, units, template and
   // title block.
-  void editSheetSettings() { editSheet(); }
   // CADCAT: the hatching of each material in the drawing's sections (the
   // Drawing menu's Hatching by Material).
   void editHatchMaterials();
@@ -450,7 +454,6 @@ private:
   // state, is logged ("Drawing scale refused: abc") and is not sent.
   // `chosen` gets the choice's value or the ratio ("2:3") once per change.
   void watchScale(QComboBox* combo, const std::function<void(const QString&)>& chosen);
-  void editSheet();
   void addSheet();
   // Delete Sheet of a sheet tab's menu: the sheet shown stays shown, at its
   // new place (mitcad#759).
@@ -524,6 +527,12 @@ private:
   // An annotation tool's picks so far (the model's), what shows them, and
   // the view they are on.
   QJsonArray m_toolPicks;
+  // The direction of the dimension being placed, chosen by the right click
+  // ("" automatic), and what the model says the click makes.
+  QString m_dimensionAlong;
+  QString m_previewType;
+  void placingMenu(const QPoint& at);
+  void withDimensionAlong(QJsonObject& command) const;
   QJsonArray m_pickItems;
   QVector<QPointF> m_pickPoints; // where the model found them, sheet mm
   int m_pickView = 0;
@@ -569,6 +578,9 @@ private:
   DrawingSheetView* m_sheetView = nullptr;
   QWidget* m_panel = nullptr;
   QLabel* m_panelTitle = nullptr;
+  QPushButton* m_panelOk = nullptr;
+  bool m_propertiesOpen = false;
+  void placePanel();   // shown when asked for or a command needs it; over the right side of the sheet
   QFormLayout* m_form = nullptr;
   // A base view's Shows tree's place (keepShowsPlace, mitcad#2434): its
   // occurrences unfolded, its row at the top and its current row, each row

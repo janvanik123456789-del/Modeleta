@@ -44,6 +44,87 @@ mod explode;
 // The drawing book (mitcad#2448).
 mod drawing_book;
 
+// Construction sets (mitcad#2514).
+mod construction_sets;
+
+// A planar sketch pasted as a sketch of its own (mitcad#2904).
+mod sketch_paste;
+// Purchased items of a design (mitcad#2913).
+mod purchased_items;
+// Casework: a cabinet, a box or a drawer of panels (mitcad#2604).
+mod casework;
+// The design's decimals of masses, areas and volumes (mitcad#3189).
+mod physical_decimals;
+// Property forms (mitcad#3247).
+mod property_forms;
+// How the design shows lengths (mitcad#3252).
+mod length_display;
+// An assembly's datums and patterns of components (mitcad#3657).
+mod assembly_policy;
+// Assembly Pose (mitcad#3494).
+mod assembly_poses;
+// Parts nested on stock sheets for a CNC router (mitcad#3362).
+mod nest;
+// Saved Positions of an assembly (mitcad#3395).
+mod assembly_positions;
+// Discard History (mitcad#3720).
+mod discard_history;
+// Clone Body (mitcad#3834).
+mod body_clone;
+// Paste of copied bodies (mitcad#4094).
+mod body_paste;
+// Where a sketch of a component placed several times was made (mitcad#4478).
+mod sketch_places;
+// Move to User Parameters of any model parameter (mitcad#4788).
+mod parameter_moves;
+// Optimize Design: unused resources removed (mitcad#5143).
+mod unused_resources;
+// 2D drafting in a drawing's spaces (mitcad#4734).
+mod drafting;
+// The drafting command line (mitcad#4735).
+mod drafting_line;
+// A drawing's snaps and tracking (mitcad#4738).
+mod drafting_snap;
+// Layers, line types, line weights, colors and the Properties palette of
+// 2D drafting (mitcad#4743).
+mod drafting_layers;
+// Selection in a drawing's spaces (mitcad#4739).
+mod drafting_select;
+// Text styles of 2D drafting (mitcad#4744).
+mod drafting_text;
+// Blocks of 2D drafting (mitcad#4747).
+mod drafting_blocks;
+// The drafting clipboard (mitcad#4750).
+mod drafting_clip;
+// Annotation scaling of 2D drafting (mitcad#4901).
+mod drafting_annotation;
+// A sheet's plot settings in 2D drafting (mitcad#4749).
+mod drafting_plot;
+// A dimension style's own variables in 2D drafting (mitcad#5031).
+mod drafting_dim_styles;
+// Optional constraints of 2D drafting (mitcad#4753).
+mod drafting_constraints;
+// Sketch interop of 2D drafting (mitcad#4754).
+mod drafting_sketch;
+// External references of 2D drafting (mitcad#4755).
+mod drafting_xref;
+// Purge, Audit and Overkill of 2D drafting (mitcad#4757).
+mod drafting_purge;
+// A dynamic block reference's values of 2D drafting (mitcad#5191).
+mod drafting_dynamic;
+// Regions of 2D drafting (mitcad#5218).
+mod drafting_region;
+// Raster images and PDF underlays of 2D drafting (mitcad#5219).
+mod drafting_images;
+// Edit Spline of 2D drafting (mitcad#5220).
+mod drafting_spline;
+// Edit Polyline of 2D drafting (mitcad#5221).
+mod drafting_pedit;
+// Named views of 2D drafting (mitcad#5226).
+mod drafting_views;
+// The model space put on a sheet (mitcad#5584).
+mod drafting_viewports;
+
 /// A family's module: its commands with a schema, in the reference's
 /// order, and its schemas as [`spec`] writes them.
 type Family = (&'static [&'static str], fn(&str) -> Option<Value>);
@@ -65,6 +146,45 @@ const FAMILIES: &[Family] = &[
     (flex::COMMANDS, flex::spec),
     (explode::COMMANDS, explode::spec),
     (drawing_book::COMMANDS, drawing_book::spec),
+    (construction_sets::COMMANDS, construction_sets::spec),
+    (sketch_paste::COMMANDS, sketch_paste::spec),
+    (purchased_items::COMMANDS, purchased_items::spec),
+    (casework::COMMANDS, casework::spec),
+    (physical_decimals::COMMANDS, physical_decimals::spec),
+    (property_forms::COMMANDS, property_forms::spec),
+    (length_display::COMMANDS, length_display::spec),
+    (assembly_policy::COMMANDS, assembly_policy::spec),
+    (assembly_poses::COMMANDS, assembly_poses::spec),
+    (nest::COMMANDS, nest::spec),
+    (assembly_positions::COMMANDS, assembly_positions::spec),
+    (discard_history::COMMANDS, discard_history::spec),
+    (body_clone::COMMANDS, body_clone::spec),
+    (body_paste::COMMANDS, body_paste::spec),
+    (sketch_places::COMMANDS, sketch_places::spec),
+    (parameter_moves::COMMANDS, parameter_moves::spec),
+    (unused_resources::COMMANDS, unused_resources::spec),
+    (drafting::COMMANDS, drafting::spec),
+    (drafting_line::COMMANDS, drafting_line::spec),
+    (drafting_snap::COMMANDS, drafting_snap::spec),
+    (drafting_layers::COMMANDS, drafting_layers::spec),
+    (drafting_select::COMMANDS, drafting_select::spec),
+    (drafting_text::COMMANDS, drafting_text::spec),
+    (drafting_blocks::COMMANDS, drafting_blocks::spec),
+    (drafting_clip::COMMANDS, drafting_clip::spec),
+    (drafting_annotation::COMMANDS, drafting_annotation::spec),
+    (drafting_plot::COMMANDS, drafting_plot::spec),
+    (drafting_dim_styles::COMMANDS, drafting_dim_styles::spec),
+    (drafting_constraints::COMMANDS, drafting_constraints::spec),
+    (drafting_sketch::COMMANDS, drafting_sketch::spec),
+    (drafting_xref::COMMANDS, drafting_xref::spec),
+    (drafting_purge::COMMANDS, drafting_purge::spec),
+    (drafting_dynamic::COMMANDS, drafting_dynamic::spec),
+    (drafting_region::COMMANDS, drafting_region::spec),
+    (drafting_images::COMMANDS, drafting_images::spec),
+    (drafting_spline::COMMANDS, drafting_spline::spec),
+    (drafting_pedit::COMMANDS, drafting_pedit::spec),
+    (drafting_views::COMMANDS, drafting_views::spec),
+    (drafting_viewports::COMMANDS, drafting_viewports::spec),
 ];
 
 /// The JSON Schema dialect of the schemas.
@@ -87,6 +207,9 @@ pub(crate) const COMMANDS: &[&str] = &[
     "rename_parameter_group",
     "delete_parameter_group",
     "set_parameter_group",
+    // The form properties of groups (mitcad#2691).
+    "set_parameter_group_properties",
+    "order_parameter_group",
     "undo",
     "redo",
     "address_comment",
@@ -136,6 +259,27 @@ fn value_input(description: &str) -> Value {
 /// remove it.
 fn limit(description: &str) -> Value {
     json!({"type": ["number", "string", "null"], "description": format!("{description} (a value or an expression; null or \"\" removes it; model_reference {{\"section\": \"Parameter limits\"}})")})
+}
+
+/// A parameter's type (mitcad#2691), or null or "" for the derived one.
+fn parameter_type() -> Value {
+    json!({"type": ["string", "null"], "enum": ["number", "integer", "boolean", "choice", "text", "", null], "description": "Its type: number, integer (a unitless whole number), boolean (1 or 0), choice (one of its values) or text; null or \"\": the type its unit and values give. A type that does not fit the unit or values is refused"})
+}
+
+/// A text form property (mitcad#2691): a text, null or "" to clear it.
+fn form_text(description: &str) -> Value {
+    json!({"type": ["string", "null"], "description": description})
+}
+
+/// The control the form gives a field (mitcad#2691).
+fn widget() -> Value {
+    json!({"type": ["string", "null"], "enum": ["field", "slider", "checkbox", "dropdown", "pictures", "", null], "description": "The form's control: field, slider (needs min and max), checkbox (a boolean), dropdown or pictures (a choice); null or \"\": its type's default"})
+}
+
+/// Texts by allowed value (mitcad#2691): keyed by the value's expression
+/// as written in `values`.
+fn value_texts(description: &str) -> Value {
+    json!({"type": ["object", "null"], "additionalProperties": {"type": "string"}, "description": format!("{description}, keyed by the value's expression as written in values ({{\"'flat'\": \"Flat base\"}})")})
 }
 
 /// A list of ids or names.
@@ -191,8 +335,9 @@ fn plate_item(with_count: bool) -> Value {
 
 /// A command's schema as written here: `description`, `properties` (its
 /// fields without `cmd`), `required`, `examples` and, where it has its
-/// own, `restrictions`.
-fn spec(name: &str) -> Option<Value> {
+/// own, `restrictions`. The generated API reference reads it too
+/// (mitcad#2606).
+pub(crate) fn spec(name: &str) -> Option<Value> {
     let plate = || json!({"type": "string", "minLength": 1, "description": "A print plate by its id (plate2) or name"});
     let spec = match name {
         "add_feature" => json!({
@@ -206,7 +351,10 @@ fn spec(name: &str) -> Option<Value> {
                 "fit_faces": {"type": "boolean", "default": false, "description": "A thread whose faces do not fit it gets them fitted in the same undo step"},
                 "shared": {"type": "string", "enum": ["parameter", "own"], "description": "With fit_faces: change a named parameter used elsewhere too (parameter) or give the dimension its own value (own)"},
                 "uid": feature_uid("The feature's uid instead of the next one (an exported script keeps its features' uids); refused when a feature has it, not with fit_faces"),
-                "pieces": {"type": "array", "items": {"type": "object"}, "description": "With uid: what the feature remembers of the pieces of its splits, as the design file keeps it (an exported script's split pieces keep their ids)"}
+                "pieces": {"type": "array", "items": {"type": "object"}, "description": "With uid: what the feature remembers of the pieces of its splits, as the design file keeps it (an exported script's split pieces keep their ids)"},
+                "display_size": {"type": ["number", "null"], "exclusiveMinimum": 0, "maximum": 1000000, "description": "A construction plane's square side or axis's length as drawn, mm, set in the same undo step; null or left out: drawn fitted to what it is made from"},
+                "placement_sketch": {"type": "array", "minItems": 1, "items": {"type": "object"}, "description": "A hole only: the places of its holes on one face of a body (each like a hole's at placement: {\"face\": {\"body\", \"face\"}, \"edge1\", \"offset1\", \"edge2\", \"offset2\"}); a sketch on that face is added with a point at each place and its two distances as dimensions to the edges projected into it, and the hole on every point of that sketch, in one undo step (the reply names the sketch). Not with uid, after, index or fit_faces"},
+                "name_by_kind": {"type": "boolean", "default": false, "description": "A joint or motion link without a name is named after its type (Revolute1, RackPinion1) instead of Joint1 or MotionLink1; ignored for other features"}
             },
             "required": ["def"],
             "examples": [
@@ -219,7 +367,9 @@ fn spec(name: &str) -> Option<Value> {
             "description": "Replaces a feature's definition (the same type) and recomputes. Result: parameters created.",
             "properties": {
                 "uid": feature_uid("The feature (F<number>; a name is refused)"),
-                "def": {}
+                "def": {},
+                "display_size": {"type": ["number", "null"], "exclusiveMinimum": 0, "maximum": 1000000, "description": "A construction plane's square side or axis's length as drawn, mm, set in the same undo step; null clears it (drawn fitted), left out keeps it"},
+                "follow_kind": {"type": "boolean", "default": false, "description": "A joint or motion link whose type the edit changes is renamed after its new type (Revolute1 becomes Rigid1) while its name is automatic, in the same undo step; a name the user gave stays"}
             },
             "required": ["uid", "def"],
             "examples": [
@@ -270,29 +420,51 @@ fn spec(name: &str) -> Option<Value> {
                 "step": limit("The step between allowed values"),
                 "strict": {"type": "boolean", "description": "Refuse values outside the limits instead of warning"},
                 "values": {"type": ["array", "null"], "description": "The allowed values (expression texts or numbers); null or [] removes them"},
-                "group": {"type": "string", "default": "", "description": "Its group: a path nested with / (Cabinet/Doors), made when it does not exist; empty for none"}
+                "group": {"type": "string", "default": "", "description": "Its group: a path nested with / (Cabinet/Doors), made when it does not exist; empty for none"},
+                "type": parameter_type(),
+                "published": {"type": ["boolean", "null"], "description": "On the design's form (true or false); null or left out: as its group"},
+                "favorite": {"type": "boolean", "description": "Another name of published"},
+                "label": form_text("The name the form shows; empty: the name with _ as spaces"),
+                "help": form_text("A sentence or two the form shows as the field's help"),
+                "widget": widget(),
+                "value_labels": value_texts("A label per allowed value"),
+                "value_pictures": value_texts("A picture per allowed value: an image file beside the design (a relative path) or an icon name of the app"),
+                "visible_when": form_text("A condition (Holes, Width > 100 mm): the field is shown only while it holds"),
+                "formula": form_text("The default expression of a driven default; without value or expression it is the expression too"),
+                "per_occurrence": {"type": "boolean", "description": "Kept per occurrence of an inserted component of this design (a label's text): set with set_occurrence_parameters"}
             },
             "required": ["name"],
-            "examples": [{"cmd": "add_parameter", "name": "w", "value": "40 mm", "comment": "Width"}, {"cmd": "add_parameter", "name": "half", "expression": "w / 2"}]
+            "examples": [{"cmd": "add_parameter", "name": "w", "value": "40 mm", "comment": "Width"}, {"cmd": "add_parameter", "name": "half", "expression": "w / 2"}, {"cmd": "add_parameter", "name": "Holes", "expression": "1", "type": "boolean", "published": true, "label": "Mounting holes"}]
         }),
         "set_parameter" => json!({
-            "description": "Changes a parameter. Result: changed (the parameters whose values changed).",
+            "description": "Changes a parameter, all its fields in one undo step. Result: changed (the parameters whose values changed).",
             "properties": {
                 "name": {"type": "string", "minLength": 1, "description": "The parameter"},
-                "value": value_input("Its new value, written in the parameter's unit"),
+                "value": {"type": ["number", "string", "boolean"], "description": "Its new value, written in the parameter's unit: a number in mm (a length) or radians (an angle), or text read as an expression with units and parameters (\"40 mm\", \"w / 2\"); a boolean's true or false is written 1 or 0"},
                 "expression": {"type": "string", "description": "Instead of value: an expression"},
                 "unit": {"type": "string", "description": "Its unit"},
                 "comment": {"type": "string", "description": "Its comment"},
-                "favorite": {"type": "boolean", "description": "A favourite"},
+                "favorite": {"type": "boolean", "description": "Another name of published"},
                 "min": limit("The least value"),
                 "max": limit("The greatest value"),
                 "step": limit("The step between allowed values"),
                 "strict": {"type": "boolean", "description": "Refuse values outside the limits instead of warning"},
                 "values": {"type": ["array", "null"], "description": "The allowed values; null or [] removes them"},
-                "group": {"type": "string", "description": "A user parameter's group: a path nested with / (Cabinet/Doors), made when it does not exist; \"\" takes it out of its group"}
+                "group": {"type": "string", "description": "A user parameter's group: a path nested with / (Cabinet/Doors), made when it does not exist; \"\" takes it out of its group"},
+                "type": parameter_type(),
+                "published": {"type": ["boolean", "null"], "description": "A user parameter on the design's form (true or false), or null to follow its group"},
+                "label": form_text("The name the form shows; null or \"\": the name with _ as spaces"),
+                "help": form_text("A sentence or two the form shows as the field's help; null or \"\" clears it"),
+                "widget": widget(),
+                "value_labels": value_texts("A label per allowed value; null clears them"),
+                "value_pictures": value_texts("A picture per allowed value (an image file beside the design, or an icon name of the app); null clears them"),
+                "visible_when": form_text("A condition (Holes, Width > 100 mm): the field is shown only while it holds; null or \"\" removes it"),
+                "formula": form_text("The default expression of a driven default; without value or expression it becomes the expression; null or \"\" removes it"),
+                "reset": {"type": "boolean", "default": false, "description": "Puts the formula back as the expression"},
+                "per_occurrence": {"type": "boolean", "description": "A user parameter kept per occurrence of an inserted component of this design (a label's text): each occurrence may have its own value, set with set_occurrence_parameters"}
             },
             "required": ["name"],
-            "examples": [{"cmd": "set_parameter", "name": "w", "value": 50}, {"cmd": "set_parameter", "name": "w", "expression": "2 * h"}, {"cmd": "set_parameter", "name": "w", "group": "Cabinet"}]
+            "examples": [{"cmd": "set_parameter", "name": "w", "value": 50}, {"cmd": "set_parameter", "name": "w", "expression": "2 * h"}, {"cmd": "set_parameter", "name": "w", "group": "Cabinet"}, {"cmd": "set_parameter", "name": "w", "published": true, "label": "Width", "help": "The bracket's width"}]
         }),
         // Groups of user parameters (mitcad#2180): organization only,
         // nothing recomputed.
@@ -330,11 +502,39 @@ fn spec(name: &str) -> Option<Value> {
             "required": ["names"],
             "examples": [{"cmd": "set_parameter_group", "names": ["width", "depth"], "group": "Cabinet"}]
         }),
+        // The form properties of groups (mitcad#2691): nothing recomputed.
+        "set_parameter_group_properties" => json!({
+            "description": "Changes a parameter group's properties as a section of the design's form, in one undo step that recomputes nothing. Result: group.",
+            "properties": {
+                "group": {"type": "string", "minLength": 1, "description": "The group's path"},
+                "label": form_text("The section's title; null or \"\": the group's own name"),
+                "help": form_text("A sentence shown under the title; null or \"\" clears it"),
+                "icon": form_text("An icon name of the app's icon set; null or \"\" clears it"),
+                "collapsed": {"type": "boolean", "description": "The section starts collapsed"},
+                "visible_when": form_text("A condition: the section and everything in it is shown only while it holds; null or \"\" removes it"),
+                "published": {"type": ["boolean", "null"], "description": "Its parameters are on the form (true) or not (false); null: as its parent group. A parameter's own flag goes first"},
+                "order": {"type": "array", "items": {"type": "string"}, "description": "The group's own parameters in form order; those not listed follow in the order they were made"}
+            },
+            "required": ["group"],
+            "examples": [{"cmd": "set_parameter_group_properties", "group": "Size", "label": "Overall size", "published": true}]
+        }),
+        "order_parameter_group" => json!({
+            "description": "Puts a group's own parameters and/or its subgroups in a new form order, in one undo step that recomputes nothing; those not listed follow in their order. Result: group.",
+            "properties": {
+                "group": {"type": "string", "default": "", "description": "The group's path; \"\" for the top level (the parameters of no group and the groups at the top)"},
+                "parameters": {"type": "array", "items": {"type": "string"}, "description": "The group's own parameters in the new order"},
+                "subgroups": {"type": "array", "items": {"type": "string"}, "description": "Its subgroups' own names in the new order"}
+            },
+            "required": [],
+            "examples": [{"cmd": "order_parameter_group", "group": "", "subgroups": ["Size", "Holes"]}]
+        }),
         "undo" => json!({
             "description": "Undoes the last undo step. Result: label (null when there was none).",
-            "properties": {},
+            "properties": {
+                "keep_redo": flag(true, "False drops the step undone instead of keeping it for redo (an action taken back as if it had not been made); the redo steps already there stay")
+            },
             "required": [],
-            "examples": [{"cmd": "undo"}],
+            "examples": [{"cmd": "undo"}, {"cmd": "undo", "keep_redo": false}],
             "restrictions": ["Runs alone, not in a model_command array."]
         }),
         "redo" => json!({

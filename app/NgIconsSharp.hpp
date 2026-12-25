@@ -239,6 +239,40 @@ inline void asm_angle(QPainter &p) {
     stroke(p, "M 12 20 C 12 17 13 15 15 13", brick, 1.2);
 }
 
+// Insert Part: a part and the plus of adding it.
+inline void asm_insert(QPainter &p) {
+    begin(p);
+    face(p, "M 2 9 L 14 9 L 14 21 L 2 21 Z", cyan);
+    face(p, "M 2 9 L 7 5 L 19 5 L 14 9 Z", yellow);
+    face(p, "M 14 9 L 19 5 L 19 12 L 14 16 Z", cyan);
+    hot(p, "M 17 19 L 23 19");
+    hot(p, "M 20 16 L 20 22");
+}
+
+// Constraint marks shown or hidden: the badge of a mark with an eye in it.
+inline void asm_marks(QPainter &p) {
+    begin(p);
+    stroke(p, "M 3 6 C 3 4 4 3 6 3 L 18 3 C 20 3 21 4 21 6 L 21 18 C 21 20 20 21 18 21 L 6 21 C 4 21 3 20 3 18 Z", navy, 1.4);
+    face(p, "M 5 12 C 9 6 15 6 19 12 C 15 18 9 18 5 12 Z", cyan);
+    hot(p, "M 12 11 L 12 13");
+}
+
+// Degrees of Freedom: a part and the ways it can go.
+inline void asm_dof(QPainter &p) {
+    begin(p);
+    face(p, "M 3 11 L 13 11 L 13 21 L 3 21 Z", cyan);
+    face(p, "M 7 2 L 11 7 L 9 7 L 9 11 L 5 11 L 5 7 L 3 7 Z", yellow);
+    face(p, "M 22 16 L 17 20 L 17 18 L 13 18 L 13 14 L 17 14 L 17 12 Z", yellow);
+}
+
+// Interference Check: two parts and what they share.
+inline void asm_clash(QPainter &p) {
+    begin(p);
+    face(p, "M 2 4 L 15 4 L 15 17 L 2 17 Z", cyan);
+    face(p, "M 9 9 L 22 9 L 22 21 L 9 21 Z", yellow);
+    face(p, "M 9 9 L 15 9 L 15 17 L 9 17 Z", QColor(230, 40, 40));
+}
+
 inline void asm_fix(QPainter &p) {
     begin(p);
     face(p, "M 5 11 L 19 11 L 19 22 L 5 22 Z", cyan);

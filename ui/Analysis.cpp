@@ -3,6 +3,11 @@
 
 #include "mitcad/SurfaceQuality.hpp"
 
+#include <Graphic3d_ShaderProgram.hxx>
+#include <Graphic3d_ShaderObject.hxx>
+#include <Prs3d_ShadingAspect.hxx>
+#include <AIS_DisplayMode.hxx>
+#include <TCollection_AsciiString.hxx>
 #include <AIS_Point.hxx>
 #include <AIS_Shape.hxx>
 #include <Geom_CartesianPoint.hxx>
@@ -309,32 +314,78 @@ CurvatureResult curvature_comb(const std::vector<TopoDS_Shape> &shapes, double s
     return result;
 }
 
+namespace {
+
+// Zebra with a mirror's gloss: the dark stripes are the zebra's own (equal angles of the normal to `direction`, `stripes`
+// over the half turn); between them the surface is polished and reflects a studio that stands still around the viewer,
+// sky over ground with a sharp horizon. The stripes are worked out point by point, so their borders stay sharp.
+Handle(Graphic3d_ShaderProgram) zebra_program(const gp_Dir &direction, int stripes) {
+    const char *vertex = R"(
+THE_SHADER_OUT vec3 vNormal;
+THE_SHADER_OUT vec3 vModelNormal;
+THE_SHADER_OUT vec3 vPosition;
+THE_SHADER_OUT vec2 vScreen;
+void main() {
+    vec4 at = occWorldViewMatrix * occModelWorldMatrix * occVertex;
+    vPosition = at.xyz;
+    vModelNormal = mat3(occModelWorldMatrixInverseTranspose) * occNormal;
+    vNormal = mat3(occWorldViewMatrix) * vModelNormal;
+    gl_Position = occProjectionMatrix * at;
+    vScreen = gl_Position.xy / gl_Position.w;
+})";
+    const char *fragment = R"(
+THE_SHADER_IN vec3 vNormal;
+THE_SHADER_IN vec3 vModelNormal;
+THE_SHADER_IN vec3 vPosition;
+THE_SHADER_IN vec2 vScreen;
+void main() {
+    vec3 toEye = occProjectionMatrix[3][3] == 1.0 ? normalize(vec3(-0.55 * vScreen, 1.0)) : normalize(-vPosition);
+    vec3 n = normalize(vNormal);
+    if (dot(n, toEye) < 0.0) { n = -n; }
+    vec3 r = reflect(-toEye, n);
+    vec3 ground = mix(vec3(0.20, 0.18, 0.17), vec3(0.62, 0.58, 0.54), smoothstep(-1.0, 0.0, r.y));
+    vec3 sky = mix(vec3(0.99, 0.99, 1.0), vec3(0.45, 0.62, 0.88), smoothstep(0.0, 0.9, r.y));
+    vec3 seen = mix(ground, sky, smoothstep(-0.015, 0.015, r.y));
+    float glint = pow(max(dot(r, normalize(vec3(-0.35, 0.55, 0.75))), 0.0), 60.0);
+    seen = mix(seen, vec3(1.0), glint);
+
+    float along = acos(clamp(dot(normalize(vModelNormal), DIRECTION), -1.0, 1.0)) * STRIPES / 3.14159265;
+    float edge = max(fwidth(along), 0.001);
+    float at = fract(along);
+    // dark over the first half of each stripe
+    float dark = smoothstep(0.0, edge, at) * (1.0 - smoothstep(0.5 - edge, 0.5 + edge, at)) + (1.0 - smoothstep(0.0, edge, at)) * 0.5;
+    occSetFragColor(vec4(mix(seen, vec3(0.012, 0.015, 0.019), dark), 1.0));
+})";
+    const QString head = QStringLiteral("#define STRIPES %1.0\n#define DIRECTION vec3(%2, %3, %4)\n")
+                             .arg(stripes)
+                             .arg(direction.X(), 0, 'f', 8)
+                             .arg(direction.Y(), 0, 'f', 8)
+                             .arg(direction.Z(), 0, 'f', 8);
+    const Handle(Graphic3d_ShaderProgram) program = new Graphic3d_ShaderProgram();
+    program->AttachShader(Graphic3d_ShaderObject::CreateFromSource(Graphic3d_TOS_VERTEX, vertex));
+    program->AttachShader(Graphic3d_ShaderObject::CreateFromSource(Graphic3d_TOS_FRAGMENT, TCollection_AsciiString((head.toStdString() + fragment).c_str())));
+    return program;
+}
+
+}   // namespace
+
 AnalysisResult zebra_analysis(const std::vector<TopoDS_Shape> &shapes, const gp_Dir &direction, int stripes) {
     AnalysisResult result;
+    const Handle(Graphic3d_ShaderProgram) program = zebra_program(direction, std::max(1, stripes));
     const double deviation = deviation_for(shapes);
-    double dark_area = 0, light_area = 0;
-    const Quantity_Color dark_colour(0x1d / 255.0, 0x21 / 255.0, 0x26 / 255.0, Quantity_TOC_sRGB);
-    const Quantity_Color light_colour(0xf3 / 255.0, 0xf5 / 255.0, 0xf8 / 255.0, Quantity_TOC_sRGB);
     for (const TopoDS_Shape &shape : shapes) {
-        const mitcad::SurfaceSamples samples = mitcad::surface_samples(shape, deviation, 0.2);
-        const mitcad::ZebraStripes cut = mitcad::zebra(samples, gp_Vec(direction), std::max(1, stripes), 0.5);
-        dark_area += cut.dark_area;
-        light_area += cut.light_area;
-        for (const auto &[pieces, colour] : {std::make_pair(&cut.dark, dark_colour), std::make_pair(&cut.light, light_colour)}) {
-            std::vector<gp_Pnt> nodes;
-            std::vector<std::array<int, 3>> triangles;
-            for (const std::array<gp_Pnt, 3> &t : *pieces) {
-                const int first = int(nodes.size());
-                nodes.insert(nodes.end(), t.begin(), t.end());
-                triangles.push_back({first, first + 1, first + 2});
-            }
-            if (!triangles.empty()) {
-                result.objects.push_back(coloured_mesh(nodes, triangles, std::vector<Quantity_Color>(nodes.size(), colour)));
-            }
+        if (shape.IsNull()) {
+            continue;
         }
+        BRepMesh_IncrementalMesh(shape, deviation / 2.0, false, 0.08, true);   // fine, so the stripes run smooth
+        const Handle(AIS_Shape) polished = new AIS_Shape(shape);
+        const Handle(Prs3d_ShadingAspect) gloss = new Prs3d_ShadingAspect();
+        gloss->Aspect()->SetShaderProgram(program);
+        polished->Attributes()->SetShadingAspect(gloss);
+        polished->Attributes()->SetAutoTriangulation(false);
+        polished->SetDisplayMode(AIS_Shaded);
+        result.objects.push_back(polished);
     }
-    result.rows.push_back({tr_ui("Dark stripes"), area_text(dark_area), std::nullopt, std::nullopt});
-    result.rows.push_back({tr_ui("Light stripes"), area_text(light_area), std::nullopt, std::nullopt});
     return result;
 }
 

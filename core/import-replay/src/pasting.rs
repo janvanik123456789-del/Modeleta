@@ -17,7 +17,26 @@
 //! file's history holds a state of its own for it that is not the bodies
 //! as they are (it keeps the body and adds a copy of it), its translation
 //! is that copy (mitcad#1175), which the usual route checks against the
-//! state.
+//! state. Where the file's design no longer holds the bodies cut (their
+//! stored bodies are not in the stored design, or their records took them
+//! out), the history still keeping them, those stored bodies leave the
+//! states from the item's on and the item is the copy with the bodies cut
+//! taken out (mitcad#3318, `Importer::retire_cut_source` in `ops.rs`), so
+//! that the replay ends with the design's bodies by itself rather than by
+//! the stored bodies' last fallback.
+//!
+//! A cut whose bodies were cut from another design and pasted into this
+//! one (mitcad#4045) names bodies to cut that this design never had (or
+//! none); the
+//! history adds the body cut and the body pasted in the item's state, and
+//! the design keeps the body pasted alone. The bodies cut leave the states
+//! from the item's on (`Importer::retire_cut_from_elsewhere` in `ops.rs`)
+//! and the base feature of the bodies pasted, as the file stores them, is
+//! the item's translation, as for a derive of a design the file does not
+//! hold. Where a later item moved the body pasted into a component (whose
+//! blob keeps it under a record of its own, mitcad#5104), no body record
+//! names it in the item's state: of each pair of equal bodies the item adds
+//! whose solid the stored design keeps, the first is taken as the body cut.
 
 use mitcad_dump::TimelineItem;
 use mitcad_model::BodyUid;
@@ -164,17 +183,20 @@ impl<K: crate::ImportKernel> crate::Importer<'_, K> {
                     continue;
                 }
                 let mut accepted = candidate.clone();
-                accepted.note = Some(format!(
-                    "moves {} into {} by a body transfer; the features that made {} stay \
-                     ({last})",
-                    if moved.len() == 1 {
-                        "its body".to_owned()
-                    } else {
-                        format!("its {} bodies", moved.len())
-                    },
-                    self.doc.assembly().name(into),
-                    if moved.len() == 1 { "it" } else { "them" },
-                ));
+                // One whole message for one body and for several, the
+                // count a plural template's (mitcad#3005).
+                let (target, plural_count) = (self.doc.assembly().name(into), moved.len());
+                accepted.note = Some(if plural_count == 1 {
+                    format!(
+                        "moves its body into {target} by a body transfer; the features that made \
+                         it stay ({last})"
+                    )
+                } else {
+                    format!(
+                        "moves its {plural_count} bodies into {target} by a body transfer; the \
+                         features that made them stay ({last})"
+                    )
+                });
                 self.accepted(at, index, &[uid], &accepted, None);
                 return true;
             }
@@ -212,16 +234,16 @@ impl<K: crate::ImportKernel> crate::Importer<'_, K> {
                 self.undo_to(depth);
                 continue;
             }
-            let note = format!(
-                "moves {} into {} with {features} features that made {}",
-                if moved.len() == 1 {
-                    "its body".to_owned()
-                } else {
-                    format!("its {} bodies", moved.len())
-                },
-                self.doc.assembly().name(into),
-                if moved.len() == 1 { "it" } else { "them" },
-            );
+            // One whole message for one body and for several (mitcad#3005).
+            let (target, plural_count) = (self.doc.assembly().name(into), moved.len());
+            let note = if plural_count == 1 {
+                format!("moves its body into {target} with {features} features that made it")
+            } else {
+                format!(
+                    "moves its {plural_count} bodies into {target} with {features} features that \
+                     made them"
+                )
+            };
             let mut accepted = candidate.clone();
             accepted.note = Some(note);
             self.accepted(at, index, &[], &accepted, None);

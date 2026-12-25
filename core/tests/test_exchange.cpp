@@ -14,7 +14,8 @@
 //                                       other documents with its reference
 //                                       folder (mitcad#196; CLI and UI tests);
 //                                       with <folder>, the documents there
-//                                       without references.json
+//                                       without references.json (".": in
+//                                       <dir> beside the assembly)
 //   test_exchange --write-f3d-deviation <dir>
 //                                       writes a design whose rounding
 //                                       deviates from the file's, with its
@@ -30,7 +31,13 @@
 //   test_exchange --write-iam <dir>     writes a small project with .iam
 //                                       assemblies and parts into <dir>
 //                                       (CLI tests)
-//   test_exchange --write-rvt <file>    writes the .rvt reader's small test
+//   test_exchange --write-iam-moved <dir>
+//                                       writes that project's missing part,
+//                                       moved (library/missing.ipt) and
+//                                       renamed (renamed/bracket.ipt), into
+//                                       <dir> outside the project
+//                                       (mitcad#2658; CLI and UI tests)
+//   test_exchange --write-rvt <file>   writes the .rvt reader's small test
 //                                       project (--write-rfa: family; CLI
 //                                       and UI tests)
 //   test_exchange --write-rvt-building <dir>
@@ -215,10 +222,13 @@ void test_brep_round_trips(const fs::path& dir) {
       CHECK(body->find_faces(uid.substr(0, uid.find('.')) + ":import(6)").size() == 1);
     }
   }
-  // STEP keeps the name; the BRep body is named after the file.
+  // STEP keeps the name; the BRep body is named after the file. The STEP
+  // file carries the block's look (mitcad#3677), which comes back as the
+  // body's appearance, listed before its name; BRep files hold no colour.
   const std::string bodies(document->query(R"({"query": "bodies"})"));
-  CHECK(contains(bodies, R"j({"name":"Bracket (2)","uid":"F4.b0"})j"));
-  CHECK(contains(bodies, R"({"name":"block","uid":"F6.b0"})"));
+  CHECK(contains(bodies, R"j("name":"Bracket (2)","uid":"F4.b0"})j"));
+  CHECK(contains(bodies, R"j({"appearance":"custom)j"));
+  CHECK(contains(bodies, R"({"kind":"solid","name":"block","uid":"F6.b0"})"));
 
   // A fillet on an edge of the imported STEP body.
   const auto imported = document->body_shape("F4.b0");
@@ -485,6 +495,29 @@ void test_ipt_import(const fs::path& dir) {
   CHECK(contains(report, R"("pass": true)"));
   CHECK(contains(report, R"("step_solids": 2)"));
   CHECK(contains(report, R"("format": "ipt")"));
+  // Each body's build step by step (mitcad#5286): healed, oriented, checked
+  // once (valid there, not again) and measured; the build's own box is not
+  // made for the import.
+  CHECK(contains(report, R"("steps": {)"));
+  CHECK(contains(report, R"("healed": )"));
+  CHECK(contains(report, R"("oriented": )"));
+  CHECK(contains(report, R"("checked": )"));
+  CHECK(contains(report, R"("measured": )"));
+  CHECK(!contains(report, R"("checked again": )"));
+  CHECK(!contains(report, R"("boxed": )"));
+  // The import stage by stage (mitcad#5341), adding up to its total: the
+  // conversion, the handing over and the build of each body, the base
+  // features, the comparison with the reference; and the offsets the
+  // conversion made from their definition (none here).
+  CHECK(contains(report, R"("stages": {)"));
+  CHECK(contains(report, R"("read": )"));
+  CHECK(contains(report, R"("converted": )"));
+  CHECK(contains(report, R"("handed over": )"));
+  CHECK(contains(report, R"("added": )"));
+  CHECK(contains(report, R"("reference compared": )"));
+  CHECK(contains(report, R"("total": )"));
+  CHECK(contains(report, R"("offsets": {)"));
+  CHECK(contains(report, R"("checks": 0)"));
   // Against the cube alone, the cylinder has no counterpart.
   const fs::path cube = dir / "part-cube.step";
   run(*document, R"({"cmd": "export", "path": )" + json_path(cube) + R"(, "bodies": ["F1.b0"]})");
@@ -637,6 +670,58 @@ void test_ipt_import(const fs::path& dir) {
 double json_number(const std::string& text, const std::string& key, std::size_t from = 0) {
   const std::size_t at = text.find("\"" + key + "\":", from);
   return at == std::string::npos ? -1.0 : std::atof(text.c_str() + at + key.size() + 3);
+}
+
+// The chosen assembly's file can open while its definitions cannot. Its
+// placeholder survives the refusal and accepts a valid assembly on retry.
+void test_iam_placement_and_locate(const fs::path& dir) {
+  const fs::path project = dir / "iam-placements";
+  mitcad::bridge::ipt_write_test_assembly(project.string());
+
+  auto copies_only = mitcad::new_document();
+  const std::string copies_report(
+      copies_only->import_iam((project / "copies-only.iam").string(), R"({"history":true,"text":true})"));
+  CHECK(contains(copies_report, "0 replayed, 0 as their stored bodies, 1 as transformed body copies"));
+  CHECK(contains(copies_report, "transformed body copies: the placements mirror or scale the part"));
+  CHECK(!contains(copies_report, "hidden by the file"));
+
+  for (const char* assembly : {"copies-first.iam", "mirrored.iam"}) {
+    auto mixed = mitcad::new_document();
+    const std::string mixed_report(
+        mixed->import_iam((project / assembly).string(), R"({"history":true,"text":true})"));
+    CHECK(contains(mixed_report, "parts with their design history: 1 replayed"));
+    CHECK(contains(mixed_report, "replayed: 2 items"));
+    CHECK(!contains(mixed_report, "as transformed body copies"));
+    CHECK(contains(mixed_report, "1 hidden by the file"));
+  }
+
+  // A part's stored bodies stage by stage (mitcad#5341): the `.ipt`
+  // import's stages, the time outside them and the offsets made.
+  {
+    auto bodies = mitcad::new_document();
+    const std::string report(bodies->import_iam((project / "copies-first.iam").string(), "{}"));
+    CHECK(contains(report, R"("build_steps": {)"));
+    CHECK(contains(report, R"("stages": {)"));
+    CHECK(contains(report, R"("converted": )"));
+    CHECK(contains(report, R"("added": )"));
+    CHECK(contains(report, R"("outside": )"));
+    CHECK(contains(report, R"("offsets": {)"));
+  }
+
+  auto located = mitcad::new_document();
+  located->import_iam((project / "locate.iam").string(), "{}");
+  const std::string before(located->to_json());
+  CHECK(contains(before, "absent.iam"));
+  const std::string locate = R"({"cmd":"locate_missing_file","saved":"absent.iam","path":)";
+  CHECK(throws_with([&] { located->command(locate + json_path(project / "broken.iam") + "}"); },
+                    "the chosen assembly's occurrences cannot be read"));
+  CHECK(std::string(located->to_json()) == before);
+  const std::string filled = run(*located, locate + json_path(project / "sub" / "sub.iam") + "}");
+  CHECK(contains(filled, R"("kind":"assembly")"));
+  CHECK(contains(filled, R"("placed":2)"));
+  CHECK(!contains(std::string(located->to_json()), "absent.iam"));
+  run(*located, R"({"cmd":"undo"})");
+  CHECK(contains(std::string(located->to_json()), "absent.iam"));
 }
 
 // 3MF for slicers (mitcad#13): the block and a cylinder as the parts of one
@@ -859,6 +944,35 @@ std::vector<ReadMesh> read_3mf_meshes(const fs::path& path) {
     meshes.push_back(std::move(mesh));
   }
   return meshes;
+}
+
+void test_3mf_color_round_trip(const fs::path& dir) {
+  auto design = mitcad::new_document();
+  run(*design, R"({"cmd":"add_feature","def":{"type":"box","plane":"xy","corner":[0,0],
+                  "length":10,"width":10,"height":10,"operation":"new_body"}})");
+  run(*design, R"({"cmd":"create_appearance","id":"red","name":"Red","base_color":[1,0,0]})");
+  run(*design, R"({"cmd":"create_appearance","id":"blue","name":"Blue","base_color":[0,0,1]})");
+  run(*design, R"({"cmd":"set_face_appearance","uid":"F1.b0","faces":["F1:top"],"appearance":"red"})");
+  run(*design, R"({"cmd":"set_face_appearance","uid":"F1.b0","faces":["F1:bottom"],"appearance":"blue"})");
+
+  const fs::path file = dir / "colored.3mf";
+  run(*design, R"({"cmd":"export","path":)" + json_path(file) + "}");
+  auto imported = mitcad::new_document();
+  run(*imported, R"({"cmd":"import_file","path":)" + json_path(file) + "}");
+  const std::string report(imported->query(R"({"query":"bodies","properties":true})"));
+  CHECK(contains(report, R"("kind":"mesh")"));
+  const auto faces = json_strings(report, "face");
+  CHECK((faces == std::vector<std::string>{"F1:import(1)", "F1:import(2)"}));
+  const std::string saved(imported->to_json());
+  CHECK(contains(saved, "Imported color 255 0 0"));
+  CHECK(contains(saved, "Imported color 0 0 255"));
+
+  auto reopened = mitcad::load_document(saved);
+  run(*reopened, R"({"cmd":"recompute"})");
+  CHECK(json_strings(std::string(reopened->query(R"({"query":"bodies"})")), "face") == faces);
+  const fs::path exported = dir / "colored-reexport.3mf";
+  const std::string result = run(*reopened, R"({"cmd":"export","path":)" + json_path(exported) + "}");
+  CHECK(near(json_number(result, "volume"), 1000.0));
 }
 
 // Whether a mesh is closed: each edge used by two triangles, once in each
@@ -1356,6 +1470,10 @@ int main(int argc, char** argv) {
       mitcad::bridge::ipt_write_test_assembly(args[1]);
       return 0;
     }
+    if (args.size() == 2 && args[0] == "--write-iam-moved") {
+      mitcad::bridge::ipt_write_test_moved_parts(args[1]);
+      return 0;
+    }
     if (args.size() == 2 && (args[0] == "--write-rvt" || args[0] == "--write-rfa")) {
       mitcad::rvt_write_test_file(args[1], args[0] == "--write-rfa");
       return 0;
@@ -1405,10 +1523,12 @@ int main(int argc, char** argv) {
     test_base_features_from_shapes(dir);
     test_sketch_export(dir);
     test_3mf_export(dir);
+    test_3mf_color_round_trip(dir);
     test_usdz_export(dir);
     test_mesh_on_bed(dir);
     test_untriangulated_face_named(dir);
     test_ipt_import(dir);
+    test_iam_placement_and_locate(dir);
     test_rvt_import(dir);
   } catch (const std::exception& e) {
     std::fprintf(stderr, "test_exchange: %s\n", e.what());

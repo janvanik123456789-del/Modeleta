@@ -12,11 +12,11 @@
 //! code: a **contention failure**.
 //!
 //! - **The machine's cap**: UI entries at once. It is the bound
-//!   (`--ui-max`, else `MITCAD_UI_JOBS`; `DEFAULT_BOUND` without either),
-//!   one number for the scheduler, `--ui-cap` and the run's report
-//!   (`machine_cap`), and exists for the memory budget only: the scheduler
-//!   admits a UI entry, as any test, only while its predicted memory fits
-//!   the budget beside the tests running (`schedule::admit`). Contention
+//!   (`--ui-max`, else `MITCAD_UI_JOBS`), one value for the scheduler,
+//!   `--ui-cap` and the run's report (`machine_cap`); without either there
+//!   is no cap. The scheduler admits a UI entry, as any test, only while
+//!   its predicted memory fits the budget beside the tests running
+//!   (`schedule::admit`). Contention
 //!   failures never lower it (mitcad#2124: a 12-core 30 GB VM with
 //!   `MITCAD_UI_JOBS=6` fell to 2 by a few load-sensitive tests and never
 //!   grew back). A cap that an older runner learnt lower into the profile
@@ -29,28 +29,30 @@
 //!
 //! The scheduler (`schedule::admit`) starts a UI entry only while the UI
 //! entries running are fewer than the cap and neither it nor any running UI
-//! entry would have more beside it than its room (`admits`). The cap holds
-//! on every machine, `DEFAULT_BOUND` without a bound (a follow-up of
-//! mitcad#2124: the Windows VM, with neither `--ui-max` nor
-//! `MITCAD_UI_JOBS`, ran 15 at once while its report named the cap 4). The
-//! rooms and the rerun alone are what a machine opts in to by giving the
-//! bound: without `--ui-max` and `MITCAD_UI_JOBS` the runs record and learn
-//! the rooms, but the scheduler holds UI entries to no room and reruns none
-//! alone (`scheduled_room`).
+//! entry would have more beside it than its room (`admits`). A machine
+//! opts in by giving the bound: without `--ui-max` and `MITCAD_UI_JOBS` the
+//! runs record and learn the rooms, but the scheduler holds UI entries to
+//! no count cap and no room (only the memory budget and the CPU rules, as
+//! every test) and reruns none alone (`scheduled_cap`, `scheduled_room`);
+//! the report says so, "no cap (memory budget)" (mitcad#2260: the Windows
+//! VM runs about 15 at once so).
+//!
+//! Owner 22.11.2026: do not change how many UI entries run at once (the
+//! default without a bound, the bound's handling, MITCAD_UI_JOBS) without
+//! the owner's explicit permission; 934331a20 capped the Windows VM at 4
+//! unasked and slowed every Windows round several times over (mitcad#2260).
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::options::Options;
 use crate::profile::{self, ResultKind, Run};
+use crate::slow_steps;
 
 /// Passes with its room full after which a test's room grows by one.
 pub const ROOM_GROW_PASSES: u32 = 3;
-/// The machine's cap when neither `--ui-max` nor `MITCAD_UI_JOBS` gives a
-/// bound (check-all's default): the scheduler holds UI entries to it, and
-/// `--ui-cap` and the run's report name it.
-pub const DEFAULT_BOUND: usize = 4;
 /// What a contention failure takes back of the failure's +10: it counts
 /// +2, as the other failures of the environment.
 pub const CONTENTION_REFUND: f64 = 8.0;
@@ -58,19 +60,36 @@ pub const CONTENTION_REFUND: f64 = 8.0;
 pub const PLATFORM: &str = std::env::consts::OS;
 
 /// The bound of the cap: `--ui-max`, else `MITCAD_UI_JOBS` (a number of at
-/// least 1); None without either, and then the cap is `DEFAULT_BOUND`.
+/// least 1); None without either, and then there is no cap.
+///
+/// Owner 22.11.2026: do not change how many UI entries run at once (the
+/// default without a bound, the bound's handling, MITCAD_UI_JOBS) without
+/// the owner's explicit permission; 934331a20 capped the Windows VM at 4
+/// unasked and slowed every Windows round several times over (mitcad#2260).
 pub fn bound(given: Option<usize>, variable: Option<&str>) -> Option<usize> {
     let from_variable = variable.and_then(|v| v.trim().parse::<usize>().ok());
     given.or(from_variable).filter(|&n| n > 0)
 }
 
-/// The machine's cap: the bound, else `DEFAULT_BOUND`, at least 1. The
-/// one number the scheduler holds UI entries to and `--ui-cap` and the
-/// run's report name. It follows the bound only (the memory budget holds
-/// UI entries further, as every test); contention failures lower the
-/// tests' rooms, never the cap (mitcad#2124).
-pub fn machine_cap(bound: Option<usize>) -> usize {
-    bound.unwrap_or(DEFAULT_BOUND).max(1)
+/// The machine's cap: the bound, at least 1; None without a bound, and
+/// then the scheduler holds UI entries to no count, only to the memory
+/// budget and the CPU rules, as every test (mitcad#2260). The one value
+/// the scheduler, `--ui-cap` and the run's report use. It follows the
+/// bound only; contention failures lower the tests' rooms, never the cap
+/// (mitcad#2124).
+pub fn machine_cap(bound: Option<usize>) -> Option<usize> {
+    bound.map(|b| b.max(1))
+}
+
+/// The UI entries at once the scheduler holds to (`Limits::ui_max`): the
+/// cap, or no limit (`usize::MAX`) without one.
+pub fn scheduled_cap(cap: Option<usize>) -> usize {
+    cap.unwrap_or(usize::MAX)
+}
+
+/// The cap as `--ui-cap` prints it: the number, or that there is none.
+pub fn cap_text(cap: Option<usize>) -> String {
+    cap.map_or_else(|| "no cap (memory budget)".to_owned(), |c| c.to_string())
 }
 
 /// The room the scheduler holds a test to: its learnt room, or none
@@ -177,18 +196,26 @@ pub fn run_facts(records: &[(String, Run)]) -> RunFacts {
 
 /// One line on what a run taught: the cap it ran at, the most UI entries
 /// at once, and the contention failures (whose rooms were lowered).
-pub fn summary(facts: &RunFacts, cap: usize) -> String {
+pub fn summary(facts: &RunFacts, cap: Option<usize>) -> String {
+    let cap = match cap {
+        Some(c) => format!("cap {c}"),
+        None => cap_text(None),
+    };
     format!(
-        "UI entries at once: cap {cap}; this run at most {}, {} failed beside others and passed alone (their rooms lowered), {} failed beside others",
+        "UI entries at once: {cap}; this run at most {}, {} failed beside others and passed with fewer beside them (their rooms lowered), {} failed beside others",
         facts.at_once, facts.contended, facts.unresolved
     )
 }
 
 /// The UI runs `tools/check-all.sh` hands over (`--record-ui FILE`): a line
 /// per run in the order they ended, `name<TAB>exit status<TAB>seconds<TAB>
-/// other UI entries beside it at most`; 0 passed, 124 and 137 (timeout's)
-/// timed out, 77 skipped, others failed. Empty lines and lines starting
-/// with `#` are left out.
+/// other UI entries beside it at most[<TAB>host[<TAB>CPU seconds]]`; 0
+/// passed, 124 and 137 (timeout's) timed out, 77 skipped, others failed.
+/// The host (`local` or a node's address) is for the check history and not
+/// read here. The CPU time (user and system of the test's processes,
+/// mitcad#4803; empty or missing: not measured, 0) gives the cores the UI
+/// entry books (`queue::ui_cores`). Empty lines and lines starting with
+/// `#` are left out.
 pub fn parse_ui_runs(text: &str, when: u64) -> Result<Vec<(String, Run)>, String> {
     let mut runs = Vec::new();
     for line in text.lines() {
@@ -197,15 +224,29 @@ pub fn parse_ui_runs(text: &str, when: u64) -> Result<Vec<(String, Run)>, String
             continue;
         }
         let fields: Vec<&str> = line.split('\t').collect();
-        let [name, status, seconds, beside] = fields[..] else {
-            return Err(format!(
-                "not a UI run (name, status, seconds, beside): {line}"
-            ));
+        let (name, status, seconds, beside, cpu) = match fields[..] {
+            [name, status, seconds, beside] | [name, status, seconds, beside, _] => {
+                (name, status, seconds, beside, "")
+            }
+            [name, status, seconds, beside, _, cpu] => (name, status, seconds, beside, cpu),
+            _ => {
+                return Err(format!(
+                    "not a UI run (name, status, seconds, beside[, host[, cpu]]): {line}"
+                ));
+            }
         };
         let bad = || format!("not a UI run: {line}");
         let status: i32 = status.trim().parse().map_err(|_| bad())?;
         let wall: f64 = seconds.trim().parse().map_err(|_| bad())?;
         let beside: u32 = beside.trim().parse().map_err(|_| bad())?;
+        let cpu: f64 = match cpu.trim() {
+            "" => 0.0,
+            text => text
+                .parse::<f64>()
+                .ok()
+                .filter(|c| c.is_finite() && *c >= 0.0)
+                .ok_or_else(bad)?,
+        };
         let result = match status {
             0 => ResultKind::Passed,
             77 => ResultKind::Skipped,
@@ -216,7 +257,7 @@ pub fn parse_ui_runs(text: &str, when: u64) -> Result<Vec<(String, Run)>, String
             when,
             result,
             wall,
-            cpu: 0.0,
+            cpu,
             peak: 0,
             load: 0.0,
             limit: None,
@@ -250,7 +291,7 @@ pub fn command(o: &Options) -> Result<String, String> {
     let path = o.profiles.clone().or_else(profile::default_path);
     let Some(file) = &o.record_ui else {
         if !o.ui_rooms {
-            return Ok(cap.to_string());
+            return Ok(cap_text(cap));
         }
         let profiles = match &path {
             Some(path) => profile::load(path)?,
@@ -260,6 +301,17 @@ pub fn command(o: &Options) -> Result<String, String> {
     };
     let text =
         fs::read_to_string(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+    // The UI tests' steps over 1 s from their last logs beside the file
+    // (check-logs/ui-<name>.log), into ui-slow-steps.tsv there (mitcad#5740);
+    // first, so that a line the profiles cannot take loses none of them.
+    let dir = file.parent().unwrap_or(Path::new("."));
+    let names = text
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.split('\t').next())
+        .map(str::trim);
+    let slow = slow_steps::write_table(dir, names, &dir.join(slow_steps::UI_TABLE))
+        .unwrap_or_else(|message| format!("UI steps over 1 s: {message}"));
     let since = SystemTime::now().duration_since(UNIX_EPOCH);
     let runs = parse_ui_runs(&text, since.map_or(0, |d| d.as_secs()))?;
     let facts = run_facts(&runs);
@@ -272,7 +324,7 @@ pub fn command(o: &Options) -> Result<String, String> {
             }
         })?;
     }
-    Ok(summary(&facts, cap))
+    Ok(format!("{}\n{slow}", summary(&facts, cap)))
 }
 
 #[cfg(test)]
@@ -309,24 +361,25 @@ mod tests {
         assert_eq!(bound(None, Some("many")), None);
         assert_eq!(bound(None, Some("0")), None);
         assert_eq!(bound(None, None), None);
-        // The machine's cap is the bound; without one, the default.
-        assert_eq!(machine_cap(None), DEFAULT_BOUND);
-        assert_eq!(machine_cap(Some(12)), 12);
-        assert_eq!(machine_cap(Some(1)), 1);
-        assert_eq!(machine_cap(Some(0)), 1);
+        // The machine's cap is the bound; without one, none.
+        assert_eq!(machine_cap(None), None);
+        assert_eq!(machine_cap(Some(12)), Some(12));
+        assert_eq!(machine_cap(Some(1)), Some(1));
+        assert_eq!(machine_cap(Some(0)), Some(1));
     }
 
     #[test]
-    fn without_a_bound_the_cap_is_the_default_and_no_room_applies() {
-        // No --ui-max, no MITCAD_UI_JOBS: the default cap, no rooms.
-        assert_eq!(machine_cap(None), DEFAULT_BOUND);
+    fn without_a_bound_no_cap_and_no_room_applies() {
+        // No --ui-max, no MITCAD_UI_JOBS: no cap, no rooms (mitcad#2260).
+        let cap = scheduled_cap(machine_cap(None));
+        assert_eq!(cap, usize::MAX);
         assert_eq!(scheduled_room(Some(1), None), None);
-        let cap = machine_cap(None);
-        assert!(admits(3, None, scheduled_room(Some(0), None), cap));
-        assert!(!admits(4, None, scheduled_room(Some(0), None), cap));
+        assert!(admits(40, None, scheduled_room(Some(0), None), cap));
+        assert_eq!(cap_text(machine_cap(None)), "no cap (memory budget)");
         // With a bound: the bound itself, the rooms as learnt.
-        assert_eq!(machine_cap(Some(12)), 12);
-        assert_eq!(machine_cap(Some(6)), 6);
+        assert_eq!(scheduled_cap(machine_cap(Some(12))), 12);
+        assert_eq!(scheduled_cap(machine_cap(Some(6))), 6);
+        assert_eq!(cap_text(machine_cap(Some(6))), "6");
         assert_eq!(scheduled_room(Some(1), Some(12)), Some(1));
         assert_eq!(scheduled_room(None, Some(12)), None);
     }
@@ -499,11 +552,27 @@ mod tests {
             (facts.at_once, facts.contended, facts.unresolved),
             (6, 3, 0)
         );
+        // ui-pick's last log has a slow step (mitcad#5740); it ran twice,
+        // and its step is in the table once.
+        fs::write(
+            dir.join("ui-pick.log"),
+            "slow step pick.mitcad-ui:7 (4.5 s, TestDriver): click-pick face\nPASS: pick\n",
+        )
+        .unwrap();
         let (r, p) = (runs.to_str().unwrap(), path.to_str().unwrap());
         let record = ["--record-ui", r, "--ui-max", "6", "--profiles", p];
         let line = command(&options(&record)).unwrap();
         assert!(line.starts_with("UI entries at once: cap 6;"), "{line}");
         assert!(!line.contains("->"), "{line}");
+        assert!(
+            line.contains("\nUI steps over 1 s: 1 in 1 tests ("),
+            "{line}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join(slow_steps::UI_TABLE)).unwrap(),
+            "name\tsource\tplace\tseconds\tstep\n\
+             ui-pick\tTestDriver\tpick.mitcad-ui:7\t4.5\tclick-pick face\n"
+        );
         // Each contended test's room is halved from what it had beside it;
         // the test that passed keeps none.
         let profiles = profile::load(&path).unwrap();
@@ -523,8 +592,9 @@ mod tests {
         let saved = fs::read_to_string(&path).unwrap();
         assert!(!saved.contains("ui_caps"), "{saved}");
         // The scheduler holds UI entries to the bound and the rooms.
-        assert_eq!(machine_cap(Some(6)), 6);
-        assert!(admits(5, None, None, machine_cap(Some(6))));
+        let six = scheduled_cap(machine_cap(Some(6)));
+        assert_eq!(six, 6);
+        assert!(admits(5, None, None, six));
         assert!(!admits(
             3,
             None,
@@ -540,8 +610,8 @@ mod tests {
                     ui-pick\t1\t40.5\t11\n\
                     \n\
                     ui-render\t124\t300\t9\r\n\
-                    ui-pick\t0\t38\t0\n\
-                    ui-skip\t77\t1\t2\n";
+                    ui-pick\t0\t38\t0\tlocal\n\
+                    ui-skip\t77\t1\t2\t10.77.0.106\n";
         let runs = parse_ui_runs(text, 7).unwrap();
         let kinds: Vec<(&str, ResultKind, Option<u32>)> = runs
             .iter()
@@ -560,5 +630,12 @@ mod tests {
         assert_eq!(run_facts(&runs).contended, 1);
         assert!(parse_ui_runs("ui-pick\t0\t1\n", 0).is_err());
         assert!(parse_ui_runs("ui-pick\tok\t1\t0\n", 0).is_err());
+        assert!(parse_ui_runs("ui-pick\t0\t1\t0\tlocal\tmore\n", 0).is_err());
+        // The CPU time of the run (mitcad#4803); empty: not measured.
+        let cpu =
+            parse_ui_runs("ui-a\t0\t40\t2\tlocal\t81.5\nui-b\t0\t9\t0\tlocal\t\n", 0).unwrap();
+        assert_eq!((cpu[0].1.cpu, cpu[1].1.cpu), (81.5, 0.0));
+        assert_eq!(runs[0].1.cpu, 0.0);
+        assert!(parse_ui_runs("ui-pick\t0\t1\t0\tlocal\t-1\n", 0).is_err());
     }
 }

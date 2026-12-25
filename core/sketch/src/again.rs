@@ -40,7 +40,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::cleanup::{remap_dimension, reverse_angle_ray};
 use super::edit::SketchEdit;
-use super::geometry::{Curve2, Nurbs, P2, angle_after, cross, dist, norm, sub};
+use super::geometry::{Curve2, Nurbs, P2, angle_after, cross, dist, sub};
 use super::modify::remap;
 use super::project::{self, ProjectionFollow};
 use super::{ConstraintKind, ConstraintUid, DimensionKind, Entity, EntityIndex, EntityKind, Ref};
@@ -162,7 +162,7 @@ impl SketchEdit<'_> {
         self.project_one_again(k, &report)
     }
 
-    fn project_one_again(
+    pub(crate) fn project_one_again(
         &mut self,
         k: usize,
         report: &ProjectionFollow,
@@ -205,10 +205,23 @@ impl SketchEdit<'_> {
         );
         joinable.retain(|id| !listed.contains(id));
         let mut next = project::FRESH;
-        let made = project::entities(&report.current, &mut || {
+        let mut made = project::entities(&report.current, &mut || {
             next += 1;
             EntityUid(next)
         });
+        // A projection whose curves are all construction geometry (Project
+        // with Construction on, mitcad#2786) comes again as such.
+        let mut listed_curves = listed
+            .iter()
+            .filter_map(|id| self.def.entity(*id))
+            .filter(|e| !e.is_point())
+            .peekable();
+        let construction = listed_curves.peek().is_some() && listed_curves.all(|e| e.construction);
+        if construction {
+            for e in made.iter_mut().filter(|e| !e.is_point()) {
+                e.construction = true;
+            }
+        }
         let joined = project::join_existing(&self.def, &joinable, made, true);
         out.same = joined.same.iter().map(|(_, kept)| *kept).collect();
         let fresh: Vec<Entity> = joined.entities;
@@ -265,6 +278,8 @@ impl SketchEdit<'_> {
             if let super::pattern::PatternKind::Circular { center, .. } = &p.kind {
                 refs.push(Ref::Point(*center));
             }
+            // A guide curve (mitcad#3525).
+            refs.extend(p.guide().map(|g| Ref::Curve(g.curve)));
             hold(&refs, p.id.to_string());
         }
         // An offset of the projection moves when its curves go one to one
@@ -457,6 +472,19 @@ impl SketchEdit<'_> {
         }
         self.def.projections[k].entities = renamed.iter().map(Entity::as_ref).collect();
         self.def.projections[k].by_geometry = true;
+        // The outline's curves chosen to bound profiles (mitcad#2551) stay
+        // chosen in the new curves they went to.
+        {
+            let again = &mut self.def.projections[k];
+            for c in &mut again.boundaries {
+                if let Some(to) = map.get(c) {
+                    *c = *to;
+                }
+            }
+            again.boundaries.sort_unstable();
+            again.boundaries.dedup();
+            again.keep_listed_boundaries();
+        }
         // The old ones that went, and those that stay as references.
         let gone: BTreeSet<EntityUid> = own
             .iter()
@@ -529,9 +557,9 @@ pub(crate) fn round_dimension(kind: &DimensionKind) -> bool {
 }
 
 /// Where the old entities of a projection go among the new ones.
-struct Plan {
+pub(crate) struct Plan {
     /// Old curve → the new curve it goes to.
-    curve_to: BTreeMap<EntityUid, EntityUid>,
+    pub(crate) curve_to: BTreeMap<EntityUid, EntityUid>,
     /// Old point → the new point it goes to.
     point_to: BTreeMap<EntityUid, EntityUid>,
     /// The old curves whose new one is of another kind (an arc that became
@@ -545,7 +573,7 @@ struct Plan {
 
 impl Plan {
     /// Where the old entities `own` (of `entities`) go among `fresh`.
-    fn new(entities: &[Entity], own: &BTreeSet<EntityUid>, fresh: &[Entity]) -> Self {
+    pub(crate) fn new(entities: &[Entity], own: &BTreeSet<EntityUid>, fresh: &[Entity]) -> Self {
         let index = EntityIndex::new(entities);
         let fresh_points: BTreeMap<EntityUid, P2> = fresh
             .iter()
@@ -602,11 +630,8 @@ impl Plan {
             .collect();
         let lay = Lay::between(&old_spread, &new_spread);
         let near = 0.1 * lay.size;
-        let mut extent = 1.0_f64;
-        for p in &new_spread {
-            extent = extent.max(norm(*p));
-        }
-        let same = 1e-6 * extent;
+        // Of the size of the new outline wherever it lies (mitcad#3422).
+        let same = project::tolerance(1e-6, new_spread.iter().copied());
         let mut plan = Plan {
             curve_to: BTreeMap::new(),
             point_to: BTreeMap::new(),
@@ -886,7 +911,7 @@ fn samples(curve: &Curve2) -> Vec<P2> {
 /// A curve of `kind` with its points where `at` puts them; None for a
 /// point, a spline by fit points or one without knots, and a missing
 /// point.
-fn placed(kind: &EntityKind, at: &dyn Fn(EntityUid) -> Option<P2>) -> Option<Curve2> {
+pub(crate) fn placed(kind: &EntityKind, at: &dyn Fn(EntityUid) -> Option<P2>) -> Option<Curve2> {
     let angle = |v: P2| v[1].atan2(v[0]);
     Some(match kind {
         EntityKind::Line { start, end, .. } => Curve2::Line {
@@ -1031,6 +1056,8 @@ mod tests {
             after: None,
             outline: false,
             automatic: false,
+            boundaries: Vec::new(),
+            part: None,
         };
         let def: SketchDef = SketchDef {
             entities: vec![

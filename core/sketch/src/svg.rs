@@ -6,7 +6,9 @@
 //! of circles where the drawing's transforms keep them round and arcs of
 //! ellipses otherwise, so curves keep their shapes exactly. Texts become
 //! sketch texts. End points closer than a micrometre's thousandth become
-//! one sketch point (as a DXF drawing's).
+//! one sketch point (as a DXF drawing's). A closed path whose last line or
+//! Bézier curve ends within a tenth of a micrometre of its start ends
+//! there, with no line that short back to it (mitcad#5169).
 //!
 //! - Units: a user unit is a millimetre, unless the root `svg` gives its
 //!   size in units (`width="80mm"`, `"3in"`, `"300px"`, a pixel being
@@ -31,7 +33,7 @@ use std::f64::consts::TAU;
 
 use roxmltree::{Document, Node};
 
-use super::dxf::SharedPoints;
+use super::dxf::{LOOSE_ENDS, SharedPoints};
 use super::edit::SketchEdit;
 use super::geometry::{Curve2, Nurbs, P2};
 use super::offset::{self, Made};
@@ -149,6 +151,13 @@ pub struct SvgDrawing {
     pub size: P2,
     /// What was left out or approximated.
     pub warnings: Vec<String>,
+    /// The drawing's box in the sketch (mitcad#5709): its lower left and
+    /// upper right corners. The lower left is `at`; along x without a
+    /// viewport width, and along y without a viewport height, the box is
+    /// the content's. Everything of the drawing is `at + scale * q` for a
+    /// `q` that the scale and `at` do not change, so the box at another
+    /// scale and place follows from this one.
+    pub frame: [P2; 2],
 }
 
 /// An affine map `[a, b, c, d, e, f]`: x' = a x + c y + e, y' = b x + d y + f.
@@ -530,6 +539,16 @@ fn rect_path(x: f64, y: f64, w: f64, h: f64, rx: f64, ry: f64) -> String {
 
 /// The end of a closed path's last piece moved onto its start, or a line
 /// back to it.
+///
+/// A drawing may end a closed path's last piece a hundredth of a
+/// micrometre short of its start (mitcad#5169: letters whose last Bézier
+/// pieces end 1e-5 to 2.3e-5 mm away, closed by `z`). A line that short
+/// became an edge of its own across the outline, and a pocket extruded from
+/// it a wall that thin, at which a Fillet's tangent chain round the rim
+/// stopped. Within [`LOOSE_ENDS`] (as a DXF drawing's loose ends,
+/// mitcad#4514) a line's or a Bézier curve's end moves onto the start
+/// instead (a cubic's last control point with it, so that its end keeps its
+/// direction); an arc's end, which cannot move, keeps its line.
 fn close(path: &mut SubPath) {
     if !path.closed {
         return;
@@ -540,9 +559,32 @@ fn close(path: &mut SubPath) {
     ) else {
         return;
     };
-    if (first[0] - last[0]).hypot(first[1] - last[1]) > 1e-9 {
-        path.segments.push(Segment::Line(last, first));
+    let gap = (first[0] - last[0]).hypot(first[1] - last[1]);
+    if gap <= 1e-9 {
+        return;
     }
+    if gap <= LOOSE_ENDS && path.segments.len() > 1 {
+        match path.segments.last_mut() {
+            Some(Segment::Line(_, end)) => {
+                *end = first;
+                return;
+            }
+            Some(Segment::Bezier(points)) => {
+                let shift = [first[0] - last[0], first[1] - last[1]];
+                let n = points.len();
+                let moved = if n >= 4 { 2 } else { 1 };
+                for p in &mut points[n - moved..] {
+                    p[0] += shift[0];
+                    p[1] += shift[1];
+                }
+                // (Exactly onto the start, whatever the sums' rounding.)
+                points[n - 1] = first;
+                return;
+            }
+            _ => {}
+        }
+    }
+    path.segments.push(Segment::Line(last, first));
 }
 
 fn start_of(segment: &Segment) -> P2 {
@@ -1016,6 +1058,20 @@ pub fn read(text: &str, options: &SvgOptions) -> Result<SvgDrawing, String> {
         text.at = apply(&place, text.at);
         text.height *= k;
     }
+    // The box the drawing's corners are dragged by (mitcad#5709): the
+    // viewport's where it has a size, else the content's.
+    let (lo, hi) = bounds(&drawing);
+    let across = if size[0] > 0.0 {
+        [options.at[0], options.at[0] + k * size[0]]
+    } else {
+        [lo[0], hi[0]]
+    };
+    let top = if size[1] > 0.0 {
+        options.at[1] + k * size[1]
+    } else {
+        hi[1].max(options.at[1])
+    };
+    drawing.frame = [[across[0], options.at[1]], [across[1], top]];
     if size == [0.0, 0.0] {
         let (lo, hi) = bounds(&drawing);
         size = [hi[0] - lo[0], hi[1] - lo[1]];
@@ -1521,4 +1577,59 @@ pub fn interior_point(outline: &[P2], holes: &[Vec<P2>], centroid: P2) -> Option
         }
     }
     best.map(|(_, p)| p)
+}
+
+/// The drawing as polylines for a preview that is drawn while it is placed
+/// (mitcad#5709, Insert SVG's corner handles): each subpath as the points
+/// along it (a closed one back at its start), each text as the box it
+/// takes about (its height high, 0.6 of its height per character wide,
+/// turned and aligned as the text is). At most `budget` points in all; the
+/// second value is whether the whole drawing fitted.
+pub fn preview_lines(drawing: &SvgDrawing, budget: usize) -> (Vec<Vec<P2>>, bool) {
+    let mut lines: Vec<Vec<P2>> = Vec::new();
+    let mut used = 0usize;
+    let paths = drawing.shapes.iter().flat_map(|s| s.paths.iter());
+    let texts = drawing.texts.iter().filter_map(text_box);
+    for line in paths
+        .map(|path| {
+            let mut points = sample_path(path);
+            if path.closed
+                && let Some(first) = points.first().copied()
+            {
+                points.push(first);
+            }
+            points
+        })
+        .chain(texts)
+    {
+        if line.len() < 2 {
+            continue;
+        }
+        if used + line.len() > budget {
+            return (lines, false);
+        }
+        used += line.len();
+        lines.push(line);
+    }
+    (lines, true)
+}
+
+/// A text's box about (`preview_lines`): from its baseline up by its
+/// height, 0.6 of its height per character long, turned about its anchor;
+/// none for an empty or flat text.
+fn text_box(text: &SvgText) -> Option<Vec<P2>> {
+    let count = text.content.chars().filter(|c| !c.is_control()).count();
+    if count == 0 || !(text.height.is_finite() && text.height > 0.0) {
+        return None;
+    }
+    let width = 0.6 * text.height * count as f64;
+    let start = match text.align {
+        TextAlign::Left => 0.0,
+        TextAlign::Center => -width / 2.0,
+        TextAlign::Right => -width,
+    };
+    let (s, c) = text.angle.sin_cos();
+    let at = |u: f64, v: f64| [text.at[0] + u * c - v * s, text.at[1] + u * s + v * c];
+    let (a, b, h) = (start, start + width, text.height);
+    Some(vec![at(a, 0.0), at(b, 0.0), at(b, h), at(a, h), at(a, 0.0)])
 }

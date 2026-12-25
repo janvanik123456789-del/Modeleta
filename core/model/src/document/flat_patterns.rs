@@ -14,14 +14,18 @@ use super::{Added, Document, ModelError, PreviewReport, invalid};
 use crate::features::{FeatureDef, ValueInput};
 use crate::ids::{BodyUid, ComponentUid, FeatureUid};
 use crate::kernel::Kernel;
+use crate::sheet::bend_order;
 use crate::sheet::flat::{self, FlatFailure, FlatPattern, FlatPatternDef};
 use crate::sheet::process::SheetProcess;
-use crate::sheet::{EdgeChange, FeatureWords, PanelId, SheetDomainRef, SheetReferenceSide};
+use crate::sheet::{BendId, EdgeChange, FeatureWords, PanelId, SheetDomainRef, SheetReferenceSide};
 
 /// The last evaluation of each body's Flat Pattern, by its fingerprint. It
 /// is separate from modelling results: evaluating a pattern changes no state.
+/// Each side the pattern is seen from has its own (the key's `bool`: seen
+/// from the back), so that a drawing's flipped Flat Pattern view
+/// (mitcad#4696) and the body's own side are both kept.
 pub(crate) type FlatCache<S> =
-    std::sync::Mutex<std::collections::BTreeMap<BodyUid, (u128, FlatOutcome<S>)>>;
+    std::sync::Mutex<std::collections::BTreeMap<(BodyUid, bool), (u128, FlatOutcome<S>)>>;
 pub(crate) type FlatOutcome<S> = Arc<Result<FlatPattern<S>, FlatFailure>>;
 
 /// A refusal a person reads as `shown`, in words, and agents read as
@@ -42,7 +46,8 @@ impl<K: Kernel> Document<K> {
     }
 
     /// Creates or changes the Flat Pattern of a sheet-metal body. Without a
-    /// fixed panel it keeps the current one, or takes the body's first panel.
+    /// fixed panel it keeps the current one while that panel's feature gives
+    /// the sheet panels, or takes the body's first panel.
     pub fn set_flat_pattern(
         &mut self,
         body: BodyUid,
@@ -51,6 +56,7 @@ impl<K: Kernel> Document<K> {
         reference_side: Option<SheetReferenceSide>,
         shown: Option<bool>,
     ) -> Result<(), ModelError> {
+        let keeps_frame = FlatPatternDef::keeps_frame(stationary, x_axis, reference_side);
         let old = self.state.flat_patterns.get(&body).cloned();
         let Some(state) = self.last_result().sheets.get(&body) else {
             return Err(self.not_a_sheet(body));
@@ -64,7 +70,15 @@ impl<K: Kernel> Document<K> {
                 SheetDomainRef::Bend(_) => None,
             })
             .collect();
-        let stationary = match stationary.or(old.as_ref().map(|d| d.stationary)) {
+        // The current fixed panel is kept while its feature gives the sheet
+        // panels; a sheet made again (Convert to Sheet Metal on the body an
+        // import's fallback stored, mitcad#3407) takes its first panel, as
+        // its Flat Pattern does (`flat::settled`).
+        let kept = old
+            .as_ref()
+            .map(|d| d.stationary)
+            .filter(|p| panels.iter().any(|q| q.feature == p.feature));
+        let stationary = match stationary.or(kept) {
             Some(panel) => panel,
             None => *panels.iter().min().ok_or_else(|| self.no_panel(body))?,
         };
@@ -81,7 +95,14 @@ impl<K: Kernel> Document<K> {
                 detail,
             ));
         }
+        // Any edit but a display choice gives the frame seen from the Seen
+        // From side (mitcad#4967); a new item has it.
+        let seen_side = match &old {
+            Some(old) if keeps_frame => old.seen_side,
+            _ => true,
+        };
         let def = FlatPatternDef {
+            seen_side,
             stationary,
             x_axis: x_axis
                 .or(old.as_ref().map(|d| d.x_axis))
@@ -90,6 +111,10 @@ impl<K: Kernel> Document<K> {
                 .or(old.as_ref().map(|d| d.reference_side))
                 .unwrap_or(SheetReferenceSide::Front),
             shown: shown.or(old.as_ref().map(|d| d.shown)).unwrap_or(false),
+            bend_order: old
+                .as_ref()
+                .map(|d| d.bend_order.clone())
+                .unwrap_or_default(),
         };
         if old.as_ref() == Some(&def) {
             return Ok(());
@@ -150,13 +175,17 @@ impl<K: Kernel> Document<K> {
 
     /// A body's Flat Pattern evaluated with these settings, kept as
     /// [`Document::flat_pattern`] keeps its item's (the last one per body,
-    /// by everything it is made of).
-    fn flat_pattern_with(&self, body: BodyUid, def: &FlatPatternDef) -> FlatOutcome<K::Shape> {
+    /// by everything it is made of). The model is not changed: a drawing
+    /// compares the blank with the settings a change gives to the blank it
+    /// shows (mitcad#4827, another fixed panel).
+    pub fn flat_pattern_with(&self, body: BodyUid, def: &FlatPatternDef) -> FlatOutcome<K::Shape> {
         let result = self.last_result();
         let name = |feature: FeatureUid| self.flat_feature_name(feature);
-        let key = flat::fingerprint(result, body, def, &name);
+        let noted = |feature: FeatureUid| self.flat_feature_note(feature);
+        let key = flat::fingerprint(result, body, def, &name, &noted);
+        let slot = (body, def.reference_side == SheetReferenceSide::Back);
         if let Ok(cache) = self.flat_cache.lock()
-            && let Some((cached, outcome)) = cache.get(&body)
+            && let Some((cached, outcome)) = cache.get(&slot)
             && *cached == key
         {
             return outcome.clone();
@@ -165,10 +194,11 @@ impl<K: Kernel> Document<K> {
         let words = FeatureWords {
             name: &name,
             edges: &edges,
+            noted: &noted,
         };
         let outcome = Arc::new(flat::evaluate(&self.kernel, result, body, def, &words));
         if let Ok(mut cache) = self.flat_cache.lock() {
-            cache.insert(body, (key, outcome.clone()));
+            cache.insert(slot, (key, outcome.clone()));
         }
         outcome
     }
@@ -178,6 +208,12 @@ impl<K: Kernel> Document<K> {
     fn flat_feature_name(&self, feature: FeatureUid) -> String {
         self.feature(feature)
             .map_or_else(|| feature.to_string(), |f| f.name.clone())
+    }
+
+    /// The note an import left on a feature, for the reason of a Flat
+    /// Pattern whose sheet an import's fallback took (mitcad#3560).
+    fn flat_feature_note(&self, feature: FeatureUid) -> Option<String> {
+        self.state.import_notes.get(&feature).cloned()
     }
 
     /// What a fillet or chamfer the sheet keeps does to its edges, for the
@@ -253,14 +289,64 @@ impl<K: Kernel> Document<K> {
         }
     }
 
+    /// The lengths of a sheet body's Flat Pattern boundary (mitcad#5421,
+    /// GitHub mitcad/Mitcad#1740: the `measure` query of a whole body):
+    /// the developed blank's outer contour and its holes and cut-outs, as
+    /// the Flat Pattern DXF cuts them (`flat_dxf::boundary_lengths`), with
+    /// the item's settings or, without an item, those a new one gets (as an
+    /// export takes them). None for a body that is no sheet at the marker;
+    /// why in words (with the agent's text) when it cannot be developed.
+    pub fn flat_pattern_boundary(
+        &self,
+        body: BodyUid,
+    ) -> Option<Result<crate::sheet::flat_dxf::BoundaryLengths, crate::notice::FeatureError>> {
+        if !self.last_result().sheets.contains_key(&body) {
+            return None;
+        }
+        let refusal = |e: ModelError| crate::notice::FeatureError::from_text(&e.to_string());
+        let outcome = match self.evaluate_flat_pattern(body, None) {
+            Ok((_, outcome)) => outcome,
+            Err(e) => return Some(Err(refusal(e))),
+        };
+        let pattern = outcome.as_ref().as_ref().expect("a valid Flat Pattern");
+        Some(
+            crate::sheet::flat_dxf::boundary_lengths(&pattern.regions).map_err(|e| {
+                crate::notice::FeatureError::new(
+                    "the outline of the Flat Pattern could not be measured",
+                )
+                .with_detail(format!("the outline of the Flat Pattern of {body}: {e}"))
+            }),
+        )
+    }
+
     /// The `flat_pattern` query: one body's pattern, or all of them.
     pub fn flat_pattern_json(&self, body: Option<BodyUid>) -> Value {
         let one = |body: BodyUid| {
+            let def = self.state.flat_patterns.get(&body);
             let mut value = match &*self.flat_pattern(body) {
-                Ok(pattern) => pattern.json(),
+                Ok(pattern) => {
+                    let mut value = pattern.json();
+                    // The bends' order and numbers (mitcad#3124): whether
+                    // it is set, or automatic.
+                    let set = def.map_or(&[][..], |d| d.bend_order.as_slice());
+                    let order = bend_order::of_pattern(pattern, set);
+                    value["bend_order"] = json!({
+                        "set": !set.is_empty(),
+                        "bends": order
+                            .iter()
+                            .enumerate()
+                            .map(|(i, bend)| json!({"number": i + 1, "bend": bend}))
+                            .collect::<Vec<_>>(),
+                        // The automatic order also while one is set: what
+                        // Bend Order's Automatic Order numbers the bends in
+                        // view before OK (mitcad#3379).
+                        "automatic": bend_order::of_pattern(pattern, &[]),
+                    });
+                    value
+                }
                 Err(failure) => flat::failure_json(body, failure),
             };
-            if let Some(def) = self.state.flat_patterns.get(&body) {
+            if let Some(def) = def {
                 value["settings"] = json!(def);
             }
             value
@@ -297,6 +383,8 @@ impl<K: Kernel> Document<K> {
             x_axis: flat::FlatXAxis::PanelX,
             reference_side: SheetReferenceSide::Front,
             shown: false,
+            bend_order: Vec::new(),
+            seen_side: true,
         })
     }
 
@@ -313,6 +401,28 @@ impl<K: Kernel> Document<K> {
             .map(|(_, pattern)| pattern)
     }
 
+    /// The developed blank as [`Document::developed_flat_pattern`] gives
+    /// it, or with `flip` seen from the other side of the body's own Seen
+    /// From (mitcad#4696, a drawing's flipped Flat Pattern view): the same
+    /// fixed face and x axis setting, the side's frame, outline and bend
+    /// directions as the item's own evaluation of that side gives them. The
+    /// model is not changed.
+    pub fn developed_flat_pattern_seen(
+        &self,
+        body: BodyUid,
+        flip: bool,
+    ) -> Result<FlatOutcome<K::Shape>, ModelError> {
+        if !flip {
+            return self.developed_flat_pattern(body);
+        }
+        let other = match self.flat_settings(body)?.reference_side {
+            SheetReferenceSide::Front => SheetReferenceSide::Back,
+            SheetReferenceSide::Back => SheetReferenceSide::Front,
+        };
+        self.evaluate_flat_pattern(body, Some(other))
+            .map(|(_, pattern)| pattern)
+    }
+
     /// The body's valid Flat Pattern with an optional export-side override.
     fn evaluate_flat_pattern(
         &self,
@@ -320,32 +430,16 @@ impl<K: Kernel> Document<K> {
         reference_side: Option<SheetReferenceSide>,
     ) -> Result<(FlatPatternDef, FlatOutcome<K::Shape>), ModelError> {
         let mut def = self.flat_settings(body)?;
-        // The item's own evaluation is cached; other settings are not.
-        let own = self.state.flat_patterns.contains_key(&body)
-            && reference_side.is_none_or(|side| side == def.reference_side);
         if let Some(side) = reference_side {
             def.reference_side = side;
         }
-        let outcome = if own {
-            self.flat_pattern(body)
-        } else if reference_side.is_none() && !self.state.flat_patterns.contains_key(&body) {
-            // A body without an item, as the Sheet Metal list, cut sheets
-            // and drawings' Flat Pattern views take it (mitcad#2280: a view
-            // asks for it many times each time it is drawn): kept as an
-            // item's evaluation is.
-            self.flat_pattern_with(body, &def)
-        } else {
-            Arc::new(flat::evaluate(
-                &self.kernel,
-                self.last_result(),
-                body,
-                &def,
-                &FeatureWords {
-                    name: &|feature| self.flat_feature_name(feature),
-                    edges: &|feature| self.flat_feature_edges(feature),
-                },
-            ))
-        };
+        // Kept as the item's own evaluation is, each side apart: the item's
+        // own side, a body without an item as the Sheet Metal list, cut
+        // sheets and drawings' Flat Pattern views take it (mitcad#2280: a
+        // view asks for it many times each time it is drawn), and the other
+        // side, as an export or a drawing's flipped view takes it
+        // (mitcad#4696).
+        let outcome = self.flat_pattern_with(body, &def);
         match &*outcome {
             Ok(_) => Ok((def, outcome)),
             Err(failure) => Err(self.flat_refusal(body, failure)),
@@ -360,13 +454,78 @@ impl<K: Kernel> Document<K> {
     ) -> Result<(FlatPatternDef, crate::sheet::bend_table::BendTable), ModelError> {
         let (def, outcome) = self.evaluate_flat_pattern(body, reference_side)?;
         let pattern = outcome.as_ref().as_ref().expect("a valid Flat Pattern");
-        let table = crate::sheet::bend_table::BendTable::from_bends(
+        // In the bends' order, numbered (mitcad#3124).
+        let order = bend_order::of_pattern(pattern, &def.bend_order);
+        let table = crate::sheet::bend_table::BendTable::in_order(
             &self.body_name(body),
             &self.flat_feature_name(pattern.developed.rules),
             pattern.thickness,
             &pattern.bends,
+            &order,
         );
         Ok((def, table))
+    }
+
+    /// The order a sheet's bends are made in now (mitcad#3124): its Flat
+    /// Pattern's set order with the bends it still has, then the others
+    /// in their automatic order; the automatic order while none is set (a
+    /// body without a Flat Pattern too). Only a valid pattern has one;
+    /// otherwise the reasons are the error, as the bend table's.
+    pub fn bend_order(&self, body: BodyUid) -> Result<Vec<BendId>, ModelError> {
+        let (def, outcome) = self.evaluate_flat_pattern(body, None)?;
+        let pattern = outcome.as_ref().as_ref().expect("a valid Flat Pattern");
+        Ok(bend_order::of_pattern(pattern, &def.bend_order))
+    }
+
+    /// Numbers bends of a sheet (mitcad#3124, Bend Order): the `picked`
+    /// bends, in the order given, take the numbers from `first` (1 for the
+    /// first bend) on, the others keep their order around them. The whole
+    /// order is kept with the body's Flat Pattern, which is made with a
+    /// new item's settings when the body has none. One undo step; the same
+    /// order again is none.
+    pub fn set_bend_order(
+        &mut self,
+        body: BodyUid,
+        picked: &[BendId],
+        first: usize,
+    ) -> Result<(), ModelError> {
+        let current = self.bend_order(body)?;
+        let order = bend_order::reordered(&current, picked, first).map_err(|refusal| {
+            let detail = format!("sheet {body}: {refusal} (picked {picked:?}, first {first})");
+            told(refusal.to_string(), detail)
+        })?;
+        self.store_bend_order(body, order, "Bend Order")
+    }
+
+    /// Gives a sheet's bends their automatic order again (mitcad#3124).
+    pub fn reset_bend_order(&mut self, body: BodyUid) -> Result<(), ModelError> {
+        if !self.state.flat_patterns.contains_key(&body) {
+            // No item: the order is automatic already, if it is a sheet.
+            self.flat_settings(body)?;
+            return Ok(());
+        }
+        self.store_bend_order(body, Vec::new(), "Automatic Bend Order")
+    }
+
+    /// Keeps a bend order with the body's Flat Pattern item (a new item's
+    /// settings when it has none): one undo step, none when nothing
+    /// changes.
+    fn store_bend_order(
+        &mut self,
+        body: BodyUid,
+        order: Vec<BendId>,
+        label: &str,
+    ) -> Result<(), ModelError> {
+        let mut def = self.flat_settings(body)?;
+        if self.state.flat_patterns.contains_key(&body) && def.bend_order == order {
+            return Ok(());
+        }
+        def.bend_order = order;
+        let label = label.to_owned();
+        self.apply_with(|state| {
+            state.flat_patterns.insert(body, def);
+            Ok((label, (), false))
+        })
     }
 
     /// Writes the Flat Pattern of a sheet-metal body to a DXF file
@@ -389,8 +548,21 @@ impl<K: Kernel> Document<K> {
             process: self.sheet_process_of_rules(pattern.developed.rules),
             ..*options
         };
-        let drawing = crate::sheet::flat_dxf::drawing(&pattern.regions, &pattern.bends, &options)
-            .map_err(|e| {
+        // A triangulated pattern's fold lines as bend lines, when asked for
+        // (mitcad#2442).
+        let mut bends = pattern.bends.clone();
+        if options.folds {
+            bends.extend(crate::sheet::folded::triangulated::fold_bends(pattern));
+        }
+        let drawing = crate::sheet::flat_dxf::drawing_with_punches(
+            &pattern.regions,
+            &bends,
+            &pattern.facet_lines,
+            &pattern.beads,
+            &pattern.forms,
+            &options,
+        )
+        .map_err(|e| {
             // The walls it names by their features, the rest in words
             // (mitcad#1639); the ids for agents.
             let named = |feature: FeatureUid| self.flat_feature_name(feature);
@@ -435,6 +607,35 @@ impl<K: Kernel> Document<K> {
         pattern.locate(state, flat, model)
     }
 
+    /// Where a straight piece of a body (a cosmetic thread's axis, `from`
+    /// to `to`, with its face `ring` from it) lies while the body is shown
+    /// flat (mitcad#5757): None when it is not (no Flat Pattern, one not
+    /// shown, or none valid: the view shows the folded body); `Some(None)`
+    /// when the Flat Pattern has no place for it (on a bend, across a
+    /// panel's edge); else its ends on the developed solid, in the body's
+    /// coordinates ([`flat::FlatPattern::placed_axis`]).
+    pub fn flat_shown_axis(
+        &self,
+        body: BodyUid,
+        from: [f64; 3],
+        to: [f64; 3],
+        ring: f64,
+    ) -> Option<Option<([f64; 3], [f64; 3])>> {
+        if !self.state.flat_patterns.get(&body).is_some_and(|d| d.shown) {
+            return None;
+        }
+        let outcome = self.flat_pattern(body);
+        let Ok(pattern) = &*outcome else {
+            return None;
+        };
+        Some(
+            self.last_result()
+                .sheets
+                .get(&body)
+                .and_then(|state| pattern.placed_axis(&state.value, from, to, ring)),
+        )
+    }
+
     /// The sheet state of a body at the marker and its thickness.
     fn sheet_at(&self, body: BodyUid) -> Result<(&crate::sheet::SheetState, f64), String> {
         let result = self.last_result();
@@ -464,11 +665,37 @@ impl<K: Kernel> Document<K> {
         edge: Option<&str>,
         at: Option<[f64; 3]>,
     ) -> Result<Value, String> {
+        self.sheet_reference_kept_json(body, face, edge, at, None)
+    }
+
+    /// [`Self::sheet_reference_json`] with the boundary an edit loaded for
+    /// the wall (`boundary` of the query, mitcad#3726): without a point
+    /// picked, it chooses which piece of a wall of several the answer
+    /// names, and a piece that is gone is refused in words.
+    pub fn sheet_reference_kept_json(
+        &self,
+        body: BodyUid,
+        face: Option<&str>,
+        edge: Option<&str>,
+        at: Option<[f64; 3]>,
+        stored: Option<&crate::sheet::BoundaryRef>,
+    ) -> Result<Value, String> {
         let (state, thickness) = self.sheet_at(body)?;
-        let answer = crate::sheet::pick::reference(state, thickness, face, edge, at);
+        let answer = crate::sheet::pick::reference_kept(state, thickness, face, edge, at, stored);
+        // An edge between the walls of two panels that its names do not
+        // place (mitcad#3520: a wall's side named after the panel whose
+        // side lies in one plane with it) is placed by where it runs too.
+        let unplaced = match &answer {
+            Err(_) => true,
+            Ok(found) => {
+                edge.is_some_and(crate::sheet::pick::between_panel_walls)
+                    && found.get("corner").is_none()
+                    && found.get("boundary").is_none()
+            }
+        };
         // An edge named after an ordinary feature on a sheet (mitcad#242):
         // a corner found by where the edge runs.
-        if answer.is_err()
+        if unplaced
             && face.is_none()
             && let Some(name) = edge
             && let Ok(name) = name.parse::<crate::topo::EdgeName>()
@@ -653,8 +880,30 @@ impl<K: Kernel> Document<K> {
         {
             return (process, "rules");
         }
+        if let Some(process) = self.panel_rules_process(rules) {
+            return (process, "material");
+        }
         self.component_process(entry.component)
             .map_or((SheetProcess::Metal, "default"), |p| (p, "material"))
+    }
+
+    /// The profile of a Panelize's sheet rules (mitcad#3337): the one its
+    /// panels' own material gives (they take the material of the body they
+    /// are cut from), if any.
+    fn panel_rules_process(&self, rules: FeatureUid) -> Option<SheetProcess> {
+        let (panelize, count) = self.features().find_map(|f| match &f.def {
+            FeatureDef::Panelize(def) if def.rules == Some(rules) => Some((f.uid, def.faces.len())),
+            _ => None,
+        })?;
+        (0..count).find_map(|i| {
+            let body = crate::features::panelize::panel_body(panelize, i);
+            match self.body_material(body, None) {
+                (material, super::MaterialSource::Body) => {
+                    crate::material::material_sheet_process(material)
+                }
+                _ => None,
+            }
+        })
     }
 
     /// The profile a component's material class gives, if any.
@@ -725,8 +974,19 @@ impl<K: Kernel> Document<K> {
                     .count();
                 let flat = self.state.flat_patterns.get(body).map(|def| {
                     let mut value = match &*self.flat_pattern(*body) {
-                        Ok(pattern) => json!({"status": "valid", "area": pattern.area,
-                                              "bends": pattern.bends.len()}),
+                        Ok(pattern) => {
+                            let mut value = json!({"status": "valid", "area": pattern.area,
+                                                   "bends": pattern.bends.len()});
+                            // How approximate a triangulated pattern is
+                            // (mitcad#2442), without its fold lines.
+                            if let Some(mut a) = pattern.approximation() {
+                                if let Some(a) = a.as_object_mut() {
+                                    a.remove("folds");
+                                }
+                                value["approximation"] = a;
+                            }
+                            value
+                        }
                         Err(failure) => json!({"status": failure.status,
                                                "diagnostics": failure.diagnostics}),
                     };
@@ -813,5 +1073,45 @@ impl<K: Kernel> Document<K> {
     /// the marker, or every one's, as the query answers it.
     pub fn sheet_rules_json(&self, feature: Option<FeatureUid>) -> Value {
         crate::sheet::rules_query(self.last_result(), feature)
+    }
+
+    /// The `contour_roll_join` query (mitcad#3216): the sheet body at the
+    /// marker that a Contour Roll whose profile is `curves` of `sketch`
+    /// would join: its profile one line along a free straight edge of a
+    /// flat face of that sheet, on the edge's end face, from one end of the
+    /// edge to the other. `{"body": null}` when no sheet's edge holds it or
+    /// the profile is not one line.
+    pub fn contour_roll_join_json(&self, sketch: FeatureUid, curves: &[String]) -> Value {
+        let result = self.last_result();
+        let none = json!({ "body": null });
+        let [curve] = curves else {
+            return none;
+        };
+        let Ok(id) = crate::ids::EntityUid::parse_curve(curve) else {
+            return none;
+        };
+        let Some(output) = result.sketches.get(&sketch) else {
+            return none;
+        };
+        let output = &output.value;
+        if output.developed.is_some() {
+            return none;
+        }
+        let Some(crate::sketch::geometry::Curve2::Line { a, b }) =
+            crate::features::sketch::curve_of(&output.solved, id)
+        else {
+            return none;
+        };
+        let (a, b) = (output.frame.point(*a), output.frame.point(*b));
+        let sheets: Vec<(BodyUid, &crate::sheet::SheetState, f64)> = result
+            .sheets
+            .iter()
+            .filter(|(_, state)| state.value.status() == "valid")
+            .filter_map(|(body, state)| {
+                let rules = result.sheet_rules.get(&state.value.rules)?;
+                Some((*body, &state.value, rules.value.thickness))
+            })
+            .collect();
+        json!({ "body": crate::sheet::folded::roll::joined_by(&sheets, a, b) })
     }
 }

@@ -10,6 +10,22 @@
 #     with a job count the memory allows (cargo_jobs below), and after it
 #     the profile's folder in CARGO_TARGET_DIR is swept of what the build
 #     did not name (sweep below; MITCAD_CARGO_SWEEP=0 turns that off).
+#     The build holds a lock of LIST (LIST.lock, a POSIX lock that holds
+#     across the hosts sharing the folder, mitcad#2995) from its start to
+#     its end.
+#     With MITCAD_CARGO_MESSAGES naming a folder, cargo's JSON messages go
+#     into <folder>/<debug|release>.json as cargo prints them, so that the
+#     test runner sees each crate's test binaries as they are linked and
+#     starts that crate's tests before the build has ended (mitcad#2906,
+#     tools/testrun/README.md "The crates' tests by crate").
+#   cmake -DCARGO=<cargo> -DMANIFEST=<core/Cargo.toml> -DLIST=<file> -P cargo-tests.cmake
+#         -- doc [--release] <package>...
+#     The packages' documentation tests (cargo test --doc), under the same
+#     lock of LIST as the build, so that no sweep of the build runs while
+#     they compile in the same folder. With MITCAD_DOCTEST_PACKAGES set:
+#     only the packages it names, space-separated ("all": every one,
+#     "none": none, which tools/check-all.sh sets without --full since
+#     mitcad#3884; --full leaves it unset and runs every package's).
 #   cmake -P cargo-tests.cmake -- sweep <debug|release> <messages file>
 #     The sweep alone (CARGO_TARGET_DIR set as for the build) with the JSON
 #     messages of a build saved in a file (cargo test --no-run
@@ -20,12 +36,24 @@
 #     Runs the package's test binaries in the package's folder, as cargo
 #     test does, with libtest's arguments (a filter, --skip <filter>); on
 #     Windows with a temporary folder of the run's own (see below), named
-#     after TEST_NAME, the package and the arguments.
+#     after TEST_NAME, the package and the arguments. An integration test
+#     binary (tests/<group>/main.rs, several files of tests as its modules,
+#     mitcad#2496) runs each of its tests in a process of its own (see
+#     below); the unit tests of a library or program run in one process,
+#     as cargo test runs them. With MITCAD_CARGO_BINARIES naming a file
+#     (the test runner's table of the package's binaries, written while the
+#     build still runs, mitcad#2906) its lines are read instead of LIST's;
+#     so do "parts" below.
 #   cmake -DLIST=<file> -P cargo-tests.cmake -- parts <package> <filter>...
 #     Checks the parts a package's tests run in: those of each filter, and
 #     the rest (--skip of every filter). Together they must list each test
 #     of the package's binaries (--list) exactly once, and each filter must
 #     match a test (else it is left from a module renamed or removed).
+#   cmake -DLIST=<file> -P cargo-tests.cmake -- names <out file> [<package>...]
+#     Writes the tests of the binaries in LIST (of the packages, or all),
+#     a line per test: the package, the target and the test, separated by
+#     tabs. For comparing the tests of two builds
+#     (tools/rust-test-groups/check-rust-test-groups.py --compare).
 cmake_minimum_required(VERSION 3.24)
 
 # The arguments after "--".
@@ -57,12 +85,18 @@ function(package_name id out)
 endfunction()
 
 # binaries(<package> <out>): the package's lines of LIST, each the folder,
-# the target and the binary separated by "|".
+# the target and the binary separated by "|"; of MITCAD_CARGO_BINARIES when
+# it names a file (the package's table the test runner wrote as soon as the
+# build had linked the package's test binaries, mitcad#2906).
 function(binaries package out)
-  if(NOT EXISTS "${LIST}")
-    message(FATAL_ERROR "${LIST} is missing: the test binaries were not built")
+  set(list_file "${LIST}")
+  if(NOT "$ENV{MITCAD_CARGO_BINARIES}" STREQUAL "" AND EXISTS "$ENV{MITCAD_CARGO_BINARIES}")
+    set(list_file "$ENV{MITCAD_CARGO_BINARIES}")
   endif()
-  file(READ "${LIST}" text)
+  if(NOT EXISTS "${list_file}")
+    message(FATAL_ERROR "${list_file} is missing: the test binaries were not built")
+  endif()
+  file(READ "${list_file}" text)
   string(REPLACE "\n" ";" lines "${text}")
   set(found)
   foreach(line IN LISTS lines)
@@ -77,7 +111,7 @@ function(binaries package out)
     endif()
   endforeach()
   if(NOT found)
-    message(FATAL_ERROR "no test binaries of ${package} in ${LIST}")
+    message(FATAL_ERROR "no test binaries of ${package} in ${list_file}")
   endif()
   set(${out} "${found}" PARENT_SCOPE)
 endfunction()
@@ -513,13 +547,44 @@ if(mode STREQUAL "build")
       list(APPEND packages -p "${arg}")
     endif()
   endforeach()
+  # One writer of the profile's build across the hosts (mitcad#2995): the
+  # check script may build the crates' tests on a cluster node, in this
+  # same folder over NFS, where cargo's own lock (flock, which the node's
+  # NFS client sends to the server as a POSIX lock) does not exclude a cargo
+  # on the machine that serves the folder (a local flock). CMake's lock is
+  # a POSIX one (fcntl) on every host, so a build of the same profile waits
+  # here for the other's to end, and then finds it done. Held until this
+  # process ends.
+  get_filename_component(list_folder "${LIST}" DIRECTORY)
+  file(MAKE_DIRECTORY "${list_folder}")
+  file(LOCK "${LIST}.lock" GUARD PROCESS RESULT_VARIABLE lock_status)
+  if(NOT lock_status STREQUAL "0")
+    message("cargo test build: no lock on ${LIST}.lock (${lock_status}); building without it")
+  endif()
   cargo_jobs()
+  # The linker the configure chose for the test binaries (core/CMakeLists.txt,
+  # mitcad#2844), so that the log of a build says which one it timed.
+  if(NOT "$ENV{RUSTFLAGS}" STREQUAL "")
+    message("cargo RUSTFLAGS: $ENV{RUSTFLAGS}")
+  endif()
   string(TIMESTAMP build_started "%s" UTC)
   # Cargo's messages are JSON on standard output, its progress and the
-  # compilers' diagnostics go to standard error as usual.
-  execute_process(COMMAND "${CARGO}" test --no-run --manifest-path "${MANIFEST}" ${profile} ${packages}
-                          --message-format json-render-diagnostics
-    OUTPUT_VARIABLE messages RESULT_VARIABLE status)
+  # compilers' diagnostics go to standard error as usual. With
+  # MITCAD_CARGO_MESSAGES the messages go into a file of that folder as
+  # cargo prints them (cargo writes a line at a time; CMake gives the file to
+  # cargo as its output), read while the build runs (mitcad#2906).
+  if(NOT "$ENV{MITCAD_CARGO_MESSAGES}" STREQUAL "")
+    file(MAKE_DIRECTORY "$ENV{MITCAD_CARGO_MESSAGES}")
+    set(messages_file "$ENV{MITCAD_CARGO_MESSAGES}/${profile_folder}.json")
+    execute_process(COMMAND "${CARGO}" test --no-run --manifest-path "${MANIFEST}" ${profile} ${packages}
+                            --message-format json-render-diagnostics
+      OUTPUT_FILE "${messages_file}" RESULT_VARIABLE status)
+    file(READ "${messages_file}" messages)
+  else()
+    execute_process(COMMAND "${CARGO}" test --no-run --manifest-path "${MANIFEST}" ${profile} ${packages}
+                            --message-format json-render-diagnostics
+      OUTPUT_VARIABLE messages RESULT_VARIABLE status)
+  endif()
   if(NOT status EQUAL 0)
     message(FATAL_ERROR "cargo test --no-run failed (${status})")
   endif()
@@ -548,7 +613,57 @@ if(mode STREQUAL "build")
   list(JOIN lines "\n" text)
   file(WRITE "${LIST}" "${text}\n")
   message("${count} test binaries listed in ${LIST}")
+  # Still under the lock of LIST (2.12.2026, check pipeline plan R8): every
+  # cargo of this folder (the build here, the doctests) takes that lock, so
+  # the sweep never removes incremental sessions another build is writing
+  # (bundle-dev-244's link failed on anon.*.llvm symbols missing from an
+  # rlib that two compilations had written).
   sweep(${profile_folder})
+
+elseif(mode STREQUAL "doc")
+  set(profile)
+  set(packages)
+  set(names)
+  foreach(arg IN LISTS args)
+    if(arg STREQUAL "--release")
+      set(profile --release)
+    else()
+      list(APPEND names "${arg}")
+    endif()
+  endforeach()
+  if("$ENV{MITCAD_DOCTEST_PACKAGES}" STREQUAL "none")
+    message("doctests: skipped (MITCAD_DOCTEST_PACKAGES=none: a scoped check runs no documentation tests, --full runs them)")
+    return()
+  endif()
+  if(DEFINED ENV{MITCAD_DOCTEST_PACKAGES} AND NOT "$ENV{MITCAD_DOCTEST_PACKAGES}" STREQUAL "all")
+    separate_arguments(only UNIX_COMMAND "$ENV{MITCAD_DOCTEST_PACKAGES}")
+    set(kept)
+    foreach(name IN LISTS names)
+      if(name IN_LIST only)
+        list(APPEND kept "${name}")
+      endif()
+    endforeach()
+    message("doctests: ${kept} (MITCAD_DOCTEST_PACKAGES: the packages named)")
+    set(names ${kept})
+  endif()
+  if(NOT names)
+    message("doctests: no package to test (MITCAD_DOCTEST_PACKAGES=$ENV{MITCAD_DOCTEST_PACKAGES})")
+    return()
+  endif()
+  foreach(name IN LISTS names)
+    list(APPEND packages -p "${name}")
+  endforeach()
+  get_filename_component(list_folder "${LIST}" DIRECTORY)
+  file(MAKE_DIRECTORY "${list_folder}")
+  file(LOCK "${LIST}.lock" GUARD PROCESS RESULT_VARIABLE lock_status)
+  if(NOT lock_status STREQUAL "0")
+    message("doctests: no lock on ${LIST}.lock (${lock_status}); testing without it")
+  endif()
+  execute_process(COMMAND "${CARGO}" test --doc --manifest-path "${MANIFEST}" --quiet ${profile} ${packages}
+    RESULT_VARIABLE status)
+  if(NOT status EQUAL 0)
+    message(FATAL_ERROR "cargo test --doc failed (${status})")
+  endif()
 
 elseif(mode STREQUAL "sweep")
   # The sweep alone, of a build whose messages were saved to a file.
@@ -588,6 +703,33 @@ elseif(mode STREQUAL "run")
     set(ENV{TMP} "${native}")
     set(ENV{TEMP} "${native}")
   endif()
+  # An integration test binary holds the tests of several files
+  # (tests/<group>/main.rs and its modules, mitcad#2496), which ran as
+  # binaries of their own before. Each of its tests runs in a process of
+  # its own, so that no test shares the process's state with another (the
+  # environment, the working folder, statics set up once, the geometry
+  # kernel's globals) and a crash stops only its own test: the binary
+  # lists the tests the arguments select (--list), and each runs by its
+  # exact name with the arguments' options, less their filters (a
+  # positional filter, --skip and its filter), which the list has applied.
+  set(one_args)
+  set(keep_next FALSE)
+  set(drop_next FALSE)
+  foreach(arg IN LISTS args)
+    if(drop_next)
+      set(drop_next FALSE)
+    elseif(keep_next)
+      list(APPEND one_args "${arg}")
+      set(keep_next FALSE)
+    elseif(arg STREQUAL "--skip")
+      set(drop_next TRUE)
+    elseif(arg MATCHES "^(--test-threads|--logfile|--format|--color|--shuffle-seed|-Z)$")
+      list(APPEND one_args "${arg}")
+      set(keep_next TRUE)
+    elseif(arg MATCHES "^-")
+      list(APPEND one_args "${arg}")
+    endif()
+  endforeach()
   set(failed)
   foreach(entry IN LISTS entries)
     string(REPLACE "|" ";" fields "${entry}")
@@ -595,10 +737,30 @@ elseif(mode STREQUAL "run")
     list(GET fields 1 target)
     list(GET fields 2 binary)
     message("${target}")
-    execute_process(COMMAND "${binary}" --quiet ${args} WORKING_DIRECTORY "${folder}" RESULT_VARIABLE status)
-    if(NOT status EQUAL 0)
-      list(APPEND failed "${target} (${status})")
+    if(NOT target MATCHES "^test ")
+      execute_process(COMMAND "${binary}" --quiet ${args} WORKING_DIRECTORY "${folder}" RESULT_VARIABLE status)
+      if(NOT status EQUAL 0)
+        list(APPEND failed "${target} (${status})")
+      endif()
+      continue()
     endif()
+    execute_process(COMMAND "${binary}" --list --format terse ${args} WORKING_DIRECTORY "${folder}"
+      OUTPUT_VARIABLE listed RESULT_VARIABLE status)
+    if(NOT status EQUAL 0)
+      list(APPEND failed "${target} --list (${status})")
+      continue()
+    endif()
+    string(REGEX MATCHALL "[^\n]+: test" tests "${listed}")
+    list(TRANSFORM tests REPLACE ": test$" "")
+    list(LENGTH tests count)
+    message("${target}: ${count} tests, each in a process of its own")
+    foreach(test IN LISTS tests)
+      execute_process(COMMAND "${binary}" --exact "${test}" ${one_args} WORKING_DIRECTORY "${folder}"
+        RESULT_VARIABLE status)
+      if(NOT status EQUAL 0)
+        list(APPEND failed "${target} ${test} (${status})")
+      endif()
+    endforeach()
   endforeach()
   if(failed)
     list(JOIN failed ", " failed)
@@ -680,6 +842,43 @@ elseif(mode STREQUAL "parts")
     message(FATAL_ERROR "${package}'s parts:\n  ${problems}")
   endif()
 
+elseif(mode STREQUAL "names")
+  # Every test of the binaries in LIST (of the packages given, or all), for
+  # comparing two builds' tests (mitcad#2496).
+  list(POP_FRONT args out)
+  if(NOT out)
+    message(FATAL_ERROR "names: no output file")
+  endif()
+  if(NOT EXISTS "${LIST}")
+    message(FATAL_ERROR "${LIST} is missing: the test binaries were not built")
+  endif()
+  file(READ "${LIST}" text)
+  string(REPLACE "\n" ";" lines "${text}")
+  set(names)
+  set(total 0)
+  foreach(line IN LISTS lines)
+    if(line STREQUAL "")
+      continue()
+    endif()
+    string(REPLACE "\t" ";" fields "${line}")
+    list(GET fields 0 package)
+    list(GET fields 1 folder)
+    list(GET fields 2 target)
+    list(GET fields 3 binary)
+    if(args AND NOT package IN_LIST args)
+      continue()
+    endif()
+    list_tests("${binary}" "${folder}" tests)
+    foreach(test IN LISTS tests)
+      list(APPEND names "${package}\t${target}\t${test}")
+      math(EXPR total "${total} + 1")
+    endforeach()
+  endforeach()
+  list(SORT names)
+  list(JOIN names "\n" text)
+  file(WRITE "${out}" "${text}\n")
+  message("${total} tests written to ${out}")
+
 else()
-  message(FATAL_ERROR "usage: cmake [-D...] -P cargo-tests.cmake -- build|run|parts ...")
+  message(FATAL_ERROR "usage: cmake [-D...] -P cargo-tests.cmake -- build|doc|run|parts|names ...")
 endif()

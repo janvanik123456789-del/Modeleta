@@ -40,6 +40,8 @@
 #include <gp_Trsf.hxx>
 
 #include "check.hpp"
+#include "bundled_test.hpp"
+#include "test_time_scale.hpp"
 
 namespace test {
 namespace {
@@ -189,7 +191,7 @@ void test_windows_sills_rounded_away() {
   std::printf("fillet: %.2f s\n", seconds);
   // (About 3 s with patch 1696, 21 to 34 s without it: the tries over the
   // unbounded faces walked and approximated past the spine's ends in vain.)
-  CHECK(seconds < 15.0);
+  CHECK(mitcad::test_time::within(seconds, 15.0, "the fillet"));
   CHECK(fillet.IsDone());
   if (!fillet.IsDone()) {
     return;
@@ -211,7 +213,7 @@ void test_windows_sills_rounded_away() {
 } // namespace
 } // namespace test
 
-int main() {
+MITCAD_BUNDLED_TEST(fillet_consumed_strip) {
   test::guarded("test_windows_sills_rounded_away", test::test_windows_sills_rounded_away);
   if (test::failures == 0) {
     std::puts("test_fillet_consumed_strip: all checks passed");

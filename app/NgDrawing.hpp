@@ -131,6 +131,13 @@ struct NgPickedGeometry {
     std::array<double, 3> b{};
 };
 
+// The direction of a first view as the 3D window shows it: `eye` towards the viewer, `up` the screen's up. With an `edge` (its direction)
+// the view is turned about the line of sight until the edge stands upright (`upright`) or lies level on the sheet. Seen nearly square at the
+// flat face `normal` (within 15 degrees) the view looks exactly square at it, and an edge nearly across the line of sight is seen in true
+// length: a hand-turned view is never left a little askew. `problem` when the edge points at the viewer.
+std::optional<QJsonObject> direction_from_view(const std::array<double, 3> &eye, const std::array<double, 3> &up, const std::array<double, 3> *edge,
+                                               bool upright, const std::array<double, 3> *normal = nullptr, QString *problem = nullptr);
+
 // The direction of a first view from a line and a plane: the view looks at the plane (toward_eye is its normal), the line, laid in the plane,
 // is horizontal on the sheet (its sense chosen so that the sheet's up is the model's up). `problem` when the line stands square to the plane.
 std::optional<QJsonObject> direction_from_line_and_plane(const std::array<double, 3> &line, const std::array<double, 3> &normal, QString *problem = nullptr,
@@ -144,7 +151,8 @@ std::optional<QJsonObject> direction_from_line_and_plane(const std::array<double
 // (edges on one line, points on one line).
 // With `center` (the middle of the part) the first line is the BOTTOM horizontal of the view: the sheet's up is turned toward the part,
 // whatever the model''s Z says; without it up is the model''s Z.
+// With `eye` (toward the eye of the 3D window) two lines, or points, are seen from the side the user looks at them from.
 std::optional<QJsonObject> direction_from_picks(const std::vector<NgPickedGeometry> &picks, QString *problem = nullptr,
-                                                const std::array<double, 3> *center = nullptr);
+                                                const std::array<double, 3> *center = nullptr, const std::array<double, 3> *eye = nullptr);
 
 } // namespace cadcat

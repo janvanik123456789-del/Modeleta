@@ -101,7 +101,7 @@ void NgShell::open_chat() {
     if (chat_dock_ == nullptr) {
         NgChatPanel::Host host;
         host.begin = [this] {
-            chat_doc_ = working_doc();
+            chat_doc_ = active_doc();   // the assistant works on 3D documents
             if (chat_doc_ != nullptr && (chat_doc_->document->is_product() || chat_doc_->context != nullptr)) {
                 chat_assembly_ = chat_doc_;
             }

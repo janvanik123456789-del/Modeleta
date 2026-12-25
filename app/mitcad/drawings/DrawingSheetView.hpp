@@ -203,6 +203,10 @@ public:
   static constexpr double kOutlineMarkWidth = 1.5;
   // Logical pixels per sheet millimetre.
   double zoom() const { return m_zoom; }
+  // The sheet moved by pixels of the widget, and zoomed about one of its
+  // points (CADCAT: the mouse gestures of the 3D view on the sheet).
+  void panBy(const QPointF& pixels);
+  void zoomBy(double factor, const QPointF& about);
   // The corners the views show (sheet mm), each drawn as a filled dot of
   // `radius` logical pixels while Always show corners is on (mitcad#1338);
   // empty: none. On the screen only.
@@ -356,6 +360,8 @@ signals:
   // (the workspace says which). Also a right click while a tool picks
   // (mitcad#1404): the picks so far, else the tool.
   void toolCancelled();
+  // A right click while a tool places what it has picked.
+  void placingMenuRequested(const QPoint& at);
   // A tool's line or circle is drawn: the next click places its view.
   void placing();
   // The pointer moved while an annotation tool waits for a pick (or a

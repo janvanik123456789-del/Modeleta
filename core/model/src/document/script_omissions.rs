@@ -38,6 +38,9 @@ impl DocState {
         count("drawings", self.drawings.len());
         count("comments", self.comments.len());
         count("selection sets", self.selection_sets.len());
+        count("construction sets", self.construction_sets.len());
+        count("property forms", self.property_forms.len());
+        count("purchased items", self.purchased_items.len());
         count("flat patterns", self.flat_patterns.len());
         count("print profiles", self.print_profiles.len());
         count("print plates", self.print_plates.len());
@@ -67,6 +70,10 @@ impl DocState {
         kind(
             "the height of annotation texts",
             self.annotation_text_height.is_some(),
+        );
+        kind(
+            "the decimals of masses, areas and volumes",
+            self.physical_decimals.is_some(),
         );
         kind(
             "the import's tolerance for joins",

@@ -47,6 +47,34 @@ pub(crate) enum SplineEq {
     /// `[lo, hi]` (`t` unused): a closed spline's periodic end condition
     /// (mitcad#783). Its control points are all of the spline's.
     Periodic { order: usize, axis: usize },
+    /// `C'(t)[axis] - value`: a fit point's own tangent (mitcad#2627).
+    First { axis: usize, value: f64 },
+    /// `|C'(t)| - value`: the length of a fit point's own tangent where a
+    /// tangency takes its direction (mitcad#2627).
+    Speed { value: f64 },
+    /// `C'(t)[axis] - x[d]`: a fit point's free tangent (mitcad#3619).
+    FirstVar { axis: usize, d: usize },
+    // Perpendicular to a spline (mitcad#3902).
+    /// `unit(b - a) . unit(C'(t)) * scale`: the line `a b` across the
+    /// spline's tangent at `t`.
+    PerpLine { a: P, b: P },
+}
+
+// Tangent handles of fitted splines (mitcad#3619).
+/// A vector by its local unknowns: from one point to another, or a free
+/// tangent's unknowns times a factor (a handle from its fit point to its
+/// tip).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Arrow {
+    Between(P, P),
+    Scaled(P, f64),
+}
+
+fn arrow<T: Scalar>(x: &[T], a: Arrow) -> V2<T> {
+    match a {
+        Arrow::Between(p, q) => pt(x, q).sub(pt(x, p)),
+        Arrow::Scaled(d, k) => pt(x, d).mulf(k),
+    }
 }
 
 /// Signed curvature of a curve at one of its end points, for the
@@ -207,6 +235,18 @@ pub(crate) enum EqKind {
         l1: P,
         l2: P,
     },
+    /// `unit(E'(t)) . unit(l2 - l1) * scale` for the ellipse as in
+    /// [`EqKind::DirEllipse`]: a circular arc's radius from its centre `l1`
+    /// to the join `l2` across the elliptical arc's tangent there, the arc
+    /// tangent to it (mitcad#3233).
+    DirEllipsePerp {
+        c: P,
+        a: P,
+        b: usize,
+        t: usize,
+        l1: P,
+        l2: P,
+    },
     /// `|a2 - a1| - |b2 - b1|`
     EqualLength { a1: P, a2: P, b1: P, b2: P },
     /// `r_a - r_b`
@@ -229,12 +269,17 @@ pub(crate) enum EqKind {
     ArcMid { m: P, c: P, s: P, e: P, axis: usize },
     /// Arc length minus `value`.
     ArcLen { c: P, s: P, e: P },
+    /// The arc's sweep (counter-clockwise from `s` to `e`) minus `value`,
+    /// wrapped, times `scale` (mitcad#3389).
+    ArcSweep { c: P, s: P, e: P },
     /// Midpoint of `p q` on the line `a b`.
     SymMid { p: P, q: P, a: P, b: P },
     /// `p q` perpendicular to the line `a b`.
     SymPerp { p: P, q: P, a: P, b: P },
     /// The direction from `c` to `e` is the mirror image (about the line
-    /// `a b`) of the direction from `rc` to `rp`.
+    /// `a b`) of the direction from `rc` to `rp`: the angle between them
+    /// times the mirrored radius, so the opposite direction is no solution
+    /// (mitcad#3491).
     MirrorDir {
         c: P,
         e: P,
@@ -258,6 +303,56 @@ pub(crate) enum EqKind {
     },
     /// Centres collinear with the contact point `e`.
     TanCirclesAt { e: P, c1: P, c2: P },
+    /// An ellipse (centre `c`, major axis end `a`, minor radius `b`)
+    /// touching the circle about `centre` with radius `r` at the ellipse's
+    /// parameter `t` (mitcad#3235): `|E(t) - centre| - r`, the contact on
+    /// the circle, or with `tangent` `unit(E'(t)) . (E(t) - centre)`, the
+    /// circle's radius there square to the ellipse.
+    TanEllipseCircle {
+        c: P,
+        a: P,
+        b: usize,
+        t: usize,
+        centre: P,
+        r: Rad,
+        tangent: bool,
+    },
+    /// The ellipse's normal at the contact point `e` (on both curves)
+    /// through the circle's centre `centre` (mitcad#3235):
+    /// `unit(n) x (e - centre)`, `n` the gradient of the ellipse's implicit
+    /// equation at `e`.
+    TanEllipseAt {
+        e: P,
+        c: P,
+        a: P,
+        b: usize,
+        centre: P,
+    },
+    /// The point `E(t)` of the ellipse (centre `c`, major axis end `a`,
+    /// minor radius `b`) on the line `l1 l2`: its signed distance from the
+    /// line, a line touching a full ellipse at the ellipse's contact
+    /// parameter `t` (mitcad#4623; [`EqKind::DirEllipse`] holds the line
+    /// along the ellipse there).
+    EllipseOnLine {
+        c: P,
+        a: P,
+        b: usize,
+        t: usize,
+        l1: P,
+        l2: P,
+    },
+    /// The line `l1 l2` square to the ellipse's normal at the contact
+    /// point `e`, on both curves (mitcad#4623): `unit(n) . unit(l2 - l1) *
+    /// scale`, `n` the gradient of the ellipse's implicit equation as in
+    /// [`EqKind::TanEllipseAt`].
+    TanEllipseLineAt {
+        e: P,
+        c: P,
+        a: P,
+        b: usize,
+        l1: P,
+        l2: P,
+    },
     /// `(p - E(t))[axis]` for the ellipse with centre `c`, major axis end
     /// `a` and minor radius `b`.
     Ellipse {
@@ -342,6 +437,87 @@ pub(crate) enum EqKind {
         b: (OffsetSrc, OffsetT, f64),
         s: usize,
         axis: usize,
+    },
+    // Radial rows of sketch circular patterns (mitcad#2693).
+    /// `(q - c - R (p - c) - distance R unit(mean(m) - c))[axis]` with `R`
+    /// the rotation by the angle of `(cos, sin)`: a copy turned about `c`
+    /// and moved outward along the direction to the middle of `m`.
+    MovedOut {
+        c: P,
+        p: P,
+        q: P,
+        m: Vec<P>,
+        cos: f64,
+        sin: f64,
+        distance: f64,
+        axis: usize,
+    },
+    /// `(q - q0 - R (p - p0))[axis]`: the vector from `q0` to `q` is that
+    /// from `p0` to `p` turned by the angle of `(cos, sin)`.
+    TurnedVec {
+        p0: P,
+        p: P,
+        q0: P,
+        q: P,
+        cos: f64,
+        sin: f64,
+        axis: usize,
+    },
+    // Tangent handles of fitted splines (mitcad#3619).
+    /// `a[axis]`: a handle level (y) or plumb (x).
+    ArrowAxis { a: Arrow, axis: usize },
+    /// `unit(a) x b`: `b` along `a`.
+    ArrowParallel { a: Arrow, b: Arrow },
+    /// `unit(a) . b`: `b` across `a`.
+    ArrowPerp { a: Arrow, b: Arrow },
+    /// `|a| - |b|`
+    ArrowEqual { a: Arrow, b: Arrow },
+    /// `|a| - value`
+    ArrowLength { a: Arrow },
+    /// Oriented angle from `a` to `flip b` minus `sigma * value`, wrapped,
+    /// times `scale`, as [`EqKind::Angle`].
+    ArrowAngle {
+        a: Arrow,
+        b: Arrow,
+        flip: f64,
+        sigma: f64,
+    },
+    // Guided copies and size increments of sketch patterns (mitcad#3525).
+    /// `(b - a - by) x dir`: `b` is `a` moved by `by` and then along the
+    /// unit vector `dir`.
+    Slid {
+        a: P,
+        b: P,
+        by: [f64; 2],
+        dir: [f64; 2],
+    },
+    /// `r_b - r_a - by`: the radius of `b` is that of `a` plus `by`.
+    RadStep { a: Rad, b: Rad, by: f64 },
+    // Circles tangent to offsets of curves (mitcad#3847).
+    /// `(c - S(t) - (left + side r) n(t))[axis]`: the centre `c` of a
+    /// circle of radius `r` on the offset of the curve `src` by `left +
+    /// side r`, so that the circle touches the offset by `left`.
+    TangentOffset {
+        c: P,
+        r: Rad,
+        src: OffsetSrc,
+        t: OffsetT,
+        left: f64,
+        side: f64,
+        axis: usize,
+    },
+    // Perpendicular to the offset of a curve (mitcad#3902).
+    /// With `normal`: `unit(b - a) x n(t) * scale`, the line `a b` along
+    /// the unit left normal `n` of `src` at `t`, so across the tangent of
+    /// the curve and of each of its offsets there; else the signed
+    /// distance of the offset point `S(t) + left n(t)` from the line.
+    OffsetLine {
+        a: P,
+        b: P,
+        src: OffsetSrc,
+        t: OffsetT,
+        left: f64,
+        normal: bool,
     },
 }
 
@@ -520,6 +696,11 @@ impl EqKind {
                 let v = pt(x, *l2).sub(pt(x, *l1)).unit();
                 u.cross(v).mulf(scale)
             }
+            DirEllipsePerp { c, a, b, t, l1, l2 } => {
+                let u = ellipse_d1(x, *c, *a, *b, *t).unit();
+                let v = pt(x, *l2).sub(pt(x, *l1)).unit();
+                u.dot(v).mulf(scale)
+            }
             EqualLength { a1, a2, b1, b2 } => {
                 pt(x, *a2).sub(pt(x, *a1)).norm() - pt(x, *b2).sub(pt(x, *b1)).norm()
             }
@@ -585,6 +766,16 @@ impl EqKind {
                 };
                 vs.norm() * sweep - T::cst(value)
             }
+            // As an angle between lines: the turn from the start's
+            // direction to the end's, wrapped about the value. A sweep is
+            // in (0, 2 pi), so the end's direction alone decides it.
+            ArcSweep { c, s, e } => {
+                let cv = pt(x, *c);
+                let (vs, ve) = (pt(x, *s).sub(cv), pt(x, *e).sub(cv));
+                let theta = vs.cross(ve).atan2(vs.dot(ve));
+                let target = wrap_angle(theta.val() - value);
+                shifted(theta, target).mulf(scale)
+            }
             SymMid { p, q, a, b } => {
                 let mid = pt(x, *p).add(pt(x, *q)).mulf(0.5);
                 sdist(mid, pt(x, *a), pt(x, *b))
@@ -597,7 +788,13 @@ impl EqKind {
                 let u = pt(x, *b).sub(pt(x, *a)).unit();
                 let r = pt(x, *rp).sub(pt(x, *rc));
                 let m = u.mul(r.dot(u)).mulf(2.0).sub(r);
-                pt(x, *e).sub(pt(x, *c)).unit().cross(m)
+                // The angle from the mirrored direction, times its length:
+                // at the solution the same value and gradient as
+                // `unit(e - c) x m`, but no second root with `e` on the
+                // opposite side of `c` (mitcad#3491: a mirrored arc's end
+                // that nothing else holds would flip there).
+                let w = pt(x, *e).sub(pt(x, *c)).unit();
+                w.cross(m).atan2(w.dot(m)) * m.norm()
             }
             TanLineCircle { a, b, c, r, side } => {
                 sdist(pt(x, *c), pt(x, *a), pt(x, *b)) - rad(x, r).mulf(*side)
@@ -623,6 +820,64 @@ impl EqKind {
             TanCirclesAt { e, c1, c2 } => {
                 let ev = pt(x, *e);
                 ev.sub(pt(x, *c1)).unit().cross(ev.sub(pt(x, *c2)))
+            }
+            TanEllipseCircle {
+                c,
+                a,
+                b,
+                t,
+                centre,
+                r,
+                tangent,
+            } => {
+                let cv = pt(x, *c);
+                let av = pt(x, *a).sub(cv);
+                let bv = av.perp().mul(x[*b] / av.norm());
+                let tv = x[*t];
+                let radial = cv
+                    .add(av.mul(tv.cos()))
+                    .add(bv.mul(tv.sin()))
+                    .sub(pt(x, *centre));
+                if *tangent {
+                    ellipse_d1(x, *c, *a, *b, *t).unit().dot(radial)
+                } else {
+                    radial.norm() - rad(x, r)
+                }
+            }
+            TanEllipseAt { e, c, a, b, centre } => {
+                // With `A` the major semi-axis and `A'` its left
+                // perpendicular, the ellipse is
+                // `(d.A)^2 / |A|^4 + (d.A')^2 / (|A|^2 b^2) = 1` for
+                // `d = p - c`; its gradient scaled by `|A|^4 b^2 / 2`:
+                // `b^2 (d.A) A + |A|^2 (d.A') A'`.
+                let ev = pt(x, *e);
+                let av = pt(x, *a).sub(pt(x, *c));
+                let ap = av.perp();
+                let d = ev.sub(pt(x, *c));
+                let n = av
+                    .mul(x[*b] * x[*b] * d.dot(av))
+                    .add(ap.mul(av.dot(av) * d.dot(ap)));
+                n.unit().cross(ev.sub(pt(x, *centre)))
+            }
+            // A line touching a full ellipse (mitcad#4623).
+            EllipseOnLine { c, a, b, t, l1, l2 } => {
+                let cv = pt(x, *c);
+                let av = pt(x, *a).sub(cv);
+                let bv = av.perp().mul(x[*b] / av.norm());
+                let tv = x[*t];
+                let ep = cv.add(av.mul(tv.cos())).add(bv.mul(tv.sin()));
+                sdist(ep, pt(x, *l1), pt(x, *l2))
+            }
+            TanEllipseLineAt { e, c, a, b, l1, l2 } => {
+                // The gradient as in TanEllipseAt.
+                let av = pt(x, *a).sub(pt(x, *c));
+                let ap = av.perp();
+                let d = pt(x, *e).sub(pt(x, *c));
+                let n = av
+                    .mul(x[*b] * x[*b] * d.dot(av))
+                    .add(ap.mul(av.dot(av) * d.dot(ap)));
+                let v = pt(x, *l2).sub(pt(x, *l1)).unit();
+                n.unit().dot(v).mulf(scale)
             }
             Curvature { a, b } => (a.eval(x) + b.eval(x)).mulf(scale * scale),
             Ellipse {
@@ -662,7 +917,12 @@ impl EqKind {
                     SplineEq::Coord { .. }
                     | SplineEq::OnLine { .. }
                     | SplineEq::OnCircle { .. } => 0,
-                    SplineEq::TanLine { .. } | SplineEq::TanCircle { .. } => 1,
+                    SplineEq::TanLine { .. }
+                    | SplineEq::PerpLine { .. }
+                    | SplineEq::TanCircle { .. }
+                    | SplineEq::First { .. }
+                    | SplineEq::FirstVar { .. }
+                    | SplineEq::Speed { .. } => 1,
                     SplineEq::Second { .. } => 2,
                     SplineEq::Periodic { order, .. } => *order,
                 };
@@ -670,10 +930,18 @@ impl EqKind {
                 match what {
                     SplineEq::Coord { p, axis } => pt(x, *p).sub(ev.p).get(*axis),
                     SplineEq::Second { axis } => ev.d2.get(*axis),
+                    SplineEq::First { axis, value } => ev.d1.get(*axis) - T::cst(*value),
+                    SplineEq::FirstVar { axis, d } => ev.d1.get(*axis) - x[*d],
+                    SplineEq::Speed { value } => ev.d1.norm() - T::cst(*value),
                     SplineEq::OnLine { a, b } => sdist(ev.p, pt(x, *a), pt(x, *b)),
                     SplineEq::TanLine { a, b } => {
                         let u = pt(x, *b).sub(pt(x, *a)).unit();
                         u.cross(ev.d1.unit()).mulf(scale)
+                    }
+                    // Perpendicular to a spline (mitcad#3902).
+                    SplineEq::PerpLine { a, b } => {
+                        let u = pt(x, *b).sub(pt(x, *a)).unit();
+                        u.dot(ev.d1.unit()).mulf(scale)
                     }
                     SplineEq::OnCircle { c, r } => ev.p.sub(pt(x, *c)).norm() - rad(x, r),
                     SplineEq::TanCircle { c } => {
@@ -758,6 +1026,108 @@ impl EqKind {
                 let at = pt(x, *corner).add(dir.mulf(a.2.abs()));
                 pt(x, *p).sub(at).get(*axis)
             }
+            // Radial rows of sketch circular patterns (mitcad#2693).
+            MovedOut {
+                c,
+                p,
+                q,
+                m,
+                cos,
+                sin,
+                distance,
+                axis,
+            } => {
+                let turn = |r: V2<T>| {
+                    V2::new(
+                        r.x.mulf(*cos) - r.y.mulf(*sin),
+                        r.x.mulf(*sin) + r.y.mulf(*cos),
+                    )
+                };
+                let cv = pt(x, *c);
+                let mut sum = V2::new(T::cst(0.0), T::cst(0.0));
+                for k in m {
+                    sum = sum.add(pt(x, *k));
+                }
+                let middle = sum.mulf(1.0 / m.len().max(1) as f64);
+                let out = turn(middle.sub(cv).unit()).mulf(*distance);
+                let at = cv.add(turn(pt(x, *p).sub(cv))).add(out);
+                pt(x, *q).sub(at).get(*axis)
+            }
+            TurnedVec {
+                p0,
+                p,
+                q0,
+                q,
+                cos,
+                sin,
+                axis,
+            } => {
+                let r = pt(x, *p).sub(pt(x, *p0));
+                let turned = V2::new(
+                    r.x.mulf(*cos) - r.y.mulf(*sin),
+                    r.x.mulf(*sin) + r.y.mulf(*cos),
+                );
+                pt(x, *q).sub(pt(x, *q0)).sub(turned).get(*axis)
+            }
+            // Tangent handles of fitted splines (mitcad#3619).
+            ArrowAxis { a, axis } => arrow(x, *a).get(*axis),
+            // The two sides of one fit point share its tangent's unknowns:
+            // parallel by construction. An exact zero, as its derivatives
+            // only cancel to rounding noise, which the analysis would take
+            // for a row of its own instead of a redundant one.
+            ArrowParallel {
+                a: Arrow::Scaled(p, _),
+                b: Arrow::Scaled(q, _),
+            } if p == q => T::cst(0.0),
+            ArrowParallel { a, b } => arrow(x, *a).unit().cross(arrow(x, *b)),
+            ArrowPerp { a, b } => arrow(x, *a).unit().dot(arrow(x, *b)),
+            ArrowEqual { a, b } => arrow(x, *a).norm() - arrow(x, *b).norm(),
+            ArrowLength { a } => arrow(x, *a).norm() - T::cst(value),
+            ArrowAngle { a, b, flip, sigma } => {
+                let da = arrow(x, *a);
+                let db = arrow(x, *b).mulf(*flip);
+                let theta = da.cross(db).atan2(da.dot(db));
+                let target = wrap_angle(theta.val() - sigma * value);
+                shifted(theta, target).mulf(scale)
+            }
+            // Guided copies and size increments of sketch patterns
+            // (mitcad#3525).
+            Slid { a, b, by, dir } => {
+                let d = pt(x, *b).sub(pt(x, *a));
+                (d.x - T::cst(by[0])).mulf(dir[1]) - (d.y - T::cst(by[1])).mulf(dir[0])
+            }
+            RadStep { a, b, by } => rad(x, b) - rad(x, a) - T::cst(*by),
+            // Circles tangent to offsets of curves (mitcad#3847).
+            TangentOffset {
+                c,
+                r,
+                src,
+                t,
+                left,
+                side,
+                axis,
+            } => {
+                let (at, n) = offset_frame(x, src, *t);
+                let reach = T::cst(*left) + rad(x, r).mulf(*side);
+                pt(x, *c).sub(at.add(n.mul(reach))).get(*axis)
+            }
+            // Perpendicular to the offset of a curve (mitcad#3902).
+            OffsetLine {
+                a,
+                b,
+                src,
+                t,
+                left,
+                normal,
+            } => {
+                let (at, n) = offset_frame(x, src, *t);
+                let (a, b) = (pt(x, *a), pt(x, *b));
+                if *normal {
+                    b.sub(a).unit().cross(n).mulf(scale)
+                } else {
+                    sdist(at.add(n.mulf(*left)), a, b)
+                }
+            }
         }
     }
 }
@@ -839,6 +1209,14 @@ mod tests {
                 b2: [6, 7],
             },
             EqKind::DirEllipse {
+                c: [2, 3],
+                a: [4, 5],
+                b: 8,
+                t: 9,
+                l1: [0, 1],
+                l2: [6, 7],
+            },
+            EqKind::DirEllipsePerp {
                 c: [2, 3],
                 a: [4, 5],
                 b: 8,
@@ -951,6 +1329,37 @@ mod tests {
                 s: [2, 3],
                 e: [4, 5],
             },
+            EqKind::ArcSweep {
+                c: [0, 1],
+                s: [2, 3],
+                e: [4, 5],
+            },
+            // Tangent handles (mitcad#3619).
+            EqKind::ArrowAxis {
+                a: Arrow::Scaled([0, 1], -0.25),
+                axis: 1,
+            },
+            EqKind::ArrowParallel {
+                a: Arrow::Between([2, 3], [4, 5]),
+                b: Arrow::Scaled([0, 1], 0.5),
+            },
+            EqKind::ArrowPerp {
+                a: Arrow::Scaled([6, 7], 0.3),
+                b: Arrow::Scaled([0, 1], -0.5),
+            },
+            EqKind::ArrowEqual {
+                a: Arrow::Scaled([0, 1], 0.5),
+                b: Arrow::Between([2, 3], [4, 5]),
+            },
+            EqKind::ArrowLength {
+                a: Arrow::Scaled([0, 1], 0.5),
+            },
+            EqKind::ArrowAngle {
+                a: Arrow::Scaled([0, 1], 0.5),
+                b: Arrow::Between([2, 3], [4, 5]),
+                flip: -1.0,
+                sigma: 1.0,
+            },
             EqKind::SymMid {
                 p: [0, 1],
                 q: [2, 3],
@@ -995,6 +1404,48 @@ mod tests {
                 e: [0, 1],
                 c1: [2, 3],
                 c2: [4, 5],
+            },
+            EqKind::TanEllipseCircle {
+                c: [2, 3],
+                a: [4, 5],
+                b: 8,
+                t: 9,
+                centre: [0, 1],
+                r: Rad::Param(12),
+                tangent: false,
+            },
+            EqKind::TanEllipseCircle {
+                c: [2, 3],
+                a: [4, 5],
+                b: 8,
+                t: 9,
+                centre: [0, 1],
+                r: Rad::Dist([0, 1], [6, 7]),
+                tangent: true,
+            },
+            EqKind::TanEllipseAt {
+                e: [10, 11],
+                c: [2, 3],
+                a: [4, 5],
+                b: 8,
+                centre: [0, 1],
+            },
+            // A line touching a full ellipse (mitcad#4623).
+            EqKind::EllipseOnLine {
+                c: [2, 3],
+                a: [4, 5],
+                b: 8,
+                t: 9,
+                l1: [0, 1],
+                l2: [6, 7],
+            },
+            EqKind::TanEllipseLineAt {
+                e: [10, 11],
+                c: [2, 3],
+                a: [4, 5],
+                b: 8,
+                l1: [0, 1],
+                l2: [6, 7],
             },
             EqKind::Ellipse {
                 p: [0, 1],
@@ -1041,6 +1492,23 @@ mod tests {
                 ctrl: vec![[0, 1], [2, 3], [4, 5], [6, 7], [10, 11]],
                 t: TParam::Const(0.0),
                 what: SplineEq::Periodic { order: 2, axis: 1 },
+            },
+            EqKind::Spline {
+                basis: basis.clone(),
+                first: 0,
+                ctrl: vec![[0, 1], [2, 3], [4, 5], [6, 7], [10, 11]],
+                t: TParam::Const(0.3),
+                what: SplineEq::First {
+                    axis: 1,
+                    value: 2.5,
+                },
+            },
+            EqKind::Spline {
+                basis: basis.clone(),
+                first: 0,
+                ctrl: vec![[0, 1], [2, 3], [4, 5], [6, 7], [10, 11]],
+                t: TParam::Const(1.0),
+                what: SplineEq::Speed { value: 4.0 },
             },
             EqKind::Curvature {
                 a: CurvTerm::Arc {
@@ -1147,7 +1615,7 @@ mod tests {
             EqKind::OnOffset {
                 p: [10, 11],
                 src: OffsetSrc::Spline {
-                    basis,
+                    basis: basis.clone(),
                     ctrl: vec![[0, 1], [2, 3], [4, 5], [6, 7], [8, 9]],
                 },
                 t: OffsetT::Var(12),
@@ -1175,6 +1643,129 @@ mod tests {
                 ),
                 s: 12,
                 axis: 0,
+            },
+            // Radial rows of sketch circular patterns (mitcad#2693).
+            EqKind::MovedOut {
+                c: [0, 1],
+                p: [2, 3],
+                q: [4, 5],
+                m: vec![[2, 3], [6, 7], [8, 9]],
+                cos: 0.6,
+                sin: 0.8,
+                distance: 1.5,
+                axis: 0,
+            },
+            EqKind::MovedOut {
+                c: [0, 1],
+                p: [2, 3],
+                q: [4, 5],
+                m: vec![[10, 11]],
+                cos: 1.0,
+                sin: 0.0,
+                distance: -0.7,
+                axis: 1,
+            },
+            EqKind::TurnedVec {
+                p0: [0, 1],
+                p: [2, 3],
+                q0: [4, 5],
+                q: [6, 7],
+                cos: 0.6,
+                sin: -0.8,
+                axis: 1,
+            },
+            EqKind::Slid {
+                a: [0, 1],
+                b: [2, 3],
+                by: [1.5, -0.5],
+                dir: [0.6, 0.8],
+            },
+            EqKind::RadStep {
+                a: Rad::Param(12),
+                b: Rad::Dist([4, 5], [6, 7]),
+                by: -0.4,
+            },
+            // Circles tangent to offsets of curves (mitcad#3847).
+            EqKind::TangentOffset {
+                c: [10, 11],
+                r: Rad::Param(13),
+                src: OffsetSrc::Spline {
+                    basis: basis.clone(),
+                    ctrl: vec![[0, 1], [2, 3], [4, 5], [6, 7], [8, 9]],
+                },
+                t: OffsetT::Var(12),
+                left: -0.5,
+                side: 1.0,
+                axis: 0,
+            },
+            EqKind::TangentOffset {
+                c: [12, 13],
+                r: Rad::Dist([6, 7], [8, 9]),
+                src: OffsetSrc::Ellipse {
+                    c: [0, 1],
+                    a: [2, 3],
+                    b: 9,
+                },
+                t: OffsetT::Var(11),
+                left: 0.3,
+                side: -1.0,
+                axis: 1,
+            },
+            EqKind::TangentOffset {
+                c: [10, 11],
+                r: Rad::Param(8),
+                src: OffsetSrc::Line {
+                    a: [2, 3],
+                    b: [4, 5],
+                },
+                t: OffsetT::Var(12),
+                left: 0.6,
+                side: -1.0,
+                axis: 1,
+            },
+            // Perpendicular to a spline and to an offset (mitcad#3902).
+            EqKind::Spline {
+                basis: basis.clone(),
+                first: 0,
+                ctrl: vec![[0, 1], [2, 3], [4, 5], [6, 7], [10, 11]],
+                t: TParam::Var(12),
+                what: SplineEq::PerpLine {
+                    a: [8, 9],
+                    b: [2, 3],
+                },
+            },
+            EqKind::OffsetLine {
+                a: [10, 11],
+                b: [12, 13],
+                src: OffsetSrc::Spline {
+                    basis: basis.clone(),
+                    ctrl: vec![[0, 1], [2, 3], [4, 5], [6, 7], [8, 9]],
+                },
+                t: OffsetT::Var(12),
+                left: -0.5,
+                normal: true,
+            },
+            EqKind::OffsetLine {
+                a: [10, 11],
+                b: [12, 13],
+                src: OffsetSrc::Spline {
+                    basis,
+                    ctrl: vec![[0, 1], [2, 3], [4, 5], [6, 7], [8, 9]],
+                },
+                t: OffsetT::Var(12),
+                left: 0.4,
+                normal: false,
+            },
+            EqKind::OffsetLine {
+                a: [8, 9],
+                b: [10, 11],
+                src: OffsetSrc::Round {
+                    c: [0, 1],
+                    r: Rad::Param(12),
+                },
+                t: OffsetT::Var(13),
+                left: 0.3,
+                normal: true,
             },
         ];
         let n = x0.len();
@@ -1225,5 +1816,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A mirrored direction has one root (mitcad#3491): the end on the
+    /// mirrored side is a solution, the opposite end is not.
+    #[test]
+    fn a_mirrored_direction_has_no_opposite_root() {
+        let kind = EqKind::MirrorDir {
+            c: [0, 1],
+            e: [2, 3],
+            rc: [4, 5],
+            rp: [6, 7],
+            a: [8, 9],
+            b: [10, 11],
+        };
+        // About the y axis: (3, 1) from (5, 0) mirrors to (-3, 1) from (-5, 0).
+        let at = |e: [f64; 2]| -> f64 {
+            let x = [
+                -5.0, 0.0, e[0], e[1], 5.0, 0.0, 8.0, 1.0, 0.0, -1.0, 0.0, 1.0,
+            ];
+            kind.residual(&x, 0.0, 1.0)
+        };
+        assert!(at([-8.0, 1.0]).abs() < 1e-12);
+        assert!(at([-11.0, 2.0]).abs() < 1e-12, "any distance along it");
+        assert!(at([-2.0, -1.0]).abs() > 1.0, "the opposite direction");
     }
 }

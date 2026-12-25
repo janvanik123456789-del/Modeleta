@@ -124,6 +124,7 @@ fn has_origins(def: &FeatureDef) -> bool {
             | FeatureDef::ConstraintSet(_)
             | FeatureDef::BoundLength(_)
             | FeatureDef::EdgeFrame(_)
+            | FeatureDef::MeasuredParameter(_)
     )
 }
 
@@ -886,6 +887,16 @@ impl<K: Kernel> Document<K> {
         &mut self,
         edit: impl FnOnce(&mut DocState) -> Result<(String, T), ModelError>,
     ) -> Result<T, ModelError> {
+        self.apply_move_checked(|_| Ok(()), edit)
+    }
+
+    /// [`Document::apply_move`] with `verify` asked about the result before
+    /// the move is kept (mitcad#3413: the moved planes' place).
+    fn apply_move_checked<T>(
+        &mut self,
+        verify: impl FnOnce(&crate::recompute::Recomputed<K::Shape>) -> Result<(), ModelError>,
+        edit: impl FnOnce(&mut DocState) -> Result<(String, T), ModelError>,
+    ) -> Result<T, ModelError> {
         let checked: BTreeSet<FeatureUid> = self
             .state
             .features
@@ -906,7 +917,7 @@ impl<K: Kernel> Document<K> {
             }
         }
         next.normalize_groups();
-        next.follow_sketch_use(&self.state, self.hide_used_sketches());
+        next.follow_sketch_use(&self.state, self.used_sketch_hiding());
         let result = self.compute(&next)?;
         for r in &result.results {
             let worked = self
@@ -920,6 +931,7 @@ impl<K: Kernel> Document<K> {
                 return Err(invalid(format!("{name} would fail: {message}")));
             }
         }
+        verify(&result)?;
         self.commit(label, next);
         self.set_result(result);
         self.name_new_bodies();
@@ -1056,6 +1068,10 @@ fn follow_references(
             }
             FeatureDef::Combine(c) => c.has_links(),
             FeatureDef::Sweep(s) => !s.body_links.is_empty(),
+            FeatureDef::IsoparametricCurve(i) => !i.links.is_empty(),
+            FeatureDef::BlendCurve(b) => !b.links.is_empty(),
+            FeatureDef::CurveOnFace(c) => !c.links.is_empty() || !c.datum_links.is_empty(),
+            FeatureDef::ShaftSpline(s) => s.mate_link.is_some(),
             FeatureDef::SplitBody(s) => !s.tool_links.is_empty(),
             FeatureDef::Extrude(x) => !x.object_links.is_empty(),
             FeatureDef::Revolve(r) => !r.object_links.is_empty(),
@@ -1071,8 +1087,16 @@ fn follow_references(
             }
             // An Envelope of chosen bodies (mitcad#1276).
             FeatureDef::Envelope(e) => !e.bodies.is_empty(),
+            // A primitive on another component's face (mitcad#4306).
+            def if def.primitive_links().is_some() => {
+                def.primitive_links().is_some_and(|l| !l.is_empty())
+            }
             def => has_origins(def),
         };
+        // Sketch profiles of other components (mitcad#3553, mitcad#3585).
+        let changes = changes || !f.def.profile_links().is_empty();
+        // Curves of other components a path runs along (mitcad#5438).
+        let changes = changes || f.def.path_links().is_some_and(|l| !l.is_empty());
         if !changes {
             continue;
         }
@@ -1101,6 +1125,36 @@ fn follow_references(
             FeatureDef::Sweep(sweep) => {
                 for (body, link) in &mut sweep.body_links {
                     follow(link, &BTreeSet::from([body.feature]), own);
+                }
+            }
+            // An Isoparametric Curve on another component's face
+            // (mitcad#2554), as a sweep's.
+            FeatureDef::IsoparametricCurve(iso) => {
+                for (body, link) in &mut iso.links {
+                    follow(link, &BTreeSet::from([body.feature]), own);
+                }
+            }
+            // A Blend Curve from another component's edge (mitcad#3118).
+            FeatureDef::BlendCurve(blend) => {
+                for (body, link) in &mut blend.links {
+                    follow(link, &BTreeSet::from([body.feature]), own);
+                }
+            }
+            // A Curve on Face on another component's face (mitcad#3532).
+            FeatureDef::CurveOnFace(curve) => {
+                for (body, link) in &mut curve.links {
+                    follow(link, &BTreeSet::from([body.feature]), own);
+                }
+                // Its ends at what other components hold (mitcad#4183).
+                for (datum, link) in &mut curve.datum_links {
+                    follow(link, &BTreeSet::from([*datum]), own);
+                }
+            }
+            // A Shaft Spline mating another component's spline
+            // (mitcad#2708): the link follows its mate.
+            FeatureDef::ShaftSpline(spline) => {
+                if let (Some(mate), Some(link)) = (spline.mate, spline.mate_link.as_mut()) {
+                    follow(link, &BTreeSet::from([mate]), own);
                 }
             }
             FeatureDef::SplitBody(split) => {
@@ -1176,11 +1230,27 @@ fn follow_references(
                 bound.to.occurrence = to.occurrence;
                 bound.to.geometry = to.geometry;
             }
+            // A Measured Parameter's picks (mitcad#4708), as a bound
+            // length's.
+            FeatureDef::MeasuredParameter(measured) => {
+                for p in measured.all_picks_mut() {
+                    let mut origin = JointOrigin {
+                        occurrence: p.occurrence.clone(),
+                        geometry: p.geometry.clone(),
+                        direction: None,
+                        frame_override: None,
+                    };
+                    follow_origin(&mut origin, component, &ends_in_source, moved, occurrence);
+                    p.occurrence = origin.occurrence;
+                    p.geometry = origin.geometry;
+                }
+            }
             // An edge frame's edge and face (mitcad#1814): one path.
             FeatureDef::EdgeFrame(edge) => {
                 let mut origin = JointOrigin {
                     occurrence: edge.occurrence.clone(),
                     geometry: edge.edge.clone(),
+                    direction: None,
                     frame_override: None,
                 };
                 follow_origin(&mut origin, component, &ends_in_source, moved, occurrence);
@@ -1193,7 +1263,8 @@ fn follow_references(
                 edge.occurrence = origin.occurrence;
             }
             FeatureDef::AsBuiltJoint(joint) => {
-                if let Some(origin) = joint.origin.as_mut() {
+                // With the slide's line (mitcad#3856).
+                for origin in joint.origins_mut() {
                     follow_origin(origin, component, &ends_in_source, moved, occurrence);
                 }
                 if everything {
@@ -1234,7 +1305,29 @@ fn follow_references(
                     follow(link, &BTreeSet::from([*datum]), own);
                 }
             }
-            _ => {}
+            // A primitive on another component's face (mitcad#4306).
+            def => {
+                if let Some(links) = def.primitive_links_mut() {
+                    for (body, link) in links {
+                        follow(link, &BTreeSet::from([body.feature]), own);
+                    }
+                }
+            }
+        }
+        // Sketch profiles of other components (mitcad#3553, mitcad#3585):
+        // a moved sketch is seen through the new occurrence, and a moved
+        // feature sees them from it, as a construction plane's datums.
+        for slot in def.profile_slots_mut() {
+            if let Some(link) = slot.link {
+                follow(link, &BTreeSet::from([*slot.sketch]), own);
+            }
+        }
+        // The curves of other components a path runs along (mitcad#5438),
+        // as a construction plane's datums.
+        if let Some(links) = def.path_links_mut() {
+            for (feature, link) in links {
+                follow(link, &BTreeSet::from([*feature]), own);
+            }
         }
         if def != f.def {
             Arc::make_mut(f).def = def;
@@ -1294,7 +1387,8 @@ fn follow_origin(
     occurrence: OccurrenceUid,
 ) {
     let mut references = References::default();
-    origin.geometry.add_to(&mut references);
+    // With its direction's (mitcad#3185).
+    origin.add_references(&mut references);
     if references.features.iter().any(|f| moved.contains(f))
         && ends_in_source(component, &origin.occurrence.0)
     {

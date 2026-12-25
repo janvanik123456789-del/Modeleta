@@ -39,6 +39,7 @@ const std::vector<Row> &rows() {
         {"view.hidden_alt", "ViewBar/modeleta_hidden", QT_TRANSLATE_NOOP("cadcat", "Shows the hidden elements instead of the visible ones"), QT_TRANSLATE_NOOP("cadcat", "swap hidden space"), "view"},
         // modeleta_measure_bar
         {"measure.pick", "modeleta_measure_bar/modeleta_measure", QT_TRANSLATE_NOOP("cadcat", "Measures picked faces, edges or points"), QT_TRANSLATE_NOOP("cadcat", "distance angle radius"), "form"},
+        {"measure.section", "modeleta_measure_bar/modeleta_section", QT_TRANSLATE_NOOP("cadcat", "Cuts the view at a plane and reads the cross section"), QT_TRANSLATE_NOOP("cadcat", "cut clip area"), "form"},
         {"ai.chat", "modeleta_measure_bar/ai", QT_TRANSLATE_NOOP("cadcat", "Opens the AI chat"), QT_TRANSLATE_NOOP("cadcat", "assistant chat model"), "view"},
         // modeleta_view_bar
         {"view.fit", "modeleta_view_bar/modeleta_fit", QT_TRANSLATE_NOOP("cadcat", "Fits everything in the window"), QT_TRANSLATE_NOOP("cadcat", "zoom all extents"), "view"},
@@ -92,6 +93,10 @@ const std::vector<Row> &rows() {
         {"measure.item", "ToolsBar/measure_item", QT_TRANSLATE_NOOP("cadcat", "Measures the length, radius, area or volume of one element"), QT_TRANSLATE_NOOP("cadcat", "length radius area volume"), "form"},
         {"measure.inertia", "ToolsBar/measure_inertia", QT_TRANSLATE_NOOP("cadcat", "Measures volume, mass and inertia of a body or of the whole design"), QT_TRANSLATE_NOOP("cadcat", "mass weight center gravity"), "form"},
         // ConstraintsBar
+        {"assembly.insert", "ConstraintsBar/asm_insert", QT_TRANSLATE_NOOP("cadcat", "Puts a part from a file into the assembly"), QT_TRANSLATE_NOOP("cadcat", "assembly component add part"), "form"},
+        {"assembly.interference", "ConstraintsBar/asm_clash", QT_TRANSLATE_NOOP("cadcat", "Lists the parts that run into each other or touch"), QT_TRANSLATE_NOOP("cadcat", "clash collision contact overlap"), "form"},
+        {"assembly.freedom", "ConstraintsBar/asm_dof", QT_TRANSLATE_NOOP("cadcat", "Lists what can still move, with handles for it"), QT_TRANSLATE_NOOP("cadcat", "degrees of freedom constrained check"), "form"},
+        {"assembly.marks", "ConstraintsBar/asm_marks", QT_TRANSLATE_NOOP("cadcat", "Shows or hides the marks of the constraints"), QT_TRANSLATE_NOOP("cadcat", "constraint symbols visibility"), "view"},
         {"assembly.coincidence", "ConstraintsBar/asm_coincidence", QT_TRANSLATE_NOOP("cadcat", "Puts planes in one plane, axes on one axis or points together"), QT_TRANSLATE_NOOP("cadcat", "assembly constraint align concentric"), "form"},
         {"assembly.contact", "ConstraintsBar/asm_contact", QT_TRANSLATE_NOOP("cadcat", "Makes two faces touch"), QT_TRANSLATE_NOOP("cadcat", "assembly constraint touch"), "form"},
         {"assembly.offset", "ConstraintsBar/asm_offset", QT_TRANSLATE_NOOP("cadcat", "Keeps two elements at a distance"), QT_TRANSLATE_NOOP("cadcat", "assembly constraint distance"), "form"},
@@ -100,7 +105,6 @@ const std::vector<Row> &rows() {
         {"assembly.fix", "ConstraintsBar/asm_fix", QT_TRANSLATE_NOOP("cadcat", "Holds a component in place, or frees it again"), QT_TRANSLATE_NOOP("cadcat", "ground anchor lock"), "form"},
         // DraftingBar
         {"drawing.delete", "DraftingBar/drawing_view_delete", QT_TRANSLATE_NOOP("cadcat", "Deletes the selected elements of the drawing"), QT_TRANSLATE_NOOP("cadcat", "remove"), "edit"},
-        {"drawing.sheet", "DraftingBar/drawing_sheet", QT_TRANSLATE_NOOP("cadcat", "Sets format, orientation, projection, template and title block"), QT_TRANSLATE_NOOP("cadcat", "paper standard"), "form"},
         {"drawing.export", "DraftingBar/drawing_export", QT_TRANSLATE_NOOP("cadcat", "Exports the drawing to PDF, SVG, DXF or DWG"), QT_TRANSLATE_NOOP("cadcat", "save pdf print"), "dialog"},
         {"drawing.print", "DraftingBar/drawing_print", QT_TRANSLATE_NOOP("cadcat", "Prints the sheet at its own size"), QT_TRANSLATE_NOOP("cadcat", "paper"), "dialog"},
         {"drawing.update", "DraftingBar/drawing_update", QT_TRANSLATE_NOOP("cadcat", "Projects the views again from the model"), QT_TRANSLATE_NOOP("cadcat", "refresh regenerate"), "edit"},

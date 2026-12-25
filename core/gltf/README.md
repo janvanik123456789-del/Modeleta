@@ -52,12 +52,26 @@ parent folder or a URL is not read. A file of more than 50 million
 triangles is refused. The node tree is walked once per node, cycles and
 nesting deeper than 64 levels cut off.
 
+## Joining binary files (mitcad#2387)
+
+`join_glb` (`src/join.rs`) makes one `.glb` file of several: a
+publication's 3D view in MitCad Cloud is one file of all its designs, and
+the application writes one per design. Each file's scene goes under a node
+of its own named after the design, side by side along X (Y stays up, so
+the designs stand on one floor) with a gap of a tenth of the largest
+design; meshes, materials, textures and images are carried over with
+their indexes moved, and the binary chunks follow each other in one
+buffer. One file is returned as it is. Written for MitCad's own files: a
+file with a buffer outside it, animations or skins is refused in words.
+Tests: `src/join_tests.rs` (side by side under their own nodes, textures
+following their materials, a damaged file refused).
+
 ## Tests
 
 `core.gltf` (`cargo test -p mitcad-gltf`): files of the crate's test
 writer (`testfile`) in every form, cut short and damaged, and the
 public-domain sample `samples/two-blocks.gltf` (CC0, `samples/LICENSE`).
-The import's tests are in `core/model-tests/files/src/gltf_tests.rs`.
+The import's tests are in `core/model-tests/files-formats/src/gltf_tests.rs`.
 Real, openly licensed sample files (never committed) are imported
 through OCCT by the ctest `gltf.corpus` from `MITCAD_GLTF_CORPUS`
 ([development.md](../../docs/development.md#gltf-corpus)).

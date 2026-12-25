@@ -27,6 +27,7 @@ pub(super) const COMMANDS: &[&str] = &[
     "merge_undo",
     "set_feature_visible",
     "set_datum_display_size",
+    "set_datum_screen_size",
     "acknowledge_warnings",
     "add_named_view",
     "delete_named_view",
@@ -40,6 +41,7 @@ pub(super) const COMMANDS: &[&str] = &[
     "set_folder_visible",
     "set_sketch_dimensions_shown",
     "set_body_transparent",
+    "set_body_uncut",
     "group_features",
     "ungroup",
     "rename_group",
@@ -68,6 +70,25 @@ pub(super) const COMMANDS: &[&str] = &[
     "set_selection_set_members",
     "rename_selection_set",
     "delete_selection_set",
+    // A body's print orientation (mitcad#2910).
+    "set_print_orientation",
+    // The order a sheet's bends are made in (mitcad#3124).
+    "set_bend_order",
+    // A Reference Faces' or Reference Edges' link to its sources
+    // (mitcad#3200).
+    "detach_reference",
+    "link_reference",
+    // A body's or a sketch's row's Selectable (mitcad#3244).
+    "set_selectable",
+    // A body's own grain direction (mitcad#4366).
+    "set_body_grain",
+    // The eye of a joint's row (mitcad#4351).
+    "set_joint_shown",
+    // Display States (mitcad#5530).
+    "add_display_state",
+    "apply_display_state",
+    "rename_display_state",
+    "delete_display_state",
 ];
 
 /// A selection set's member (mitcad#2192): a body, a feature, or an
@@ -141,7 +162,7 @@ fn point3(description: &str) -> Value {
 fn reference(description: &str) -> Value {
     json!({
         "type": ["string", "object"],
-        "description": format!("{description}: an origin datum (\"xy\", \"xz\", \"yz\", \"x\", \"y\", \"z\"), a construction feature \"F5\", or an object such as {{\"body\", \"face\"}}, {{\"body\", \"edge\"}} or {{\"sketch\", \"curve\"}} (model_reference {{\"section\": \"Geometric references\"}})")
+        "description": format!("{description}: an origin datum (\"xy\", \"xz\", \"yz\", \"x\", \"y\", \"z\"), a construction feature \"F5\", or an object such as {{\"body\", \"face\"}}, {{\"body\", \"edge\"}} or {{\"sketch\", \"curve\"}} (model_reference {{\"section\": \"References to geometry\"}})")
     })
 }
 
@@ -208,7 +229,7 @@ fn analysis_def() -> Value {
         "properties": {
             "type": {"const": "draft"},
             "bodies": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "The bodies (uids, F2.b0)"},
-            "pull": json!({"type": ["string", "object", "null"], "description": "The pull direction: a plane's normal (an origin or construction plane, a planar face) or a line's direction (an origin or construction axis, a straight edge, a sketch line); null: the design's +Z (model_reference {\"section\": \"Geometric references\"})"}),
+            "pull": json!({"type": ["string", "object", "null"], "description": "The pull direction: a plane's normal (an origin or construction plane, a planar face) or a line's direction (an origin or construction axis, a straight edge, a sketch line); null: the design's +Z (model_reference {\"section\": \"References to geometry\"})"}),
             "occurrence": text("The pull reference's occurrence, a path from the root (O1/O4)"),
             "flip": flag(false, "The pull direction reversed"),
             "angle": json!({"type": "number", "minimum": 0, "exclusiveMaximum": 90, "default": 1, "description": "The least draft a face needs, degrees"})
@@ -233,10 +254,199 @@ fn analysis_def() -> Value {
         "required": ["type", "cloud", "body"],
         "additionalProperties": false
     });
+    // Minimum Radius (mitcad#2518).
+    let min_radius = json!({
+        "type": "object",
+        "description": "The smallest radius of curvature of the faces (one over the largest principal curvature) and where it is, and with a limit the faces under it; the numbers come from the min_radius_analysis query",
+        "properties": {
+            "type": {"const": "min_radius"},
+            "bodies": {"type": "array", "items": {"type": "string"}, "description": "Bodies whose every face is analysed (uids, F2.b0)"},
+            "faces": {"type": "array", "items": {"type": "object"}, "description": "Faces analysed besides the bodies' ({\"body\": \"F2.b0\", \"face\": \"F2:side0\"}); a body or a face is needed"},
+            "limit": positive("Faces whose smallest radius is under this are marked, mm; left out: none")
+        },
+        "required": ["type"],
+        "additionalProperties": false
+    });
+    // Minimum Distance (mitcad#2519).
+    let pick = json!({
+        "type": "object",
+        "description": "A body ({\"body\"}), a face, edge or vertex of it ({\"body\", \"face\"}), or a component as placed ({\"occurrence\"} alone: every body in it); a body's occurrence when its component is placed more than once",
+        "properties": {
+            "body": text("The body (uid, F2.b0)"),
+            "face": text("A face of the body (F2:top)"),
+            "edge": text("An edge of the body"),
+            "vertex": text("A vertex of the body"),
+            "occurrence": text("The occurrence, a path from the root (O1/O4): the body's, or alone a component's")
+        },
+        "additionalProperties": false
+    });
+    let distance = json!({
+        "type": "object",
+        "description": "The smallest distance between two selections, measured again whenever the model changes; with a clearance, whether they come closer than it (the minimum_distance query gives the distance and the closest points)",
+        "properties": {
+            "type": {"const": "minimum_distance"},
+            "first": {"type": "array", "minItems": 1, "items": pick.clone(), "description": "The first selection's picks"},
+            "second": {"type": "array", "minItems": 1, "items": pick, "description": "The second selection's picks"},
+            "clearance": positive("Closer than this, mm, the pair is marked; left out: no clearance checked")
+        },
+        "required": ["type", "first", "second"],
+        "additionalProperties": false
+    });
+    // Surface quality analyses (mitcad#2517): on bodies (all their faces)
+    // or on faces of bodies; the values come from the surface_analysis
+    // query.
+    let bodies = || json!({"type": "array", "items": {"type": "string"}, "description": "Bodies analysed whole (uids, F2.b0)"});
+    let faces = || json!({"type": "array", "items": {"type": "object"}, "description": "Faces of other bodies, each {\"body\": \"F2.b0\", \"face\": \"F2:top\"}; a body or a face is needed"});
+    let zebra = json!({
+        "type": "object",
+        "description": "Zebra: stripes of equal light from a direction over the faces; they jump where faces meet at an angle, kink where faces are only tangent and run on smoothly where faces are curvature continuous",
+        "properties": {
+            "type": {"const": "zebra"},
+            "bodies": bodies(),
+            "faces": faces(),
+            "direction": json!({"type": ["string", "object", "null"], "description": "Where the stripes come from: a plane's normal or a line's direction, as a draft analysis' pull; null: the design's +Z"}),
+            "occurrence": text("The direction reference's occurrence, a path from the root (O1/O4)"),
+            "stripes": {"type": "integer", "minimum": 2, "maximum": 200, "default": 12, "description": "Stripes over the half turn from the direction to its reverse (their density)"},
+            "width": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1, "default": 0.5, "description": "The dark share of each stripe"}
+        },
+        "required": ["type"],
+        "additionalProperties": false
+    });
+    let curvature = json!({
+        "type": "object",
+        "description": "Curvature Map: the faces colored by their curvature, positive where a face bulges outwards, negative where it is hollow",
+        "properties": {
+            "type": {"const": "curvature"},
+            "bodies": bodies(),
+            "faces": faces(),
+            "kind": {"enum": ["gaussian", "mean", "maximum", "minimum"], "default": "gaussian", "description": "Gaussian (1/mm^2), mean, largest or smallest principal curvature (1/mm)"},
+            "limit": positive("The colors' full strength at this value either way, in the kind's unit; left out: the largest magnitude found")
+        },
+        "required": ["type"],
+        "additionalProperties": false
+    });
+    let isocurve = json!({
+        "type": "object",
+        "description": "Isocurve Analysis: the faces' u and v iso curves, optionally colored by the surface's curvature along them",
+        "properties": {
+            "type": {"const": "isocurve"},
+            "bodies": bodies(),
+            "faces": faces(),
+            "count": {"type": "integer", "minimum": 1, "maximum": 100, "default": 10, "description": "Curves of each parameter per face (their density)"},
+            "curvature": flag(false, "Each curve colored by the normal curvature along it"),
+            "limit": positive("With curvature: the colors' full strength at this curvature either way, 1/mm; left out: the largest magnitude found")
+        },
+        "required": ["type"],
+        "additionalProperties": false
+    });
+    let environment = json!({
+        "type": "object",
+        "description": "Environment Map: a picture of surroundings reflected in the faces as the view turns, to judge their smoothness",
+        "properties": {
+            "type": {"const": "environment"},
+            "bodies": bodies(),
+            "faces": faces(),
+            "image": text("The picture's file; left out: the application's own studio picture")
+        },
+        "required": ["type"],
+        "additionalProperties": false
+    });
+    // Accessibility Analysis (mitcad#2638).
+    let obstacle = json!({
+        "type": "object",
+        "description": "A body ({\"body\"}: its every placement; with \"occurrence\": the one it places) or a component ({\"occurrence\"} alone: every body it places)",
+        "properties": {
+            "body": text("The body (uid, F2.b0)"),
+            "occurrence": text("The occurrence, a path from the root (O1/O4): the body's, or alone a component's")
+        },
+        "additionalProperties": false
+    });
+    let accessibility = json!({
+        "type": "object",
+        "description": "The bodies' faces by whether a tool reaches them from a direction or a plane with the rest of the design in the way: accessible, partly accessible or not accessible (the accessibility_analysis query gives the areas and the faces)",
+        "properties": {
+            "type": {"const": "accessibility"},
+            "bodies": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "The bodies whose faces are analysed (uids, F2.b0)"},
+            "method": {"enum": ["direction", "plane"], "default": "direction", "description": "direction: from far away along a direction; plane: square to a plane, from either side, as far as the plane"},
+            "direction": json!({"type": ["string", "object", "null"], "description": "The direction method's direction towards the tool: a plane's normal or a line's direction, as a draft analysis' pull; null: the design's +Z"}),
+            "plane": reference("The plane method's plane: an origin plane, a construction plane, a planar face or a fixed plane"),
+            "occurrence": text("The direction's or the plane's occurrence, a path from the root (O1/O4)"),
+            "flip": flag(false, "The direction reversed (the direction method only)"),
+            "tool_radius": json!({"type": "number", "minimum": 0, "default": 0, "description": "The tool's radius, mm: a ball of it must reach the face; 0: a ray"}),
+            "obstacles": {"type": "array", "items": obstacle, "description": "The bodies and components in the way besides the analysed bodies; left out: every shown body"}
+        },
+        "required": ["type", "bodies"],
+        "additionalProperties": false
+    });
+    // Thickness Analysis (mitcad#2639).
+    let thickness = json!({
+        "type": "object",
+        "description": "Thickness Analysis: every face of the bodies colored by the wall thickness behind it (a ray along the inward normal to where it leaves the material), walls under the minimum and over the maximum marked; the numbers come from the thickness_analysis query",
+        "properties": {
+            "type": {"const": "thickness"},
+            "bodies": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "Bodies whose every face is analysed (uids, F2.b0)"},
+            "minimum": positive("Walls thinner than this are marked, mm; left out: the Plastic Rules' min_thickness (with rules), else 0.8"),
+            "maximum": positive("Walls thicker than this are marked, mm; left out: the Plastic Rules' max_thickness (with rules), else none"),
+            "rules": flag(true, "Limits left out are the design's Plastic Rules'"),
+            "scale": {"enum": ["found", "limits"], "default": "found", "description": "The color scale from the thinnest wall found to the thickest, or from the minimum to the maximum"}
+        },
+        "required": ["type", "bodies"],
+        "additionalProperties": false
+    });
+    // Interference checks (mitcad#2664): kept, not drawn; the pairs come
+    // from the interference query with the check's name.
+    let interference = json!({
+        "type": "object",
+        "description": "An interference check: the pairs of bodies that overlap and the volume of each overlap, run again on the same bodies whenever it is opened (the interference query with its name gives them); never shown in the view",
+        "properties": {
+            "type": {"const": "interference"},
+            "bodies": {"type": "array", "items": {"oneOf": [
+                {"type": "string", "description": "A body uid (F2.b0), in its component's coordinates"},
+                {"type": "object", "description": "An occurrence's body where that occurrence places it in the design",
+                 "properties": {"body": {"type": "string", "description": "The body's uid"}, "occurrence": {"type": "string", "description": "The occurrence path from the root by ids (O1/O4)"}},
+                 "required": ["body", "occurrence"], "additionalProperties": false}
+            ]}, "description": "The bodies checked against each other, each once in each place; left out or empty: every body at the timeline marker when it runs, also those added later, each where the design places it (once per shown occurrence)"}
+        },
+        "required": ["type"],
+        "additionalProperties": false
+    });
+    // Curvature Comb (mitcad#3636): its combs, tightest bends and the
+    // portions under its limit come from the curvature_comb query.
+    let curvature_comb = json!({
+        "type": "object",
+        "description": "Curvature Comb: the curvature combs of sketch curves (of 2D and 3D sketches) and edges, each curve's tightest bend marked and with a limit the portions whose radius is under it; the numbers come from the curvature_comb query with the same curves, teeth, size and limit",
+        "properties": {
+            "type": {"const": "curvature_comb"},
+            "curves": {"type": "array", "minItems": 1, "items": {"type": "object",
+                "description": "A sketch curve {\"sketch\": \"F1\", \"curve\": \"c3\"} or an edge {\"body\": \"F2.b0\", \"edge\": \"E{...}\"}, with \"occurrence\" (O1/O4) when its component is placed more than once"},
+                "description": "The combed curves"},
+            "teeth": {"type": "integer", "minimum": 2, "maximum": 1000, "default": 50, "description": "Teeth per curve (Density)"},
+            "size": {"type": "number", "exclusiveMinimum": 0, "default": 1, "description": "The longest tooth (Scale): 1 is a quarter of the curves' size"},
+            "limit": {"type": "number", "exclusiveMinimum": 0, "description": "The portions whose radius is under this are marked, mm; left out: none"}
+        },
+        "required": ["type", "curves"],
+        "additionalProperties": false
+    });
+    // Symmetry Check (mitcad#3867): its classes and areas come from the
+    // symmetry_check query.
+    let symmetry = json!({
+        "type": "object",
+        "description": "Symmetry Check: each face of solid bodies symmetric, asymmetric or unique by how its mirror image in a plane lies within the tolerance of the same body's faces; the classes and areas come from the symmetry_check query with the same fields",
+        "properties": {
+            "type": {"const": "symmetry"},
+            "bodies": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "The solid bodies checked, each against its own faces (uids, F2.b0)"},
+            "mode": {"enum": ["reference", "faces", "points"], "default": "reference", "description": "reference: one origin or construction plane or planar face; faces: the plane between two parallel planar faces; points: the plane square to the line between two points, through its middle"},
+            "references": {"type": "array", "minItems": 1, "maxItems": 2, "items": {"type": ["string", "object"]}, "description": "One plane reference (reference), two face references {\"body\", \"face\"} (faces) or two point references: vertices {\"body\", \"vertex\"}, construction points \"F5\" or sketch points {\"sketch\", \"point\"} (points)"},
+            "occurrences": {"type": "array", "items": {"type": ["string", "null"]}, "description": "Each reference's occurrence, a path from the root (O1/O4), or null"},
+            "tolerance": {"type": "number", "minimum": 0.0001, "default": 0.01, "description": "The largest distance from a face point's mirror image to the body's faces that still matches, mm"}
+        },
+        "required": ["type", "bodies", "references"],
+        "additionalProperties": false
+    });
     json!({
         "type": "object",
-        "description": "What the analysis is, by its type: section, print, draft or point_cloud_deviation",
-        "oneOf": [section, print, draft, deviation]
+        "description": "What the analysis is, by its type: section, print, draft, point_cloud_deviation, min_radius, minimum_distance, zebra, curvature, isocurve, environment, accessibility, interference, thickness, curvature_comb or symmetry",
+        "oneOf": [section, print, draft, deviation, min_radius, distance, zebra, curvature, isocurve, environment, accessibility, interference, thickness, curvature_comb, symmetry]
     })
 }
 
@@ -249,6 +459,7 @@ pub(super) fn spec(name: &str) -> Option<Value> {
     let group = || json!({"type": "string", "minLength": 1, "description": "The timeline group by its name"});
     let analysis =
         || json!({"type": "string", "minLength": 1, "description": "The analysis by its name"});
+    let display_state = || json!({"type": "string", "minLength": 1, "description": "The Display State by its name"});
     let spec = match name {
         "reorder_feature" => json!({
             "description": "Moves a feature to another timeline position; refused when it would come before what it depends on.",
@@ -260,30 +471,39 @@ pub(super) fn spec(name: &str) -> Option<Value> {
             "examples": [{"cmd": "reorder_feature", "uid": "F4", "index": 1}]
         }),
         "rename_body" => json!({
-            "description": "Renames a body.",
+            "description": "Renames a body, by a name or by a text formula (one of the two). A name takes off the body's formula; a formula's value becomes the name and follows its parameters. Result: name.",
             "properties": {
                 "uid": body("The body"),
-                "name": {"type": "string", "minLength": 1, "description": "Its new name"}
+                "name": {"type": "string", "minLength": 1, "description": "Its new name (unique in its component); leave out with formula"},
+                "formula": text("A text formula giving the name, e.g. concat(Wood; ' top'): refused when it cannot be evaluated, gives an empty name or one another body of the component has; leave out with name")
             },
-            "required": ["uid", "name"],
-            "examples": [{"cmd": "rename_body", "uid": "F2.b0", "name": "Lid"}]
+            "required": ["uid"],
+            "examples": [
+                {"cmd": "rename_body", "uid": "F2.b0", "name": "Lid"},
+                {"cmd": "rename_body", "uid": "F2.b0", "formula": "'Lid ' & Width"}
+            ]
         }),
         "set_marker" => json!({
             "description": "Moves the timeline marker: the features from position on are rolled back.",
             "properties": {
                 "position": {"type": "integer", "minimum": 0, "description": "The number of features before the marker"},
-                "temporary": flag(false, "For a command's preview only: no undo step, no new revision; the marker must be put back before anything is committed or saved")
+                "temporary": flag(false, "For a command's preview only: no undo step, no new revision; the marker must be put back before anything is committed or saved"),
+                "hold_results": flag(false, "For a sketch edit: the results of the features rolled back stay in memory until the marker is back where it was, so moving it back evaluates none of them again")
             },
             "required": ["position"],
             "examples": [{"cmd": "set_marker", "position": 2}]
         }),
         "set_units" => json!({
-            "description": "Sets the design's length unit. Result: changed (the parameters whose values changed).",
+            "description": "Sets the design's length unit and, optionally, the decimal places sketch lengths are shown with in each length unit (4 for a unit without a choice of its own), whether decimal lengths drop trailing zeros, and the places and trailing zeros of sketch angles (only the displayed texts change, never values). One undo step. Result: changed (the parameters whose values changed).",
             "properties": {
-                "length": {"type": "string", "minLength": 1, "description": "A length unit: mm, cm, m, in, ft"}
+                "length": {"type": "string", "minLength": 1, "description": "A length unit: mm, cm, m, in, ft"},
+                "sketch_length_decimals": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 12}, "description": "Decimal places by length unit, e.g. {\"mm\": 4, \"in\": 5}"},
+                "sketch_length_trim": {"type": "boolean", "description": "Decimal sketch lengths without trailing zeros (12.5 instead of 12.5000, 25 for a whole value), one choice for every length unit"},
+                "sketch_angle_decimals": {"type": "integer", "minimum": 0, "maximum": 12, "description": "Decimal places of sketch angles in degrees (4 by default)"},
+                "sketch_angle_trim": {"type": "boolean", "description": "Sketch angles without trailing zeros"}
             },
             "required": ["length"],
-            "examples": [{"cmd": "set_units", "length": "mm"}]
+            "examples": [{"cmd": "set_units", "length": "mm"}, {"cmd": "set_units", "length": "in", "sketch_length_decimals": {"in": 5}}]
         }),
         "rename_parameter" => json!({
             "description": "Renames a parameter; the expressions that use it follow.",
@@ -328,7 +548,8 @@ pub(super) fn spec(name: &str) -> Option<Value> {
             "description": "Merges the undo steps made since an undo depth into one step with this label. Result: undo_depth.",
             "properties": {
                 "depth": {"type": "integer", "minimum": 0, "description": "The undo depth before the steps (at most the current depth)"},
-                "label": {"type": "string", "description": "The merged step's label"}
+                "label": {"type": "string", "description": "The merged step's label"},
+                "sketch_steps": {"type": "boolean", "default": true, "description": "True makes the sketch work steps the merged commands recorded one step per sketch (one tool's commands); false leaves them as recorded (a whole sketch edit of several tools)"}
             },
             "required": ["depth", "label"],
             "examples": [{"cmd": "merge_undo", "depth": 2, "label": "Draw the outline"}],
@@ -352,6 +573,15 @@ pub(super) fn spec(name: &str) -> Option<Value> {
             "required": ["uid"],
             "examples": [{"cmd": "set_datum_display_size", "uid": "F3", "size": 80}]
         }),
+        "set_datum_screen_size" => json!({
+            "description": "Draws a construction plane or axis at a size on the screen whatever the zoom (on), or in millimetres again (off); only the drawing changes, its display size is kept.",
+            "properties": {
+                "uid": feature_uid("The construction plane or axis"),
+                "on": {"type": "boolean", "description": "true: a size on the screen; false: its size in millimetres"}
+            },
+            "required": ["uid", "on"],
+            "examples": [{"cmd": "set_datum_screen_size", "uid": "F3", "on": true}]
+        }),
         "acknowledge_warnings" => json!({
             "description": "Marks features' warnings as seen (the timeline's acknowledged), or shows them again; lapses when a warning changes. Failed features are refused.",
             "properties": {
@@ -370,8 +600,10 @@ pub(super) fn spec(name: &str) -> Option<Value> {
                 "target": point3("What it looks at, mm"),
                 "up": point3("Its up direction"),
                 "perspective": flag(false, "A perspective view (else orthographic)"),
+                "orthographic_faces": flag(false, "Perspective with Orthographic Faces: orthographic while the view looks along a face direction"),
                 "height": {"type": "number", "exclusiveMinimum": 0, "description": "The height the view shows, mm"},
-                "replace": flag(false, "Replace a view of the same name instead of refusing")
+                "replace": flag(false, "Replace a view of the same name instead of refusing"),
+                "display_state": text("A Display State by its name that the view brings with its camera; left out: the camera alone")
             },
             "required": ["eye", "target", "up", "height"],
             "examples": [{"cmd": "add_named_view", "name": "Front", "eye": [0, -200, 0], "target": [0, 0, 0], "up": [0, 0, 1], "height": 120}]
@@ -434,20 +666,32 @@ pub(super) fn spec(name: &str) -> Option<Value> {
             "examples": [{"cmd": "delete_center_of_mass"}]
         }),
         "set_view_show" => json!({
-            "description": "View > Show of the whole design: shows or hides every origin, construction feature or sketch whatever their own light bulbs say; a kind left out stays as it is.",
+            "description": "View > Show: shows or hides kinds of items whatever their own light bulbs say, in the whole design or, with occurrence, in that occurrence and everything below it (linked components too); a kind left out stays as it is. What an occurrence's kinds hide adds to what the whole design's hide. No light bulb changes; one undo step unless nothing changes.",
             "properties": {
                 "origins": {"type": "boolean", "description": "The design's origin and the joint origins"},
-                "construction": {"type": "boolean", "description": "Construction planes, axes and points"},
-                "sketches": {"type": "boolean", "description": "Sketches"}
+                "construction": {"type": "boolean", "description": "Planes, axes, points and curves together"},
+                "sketches": {"type": "boolean", "description": "Planar and 3D sketches together"},
+                "planes": {"type": "boolean", "description": "Construction planes"},
+                "axes": {"type": "boolean", "description": "Construction axes and coordinate systems"},
+                "points": {"type": "boolean", "description": "Construction points"},
+                "curves": {"type": "boolean", "description": "Intersection Curves and the other curve features"},
+                "planar_sketches": {"type": "boolean", "description": "Planar sketches"},
+                "sketches_3d": {"type": "boolean", "description": "3D sketches"},
+                "surface_bodies": {"type": "boolean", "description": "Surface bodies (also left out of Export's Visible bodies)"},
+                "mesh_bodies": {"type": "boolean", "description": "Mesh bodies (also left out of Export's Visible bodies)"},
+                "joints": {"type": "boolean", "description": "The frames of joints and as-built joints"},
+                "annotations": {"type": "boolean", "description": "The design's annotations; the whole design only"},
+                "occurrence": text("An occurrence by its path from the root (O1/O4), name or uid: the kinds in it and below it; the whole design when left out or empty")
             },
             "required": [],
-            "examples": [{"cmd": "set_view_show", "sketches": false}]
+            "examples": [{"cmd": "set_view_show", "sketches": false},
+                         {"cmd": "set_view_show", "planes": false, "surface_bodies": false, "occurrence": "O1"}]
         }),
         "set_folder_visible" => json!({
-            "description": "The eye of a component's Bodies, Sketches or Construction folder, or of the root's Annotations folder: a hidden folder hides all it holds.",
+            "description": "The eye of a component's Bodies, Sketches or Construction folder, of its origin and joint origins (origins), or of the root's Annotations folder: a hidden folder hides all it holds. The Joints folder (joints) is hidden until shown: shown, it draws the frames of every joint of the component.",
             "properties": {
                 "component": id("The component by uid or name; the root's when left out (the only one with annotations)"),
-                "folder": choice(&["bodies", "sketches", "construction", "annotations"], "The folder"),
+                "folder": choice(&["bodies", "sketches", "construction", "annotations", "origins", "joints"], "The folder"),
                 "visible": {"type": "boolean", "description": "Shown or hidden"}
             },
             "required": ["folder", "visible"],
@@ -461,6 +705,15 @@ pub(super) fn spec(name: &str) -> Option<Value> {
             },
             "required": ["sketch", "shown"],
             "examples": [{"cmd": "set_sketch_dimensions_shown", "sketch": "F1", "shown": true}]
+        }),
+        "set_body_uncut" => json!({
+            "description": "Keeps a body whole in drawings' sections, or lets them cut it.",
+            "properties": {
+                "uid": body("The body"),
+                "uncut": {"type": "boolean", "description": "Left whole or cut"}
+            },
+            "required": ["uid", "uncut"],
+            "examples": [{"cmd": "set_body_uncut", "uid": "F2.b0", "uncut": true}]
         }),
         "set_body_transparent" => json!({
             "description": "Draws a body see-through or opaque.",
@@ -496,30 +749,37 @@ pub(super) fn spec(name: &str) -> Option<Value> {
             "examples": [{"cmd": "rename_group", "name": "Base", "new_name": "Housing"}]
         }),
         "add_analysis" => json!({
-            "description": "Adds a section, print, draft or point cloud deviation analysis, shown (the others hidden); no geometry changes. Result: name.",
+            "description": "Adds a section, print, draft, point cloud deviation, minimum radius, minimum distance, zebra, curvature, isocurve, environment, accessibility or thickness analysis, a curvature comb or a symmetry check, shown (the others hidden), or an interference check, which is never shown (the others left as they are); no geometry changes. Result: name.",
             "properties": {
                 "def": analysis_def(),
-                "name": text("Its name; the next free Section<n>, Print<n>, Draft<n> or Deviation<n> when left out")
+                "name": text("Its name; the next free Section<n>, Print<n>, Draft<n>, Deviation<n>, MinRadius<n>, MinDistance<n>, Zebra<n>, Curvature<n>, Isocurves<n>, Environment<n>, Accessibility<n>, Interference<n>, Thickness<n>, CurvatureComb<n> or Symmetry<n> when left out")
             },
             "required": ["def"],
             "examples": [
                 {"cmd": "add_analysis", "def": {"type": "section", "plane": "xz", "offset": 10}},
                 {"cmd": "add_analysis", "name": "Print1", "def": {"type": "print", "bodies": ["F2.b0"], "overhang": {"angle": 50}}},
-                {"cmd": "add_analysis", "def": {"type": "draft", "bodies": ["F2.b0"], "pull": "xy", "angle": 2}}
+                {"cmd": "add_analysis", "def": {"type": "draft", "bodies": ["F2.b0"], "pull": "xy", "angle": 2}},
+                {"cmd": "add_analysis", "def": {"type": "min_radius", "bodies": ["F2.b0"], "limit": 3}},
+                {"cmd": "add_analysis", "def": {"type": "minimum_distance", "first": [{"body": "F2.b0"}], "second": [{"occurrence": "O1"}], "clearance": 2}},
+                {"cmd": "add_analysis", "def": {"type": "curvature", "bodies": ["F2.b0"], "kind": "mean"}},
+                {"cmd": "add_analysis", "def": {"type": "accessibility", "bodies": ["F2.b0"], "direction": "xy", "tool_radius": 3}},
+                {"cmd": "add_analysis", "def": {"type": "interference", "bodies": ["F2.b0", "F4.b0"]}},
+                {"cmd": "add_analysis", "def": {"type": "thickness", "bodies": ["F2.b0"], "minimum": 1.5, "maximum": 4, "scale": "limits"}},
+                {"cmd": "add_analysis", "def": {"type": "symmetry", "bodies": ["F2.b0"], "mode": "reference", "references": ["yz"], "tolerance": 0.01}}
             ]
         }),
         "edit_analysis" => json!({
-            "description": "Replaces an analysis' definition (section, print or draft).",
+            "description": "Replaces an analysis' definition (any type add_analysis takes).",
             "properties": {
                 "name": analysis(),
                 "def": analysis_def(),
-                "visible": {"type": "boolean", "description": "Shows it (hiding the others) or hides it; as it was when left out"}
+                "visible": {"type": "boolean", "description": "Shows it (hiding the others) or hides it; as it was when left out; an interference check cannot be shown"}
             },
             "required": ["name", "def"],
             "examples": [{"cmd": "edit_analysis", "name": "Section1", "def": {"type": "section", "plane": "xz", "offset": 20, "flip": true}}]
         }),
         "set_analysis_visible" => json!({
-            "description": "Shows an analysis (hiding the others) or hides it.",
+            "description": "Shows an analysis (hiding the others) or hides it; an interference check is never shown.",
             "properties": {
                 "name": analysis(),
                 "visible": {"type": "boolean", "description": "Shown or hidden"}
@@ -551,7 +811,7 @@ pub(super) fn spec(name: &str) -> Option<Value> {
                     "slot": {"type": "integer", "minimum": 0, "description": "The panel's number in it"}
                 }, "required": ["feature", "slot"], "description": "The panel that stays fixed and gives the 2D frame (as the sheet query names panels)"},
                 "x_axis": {"type": "object", "properties": {"type": {"const": "panel_x"}}, "required": ["type"], "additionalProperties": false, "description": "The 2D x axis: the fixed panel's own material x axis"},
-                "reference_side": {"type": "string", "enum": ["front", "back"], "default": "front", "description": "The material side the drawing looks at; back mirrors it"},
+                "reference_side": {"type": "string", "enum": ["front", "back"], "default": "front", "description": "The material side the drawing looks at, from outside the sheet; the other side mirrors it"},
                 "shown": {"type": "boolean", "description": "The view shows the developed solid in place of the body"}
             },
             "required": ["body"],
@@ -725,6 +985,112 @@ pub(super) fn spec(name: &str) -> Option<Value> {
             "properties": {"name": text("The set")},
             "required": ["name"],
             "examples": [{"cmd": "delete_selection_set", "name": "Favourites"}]
+        }),
+        "set_print_orientation" => json!({
+            "description": "Sets how a body lies on the print bed: a planar face of it that goes down, or a direction in the body's own coordinates that points down onto the bed (it needs no face, so it stays where an option of the design changes the body's faces). It replaces the body's print bed face or direction; neither takes it away. The 3MF, STL and OBJ exports on the bed, the print plates and Print Analysis lay the body so. Result: print_orientation (face and faces, or down; error when it cannot be used), null when taken away.",
+            "properties": {
+                "uid": body("The body (a solid or mesh body)"),
+                "face": {"type": "string", "description": "A planar face of the body at the marker by its topological name"},
+                "down": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "A direction (any length) in the body's own coordinates pointing down onto the bed, e.g. [0, 0, 1] to print the body upside down"}
+            },
+            "required": ["uid"],
+            "examples": [{"cmd": "set_print_orientation", "uid": "F2.b0", "down": [0, 0, 1]},
+                         {"cmd": "set_print_orientation", "uid": "F2.b0", "face": "F2:end(r{c1})"},
+                         {"cmd": "set_print_orientation", "uid": "F2.b0"}]
+        }),
+        "set_bend_order" => json!({
+            "description": "Sets the order a sheet-metal body's bends are made in, kept with its Flat Pattern (made with a new one's settings when the body has none): the bends given take the numbers from first on in the order given, the other bends keep their order around them; automatic gives the bends their automatic order again (from the outside of the blank in, then the shorter bend line first). Only bends with a line on the Flat Pattern are numbered; bends removed later are passed over and bends added later follow with the next numbers. The bend table, the flat_pattern query and the Flat Pattern views of drawings list and label the bends with these numbers. Result: bend_order (number and bend, first first).",
+            "properties": {
+                "body": body("The sheet-metal body"),
+                "bends": {"type": "array", "items": {"type": "object", "properties": {
+                    "feature": {"type": "string", "description": "The sheet feature that made the bend (F5)"},
+                    "slot": {"type": "integer", "minimum": 0, "description": "The bend's number in it"}
+                }, "required": ["feature", "slot"]}, "description": "The bends to number, in their new order (as the flat_pattern query names bends)"},
+                "first": {"type": "integer", "minimum": 1, "default": 1, "description": "The number the first bend given takes"},
+                "automatic": {"type": "boolean", "description": "The automatic order again; no bends or first with it"}
+            },
+            "required": ["body"],
+            "examples": [{"cmd": "set_bend_order", "body": "F3.b0", "bends": [{"feature": "F6", "slot": 0}, {"feature": "F4", "slot": 0}]},
+                         {"cmd": "set_bend_order", "body": "F3.b0", "bends": [{"feature": "F7", "slot": 0}], "first": 2},
+                         {"cmd": "set_bend_order", "body": "F3.b0", "automatic": true}]
+        }),
+        "detach_reference" => json!({
+            "description": "Detach a Reference Geometry (reference_faces) or Reference Edges from its sources (mitcad#3200, mitcad#3360): it keeps the body or curve it has now and no longer follows them; one undo step. Result: feature, linked (false), status.",
+            "properties": {
+                "feature": feature_uid("The reference_faces or reference_edges feature, linked and built at the marker")
+            },
+            "required": ["feature"],
+            "examples": [{"cmd": "detach_reference", "feature": "F5"}]
+        }),
+        "link_reference" => json!({
+            "description": "Link a detached Reference Geometry (reference_faces) or Reference Edges to its sources again (mitcad#3200); refused with what to select again when a source cannot be read, the reference then stays detached; one undo step. Result: feature, linked (true), status.",
+            "properties": {
+                "feature": feature_uid("The detached reference_faces or reference_edges feature")
+            },
+            "required": ["feature"],
+            "examples": [{"cmd": "link_reference", "feature": "F5"}]
+        }),
+        "set_selectable" => json!({
+            "description": "Selectable of a body's or a sketch's row (mitcad#3244): whether the view picks the item's geometry in one occurrence; it stays shown as its light bulb says. With neither body nor sketch, a whole occurrence (a component row's Selectable, mitcad#3292): everything it places, the occurrences inside it too, in that occurrence alone. One undo step unless nothing changes.",
+            "properties": {
+                "body": body("The body; or give sketch, or neither for a whole occurrence"),
+                "sketch": feature_uid("The sketch; or give body, or neither for a whole occurrence"),
+                "occurrence": text("The occurrence that places it, by its path from the root (O1/O4); \"\" or left out for the root's; the occurrence itself when neither body nor sketch is given"),
+                "selectable": {"type": "boolean", "description": "Picked in the view or not"}
+            },
+            "required": ["selectable"],
+            "examples": [{"cmd": "set_selectable", "body": "F2.b0", "selectable": false},
+                         {"cmd": "set_selectable", "sketch": "F1", "occurrence": "O1", "selectable": true},
+                         {"cmd": "set_selectable", "occurrence": "O1", "selectable": false}]
+        }),
+        "set_body_grain" => json!({
+            "description": "Sets the way a body's wood grain runs: a direction in the body's own coordinates (the coordinates of the component its shape is modelled in), kept as a unit vector; without along it is cleared and the grain runs along each face's longest side again (or along a Build panel's own Grain). Textures laid along the grain (the woods, plywoods and panels) follow it in the views, the renders and the exports: faces within 60 degrees of it take it, the faces across it show end grain. Nothing is recomputed; one undo step unless nothing changes. Result: grain (the body's own direction), null when cleared.",
+            "properties": {
+                "uid": body("The body"),
+                "along": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "A direction (any length) in the body's own coordinates the grain runs along, e.g. [0, 1, 0]"}
+            },
+            "required": ["uid"],
+            "examples": [{"cmd": "set_body_grain", "uid": "F2.b0", "along": [0, 1, 0]},
+                         {"cmd": "set_body_grain", "uid": "F2.b0"}]
+        }),
+        "set_joint_shown" => json!({
+            "description": "The eye of a joint's or an as-built joint's row (mitcad#4351): its frames drawn in the view, display state the design keeps. Its component's Joints folder shown (set_folder_visible, folder joints) draws every joint of it whatever their own eyes say. One undo step unless nothing changes.",
+            "properties": {
+                "joint": feature_uid("The joint or as-built joint"),
+                "shown": {"type": "boolean", "description": "Drawn or not"}
+            },
+            "required": ["joint", "shown"],
+            "examples": [{"cmd": "set_joint_shown", "joint": "F7", "shown": true}]
+        }),
+        "add_display_state" => json!({
+            "description": "Saves the display as it is now as a Display State in the design: View > Show's kinds (the whole design's and each occurrence's), the folders' eyes, Isolate, the Origin folder and the light bulbs of features, bodies and occurrences. One undo step unless nothing changes. Result: name.",
+            "properties": {
+                "name": text("Its name; the next free DisplayState<n> when left out"),
+                "replace": flag(false, "Replace a state of the same name instead of refusing")
+            },
+            "required": [],
+            "examples": [{"cmd": "add_display_state", "name": "Review"}]
+        }),
+        "apply_display_state" => json!({
+            "description": "Brings a Display State back in one undo step: the display as saved and the saved light bulbs of the items still there; items added after it keep theirs.",
+            "properties": {"name": display_state()},
+            "required": ["name"],
+            "examples": [{"cmd": "apply_display_state", "name": "Review"}]
+        }),
+        "rename_display_state" => json!({
+            "description": "Renames a Display State; the named views that bring it follow.",
+            "properties": {
+                "name": display_state(),
+                "new_name": {"type": "string", "minLength": 1, "description": "Its new name"}
+            },
+            "required": ["name", "new_name"],
+            "examples": [{"cmd": "rename_display_state", "name": "Review", "new_name": "Customer"}]
+        }),
+        "delete_display_state" => json!({
+            "description": "Deletes a Display State; the named views that brought it keep their cameras alone.",
+            "properties": {"name": display_state()},
+            "required": ["name"],
+            "examples": [{"cmd": "delete_display_state", "name": "Review"}]
         }),
         _ => return None,
     };

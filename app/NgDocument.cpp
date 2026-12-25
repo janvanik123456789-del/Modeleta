@@ -10,11 +10,15 @@
 #include <rust/cxx.h>
 
 #include <cmath>
+#include <QElapsedTimer>
 #include <QFileInfo>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QCoreApplication>
+#include <QDir>
+#include <QSaveFile>
 #include <functional>
 #include <QHash>
 #include <QList>
@@ -72,15 +76,31 @@ std::unique_ptr<NgDocument> NgDocument::open(const std::string &path) {
     if (trace) {
         trace(QStringLiteral("open %1").arg(QString::fromStdString(path)));
     }
+    QElapsedTimer clock;   // where the time of opening a file goes, for the log
+    clock.start();
     auto impl = std::make_unique<Impl>();
+    // A drawing file: the model it names is read, with the drawings of the file in place of its own.
+    const bool drawing = is_drawing_file(QString::fromStdString(path));
+    QString model = QString::fromStdString(path);
+    std::string drawings;
+    if (drawing) {
+        QString wrong;
+        if (!read_drawing_file(QString::fromStdString(path), &model, &drawings, &wrong)) {
+            throw KernelError(wrong.toStdString());
+        }
+    }
     try {
-        impl->document = mitcad::load_design(path);
+        impl->document = drawing ? mitcad::load_design_with_drawings(model.toStdString(), drawings) : mitcad::load_design(path);
     } catch (const rust::error &error) {
         // A file that is not there or cannot be read (a part a product links to has been moved): a refusal like any other, not a crash.
         throw KernelError(error.what());
     }
     auto document = std::unique_ptr<NgDocument>(new NgDocument(std::move(impl)));
     document->file_ = path;
+    if (drawing) {
+        document->model_ = model.toStdString();
+    }
+    const qint64 load_ms = clock.restart();
     // A design read from a file holds definitions only: every feature is `pending` and the
     // bodies are not there until the first recompute (the timeline query says so). Without it
     // the tree of a saved part had no bodies and the view nothing to show. A feature that fails
@@ -89,14 +109,19 @@ std::unique_ptr<NgDocument> NgDocument::open(const std::string &path) {
         document->command(R"({"cmd":"recompute"})");
     } catch (const KernelError &) {
     }
+    const qint64 recompute_ms = clock.restart();
     // An assembly shows its parts as their files hold them now (classic CAD loads the parts' documents), not as they were when the
     // assembly was saved: a part saved after it, or changed by itself, comes in as it is.
-    if (is_assembly_file(QString::fromStdString(path))) {
+    if (is_assembly_file(model)) {
         try {
             document->command(R"({"cmd":"update_link"})");
         } catch (const KernelError &) {
             // A part that cannot be read stays as the assembly last saw it (Desk finds a moved file).
         }
+    }
+    const qint64 links_ms = clock.restart();
+    if (trace && load_ms + recompute_ms + links_ms >= 100) {
+        trace(QStringLiteral("opened in %1 ms (read %2, recompute %3, links %4)").arg(load_ms + recompute_ms + links_ms).arg(load_ms).arg(recompute_ms).arg(links_ms));
     }
     // The recompute is not the user's change: a file just opened is not "modified" (no star, no question
     // when it is closed).
@@ -104,15 +129,92 @@ std::unique_ptr<NgDocument> NgDocument::open(const std::string &path) {
         document->command(R"({"cmd":"mark_saved"})");
     } catch (const KernelError &) {
     }
+    document->impl_->document->rebase_model();
+    if (drawing) {
+        document->stamp_model();
+    }
     // The workbench the file's kind names: a product for a product
     // file, Part Design for the part and the plain design file. The
     // file header will say it itself when the kernel carries metadata
     // (NgDocument.hpp, workbench_id).
     document->workbench_ =
-        is_assembly_file(QString::fromStdString(path))
+        is_assembly_file(model)
             ? QStringLiteral("product.assembly")
             : QStringLiteral("part.solid");
     return document;
+}
+
+void NgDocument::stamp_model() {
+    model_stamps_.clear();
+    const QString model = QString::fromStdString(model_);
+    if (model.isEmpty()) {
+        return;
+    }
+    model_stamps_.insert(model, QFileInfo(model).lastModified());
+    try {
+        const QJsonObject answer = QJsonDocument::fromJson(QByteArray::fromStdString(query(R"({"query":"components"})"))).object();
+        for (const QJsonValue &value : answer.value(QStringLiteral("components")).toArray()) {
+            const QString link = value.toObject().value(QStringLiteral("link")).toString();
+            if (!link.isEmpty()) {
+                const QString part = QFileInfo(model).absoluteDir().filePath(link);
+                model_stamps_.insert(part, QFileInfo(part).lastModified());
+            }
+        }
+    } catch (const KernelError &) {
+    }
+}
+
+bool NgDocument::model_stale() const {
+    for (auto it = model_stamps_.cbegin(); it != model_stamps_.cend(); ++it) {
+        if (QFileInfo(it.key()).lastModified() != it.value()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool NgDocument::reload_model(QString *error) {
+    if (model_.empty()) {
+        return true;
+    }
+    // Through a file of its own: the drawings as they are now, unsaved changes too, over the model as it is now.
+    const QString temporary = QDir::temp().filePath(QStringLiteral("modeleta-reload-%1.mldrw").arg(QCoreApplication::applicationPid()));
+    if (!write_drawing_file(temporary, QString::fromStdString(model_), drawings_json(), error)) {
+        return false;
+    }
+    const bool unsaved = modified();
+    bool done = false;
+    try {
+        std::unique_ptr<NgDocument> loaded = open(temporary.toStdString());
+        impl_ = std::move(loaded->impl_);
+        model_stamps_ = loaded->model_stamps_;
+        dirty_ = unsaved;
+        done = true;
+    } catch (const KernelError &failure) {
+        *error = QString::fromStdString(failure.what());
+    }
+    QFile::remove(temporary);
+    return done;
+}
+
+bool NgDocument::attach_model(const QString &model, QString *error) {
+    const std::string file = file_;
+    if (!write_drawing_file(QString::fromStdString(file), model, drawings_json(), error)) {
+        return false;
+    }
+    try {
+        // Read anew and taken over in place: the sheets keep standing on this document.
+        std::unique_ptr<NgDocument> loaded = open(file);
+        impl_ = std::move(loaded->impl_);
+        model_ = loaded->model_;
+        model_stamps_ = loaded->model_stamps_;
+        dirty_ = false;
+        workbench_ = loaded->workbench_;
+    } catch (const KernelError &failure) {
+        *error = QString::fromStdString(failure.what());
+        return false;
+    }
+    return true;
 }
 
 namespace {
@@ -228,6 +330,9 @@ std::unique_ptr<NgDocument> NgDocument::import_cad(const std::string &path, QJso
 }
 
 bool NgDocument::modified() const {
+    if (dirty_) {
+        return true;
+    }
     try {
         const QJsonObject answer = QJsonDocument::fromJson(QByteArray::fromStdString(
                                        const_cast<NgDocument *>(this)->query(R"({"query":"document"})")))
@@ -950,7 +1055,19 @@ std::string NgDocument::save_as(const std::string &path) {
     if (trace) {
         trace(QStringLiteral("save %1").arg(QString::fromStdString(path)));
     }
-    const std::string report = run([&] { return impl_->document->save_design(path, "auto"); });
+    std::string report;
+    if (is_drawing_file(QString::fromStdString(path))) {
+        // Only the drawings are written; a document that was no drawing file keeps naming itself as the model.
+        const QString model = QString::fromStdString(drawing_file() ? model_ : file_);
+        QString wrong;
+        if ((!drawing_file() && model.isEmpty()) || !write_drawing_file(QString::fromStdString(path), model, drawings_json(), &wrong)) {
+            throw KernelError(wrong.isEmpty() ? std::string("save the model before its drawing") : wrong.toStdString());
+        }
+        model_ = model.toStdString();
+    } else {
+        report = run([&] { return impl_->document->save_design(path, "auto"); });
+        model_.clear();
+    }
     file_ = path;
     // The file is what the design is now: it is no longer "modified" (the kernel's save leaves that flag as it was, so the window asked
     // whether to save a design that had just been saved).
@@ -958,7 +1075,55 @@ std::string NgDocument::save_as(const std::string &path) {
         command(R"({"cmd":"mark_saved"})");
     } catch (const KernelError &) {
     }
+    dirty_ = false;
     return report;
+}
+
+bool NgDocument::model_changed() const {
+    return impl_->document->model_changed();
+}
+
+std::string NgDocument::drawings_json() const {
+    return static_cast<std::string>(impl_->document->drawings_json());
+}
+
+int NgDocument::merge_drawings(const std::string &json) {
+    int count = 0;
+    run([&] {
+        count = static_cast<int>(impl_->document->merge_drawings(json));
+        return rust::String();
+    });
+    return count;
+}
+
+bool NgDocument::write_drawing_file(const QString &path, const QString &model, const std::string &drawings, QString *error) {
+    const QJsonDocument list = QJsonDocument::fromJson(QByteArray::fromStdString(drawings));
+    const QJsonObject content{{QStringLiteral("modeleta_drawing"), 1},
+                              {QStringLiteral("model"), model.isEmpty() ? QString() : QDir(QFileInfo(path).absolutePath()).relativeFilePath(model)},
+                              {QStringLiteral("drawings"), list.array()}};
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly) || file.write(QJsonDocument(content).toJson(QJsonDocument::Compact)) < 0 || !file.commit()) {
+        *error = file.errorString();
+        return false;
+    }
+    return true;
+}
+
+bool NgDocument::read_drawing_file(const QString &path, QString *model, std::string *drawings, QString *error) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        *error = file.errorString();
+        return false;
+    }
+    const QJsonObject content = QJsonDocument::fromJson(file.readAll()).object();
+    const QString named = content.value(QStringLiteral("model")).toString();
+    if (content.value(QStringLiteral("modeleta_drawing")).toInt() != 1 || !content.contains(QStringLiteral("model"))) {
+        *error = QCoreApplication::translate("cadcat", "The file is not a drawing.");
+        return false;
+    }
+    *model = named.isEmpty() ? QString() : QDir::cleanPath(QDir(QFileInfo(path).absolutePath()).absoluteFilePath(named));
+    *drawings = QJsonDocument(content.value(QStringLiteral("drawings")).toArray()).toJson(QJsonDocument::Compact).toStdString();
+    return true;
 }
 
 } // namespace cadcat

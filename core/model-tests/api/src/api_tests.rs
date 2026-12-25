@@ -242,17 +242,19 @@ fn commands_build_a_part_and_queries_describe_it() {
         query(&doc, json!({"query": "parameters"}))[2],
         json!({"name": "d3", "expression": "20 mm", "unit": "mm", "value": 20.0, "text": "20 mm",
                "comment": "Extrude1 distance", "kind": "model", "owner": "F2", "dependencies": [], "table_dependencies": [],
-               "favorite": false})
+               "favorite": false, "published": false, "type": "number",
+               "number_text": "20", "shown_expression": "20"})
     );
     assert_eq!(
         query(&doc, json!({"query": "bodies"})),
-        json!([{"uid": "F2.b0", "name": "Body1"}])
+        json!([{"uid": "F2.b0", "name": "Body1", "kind": "solid"}])
     );
     assert_eq!(
         query(&doc, json!({"query": "profiles"})),
-        // In the sketch's outline set (mitcad#2194).
-        json!([{"sketch": "F1", "sketch_name": "Sketch1", "region": REGION, "consumed": true,
-                "outline": true}])
+        // In the sketch's outline set (mitcad#2194); the sketch's component
+        // (mitcad#3642).
+        json!([{"sketch": "F1", "sketch_name": "Sketch1", "component": "C0", "region": REGION,
+                "consumed": true, "outline": true}])
     );
     assert_eq!(
         query(&doc, json!({"query": "feature", "uid": "F2"}))["def"],
@@ -262,7 +264,13 @@ fn commands_build_a_part_and_queries_describe_it() {
     assert_eq!(
         query(&doc, json!({"query": "document"})),
         json!({"features": 2, "marker": 2, "bodies": 1, "undo": "Add Extrude1", "redo": null,
-               "units": {"length": "mm", "angle": "deg"}, "warnings": [], "undo_depth": 3,
+               // The revision Redo brings back (mitcad#4622): none.
+               "redo_revision": null,
+               "units": {"length": "mm", "angle": "deg", "length_display": "decimal",
+                         "sketch_length_decimals": 4,
+                         "sketch_length_decimals_by_unit": {"um": 4, "mm": 4, "cm": 4, "m": 4, "km": 4, "in": 4, "ft": 4, "yd": 4, "mi": 4, "mil": 4},
+                         "sketch_length_trim": false, "sketch_angle_decimals": 4, "sketch_angle_trim": false},
+               "warnings": [], "undo_depth": 3,
                "display": {"origin": false, "isolated": []}, "revision": 3, "modified": true})
     );
 
@@ -367,7 +375,9 @@ fn parameters_take_expressions_and_units() {
         params[3],
         json!({"name": "wall", "expression": "d1 / 20", "unit": "mm", "value": 4.0, "text": "4 mm",
                "comment": "rim", "kind": "user", "owner": null, "dependencies": ["d1"], "table_dependencies": [],
-               "favorite": false, "used_by": ["d3 of the feature Extrude1"]})
+               "favorite": false, "published": false, "type": "number",
+               "used_by": ["d3 of the feature Extrude1"],
+               "number_text": "4", "shown_expression": "d1 / 20"})
     );
     assert_eq!(params[2]["value"], 17.5);
     assert_eq!(params[4]["text"], "15 deg");
@@ -401,7 +411,10 @@ fn parameters_take_expressions_and_units() {
     command(&mut doc, json!({"cmd": "set_units", "length": "in"}));
     assert_eq!(
         query(&doc, json!({"query": "document"}))["units"],
-        json!({"length": "in", "angle": "deg"})
+        json!({"length": "in", "angle": "deg", "length_display": "decimal",
+               "sketch_length_decimals": 4,
+               "sketch_length_decimals_by_unit": {"um": 4, "mm": 4, "cm": 4, "m": 4, "km": 4, "in": 4, "ft": 4, "yd": 4, "mi": 4, "mil": 4},
+               "sketch_length_trim": false, "sketch_angle_decimals": 4, "sketch_angle_trim": false})
     );
     command(
         &mut doc,
@@ -498,6 +511,11 @@ fn parameter_edits_accept_a_single_input_or_only_metadata() {
         assert_eq!(command(&mut doc, cmd)["changed"], json!([]));
         for (field, value) in edit.as_object().unwrap() {
             parameters[0][field] = value.clone();
+        }
+        // The star is published, its own flag (mitcad#2691).
+        if edit.get("favorite").is_some() {
+            parameters[0]["published"] = json!(true);
+            parameters[0]["published_own"] = json!(true);
         }
         assert_eq!(query(&doc, json!({"query": "parameters"})), parameters);
     }
@@ -656,6 +674,24 @@ fn scripts_check_expectations() {
     );
     assert!(failing(json!({"expect": {"bodys": 1}})).contains("unknown field `bodys`"));
     assert!(failing(json!({"cmd": "jump"})).starts_with("steps[0]: invalid command"));
+    // A volume kept for later steps (mitcad#2568): compared only with one
+    // an earlier step of the same script kept, and of a body.
+    assert_eq!(
+        failing(json!({"expect": {"body": "Body1", "volume_kept": "plain"}})),
+        "steps[0]: expected a volume kept as plain by an earlier step"
+    );
+    assert_eq!(
+        failing(json!({"expect": {"keep": "plain"}})),
+        "steps[0]: expected a body to keep or compare the volume of"
+    );
+    assert_eq!(
+        failing(json!({"expect": {"body": "Body2", "keep": "plain"}})),
+        "steps[0]: expected a body Body2"
+    );
+    assert_eq!(
+        failing(json!({"expect": {"body": "Body1", "keep": "plain"}})),
+        "steps[0]: Body1: the geometry kernel does not support mass properties"
+    );
 }
 
 // Sketch mode (U2): the commands of one interactive operation undo at once.

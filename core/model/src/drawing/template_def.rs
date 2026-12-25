@@ -16,8 +16,11 @@
 //! built-in Blank has neither, its views using the whole sheet within its
 //! margins.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use super::annotate_def::{AnnotationType, check_height};
+use super::tables_def::TableSettings;
+use super::text_style::TextStyle;
 use super::{Orientation, P2, Projection, SheetSize, Standard};
 use crate::appearance::ImageData;
 
@@ -78,7 +81,8 @@ pub struct SheetTemplate {
     /// back (Blank: an empty 180 x 36 mm block).
     pub title_block: BlockLayout,
     /// A revision table above the title block, drawn once the drawing has
-    /// a revision.
+    /// a revision; its columns' headings and widths its own or MitCad's
+    /// (mitcad#5159).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision_table: Option<RevisionLayout>,
     /// Whether it draws its frame (mitcad#2325; true when left out, as in
@@ -93,6 +97,79 @@ pub struct SheetTemplate {
     /// put back.)
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub show_title_block: bool,
+    /// Its own named properties with their defaults (mitcad#4505:
+    /// `Checked By`, `Customer`): a field's `{Checked By}` shows the
+    /// sheet's value (Sheet…, the sheet's `title_block.properties`), else
+    /// the default here, else the component's property of that name.
+    /// Left out while there are none, so that older templates read and
+    /// write as before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub properties: Vec<TemplateProperty>,
+    /// The format a new table of each kind starts with on its sheets
+    /// (mitcad#5676: a Bill of Materials', a Hole Table's, a Bend
+    /// Table's), as Save Format to Template kept it from a table. Left
+    /// out while there are none, so that older templates read and write
+    /// as before.
+    #[serde(default, skip_serializing_if = "TableFormats::is_empty")]
+    pub table_formats: TableFormats,
+}
+
+/// A template's own property (mitcad#4505): its name, as a field's braces
+/// write it, and the value it shows while a sheet gives it none.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateProperty {
+    pub name: String,
+    /// Empty: the component's property of that name, as without the
+    /// declaration.
+    #[serde(default, rename = "default", skip_serializing_if = "String::is_empty")]
+    pub default_value: String,
+}
+
+/// The names a title block's field fills in by itself (mitcad#4505: the
+/// user guide's table and the title block editor's Insert Property…), in
+/// the order the list shows them; besides them `param:Name`, a template's
+/// own properties and any property of the component.
+/// `model-api/src/drawing_templates.rs` works their values out.
+pub const TITLE_NAMES: [&str; 19] = [
+    "title",
+    "name",
+    "drawing",
+    "number",
+    "part_number",
+    "description",
+    "author",
+    "date",
+    "scale",
+    "sheet",
+    "sheet_number",
+    "sheets",
+    "size",
+    "units",
+    "projection",
+    "revision",
+    "release",
+    "material",
+    "mass",
+];
+
+/// How a field's label and value sit across its cell (mitcad#4505).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FieldAlign {
+    /// From the cell's left edge, as every field before.
+    #[default]
+    Left,
+    /// In the cell's middle.
+    Center,
+    /// To the cell's right edge.
+    Right,
+}
+
+impl FieldAlign {
+    pub fn is_left(&self) -> bool {
+        *self == Self::Left
+    }
 }
 
 /// A title block in the frame's lower right corner.
@@ -318,6 +395,20 @@ pub struct TemplateField {
     /// wide for the cell is made smaller, then cut.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<f64>,
+    /// The label's height of capitals, mm (2 when left out; mitcad#4505).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_height: Option<f64>,
+    /// Where its label and value sit across the cell (left when left out;
+    /// mitcad#4505).
+    #[serde(default, skip_serializing_if = "FieldAlign::is_left")]
+    pub align: FieldAlign,
+    /// The value's Bold, Italic and Underline (mitcad#5430); Normal when
+    /// left out.
+    #[serde(default, skip_serializing_if = "TextStyle::is_normal")]
+    pub style: TextStyle,
+    /// The label's (mitcad#5430); Normal when left out.
+    #[serde(default, skip_serializing_if = "TextStyle::is_normal")]
+    pub label_style: TextStyle,
 }
 
 /// A revision table.
@@ -327,6 +418,105 @@ pub struct RevisionLayout {
     /// How many of the latest revisions it shows.
     #[serde(default = "default_rows")]
     pub rows: usize,
+    /// Its columns' headings and widths (mitcad#5159): none, or four, for
+    /// the revision's letter, description, date and author in that order
+    /// ([`REVISION_HEADINGS`]). Left out, the table draws MitCad's own
+    /// (REV 12 mm, DESCRIPTION the rest, DATE 24 mm, BY 28 mm), as every
+    /// table before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<RevisionColumn>,
+}
+
+/// A column of a revision table (mitcad#5159).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevisionColumn {
+    /// Its heading, written in the table's header row (none when empty).
+    #[serde(default)]
+    pub heading: String,
+    /// Its width, mm; left out, MitCad's ([`REVISION_WIDTHS`]), and the
+    /// description's then takes what the table's width leaves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<f64>,
+}
+
+/// A revision table's headings when its template gives none: the
+/// revision's letter, description, date and author (mitcad#5159).
+pub const REVISION_HEADINGS: [&str; 4] = ["REV", "DESCRIPTION", "DATE", "BY"];
+/// A revision table's column widths when its template gives none, mm:
+/// the description's (`None`) takes what the others leave of the table's
+/// width (mitcad#5159).
+pub const REVISION_WIDTHS: [Option<f64>; 4] = [Some(12.0), None, Some(24.0), Some(28.0)];
+/// The narrowest a revision table's description is drawn, mm.
+#[doc(hidden)]
+pub const REVISION_MIN_DESCRIPTION: f64 = 10.0;
+
+impl RevisionLayout {
+    /// A table of `rows` with MitCad's columns.
+    pub fn new(rows: usize) -> Self {
+        Self {
+            rows,
+            columns: Vec::new(),
+        }
+    }
+
+    /// Its headings in the order of its columns: its own, else MitCad's.
+    pub fn headings(&self) -> [String; 4] {
+        std::array::from_fn(|i| match self.columns.get(i) {
+            Some(column) => column.heading.clone(),
+            None => REVISION_HEADINGS[i].to_owned(),
+        })
+    }
+
+    /// Its columns' widths as drawn above a title block `width` wide, mm:
+    /// each its own, else MitCad's; a description without a width takes
+    /// what the others leave of the block's width (at least
+    /// [`REVISION_MIN_DESCRIPTION`]).
+    pub fn widths(&self, width: f64) -> [f64; 4] {
+        let given: [Option<f64>; 4] = std::array::from_fn(|i| {
+            self.columns
+                .get(i)
+                .and_then(|c| c.width)
+                .or(REVISION_WIDTHS[i])
+        });
+        let others: f64 = [0, 2, 3].iter().filter_map(|&i| given[i]).sum();
+        let rest = (width - others).max(REVISION_MIN_DESCRIPTION);
+        std::array::from_fn(|i| given[i].unwrap_or(rest))
+    }
+
+    /// Its own width when its description has a width, mm: its columns'
+    /// together, its right edge on the title block's; none while the
+    /// description takes the rest and the table spans the block, as every
+    /// table before.
+    pub fn own_width(&self) -> Option<f64> {
+        self.columns.get(1).and_then(|c| c.width)?;
+        Some(self.widths(0.0).iter().sum())
+    }
+
+    /// Why its rows or columns cannot be, if they cannot.
+    fn check(&self) -> Result<(), String> {
+        if !(1..=50).contains(&self.rows) {
+            return Err("a revision table shows 1 to 50 rows".to_owned());
+        }
+        if !self.columns.is_empty() && self.columns.len() != REVISION_HEADINGS.len() {
+            return Err(
+                "a revision table has four columns: the revision's letter, its description, \
+                 its date and who made it"
+                    .to_owned(),
+            );
+        }
+        if self
+            .columns
+            .iter()
+            .filter_map(|c| c.width)
+            .any(|w| !(w.is_finite() && w > 0.0 && w <= 2000.0))
+        {
+            return Err(
+                "a revision table's column is more than 0 and at most 2000 mm wide".to_owned(),
+            );
+        }
+        Ok(())
+    }
 }
 
 /// A row of a drawing's revision table.
@@ -416,12 +606,34 @@ impl SheetTemplate {
             {
                 return Err(format!("{at}: the field {} has no height", field.text));
             }
+            if let Some(h) = field.label_height
+                && !(h.is_finite() && h > 0.0)
+            {
+                return Err(format!(
+                    "{at}: the label of the field {} has no height",
+                    field.text
+                ));
+            }
         }
-        if let Some(table) = &self.revision_table
-            && !(1..=50).contains(&table.rows)
-        {
-            return Err(format!("{at}: a revision table shows 1 to 50 rows"));
+        for (i, property) in self.properties.iter().enumerate() {
+            property_name_problem(&property.name).map_err(|e| format!("{at}: {e}"))?;
+            if self.properties[..i]
+                .iter()
+                .any(|p| p.name.trim().eq_ignore_ascii_case(property.name.trim()))
+            {
+                return Err(format!(
+                    "{at}: it has two properties named {}",
+                    property.name.trim()
+                ));
+            }
         }
+        if let Some(table) = &self.revision_table {
+            table.check().map_err(|e| format!("{at}: {e}"))?;
+        }
+        // Its tables' formats (mitcad#5676).
+        self.table_formats
+            .check()
+            .map_err(|e| format!("{at}: {e}"))?;
         // Its own sheet size, as a drawing made with it starts.
         if let Some(size) = self.size {
             let (width, height) = size.oriented(Orientation::Landscape);
@@ -455,6 +667,16 @@ impl SheetTemplate {
                 "{at}: its title block and revision table ({} x {high} mm) do not fit in its \
                  frame ({w} x {h} mm) on a {width} x {height} mm sheet",
                 block.width
+            ));
+        }
+        // A table of its own width wider than its block reaches left of
+        // it (mitcad#5159): it must stay in the frame too.
+        if let Some(wide) = self.revision_table.as_ref().and_then(|t| t.own_width())
+            && wide > w + 1e-6
+        {
+            return Err(format!(
+                "{at}: its revision table ({wide} mm wide) does not fit in its frame ({w} mm \
+                 wide) on a {width} x {height} mm sheet"
             ));
         }
         Ok(())
@@ -522,6 +744,15 @@ impl SheetTemplate {
         out
     }
 
+    /// Its own property of this name (mitcad#4505), its case as typed or
+    /// not.
+    pub fn property(&self, name: &str) -> Option<&TemplateProperty> {
+        let name = name.trim();
+        self.properties
+            .iter()
+            .find(|p| p.name.trim().eq_ignore_ascii_case(name))
+    }
+
     /// What a drawing's sheet keeps of it: without its file's format.
     pub fn for_sheet(mut self) -> Self {
         self.format = None;
@@ -536,6 +767,31 @@ impl SheetTemplate {
             Some(library) => format!("{library}:{}", self.id),
         }
     }
+}
+
+/// Why a name cannot be a template's own property or a sheet's value of
+/// one (mitcad#4505), if it cannot: it is empty, holds a brace, is a name
+/// a field fills in by itself ([`TITLE_NAMES`]) or a parameter's
+/// reference (`param:…`).
+pub fn property_name_problem(name: &str) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("a property needs a name".to_owned());
+    }
+    if name.contains(['{', '}']) {
+        return Err(format!("the property name {name} holds a brace"));
+    }
+    if TITLE_NAMES.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+        return Err(format!(
+            "{name} is filled in by itself and cannot be a property of the template"
+        ));
+    }
+    if name.to_ascii_lowercase().starts_with("param:") {
+        return Err(format!(
+            "{name} refers to a parameter and cannot be a property of the template"
+        ));
+    }
+    Ok(())
 }
 
 /// A text with the names in its braces filled in by `value`; a brace that
@@ -569,4 +825,233 @@ pub fn keys(text: &str) -> Vec<String> {
         String::new()
     });
     out
+}
+
+// --- Tables' formats kept in a template (mitcad#5676) ----------------------
+
+/// The format of a table a template keeps for its kind (mitcad#5676):
+/// every setting of a placed table but its place (its columns and their
+/// order, sort, title, each column's width, alignment and header, row
+/// height, header row and style, split, a bill of materials' rows and
+/// grouping, a hole table's tags and origin, its dock when it was docked)
+/// and its letters' height. In a file the table's settings without
+/// `place`, with `height` beside them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableFormat {
+    /// The table's settings; their `place` is not kept (`[0, 0]`).
+    pub settings: TableSettings,
+    /// Its letters' height, paper mm; the drawing's when left out.
+    pub height: Option<f64>,
+}
+
+impl TableFormat {
+    /// The format of a table with these settings and letters' height: its
+    /// place left out, its dock kept.
+    pub fn of(settings: &TableSettings, height: Option<f64>) -> Self {
+        let mut settings = settings.clone();
+        settings.place = [0.0, 0.0];
+        Self { settings, height }
+    }
+
+    /// A new table's settings in this format, placed there (a docked
+    /// format's place is worked out from its dock when the sheet is
+    /// drawn).
+    pub fn placed(&self, place: P2) -> TableSettings {
+        let mut settings = self.settings.clone();
+        settings.place = place;
+        settings
+    }
+
+    /// Why it cannot be a format of a table of this kind, if it cannot.
+    pub fn check(&self, kind: AnnotationType) -> Result<(), String> {
+        match kind {
+            AnnotationType::PartsList => self.settings.check(false)?,
+            AnnotationType::HoleTable => self.settings.check(true)?,
+            AnnotationType::BendTable => self.settings.check_bends()?,
+            _ => return Err(NOT_A_TABLE.to_owned()),
+        }
+        if let Some(height) = self.height {
+            check_height(height)?;
+        }
+        Ok(())
+    }
+}
+
+impl Serialize for TableFormat {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error;
+        let value = serde_json::to_value(&self.settings).map_err(S::Error::custom)?;
+        let serde_json::Value::Object(mut map) = value else {
+            return Err(S::Error::custom("a table's settings are an object"));
+        };
+        map.remove("place");
+        if let Some(height) = self.height {
+            map.insert("height".to_owned(), serde_json::json!(height));
+        }
+        map.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for TableFormat {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let mut map = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        if map.contains_key("place") {
+            return Err(D::Error::custom(
+                "a template's table format has no place: a new table goes where it is placed",
+            ));
+        }
+        let height = match map.remove("height") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => Some(value.as_f64().ok_or_else(|| {
+                D::Error::custom("a table format's letters' height is a number of mm")
+            })?),
+        };
+        map.insert("place".to_owned(), serde_json::json!([0.0, 0.0]));
+        let settings = serde_json::from_value(serde_json::Value::Object(map))
+            .map_err(|e| D::Error::custom(format!("a template's table format: {e}")))?;
+        Ok(Self { settings, height })
+    }
+}
+
+/// What a template's table format is refused for when it names no table.
+const NOT_A_TABLE: &str = "a template keeps the format of a Bill of Materials, a Hole Table or a \
+                           Bend Table only";
+
+/// The table formats of a template (mitcad#5676), one per kind of table:
+/// `parts_list` (a Bill of Materials), `hole_table` and `bend_table`; a
+/// kind left out has none, its new tables starting with MitCad's
+/// defaults. A Custom Table holds cells, not a format, and has none.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableFormats {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts_list: Option<TableFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hole_table: Option<TableFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bend_table: Option<TableFormat>,
+}
+
+impl TableFormats {
+    /// Whether it keeps no format.
+    pub fn is_empty(&self) -> bool {
+        self.parts_list.is_none() && self.hole_table.is_none() && self.bend_table.is_none()
+    }
+
+    /// The format of a table of this kind, if it keeps one.
+    pub fn get(&self, kind: AnnotationType) -> Option<&TableFormat> {
+        match kind {
+            AnnotationType::PartsList => self.parts_list.as_ref(),
+            AnnotationType::HoleTable => self.hole_table.as_ref(),
+            AnnotationType::BendTable => self.bend_table.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Keeps (or, with none, forgets) the format of a table of this kind.
+    pub fn set(&mut self, kind: AnnotationType, format: Option<TableFormat>) -> Result<(), String> {
+        let slot = match kind {
+            AnnotationType::PartsList => &mut self.parts_list,
+            AnnotationType::HoleTable => &mut self.hole_table,
+            AnnotationType::BendTable => &mut self.bend_table,
+            _ => return Err(NOT_A_TABLE.to_owned()),
+        };
+        *slot = format;
+        Ok(())
+    }
+
+    /// The kinds it keeps a format of, in their order.
+    pub fn kinds(&self) -> Vec<AnnotationType> {
+        [
+            AnnotationType::PartsList,
+            AnnotationType::HoleTable,
+            AnnotationType::BendTable,
+        ]
+        .into_iter()
+        .filter(|kind| self.get(*kind).is_some())
+        .collect()
+    }
+
+    /// Why its formats cannot be kept, if they cannot: each is checked as
+    /// a table of its kind.
+    pub fn check(&self) -> Result<(), String> {
+        for kind in self.kinds() {
+            if let Some(format) = self.get(kind) {
+                format
+                    .check(kind)
+                    .map_err(|e| format!("its {} format: {e}", kind.key()))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod table_format_tests {
+    use super::*;
+    use crate::drawing::tables_def::{CellAlign, HeaderRow};
+
+    #[test]
+    fn a_table_format_is_written_without_its_place_and_read_back() {
+        let mut settings = TableSettings::at([250.0, 280.0]);
+        settings.columns = vec!["item".to_owned(), "name".to_owned()];
+        settings.header_row = HeaderRow::Bottom;
+        settings.row_height = Some(8.0);
+        settings
+            .column_formats
+            .entry("name".to_owned())
+            .or_default()
+            .align = CellAlign::Center;
+        let format = TableFormat::of(&settings, Some(5.0));
+        let written = serde_json::to_value(&format).unwrap();
+        assert!(written.get("place").is_none(), "{written}");
+        assert_eq!(written["height"], 5.0);
+        assert_eq!(written["header_row"], "bottom");
+        let back: TableFormat = serde_json::from_value(written).unwrap();
+        assert_eq!(back, format);
+        assert_eq!(back.placed([10.0, 20.0]).place, [10.0, 20.0]);
+        assert_eq!(back.placed([10.0, 20.0]).columns, settings.columns);
+        // A place in a template's format, or a field no table has: refused.
+        let placed = serde_json::from_value::<TableFormat>(serde_json::json!({"place": [1, 2]}));
+        assert!(placed.is_err());
+        let unknown = serde_json::from_value::<TableFormat>(serde_json::json!({"colour": 1}));
+        assert!(unknown.is_err());
+    }
+
+    #[test]
+    fn table_formats_are_checked_per_kind_and_left_out_when_empty() {
+        let mut formats = TableFormats::default();
+        assert!(formats.is_empty());
+        assert_eq!(
+            serde_json::to_value(&formats).unwrap(),
+            serde_json::json!({})
+        );
+        let mut holes = TableSettings::at([0.0, 0.0]);
+        holes.columns = vec!["tag".to_owned(), "size".to_owned()];
+        formats
+            .set(
+                AnnotationType::HoleTable,
+                Some(TableFormat::of(&holes, None)),
+            )
+            .unwrap();
+        assert!(formats.check().is_ok());
+        assert_eq!(formats.kinds(), [AnnotationType::HoleTable]);
+        assert!(formats.get(AnnotationType::PartsList).is_none());
+        // A hole table's columns are no bend table's.
+        formats
+            .set(
+                AnnotationType::BendTable,
+                Some(TableFormat::of(&holes, None)),
+            )
+            .unwrap();
+        let wrong = formats.check().unwrap_err();
+        assert!(wrong.contains("bend_table"), "{wrong}");
+        assert!(
+            formats
+                .set(AnnotationType::Balloon, None)
+                .unwrap_err()
+                .contains("Bill of Materials")
+        );
+    }
 }

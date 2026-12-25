@@ -11,10 +11,15 @@
 //! curves' walls another. The profiles and the curves may be a 3D
 //! sketch's (mitcad#1550): its regions and curves in its sketch plane,
 //! one curve out of the plane failing the feature, naming the sketch
-//! ([`SketchCurves::check_in_plane`]).
+//! ([`SketchCurves::check_in_plane`]); only a surface extrusion along a
+//! direction of its own takes curves out of the plane, each swept along
+//! the direction where it lies (mitcad#2829). A surface Extrude's and
+//! Revolve's curves may be a curve feature's curve too (mitcad#5021,
+//! [`SheetCurves`], [`check_sheet_inputs`]).
 
 use super::extrude::{Operation, ProfileRef, check_profiles};
 use super::path::{self, SketchCurves};
+use super::sheet_curves::SheetCurves;
 use super::{BodyChange, CheckContext, EvalContext, FeatureOutput};
 use crate::kernel::Kernel;
 use crate::profile::SketchFrame;
@@ -25,7 +30,9 @@ pub(crate) const CAPS: &[&str] = &["start", "end", "mid"];
 
 /// Checks the inputs of a surface sweep (`what`: "extrusion"): a new body
 /// or component, profiles or curves of one sketch; without `surface`, no
-/// curves.
+/// curves. `in_space`: a surface extrusion along a direction of its own,
+/// which takes a 3D sketch's curves where they lie, its reference curves
+/// too (mitcad#2856).
 pub(crate) fn check_inputs(
     ctx: &CheckContext<'_>,
     surface: bool,
@@ -33,6 +40,7 @@ pub(crate) fn check_inputs(
     profiles: &[ProfileRef],
     curves: Option<&SketchCurves>,
     what: &str,
+    in_space: bool,
 ) -> Result<(), String> {
     if !surface {
         if curves.is_some() {
@@ -52,11 +60,86 @@ pub(crate) fn check_inputs(
         check_profiles(ctx, profiles)?;
     }
     if let Some(curves) = curves {
-        // A 3D sketch's in its sketch plane too (mitcad#1550).
-        curves.check_in_plane(ctx)?;
+        // A 3D sketch's in its sketch plane too (mitcad#1550); `in_space`
+        // (a surface extrusion along a direction of its own) its reference
+        // curves too, each where its source lies (mitcad#2856).
+        if in_space {
+            curves.check_in_space(ctx)?;
+        } else {
+            curves.check_in_plane(ctx)?;
+        }
         if profiles.first().is_some_and(|p| p.sketch != curves.sketch) {
             return Err("the curves must be of the profiles' sketch".to_owned());
         }
+    }
+    Ok(())
+}
+
+/// [`check_inputs`] of a surface extrusion or revolution, whose curves may
+/// be a curve feature's curve too (mitcad#5021, [`SheetCurves`]): only a
+/// surface one takes it; an extrusion along a `direction` of its own
+/// (`in_space`), as it has no sketch plane; beside profiles of any sketch.
+/// Whether the feature has a curve when the surface is made is the
+/// evaluation's.
+pub(crate) fn check_sheet_inputs(
+    ctx: &CheckContext<'_>,
+    surface: bool,
+    operation: Operation,
+    profiles: &[ProfileRef],
+    curves: Option<&SheetCurves>,
+    what: &str,
+    in_space: bool,
+) -> Result<(), String> {
+    let feature = match curves {
+        None => return check_inputs(ctx, surface, operation, profiles, None, what, in_space),
+        Some(SheetCurves::Sketch(curves)) => {
+            return check_inputs(
+                ctx,
+                surface,
+                operation,
+                profiles,
+                Some(curves),
+                what,
+                in_space,
+            );
+        }
+        Some(SheetCurves::Feature(feature)) => feature,
+    };
+    feature.check(ctx)?;
+    // A closed planar curve feature is no solid profile (mitcad#5021): a
+    // sketch's regions are.
+    if !surface {
+        return Err(crate::notice::said(
+            format!(
+                "a solid {what} takes sketch profiles: a curve feature's curve is turned into a \
+                 surface only; make it a surface, or draw the profile in a sketch"
+            ),
+            format!(
+                "a solid {what} takes profiles, not the curve of {} ({}): only a surface {what} \
+                 sweeps a curve feature's curve",
+                ctx.feature(feature.feature)
+                    .map(|e| e.name.clone())
+                    .unwrap_or_default(),
+                feature.feature
+            ),
+        ));
+    }
+    if !operation.makes_bodies() {
+        return Err(format!("a surface {what} is a new body or a new component"));
+    }
+    if what == "extrusion" && !in_space {
+        return Err(crate::notice::said(
+            "a curve feature's curve lies in no sketch plane: give the direction to extrude it \
+             along",
+            format!(
+                "the surface extrusion of the curve of {} has no direction: a curve feature's \
+                 curve is extruded along a direction of its own",
+                feature.feature
+            ),
+        ));
+    }
+    if !profiles.is_empty() {
+        check_profiles(ctx, profiles)?;
     }
     Ok(())
 }

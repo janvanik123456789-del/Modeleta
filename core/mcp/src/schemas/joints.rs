@@ -8,7 +8,7 @@
 
 use serde_json::{Value, json};
 
-use super::{choice, feature_uid, flag, id, ids, text, value_input};
+use super::{choice, feature_uid, flag, id, ids, object, text, value_input};
 
 /// The commands with a schema here, in the reference's order.
 pub(super) const COMMANDS: &[&str] = &[
@@ -31,7 +31,15 @@ pub(super) const COMMANDS: &[&str] = &[
     "add_contact_set",
     "edit_contact_set",
     "delete_contact_set",
+    // Gear Drive (mitcad#2608).
+    "add_gear_drive",
+    "edit_gear_drive",
 ];
+
+/// A Gear Drive's definition (`gear_drives.rs`).
+fn gear_drive() -> Value {
+    json!({"type": "object", "description": "The drive: type (planetary, gear_train, rack_pinion, bevel_pair), module (mm), face_width (mm), optional pressure_angle and helix_angle (radians) and backlash (mm), contact_set; a planetary set's sun_teeth, planet_teeth, planets, fixed (ring, sun or carrier), sun_bore, planet_bore, rim, carrier_thickness; a gear train's teeth (in order) with compound, stage_gap and bore; a rack and pinion's pinion_teeth, rack_teeth, rack_height and bore; a bevel pair's teeth (two) and shaft_angle. model_reference {\"section\": \"Gear Drive\"}"})
+}
 
 /// A joint's kinds (`JointKind`).
 const KINDS: &[&str] = &[
@@ -68,9 +76,28 @@ fn vec3(description: &str) -> Value {
            "description": format!("{description}: [x, y, z] in mm")})
 }
 
+/// A joint's origin: [`line_origin`] with the optional direction of an
+/// origin on a point (`OriginInput::direction`, mitcad#3185 and
+/// mitcad#5360). The slide's line refuses one (`check_slide_direction`),
+/// so only a joint's own origins take it.
+fn origin(description: &str) -> Value {
+    let mut origin = line_origin(description);
+    origin["properties"]["direction"] = json!({
+        "type": "object",
+        "description": "Only for an origin on a point (a vertex, a sketch point, the origin point or a construction or fixed point): its z axis points along this geometry of the same component, a reference, so the frame turns when that geometry turns. The x axis is then the default for that z; frame_override applies after it",
+        "properties": {
+            "geometry": {"type": ["string", "object"], "description": "Geometry with an axis, named as an origin's geometry is: a straight edge (from its start to its end), a circular edge, a sketch line, an origin, construction or fixed axis, or a cylindrical, conical or toroidal face; a plane, a point or a body is refused"},
+            "reverse": flag(false, "The z axis points the other way")
+        },
+        "required": ["geometry"],
+        "additionalProperties": false
+    });
+    origin
+}
+
 /// A joint origin: geometry of an occurrence, with an optional frame
 /// override.
-fn origin(description: &str) -> Value {
+fn line_origin(description: &str) -> Value {
     json!({
         "type": "object",
         "description": description,
@@ -126,6 +153,13 @@ fn link_side(description: &str) -> Value {
     })
 }
 
+/// A study key's flexible occurrence (mitcad#4955).
+fn key_occurrence() -> Value {
+    text(
+        "A joint of a flexible occurrence's component: that occurrence (uid or name), which the key moves alone; left out: the design's own joint",
+    )
+}
+
 /// A key of a motion study.
 fn key() -> Value {
     json!({
@@ -133,6 +167,7 @@ fn key() -> Value {
         "properties": {
             "joint": joint(),
             "motion": motion("The joint's motion"),
+            "occurrence": key_occurrence(),
             "points": {"type": "array", "items": {"type": "array", "minItems": 2, "maxItems": 2, "prefixItems": [{"type": "number"}, {"type": ["number", "string"]}]},
                        "description": "[step, value] points: the value (mm or radians, or an expression) at that step"}
         },
@@ -160,6 +195,8 @@ pub(super) fn spec(name: &str) -> Option<Value> {
                 "slide_axis": slide_axis(),
                 "a": origin("The first origin (the occurrence that moves)"),
                 "b": origin("The second origin"),
+                "x_offset": value_input("An offset along the joint's x axis as angle turns it"),
+                "y_offset": value_input("An offset along the joint's y axis as angle turns it"),
                 "offset": value_input("An offset along the joint's z axis"),
                 "angle": value_input("An angle about the joint's z axis"),
                 "flip": flag(false, "Flips the joint's z axis"),
@@ -168,7 +205,8 @@ pub(super) fn spec(name: &str) -> Option<Value> {
                 "start": {"type": "object", "description": format!("The motions' values where the joint starts, {MOTION_VALUES} (numbers only)"),
                           "propertyNames": {"enum": MOTIONS}},
                 "name": text("Its name; default the next Joint<n>"),
-                "component": component()
+                "component": component(),
+                "name_by_kind": flag(false, "Without a name: named after its kind (Revolute1) instead of Joint<n>")
             },
             "required": ["kind", "a", "b"],
             "examples": [
@@ -188,7 +226,9 @@ pub(super) fn spec(name: &str) -> Option<Value> {
                 "limits": limits(),
                 "position": position(),
                 "name": text("Its name"),
-                "component": component()
+                "component": component(),
+                "slide_direction": line_origin("A slider's line: a straight edge, a sketch line or an axis whose direction the slide_axis is turned along"),
+                "slide_reverse": flag(false, "Slides the other way along slide_direction")
             },
             "required": ["kind", "a", "b"],
             "examples": [{"cmd": "add_as_built_joint", "kind": "revolute", "a": "Arm:1", "b": "Base:1", "origin": {"occurrence": "Arm:1", "geometry": "z"}}]
@@ -196,7 +236,7 @@ pub(super) fn spec(name: &str) -> Option<Value> {
         "add_rigid_group" => json!({
             "description": "Adds a rigid group: occurrences that move as one. Result: uid, name.",
             "properties": {
-                "occurrences": ids("The occurrences (uids or names), placed in the group's component"),
+                "occurrences": ids("Two or more occurrences (uids or names, or paths from the group's component), each listed once: those placed in it, parts of its Flexible placements (a path through them), or both: members at different levels make a group across levels, joined per level and the levels held to each other"),
                 "name": text("Its name"),
                 "component": component()
             },
@@ -219,9 +259,13 @@ pub(super) fn spec(name: &str) -> Option<Value> {
             "properties": {
                 "occurrence": text("The occurrence: a path from the root (\"O1/O3\", \"Hinge:1/Arm:1\") or a uid or name"),
                 "point": vec3("The point dragged, on the occurrence; its origin when left out"),
-                "target": vec3("Where the point is dragged to")
+                "from": vec3("Where the contact sets are checked from: the last joint_drag answer's reached of the same drag; the point when left out"),
+                "target": vec3("Where the point is dragged to; give target or ray, not both"),
+                "ray": {"type": "object", "description": "The pointer's ray instead of target, in the occurrence's parent's coordinates: the point goes where the joints let it lie nearest the ray",
+                        "properties": {"origin": vec3("A point of the ray"), "direction": vec3("Its direction")},
+                        "required": ["origin", "direction"], "additionalProperties": false}
             },
-            "required": ["occurrence", "target"],
+            "required": ["occurrence"],
             "examples": [{"cmd": "drag_occurrence", "occurrence": "Arm:1", "point": [50, 0, 0], "target": [40, 30, 0]}]
         }),
         "add_constraint_set" => json!({
@@ -249,7 +293,8 @@ pub(super) fn spec(name: &str) -> Option<Value> {
                 "offset": value_input("b's value where a's is zero"),
                 "as_built": {"type": "boolean", "description": "Without an offset: keep the joints where they are (the default for every coupling but a cam)"},
                 "name": text("Its name"),
-                "component": component()
+                "component": component(),
+                "name_by_kind": flag(false, "Without a name: named after its type (Gears1, RackPinion1, Screw1, Ratio1, Cam1) instead of MotionLink<n>")
             },
             "required": ["a", "b", "coupling"],
             "examples": [{"cmd": "add_motion_link", "a": {"joint": "Revolute1", "motion": "rz"}, "b": {"joint": "Slider1", "motion": "tz"}, "coupling": {"type": "ratio", "ratio": 2}}]
@@ -269,14 +314,16 @@ pub(super) fn spec(name: &str) -> Option<Value> {
                 "first": pair_part("gear"),
                 "second": pair_part("gear"),
                 "component": component(),
-                "names": names()
+                "names": names(),
+                "mesh_angle": value_input("A crown gear pair's (the first a crown gear): the direction of its pinion along the crown's radius, the gear_pair candidate's mesh_angle")
             },
             "required": ["first", "second"],
             "examples": [{"cmd": "add_gear_pair",
                           "first": {"kind": "spur", "module": 1, "teeth": 20, "face_width": 8, "operation": "new_body"},
                           "second": {"kind": "spur", "module": 1, "teeth": 40, "face_width": 8, "operation": "new_body"},
                           "names": ["Pinion", "Wheel"]}],
-            "restrictions": ["The second gear must not have a mesh_with of its own: it gets the first's."]
+            "restrictions": ["The second gear must not have a mesh_with of its own: it gets the first's.",
+                             "mesh_angle only when the first is a crown gear; its pinion then has no at of its own."]
         }),
         "add_belt_drive" => json!({
             "description": "Adds two pulleys in one undo step; when either is refused, neither. Result: uids, names.",
@@ -284,12 +331,14 @@ pub(super) fn spec(name: &str) -> Option<Value> {
                 "first": pair_part("pulley"),
                 "second": pair_part("pulley"),
                 "component": component(),
-                "names": names()
+                "names": names(),
+                "mesh_angle": value_input("Not for pulleys (refused): a crown gear pair's field, shared with add_gear_pair")
             },
             "required": ["first", "second"],
             "examples": [{"cmd": "add_belt_drive",
                           "first": {"kind": "toothed", "profile": "gt2_2mm", "teeth": 20, "belt_width": 6, "operation": "new_body"},
-                          "second": {"kind": "toothed", "profile": "gt2_2mm", "teeth": 40, "belt_width": 6, "center": [60, 0], "operation": "new_body"}}]
+                          "second": {"kind": "toothed", "profile": "gt2_2mm", "teeth": 40, "belt_width": 6, "center": [60, 0], "operation": "new_body"}}],
+            "restrictions": ["mesh_angle is refused: a belt drive's pulleys take no mesh angle."]
         }),
         "add_motion_study" => json!({
             "description": "Adds a motion study: joints' motions keyed at steps. Result: name.",
@@ -320,11 +369,12 @@ pub(super) fn spec(name: &str) -> Option<Value> {
             "examples": [{"cmd": "delete_motion_study", "name": "Swing"}]
         }),
         "set_study_key" => json!({
-            "description": "Keys a joint's motion at a step of a study (Add Key). Result: joint, motion, step, value.",
+            "description": "Keys a joint's motion at a step of a study (Add Key). Result: joint, motion, step, value; occurrence for a flexible occurrence's key.",
             "properties": {
                 "study": study(),
                 "joint": joint(),
                 "motion": motion("The joint's motion"),
+                "occurrence": key_occurrence(),
                 "step": {"type": "number", "description": "The step"},
                 "value": value_input("The value; where the joint is when left out")
             },
@@ -337,6 +387,7 @@ pub(super) fn spec(name: &str) -> Option<Value> {
                 "study": study(),
                 "joint": joint(),
                 "motion": motion("The joint's motion"),
+                "occurrence": key_occurrence(),
                 "step": {"type": "number", "description": "The step; every key of the motion when left out"}
             },
             "required": ["study", "joint", "motion"],
@@ -354,7 +405,7 @@ pub(super) fn spec(name: &str) -> Option<Value> {
         "add_contact_set" => json!({
             "description": "Adds a contact set: occurrences whose bodies stop each other's motion. Result: name.",
             "properties": {
-                "name": text("Its name, unique; default the next Contact Set <n>"),
+                "name": text("Its name, unique; default the next Contact<n> (Contact1, Contact2, ...)"),
                 "occurrences": ids("Its occurrences (paths of uids or names)"),
                 "suppressed": flag(false, "Suppressed")
             },
@@ -377,6 +428,30 @@ pub(super) fn spec(name: &str) -> Option<Value> {
             "properties": {"name": id("The contact set by its name")},
             "required": ["name"],
             "examples": [{"cmd": "delete_contact_set", "name": "Stops"}]
+        }),
+        // Gear Drive (mitcad#2608).
+        "add_gear_drive" => json!({
+            "description": "Adds a gear drive in one undo step: a component of its own holding each moving member (gears, a planetary set's carrier) as a component on a revolute joint (a rack on a slider, the fixed member on a rigid joint), with motion links that keep the teeth in mesh. Result: component, occurrence, name, members, joints, links, input (the joint to drive), contact_set, made, values.",
+            "properties": {
+                "drive": gear_drive(),
+                "name": text("The drive's component; default after its type"),
+                "transform": object("Where the drive goes in the active component, as create_component takes it")
+            },
+            "required": ["drive"],
+            "examples": [{"cmd": "add_gear_drive",
+                          "drive": {"type": "planetary", "module": 1, "face_width": 8, "sun_teeth": 18,
+                                    "planet_teeth": 30, "planets": 3}}]
+        }),
+        "edit_gear_drive" => json!({
+            "description": "Makes a gear drive again from a changed definition, in one undo step; its component and occurrence stay. Refused while other features use its members. Result: as add_gear_drive.",
+            "properties": {
+                "component": id("The drive's component, or one of its members, by uid or name"),
+                "drive": gear_drive()
+            },
+            "required": ["component", "drive"],
+            "examples": [{"cmd": "edit_gear_drive", "component": "Planetary Drive",
+                          "drive": {"type": "planetary", "module": 1, "face_width": 8, "sun_teeth": 24,
+                                    "planet_teeth": 30, "planets": 3}}]
         }),
         _ => return None,
     };

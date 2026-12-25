@@ -3,7 +3,7 @@
 //! the `place_frame`, `gear_pair`, `belt_drive` and `belt_check` queries
 //! and the `add_gear_pair` and `add_belt_drive` commands. The arithmetic is
 //! `features/drives.rs`, the placement `features/place_at.rs`. See
-//! `commands.md`, "Placement by picked geometry".
+//! `reference/holes-machine-elements.md`, "Placement by picked geometry".
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -13,8 +13,10 @@ use super::dispatch::named_enum;
 use super::prelude::*;
 use mitcad_model::Document;
 use mitcad_model::expr::Expr;
-use mitcad_model::features::drives::{self, BeltDriveOptions, Catalogue, Fit, GearPairOptions};
-use mitcad_model::features::gear::{GearDef, GearKind, MeshWith};
+use mitcad_model::features::drives::{
+    self, BeltDriveOptions, Catalogue, CrownPairOptions, Fit, GearPairOptions,
+};
+use mitcad_model::features::gear::{GearDef, GearKind, MeshWith, ToothForm};
 use mitcad_model::features::pulley::{self, PulleyDef};
 use mitcad_model::features::pulley_profile::BeltProfile;
 use mitcad_model::features::{FeatureDef, PlaceAt, Placed, Seat, ValueInput};
@@ -92,6 +94,13 @@ pub(super) struct GearPairQuery {
     max_helix_angle: Option<f64>,
     #[serde(default)]
     limit: Option<usize>,
+    /// Cycloidal teeth (mitcad#2607); involute without it.
+    #[serde(default)]
+    tooth_form: ToothForm,
+    /// A crown pair's crown gear's teeth's length along its radius
+    /// (mitcad#2607; 10 mm without it).
+    #[serde(default)]
+    face_width: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -145,6 +154,10 @@ pub(crate) struct PairCommand<T> {
     component: Option<String>,
     #[serde(default)]
     names: Option<[String; 2]>,
+    /// A crown pair's (mitcad#2607): the direction of the pinion meshing
+    /// the crown gear, its `mesh_with.angle`.
+    #[serde(default)]
+    mesh_angle: Option<ValueInput>,
 }
 
 named_enum! {
@@ -195,6 +208,16 @@ impl<K: Kernel> DrivesOps<K> for Document<K> {
     }
 
     fn gear_pair_json(&self, query: &GearPairQuery) -> Result<Value, ApiError> {
+        // A crown gear and its pinion on axes that cross (mitcad#2607).
+        if query.kind == Some(GearKind::Crown) {
+            return self.crown_pair_json(query);
+        }
+        if query.face_width.is_some() {
+            return Err(ApiError(
+                "face_width is a crown gear pair's: the length of the crown gear's teeth along its radius"
+                    .to_owned(),
+            ));
+        }
         let apart = self.axes_apart(&query.first, &query.second)?;
         let distance = apart.distance;
         let defaults = GearPairOptions::default();
@@ -209,6 +232,48 @@ impl<K: Kernel> DrivesOps<K> for Document<K> {
                 )));
             }
         };
+        // Spherical involute teeth are a bevel gear's (mitcad#2607).
+        if query.tooth_form == ToothForm::SphericalInvolute {
+            return Err(ApiError(
+                "spherical involute teeth are for bevel gears: a gear pair is spur or helical"
+                    .to_owned(),
+            ));
+        }
+        // Cycloidal pairs (mitcad#2607): their rolling circles shape the
+        // teeth, not a pressure angle.
+        let cycloid = query.tooth_form == ToothForm::Cycloid;
+        if cycloid && query.pressure_angle.is_some() {
+            return Err(ApiError(
+                "a pair with cycloidal teeth has no pressure angle".to_owned(),
+            ));
+        }
+        if cycloid && query.max_profile_shift.is_some() {
+            return Err(ApiError(
+                "a pair with cycloidal teeth has no profile shift".to_owned(),
+            ));
+        }
+        // A lantern gear and its driver (mitcad#2607): straight teeth of
+        // an exact fit, shaped by the pins.
+        let lantern = query.tooth_form == ToothForm::Lantern;
+        if lantern {
+            if query.kind == Some(GearKind::Helical) {
+                return Err(ApiError(
+                    "a lantern gear and its driver have straight teeth: they are not helical"
+                        .to_owned(),
+                ));
+            }
+            if query.pressure_angle.is_some() || query.max_profile_shift.is_some() {
+                return Err(ApiError(
+                    "a lantern gear and its driver have no pressure angle and no profile shift: the pins shape the teeth"
+                        .to_owned(),
+                ));
+            }
+        }
+        let (spur, helical) = if lantern {
+            (true, false)
+        } else {
+            (spur, helical)
+        };
         let options = GearPairOptions {
             ratio: query.ratio,
             spur,
@@ -218,12 +283,21 @@ impl<K: Kernel> DrivesOps<K> for Document<K> {
                 .modules
                 .map_or(defaults.modules, |[low, high]| (low, high)),
             second_series: query.second_series,
-            min_teeth: or(query.min_teeth, defaults.min_teeth),
+            min_teeth: or(
+                query.min_teeth,
+                if lantern {
+                    drives::LANTERN_MIN_TEETH
+                } else {
+                    defaults.min_teeth
+                },
+            ),
             max_teeth: or(query.max_teeth, defaults.max_teeth),
             ratio_tolerance: or(query.ratio_tolerance, defaults.ratio_tolerance),
             max_profile_shift: or(query.max_profile_shift, defaults.max_profile_shift),
             max_helix_angle: or(query.max_helix_angle, defaults.max_helix_angle),
             limit: query.limit.unwrap_or(defaults.limit),
+            cycloid,
+            lantern,
         };
         let pairs = drives::gear_pairs(distance, &options).map_err(ApiError)?;
         let candidates: Vec<Value> = pairs
@@ -239,8 +313,23 @@ impl<K: Kernel> DrivesOps<K> for Document<K> {
                         "kind": kind,
                         "module": pair.module,
                         "teeth": pair.teeth[i],
-                        "pressure_angle": options.pressure_angle,
                     });
+                    // The lantern gear (the fewer teeth) and its driver.
+                    if lantern {
+                        let pins = drives::lantern_index(pair.teeth);
+                        if i == pins {
+                            gear["kind"] = json!(GearKind::Lantern);
+                        } else {
+                            gear["tooth_form"] = json!(ToothForm::Lantern);
+                            gear["mate_teeth"] = json!(pair.teeth[pins]);
+                        }
+                        return gear;
+                    }
+                    if cycloid {
+                        gear["tooth_form"] = json!(ToothForm::Cycloid);
+                    } else {
+                        gear["pressure_angle"] = json!(options.pressure_angle);
+                    }
                     // A shift of a fit's own or one that frees an undercut.
                     if pair.profile_shift[i] != 0.0 {
                         gear["profile_shift"] = json!(pair.profile_shift[i]);
@@ -429,10 +518,19 @@ impl<K: Kernel> DrivesOps<K> for Document<K> {
                     mut second,
                     component,
                     names,
+                    mesh_angle,
                 } = *pair;
                 if second.mesh_with.is_some() {
                     return Err(ApiError(
                         "the second gear of a pair meshes with the first: leave out its mesh_with"
+                            .to_owned(),
+                    ));
+                }
+                // A crown pair's pinion lies along the crown's radius in
+                // the direction of its mesh angle (mitcad#2607).
+                if mesh_angle.is_some() && first.kind != GearKind::Crown {
+                    return Err(ApiError(
+                        "only a crown gear's pinion takes a mesh angle: the second gear of another pair is placed on its axis"
                             .to_owned(),
                     ));
                 }
@@ -442,7 +540,7 @@ impl<K: Kernel> DrivesOps<K> for Document<K> {
                     move |uid| {
                         second.mesh_with = Some(MeshWith {
                             gear: uid,
-                            angle: None,
+                            angle: mesh_angle,
                             position: None,
                             toward: None,
                         });
@@ -458,7 +556,13 @@ impl<K: Kernel> DrivesOps<K> for Document<K> {
                     second,
                     component,
                     names,
+                    mesh_angle,
                 } = *pair;
+                if mesh_angle.is_some() {
+                    return Err(ApiError(
+                        "a belt drive's pulleys take no mesh angle".to_owned(),
+                    ));
+                }
                 self.add_pair(
                     "Add Belt Drive",
                     FeatureDef::Pulley(first),
@@ -489,6 +593,11 @@ trait DrivesLocal<K: Kernel> {
 
     /// How two places' parallel axes lie (see [`Apart`]).
     fn axes_apart(&self, first: &PairPlace, second: &PairPlace) -> Result<Apart, ApiError>;
+
+    /// The `gear_pair` query's crown pairs (mitcad#2607): the crown gear on
+    /// the first axis, its spur pinion on the second, crossing it at 90
+    /// degrees.
+    fn crown_pair_json(&self, query: &GearPairQuery) -> Result<Value, ApiError>;
 
     /// A built pulley's axis: its mount frame `bore` (origin and axis).
     fn pulley_axis(&self, uid: FeatureUid) -> Result<([f64; 3], [f64; 3]), ApiError>;
@@ -552,6 +661,83 @@ impl<K: Kernel> DrivesLocal<K> for Document<K> {
         let a = self.pair_frame(first, "first")?;
         let b = self.pair_frame(second, "second")?;
         axes_distance(&a, &b)
+    }
+
+    fn crown_pair_json(&self, query: &GearPairQuery) -> Result<Value, ApiError> {
+        if query.tooth_form != ToothForm::Involute {
+            return Err(ApiError(
+                "a crown gear and its pinion have involute teeth: leave out the tooth form"
+                    .to_owned(),
+            ));
+        }
+        if query.max_profile_shift.is_some() || query.max_helix_angle.is_some() {
+            return Err(ApiError(
+                "a crown gear's pinion has straight teeth without a profile shift".to_owned(),
+            ));
+        }
+        if matches!(query.second, PairPlace::Seat(_)) {
+            return Err(ApiError(
+                "a crown gear's pinion is placed by its mesh: pick its axis in the active component"
+                    .to_owned(),
+            ));
+        }
+        let crown = self.pair_frame(&query.first, "first")?;
+        let pinion = self.pair_frame(&query.second, "second")?;
+        let (height, angle) = axes_crossing(&crown, &pinion)?;
+        let defaults = CrownPairOptions::default();
+        let options = CrownPairOptions {
+            ratio: query.ratio,
+            pressure_angle: or(query.pressure_angle, defaults.pressure_angle),
+            modules: query
+                .modules
+                .map_or(defaults.modules, |[low, high]| (low, high)),
+            second_series: query.second_series,
+            min_teeth: or(query.min_teeth, defaults.min_teeth),
+            max_teeth: or(query.max_teeth, defaults.max_teeth),
+            ratio_tolerance: or(query.ratio_tolerance, defaults.ratio_tolerance),
+            face_width: or(query.face_width, defaults.face_width),
+            limit: query.limit.unwrap_or(defaults.limit),
+        };
+        let pairs = drives::crown_pairs(height, &options).map_err(ApiError)?;
+        let candidates: Vec<Value> = pairs
+            .iter()
+            .map(|pair| {
+                let m = pair.module;
+                json!({
+                    "module": m,
+                    "teeth": pair.teeth,
+                    "ratio": pair.ratio,
+                    "ratio_deviation": pair.ratio_deviation,
+                    "fit": Fit::Exact,
+                    "undercut": [false, pair.undercut],
+                    "corrected": false,
+                    "rim": pair.rim,
+                    "max_face_width": pair.max_face_width,
+                    "mesh_angle": angle,
+                    "first": {
+                        "kind": GearKind::Crown,
+                        "module": m,
+                        "teeth": pair.teeth[0],
+                        "mate_teeth": pair.teeth[1],
+                        "rim": pair.rim,
+                        "face_width": options.face_width,
+                        "pressure_angle": options.pressure_angle,
+                    },
+                    "second": {
+                        "kind": GearKind::Spur,
+                        "module": m,
+                        "teeth": pair.teeth[1],
+                        "face_width": options.face_width + 2.0 * m,
+                        "pressure_angle": options.pressure_angle,
+                    },
+                })
+            })
+            .collect();
+        Ok(json!({
+            "pinion_axis_height": height,
+            "mesh_angle": angle,
+            "candidates": candidates,
+        }))
     }
 
     fn pulley_axis(&self, uid: FeatureUid) -> Result<([f64; 3], [f64; 3]), ApiError> {
@@ -630,6 +816,43 @@ fn axes_distance(a: &SketchFrame, b: &SketchFrame) -> Result<Apart, ApiError> {
     })
 }
 
+/// Where a crown gear's pinion's axis (the frame `b`'s) crosses the crown
+/// gear's (`a`'s) at 90 degrees (mitcad#2607): the crossing's height above
+/// the crown's back along its axis, and the direction from the crown's
+/// axis along the pinion's (towards `b`'s origin, along `b`'s axis where
+/// that is the crossing) from `a`'s x axis about its axis.
+fn axes_crossing(a: &SketchFrame, b: &SketchFrame) -> Result<(f64, f64), ApiError> {
+    let n = a.normal();
+    let m = b.normal();
+    if dot(n, m).abs() > 1.0e-6 {
+        return Err(ApiError(
+            "a crown gear's pinion's axis must be square to the crown gear's axis".to_owned(),
+        ));
+    }
+    // The nearest points of the two lines: square axes, so each is the
+    // other's origin projected.
+    let d = sub(b.origin, a.origin);
+    let height = dot(d, n);
+    let crossing = mitcad_vec3::add_scaled(a.origin, n, height);
+    let along = dot(sub(crossing, b.origin), m);
+    let gap = norm(sub(mitcad_vec3::add_scaled(b.origin, m, along), crossing));
+    if gap > 1.0e-3 {
+        return Err(ApiError(
+            "the axes do not meet: a crown gear's pinion's axis must cross the crown gear's axis"
+                .to_owned(),
+        ));
+    }
+    if height <= 1.0e-9 {
+        return Err(ApiError(
+            "the pinion's axis lies behind the crown gear's back: pick the crown gear's axis so that it points towards the pinion"
+                .to_owned(),
+        ));
+    }
+    let out = sub(b.origin, crossing);
+    let e = if norm(out) > 1.0e-9 { out } else { m };
+    Ok((height, dot(e, a.y_axis).atan2(dot(e, a.x_axis))))
+}
+
 /// The warning of a pair: the second axis pointing the opposite way
 /// (mitcad#749: each part is built from its placement along its own axis,
 /// so the offset along the axes would be measured from the wrong end and
@@ -694,6 +917,101 @@ mod tests {
 
     fn command(doc: &mut Document<MockKernel>, value: Value) -> Value {
         serde_json::from_str(&doc.command(&value.to_string()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn cycloid_gear_pairs_fit_exactly_or_by_a_helix() {
+        let doc = Document::new(MockKernel::default());
+        let result = query(
+            &doc,
+            json!({"query": "gear_pair", "ratio": 3, "tooth_form": "cycloid",
+                   "first": {"face": "xy", "offset1": 0, "offset2": 0},
+                   "second": {"face": "xy", "offset1": 40, "offset2": 0}}),
+        )
+        .unwrap();
+        let candidates = result["candidates"].as_array().unwrap();
+        assert!(!candidates.is_empty(), "{result}");
+        // No profile shifts: the exact pairs, the fewest teeth first (16
+        // and 48 of 1.25 mm), then helix fits.
+        for c in candidates {
+            assert_ne!(c["fit"], json!("profile_shift"), "{c}");
+            assert!(c.get("profile_shift").is_none(), "{c}");
+            assert_eq!(c["first"]["tooth_form"], json!("cycloid"), "{c}");
+            assert!(c["first"].get("pressure_angle").is_none(), "{c}");
+        }
+        let first = &candidates[0];
+        assert_eq!(first["fit"], json!("exact"), "{result}");
+        assert_eq!(first["teeth"], json!([16.0, 48.0]), "{result}");
+        assert_eq!(first["module"], json!(1.25), "{result}");
+        // A pressure angle means nothing to them.
+        let error = query(
+            &doc,
+            json!({"query": "gear_pair", "ratio": 3, "tooth_form": "cycloid", "pressure_angle": 0.3,
+                   "first": {"axis": "z"},
+                   "second": {"face": "xy", "offset1": 40, "offset2": 0}}),
+        )
+        .unwrap_err();
+        assert!(error.contains("no pressure angle"), "{error}");
+    }
+
+    /// Lantern pairs (mitcad#2607): the fewer teeth the lantern gear's
+    /// pins, the other its driver; made by `add_gear_pair` in mesh.
+    #[test]
+    fn lantern_gear_pairs_fit_exactly_and_mesh() {
+        let mut doc = Document::new(MockKernel::default());
+        let result = query(
+            &doc,
+            json!({"query": "gear_pair", "ratio": 4, "tooth_form": "lantern",
+                   "first": {"face": "xy", "offset1": 0, "offset2": 0},
+                   "second": {"face": "xy", "offset1": 40, "offset2": 0}}),
+        )
+        .unwrap();
+        let candidates = result["candidates"].as_array().unwrap();
+        assert!(!candidates.is_empty(), "{result}");
+        for c in candidates {
+            assert_eq!(c["fit"], json!("exact"), "{c}");
+            assert_eq!(c["first"]["kind"], json!("lantern"), "{c}");
+            assert_eq!(c["second"]["tooth_form"], json!("lantern"), "{c}");
+            assert_eq!(c["second"]["mate_teeth"], c["first"]["teeth"], "{c}");
+            assert!(c["second"].get("pressure_angle").is_none(), "{c}");
+        }
+        // The fewest teeth first: a lantern of 8 pins and a driver of 32
+        // teeth of 2 mm.
+        let first = &candidates[0];
+        assert_eq!(first["teeth"], json!([8.0, 32.0]), "{result}");
+        assert_eq!(first["module"], json!(2.0), "{result}");
+        // Made as a pair: the driver meshes with the lantern gear.
+        let part = |gear: &Value, x: f64| {
+            let mut gear = gear.clone();
+            gear["face_width"] = json!(10);
+            gear["operation"] = json!("new_body");
+            gear["at"] = json!({"face": "xy", "offset1": x, "offset2": 0});
+            gear
+        };
+        let made = command(
+            &mut doc,
+            json!({"cmd": "add_gear_pair", "first": part(&first["first"], 0.0),
+                   "second": part(&first["second"], 40.0)}),
+        );
+        let second: mitcad_model::ids::FeatureUid =
+            serde_json::from_value(made["uids"][1].clone()).unwrap();
+        assert!(doc.status(second).is_some_and(|s| s.is_ok()), "{made}");
+        assert!(
+            doc.warnings(second).is_empty(),
+            "{:?}",
+            doc.warnings(second)
+        );
+        // Helical teeth and a pressure angle mean nothing to them.
+        for extra in [json!({"kind": "helical"}), json!({"pressure_angle": 0.3})] {
+            let mut asked = json!({"query": "gear_pair", "ratio": 4, "tooth_form": "lantern",
+                                   "first": {"axis": "z"},
+                                   "second": {"face": "xy", "offset1": 40, "offset2": 0}});
+            for (key, value) in extra.as_object().unwrap() {
+                asked[key] = value.clone();
+            }
+            let error = query(&doc, asked).unwrap_err();
+            assert!(error.contains("lantern gear and its driver"), "{error}");
+        }
     }
 
     #[test]
@@ -1011,5 +1329,85 @@ mod tests {
         )
         .unwrap();
         assert!(values.get("error").is_none(), "{values}");
+    }
+
+    /// Crown pairs (mitcad#2607): the crown gear on the first axis, its
+    /// pinion's axis crossing it at 90 degrees 30 mm above the crown's back.
+    #[test]
+    fn crown_gear_pairs_fit_axes_that_cross() {
+        let mut doc = Document::new(MockKernel::default());
+        let asked = json!({"query": "gear_pair", "ratio": 0.5, "kind": "crown", "face_width": 6,
+                           "first": {"axis": "z", "offset": -30},
+                           "second": {"axis": "x"}});
+        let result = query(&doc, asked.clone()).unwrap();
+        assert!(
+            (result["pinion_axis_height"].as_f64().unwrap() - 30.0).abs() < 1.0e-9,
+            "{result}"
+        );
+        let candidates = result["candidates"].as_array().unwrap();
+        assert!(!candidates.is_empty(), "{result}");
+        for c in candidates {
+            let m = c["module"].as_f64().unwrap();
+            let teeth = c["teeth"].as_array().unwrap();
+            let (crown, pinion) = (teeth[0].as_f64().unwrap(), teeth[1].as_f64().unwrap());
+            assert_eq!(c["first"]["kind"], json!("crown"), "{c}");
+            assert_eq!(c["first"]["mate_teeth"], json!(pinion), "{c}");
+            assert_eq!(c["second"]["kind"], json!("spur"), "{c}");
+            assert_eq!(c["fit"], json!("exact"), "{c}");
+            let rim = c["rim"].as_f64().unwrap();
+            assert!(
+                (rim + 1.25 * m + m * pinion / 2.0 - 30.0).abs() < 1.0e-9,
+                "{c}"
+            );
+            assert!(crown > pinion, "{c}");
+            assert!(c["mesh_angle"].as_f64().unwrap().is_finite(), "{c}");
+        }
+        // Made as a pair: the crown gear on its axis, the pinion placed by
+        // the mesh along the crown's radius towards the second axis.
+        let best = &candidates[0];
+        let mut first = best["first"].clone();
+        first["operation"] = json!("new_body");
+        first["at"] = json!({"axis": "z", "offset": -30});
+        let mut second = best["second"].clone();
+        second["operation"] = json!("new_body");
+        let made = command(
+            &mut doc,
+            json!({"cmd": "add_gear_pair", "first": first, "second": second,
+                   "mesh_angle": best["mesh_angle"]}),
+        );
+        for uid in made["uids"].as_array().unwrap() {
+            let uid: mitcad_model::ids::FeatureUid = serde_json::from_value(uid.clone()).unwrap();
+            assert!(doc.status(uid).is_some_and(|s| s.is_ok()), "{made}");
+        }
+        // Axes that are not square, that do not meet, the crown gear's
+        // teeth fewer than its pinion's.
+        for (extra, expected) in [
+            (
+                json!({"second": {"face": "xy", "offset1": 40, "offset2": 0}}),
+                "square to the crown gear's axis",
+            ),
+            (
+                json!({"second": {"axis": "x", "offset": 0}, "first": {"axis": "z", "offset": -30}, "ratio": 2}),
+                "more teeth than its pinion",
+            ),
+            (json!({"tooth_form": "cycloid"}), "involute teeth"),
+        ] {
+            let mut asked = asked.clone();
+            for (key, value) in extra.as_object().unwrap() {
+                asked[key] = value.clone();
+            }
+            let error = query(&doc, asked).unwrap_err();
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
+        // A face width is a crown pair's alone; a mesh angle a crown's
+        // pinion's.
+        let error = query(
+            &doc,
+            json!({"query": "gear_pair", "ratio": 2, "face_width": 6,
+                   "first": {"axis": "z"},
+                   "second": {"face": "xy", "offset1": 40, "offset2": 0}}),
+        )
+        .unwrap_err();
+        assert!(error.contains("crown gear pair's"), "{error}");
     }
 }

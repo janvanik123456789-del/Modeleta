@@ -231,7 +231,13 @@ impl<K: crate::ImportKernel> Importer<'_, K> {
         if self.learn.is_none() {
             return;
         }
-        let dressup = matches!(item.object_type(), Some("FilletFeature" | "ChamferFeature"));
+        // Dressups that failed keep their inputs (mitcad#106); items of a
+        // type without a translation keep their raw record, the start of
+        // decoding their inputs (mitcad#3002).
+        let dressup = matches!(item.object_type(), Some("FilletFeature" | "ChamferFeature"))
+            || item
+                .object_type()
+                .is_some_and(|t| crate::features::not_translated(t).is_some());
         let candidates = match translated {
             Ok(candidates) => candidates.as_slice(),
             Err(_) if dressup => &[],
@@ -563,6 +569,7 @@ impl<K: crate::ImportKernel> Importer<'_, K> {
             // Other items accepted without candidates (sketches, datums,
             // joints) keep the existing omission.
             if entry.candidates.is_empty()
+                && entry.translation_error.is_none()
                 && !matches!(item.object_type(), Some("FilletFeature" | "ChamferFeature"))
             {
                 continue;
@@ -923,7 +930,7 @@ impl Raw {
         let docs = design::package(path?).ok()?;
         let doc = docs.open(docs.position(label).unwrap_or(0)).ok()?;
         let streams = design::find_design_streams(&doc).ok()??;
-        let segment = design::stream::Segment::parse(&streams.meta, streams.bulk).ok()?;
+        let segment = streams.into_segment().ok()?;
         let decoded = design::decode::decode(&segment);
         let items = decoded.timeline.iter().map(|t| t.id).collect();
         let (_, local_ids) = design::sketch::sketch_details(&segment);

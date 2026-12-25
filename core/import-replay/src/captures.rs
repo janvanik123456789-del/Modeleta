@@ -21,7 +21,10 @@
 //! component used by an item of another, faces of other components as
 //! planes), it takes the placements at the item's point of the timeline
 //! ([`Captures::placement_at`], mitcad#86), not the ones the occurrences
-//! start at.
+//! start at. Before a relationship item, an occurrence of its rows that the
+//! file did not move before the item and that a later captured position
+//! places starts where the file has it right after the item
+//! ([`Captures::start_at`], mitcad#4040).
 //!
 //! A path level whose occurrence the decoder does not find (the file names
 //! some top-level occurrences in captured positions by other ids than
@@ -31,6 +34,12 @@
 //! out, and so are grounded occurrences (Mitcad does not move them),
 //! except one of a component of another document that the file places
 //! only along the paths inside it (mitcad#1892, mitcad#2449).
+//!
+//! A path level of this design that no occurrence object of the file
+//! holds (the decoder's `unknown_levels`) and that the ids learnt above
+//! do not name is an occurrence the design no longer has: the file's
+//! captured position still lists it, but it places nothing there either,
+//! so it is counted apart ([`Captured::gone`]), not left out (mitcad#3003).
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -48,6 +57,9 @@ use crate::references::Steps;
 pub struct Captured {
     pub positions: Vec<(OccurrenceUid, Transform)>,
     pub left_out: Vec<String>,
+    /// The positions of occurrences the design no longer has (see the
+    /// module documentation).
+    pub gone: usize,
 }
 
 /// A captured position of an occurrence inside a component of another
@@ -65,6 +77,15 @@ pub struct InsidePosition {
     /// The last level's placement in the captured position's component
     /// (mm).
     pub placement: Transform,
+    /// The placement in the same component of the last of `outer`, where
+    /// the same captured position lists that occurrence too: the levels
+    /// inside are placed relative to it, as the captured position has
+    /// them, not relative to where the timeline has the occurrence at its
+    /// end (mitcad#3057: a captured position of the reported assembly
+    /// package's top design lists a wheel assembly 90 mm from where it
+    /// ends, and the side parts inside it, where their side assembly has
+    /// them, read as 94 to 109 mm off).
+    pub above: Option<Transform>,
 }
 
 /// The file's captured positions in Mitcad's terms.
@@ -98,11 +119,20 @@ pub struct Captures {
     /// the index of their item, whose point of the timeline they are at
     /// (their own indices come after the timeline's items).
     parts: HashMap<i64, i64>,
+    /// Loose sketches (sketches no sketch item holds, mitcad#2493), by
+    /// index: the index of the item that names them, whose point of the
+    /// timeline they are at.
+    loose_sketches: HashMap<i64, i64>,
     /// The occurrences of components of other documents whose placements
     /// were worked out from the paths inside them (mitcad#1892): the file
     /// keeps no placement of their own, so they are placed there even
     /// where they are grounded (mitcad#2449).
     worked_out: std::collections::BTreeSet<OccurrenceUid>,
+    /// Each occurrence inside a copied component of another document that
+    /// the design's captured positions place ([`Captures::add_inside`]):
+    /// its placements in its parent by timeline index, in timeline order
+    /// ([`Captures::next_in_copy`], mitcad#4041).
+    inside_trail: HashMap<OccurrenceUid, Vec<(i64, Transform)>>,
 }
 
 impl Captures {
@@ -114,9 +144,20 @@ impl Captures {
     }
 
     /// The point of the timeline of the item at `index`: its own index,
-    /// or for a part of an item in another component that item's.
+    /// or for a part of an item in another component that item's, and for
+    /// a loose sketch (mitcad#2493) the item's that names it.
     pub(crate) fn timeline_at(&self, index: i64) -> i64 {
-        self.parts.get(&index).copied().unwrap_or(index)
+        self.parts
+            .get(&index)
+            .or_else(|| self.loose_sketches.get(&index))
+            .copied()
+            .unwrap_or(index)
+    }
+
+    /// Whether the item at `index` is a loose sketch (mitcad#2493): given
+    /// before the item that names it, with a larger index.
+    pub(crate) fn is_loose_sketch(&self, index: i64) -> bool {
+        self.loose_sketches.contains_key(&index)
     }
 
     /// The indices of the parts of the item at `index` in other
@@ -159,6 +200,227 @@ impl Captures {
         })
     }
 
+    /// Where the file next records the occurrence after the item at
+    /// `index`, when it records none at the item itself: the timeline index
+    /// of its first placement step after the item (mitcad#4025: a
+    /// relationship moved a magazine back 231 mm along a profile, the file
+    /// keeps no placement of that move, and its next one, a captured
+    /// position's, has the magazine where the relationship's row holds).
+    pub fn next_step(&self, occurrence: OccurrenceUid, index: i64) -> Option<i64> {
+        let index = self.timeline_at(index);
+        let steps = self.steps.get(&occurrence)?;
+        if steps.iter().any(|(i, _)| *i == Some(index)) {
+            return None;
+        }
+        steps
+            .iter()
+            .filter_map(|(i, _)| *i)
+            .filter(|i| *i > index)
+            .min()
+    }
+
+    /// Where the file next records an occurrence inside a component of
+    /// another document after the item at `index` (mitcad#4159): the first
+    /// later captured position that lists the path through this design's
+    /// occurrences `outer` and the levels `inner` inside that component
+    /// (their GUIDs), with the placement of `outer`'s last occurrence
+    /// there in the same component (the captured position's own where it
+    /// lists it, else where the file places it then). Placement and
+    /// occurrence are in the captured position's component (mm).
+    ///
+    /// The reported frame assembly's relationship slides a T-nut inside a
+    /// belt idler sub-assembly 76.15 mm and leaves the sub-assembly where
+    /// it is: the placement the file keeps with the T-nut's face is where
+    /// it was picked, before that move; the next captured position that
+    /// lists it has it where the relationship's offset holds.
+    pub fn next_inside(
+        &self,
+        assembly: &Assembly,
+        outer: &[OccurrenceUid],
+        inner: &[String],
+        index: i64,
+    ) -> Option<(Transform, Transform)> {
+        let index = self.timeline_at(index);
+        let next = self
+            .inside
+            .iter()
+            .filter(|p| p.index > index && p.outer == outer && p.inner == inner)
+            .min_by_key(|p| p.index)?;
+        let above = next.above.unwrap_or_else(|| {
+            outer.iter().fold(Transform::IDENTITY, |t, o| {
+                let stored = assembly
+                    .occurrence(*o)
+                    .map_or(Transform::IDENTITY, |x| x.transform);
+                t.after(
+                    &self
+                        .placement_after(assembly, *o, next.index)
+                        .unwrap_or(stored),
+                )
+            })
+        });
+        Some((above, next.placement))
+    }
+
+    /// Where the replay may start an occurrence for the item at `index`
+    /// (mitcad#4040), in its parent: where the file places it right after
+    /// the item (its last placement step up to the item; where the item
+    /// records none, where the file has it before the item), when every
+    /// placement the file records for it before the item is one and the
+    /// same (the file did not move it before the item) and a later captured
+    /// position places it, so that its end placement comes from there and
+    /// not from where it starts. None otherwise: the occurrence starts
+    /// where the file places it at its end ([`Captures::last`]).
+    ///
+    /// The occurrences start at their end placements, which is the file's
+    /// state at an item only where nothing moves them after it. In the
+    /// reported frame assembly a nut housing sat there, 7.64 mm along a
+    /// profile and 25 mm higher than the file has it at the relationship
+    /// that places it, and a belt idler sub-assembly turned over and 220 mm
+    /// away: the relationships' solves moved them from there to where their
+    /// rows hold, which is not where the file has them, and the sets were
+    /// left out. Where the item itself moves the occurrence (a part
+    /// inserted away from the assembly and put in place by its
+    /// relationship), the replay's solve from where the file has it before
+    /// the item ends elsewhere along the directions the rows leave free (12
+    /// to 600 mm in that assembly), so it starts where the item leaves it.
+    pub fn start_at(&self, occurrence: OccurrenceUid, index: i64) -> Option<Transform> {
+        let index = self.timeline_at(index);
+        let steps = self.local_steps.get(&occurrence)?;
+        let mut before = steps.iter().filter(|(at, _)| *at < index).map(|(_, t)| t);
+        let first = *before.next()?;
+        if !before.all(|t| agrees(t, &first)) {
+            return None;
+        }
+        let at_item = steps
+            .iter()
+            .find(|(at, _)| *at == index)
+            .map_or(first, |(_, t)| *t);
+        let placed_later = self
+            .items
+            .iter()
+            .any(|(at, c)| *at > index && c.positions.iter().any(|(o, _)| *o == occurrence));
+        placed_later.then_some(at_item)
+    }
+
+    /// Why [`Captures::start_at`] gives no start for the occurrence at the
+    /// item at `index`, with the placements the file records for it (for
+    /// the trace).
+    pub fn why_not_start_at(&self, occurrence: OccurrenceUid, index: i64) -> String {
+        let at = self.timeline_at(index);
+        let Some(steps) = self.local_steps.get(&occurrence) else {
+            return "the file records no placement of it".to_owned();
+        };
+        let listed: Vec<String> = steps
+            .iter()
+            .map(|(i, t)| format!("{i}: {:?}", t.translation))
+            .collect();
+        let placed_later = self
+            .items
+            .iter()
+            .any(|(i, c)| *i > at && c.positions.iter().any(|(o, _)| *o == occurrence));
+        format!(
+            "timeline index {at}, placements {}, a later captured position places it: \
+             {placed_later}",
+            listed.join("; ")
+        )
+    }
+
+    /// Whether the captured position at timeline index `index` places the
+    /// occurrence (mitcad#4040).
+    pub fn captured_at(&self, occurrence: OccurrenceUid, index: i64) -> bool {
+        self.items
+            .get(&index)
+            .is_some_and(|c| c.positions.iter().any(|(o, _)| *o == occurrence))
+    }
+
+    /// Whether the next item after the one at `index` that places the
+    /// occurrence (a placement step the file records for it, or a captured
+    /// position that lists it) is a captured position (mitcad#4233): the
+    /// replay puts the occurrence where the file has it there, whatever
+    /// the items between leave it at; also where the file records a
+    /// placement at the item itself. Also where that next item is a
+    /// relationship at which the file puts the occurrence back where it was
+    /// before a captured position ([`Captures::put_back`], mitcad#4303):
+    /// the replay records that placement as a captured position there.
+    pub fn next_placed_by_capture(&self, occurrence: OccurrenceUid, index: i64) -> bool {
+        let index = self.timeline_at(index);
+        let step = self
+            .steps
+            .get(&occurrence)
+            .into_iter()
+            .flatten()
+            .filter_map(|(i, _)| *i)
+            .filter(|i| *i > index)
+            .min();
+        // A relationship item at which the file puts the occurrence back
+        // where it had it before a captured position: the replay records
+        // that placement as a captured position of the item (mitcad#4303).
+        if step.is_some_and(|s| self.put_back(occurrence, s).is_some()) {
+            return true;
+        }
+        let captured = self
+            .items
+            .iter()
+            .filter(|(at, c)| **at > index && c.positions.iter().any(|(o, _)| *o == occurrence))
+            .map(|(at, _)| *at)
+            .min();
+        match (step, captured) {
+            (_, None) => false,
+            (None, Some(_)) => true,
+            (Some(s), Some(c)) => c <= s || self.captured_at(occurrence, s),
+        }
+    }
+
+    /// Where the file puts the occurrence back at the item at `index`, in
+    /// its parent (mitcad#4303): the file records a placement of it at the
+    /// item, elsewhere than its placement before the item, whose origin is
+    /// where the file had it before the last captured position before the
+    /// item (the occurrence moved by that captured position, or by an item
+    /// after it), turned as it was then or as it was right before the item.
+    /// None otherwise.
+    ///
+    /// The file's solve at a relationship item may drop what a captured
+    /// position before it moved: in a frame assembly of the backup corpus
+    /// a captured position slides two bearing housings and the threaded
+    /// rods in them 20.13 mm along their profiles, a direction every row
+    /// on them leaves free (and turns the rods about their own axes, which
+    /// the rows leave free too); the next relationship puts a mirrored
+    /// bearing on a moved rod, and the one after it, which names none of
+    /// them, has the housings, the rods and the mirrored bearing back where
+    /// they were before the captured position, the rods still turned as it
+    /// turned them. MitCad's solves keep a captured position's moves, and no
+    /// row tells the two places apart.
+    pub fn put_back(&self, occurrence: OccurrenceUid, index: i64) -> Option<Transform> {
+        let index = self.timeline_at(index);
+        let steps = self.local_steps.get(&occurrence)?;
+        let last_before = |at: i64| {
+            steps
+                .iter()
+                .filter(|(i, _)| *i < at)
+                .max_by_key(|(i, _)| *i)
+                .map(|(_, t)| *t)
+        };
+        let at_item = steps.iter().find(|(i, _)| *i == index).map(|(_, t)| *t)?;
+        let before = last_before(index)?;
+        if agrees(&before, &at_item) {
+            return None;
+        }
+        let captured = self.items.keys().copied().filter(|c| *c < index).max()?;
+        let earlier = last_before(captured)?;
+        // The origin back, the turn back or kept.
+        let at_origin = Transform {
+            linear: at_item.linear,
+            translation: earlier.translation,
+        };
+        let kept_turn = Transform {
+            linear: before.linear,
+            translation: at_item.translation,
+        };
+        (agrees(&at_origin, &at_item)
+            && (agrees(&earlier, &at_item) || agrees(&kept_turn, &at_item)))
+        .then_some(at_item)
+    }
+
     /// The occurrence's placement in its parent after the item at `index`
     /// along the paths its steps are of ([`Captures::path_steps`]).
     fn path_step_after(&self, occurrence: OccurrenceUid, index: i64) -> Option<Transform> {
@@ -193,12 +455,16 @@ impl Captures {
             return None;
         }
         let o = only_placement_anywhere(assembly, component)?;
-        let up = assembly
-            .occurrence(o)
-            .and_then(|x| self.parent_world_after(assembly, x.parent, index));
+        let x = assembly.occurrence(o)?;
         self.world_after(o, index).or_else(|| {
-            let local = self.final_placement(o, assembly.occurrence(o)?.transform);
-            Some(up.map_or(local, |u| u.after(&local)))
+            let local = self.final_placement(o, x.transform);
+            if x.parent.is_root() {
+                return Some(local);
+            }
+            // A level above placed several times has no one placement
+            // in the root (as `parent_world`, mitcad#2492).
+            self.parent_world_after(assembly, x.parent, index)
+                .map(|u| u.after(&local))
         })
     }
 
@@ -220,6 +486,53 @@ impl Captures {
         by_index.retain(|(at, _)| *at != index);
         by_index.push((index, local));
         by_index.sort_by_key(|(at, _)| *at);
+        let trail = self.inside_trail.entry(occurrence).or_default();
+        trail.retain(|(at, _)| *at != index);
+        trail.push((index, local));
+        trail.sort_by_key(|(at, _)| *at);
+    }
+
+    /// Where the design's captured positions next place an occurrence
+    /// inside a copied component of another document after the item at
+    /// `index` (its placement in its parent), when none places it at the
+    /// item itself (mitcad#4041: a relationship moved a T-nut inside an
+    /// inserted belt idler 32.24 mm along a profile, the file keeps that
+    /// move only on the path to the T-nut, and the design's next captured
+    /// position has the T-nut where the relationship's row holds). None
+    /// for an occurrence no captured position places inside a copy.
+    pub fn next_in_copy(&self, occurrence: OccurrenceUid, index: i64) -> Option<Transform> {
+        let index = self.timeline_at(index);
+        let trail = self.inside_trail.get(&occurrence)?;
+        if trail.iter().any(|(at, _)| *at == index) {
+            return None;
+        }
+        trail.iter().find(|(at, _)| *at > index).map(|(_, t)| *t)
+    }
+
+    /// Where the file has an occurrence inside a copied component of
+    /// another document right after the item at `index` (its placement in
+    /// its parent): where the last of the design's captured positions up
+    /// to the item placed it inside, else its stored placement in that
+    /// document. None for an occurrence no captured position places inside
+    /// a copy. The copy's occurrences start where the captured positions
+    /// leave them at the end (`prefill.rs`), so before the first of those
+    /// the replay has such a part elsewhere than the file *(mitcad#4305:
+    /// the frame assembly's relationship between a profile and a T-nut
+    /// inside an inserted belt idler, which holds where the file places the
+    /// idler after it with the T-nut where the idler's document stores it,
+    /// was measured with the T-nut where the design's last captured
+    /// position has it, 43.08 mm off and turned over)*.
+    pub fn inside_after(&self, occurrence: OccurrenceUid, index: i64) -> Option<Transform> {
+        let index = self.timeline_at(index);
+        let trail = self.inside_trail.get(&occurrence)?;
+        let stored = self.placements.get(&occurrence).map(|(s, _)| *s)?;
+        Some(
+            trail
+                .iter()
+                .take_while(|(at, _)| *at <= index)
+                .last()
+                .map_or(stored, |(_, t)| *t),
+        )
     }
 
     /// The occurrences a captured position places, each at its last
@@ -261,6 +574,8 @@ struct Entry {
     context: ComponentUid,
     path: Vec<Option<u64>>,
     guids: Vec<String>,
+    /// The levels whose GUID no occurrence object of the file holds.
+    unknown: Vec<usize>,
     matrix: Option<Mat4>,
 }
 
@@ -277,6 +592,12 @@ pub(crate) fn read(
     for (position, item) in dump.timeline_items().iter().enumerate() {
         if let (Some(index), Some(of)) = (item.index, item.f3d.as_ref().and_then(|f| f.part_of)) {
             out.parts.insert(index, of);
+        }
+        // A loose sketch (mitcad#2493) is at the point of the item that
+        // names it.
+        if let (Some(index), Some(of)) = (item.index, item.f3d.as_ref().and_then(|f| f.sketch_for))
+        {
+            out.loose_sketches.insert(index, of);
         }
         if item.object_type() != Some("Snapshot") {
             continue;
@@ -297,6 +618,12 @@ pub(crate) fn read(
         let Some(positions) = detail["positions"].as_array() else {
             continue;
         };
+        if crate::tracing() && !detail["_f3d"]["joint_values"].is_null() {
+            eprintln!(
+                "import: captured position at {index}: joint values {}",
+                detail["_f3d"]["joint_values"]
+            );
+        }
         out.items.insert(index, Captured::default());
         for p in positions {
             let f3d = &p["occurrence"]["_f3d"];
@@ -311,6 +638,10 @@ pub(crate) fn read(
                 guids: ids("path_guids")
                     .iter()
                     .map(|g| g.as_str().unwrap_or_default().to_owned())
+                    .collect(),
+                unknown: ids("unknown_levels")
+                    .iter()
+                    .filter_map(|k| usize::try_from(k.as_u64()?).ok())
                     .collect(),
                 matrix: serde_json::from_value(p["transform"].clone()).ok(),
             });
@@ -353,23 +684,64 @@ pub(crate) fn read(
     for (index, mut list) in by_index {
         list.sort_by_key(|e| e.path.len());
         let captured = out.items.entry(index).or_default();
+        // The occurrences of this design it lists, by their paths, at
+        // their placements in the item's component.
+        let mut listed: HashMap<Vec<OccurrenceUid>, Transform> = HashMap::new();
         for e in list {
             let path = match resolve(e, components, assembly, &learnt) {
                 Ok(path) => path,
                 Err(Unresolved::Inside(outer, inner)) => {
                     if let Some(placement) = e.matrix.as_ref().and_then(components::transform) {
+                        if crate::tracing() {
+                            eprintln!(
+                                "import: captured position at {index} in {}: inside {} {inner:?} at {:?} (rows {:?})",
+                                assembly.name(e.context),
+                                outer
+                                    .iter()
+                                    .map(|o| assembly.occurrence_name(*o))
+                                    .collect::<Vec<_>>()
+                                    .join("/"),
+                                placement.translation,
+                                placement.linear,
+                            );
+                        }
+                        let above = listed.get(&outer).copied();
                         out.inside.push(InsidePosition {
                             index,
                             outer,
                             inner,
                             placement,
+                            above,
                         });
                     }
                     captured.left_out.push(INSIDE.to_owned());
                     continue;
                 }
                 Err(Unresolved::Why(why)) => {
+                    if crate::tracing() {
+                        eprintln!(
+                            "import: captured position at {index}: {why}: path {:?}, GUIDs {:?}, \
+                             in {}",
+                            e.path,
+                            e.guids,
+                            assembly.name(e.context)
+                        );
+                    }
                     captured.left_out.push(why);
+                    continue;
+                }
+                Err(Unresolved::Gone) => {
+                    if crate::tracing() {
+                        eprintln!(
+                            "import: captured position at {index}: an occurrence no longer in \
+                             the design: path {:?}, GUIDs {:?}, unknown levels {:?}, in {}",
+                            e.path,
+                            e.guids,
+                            e.unknown,
+                            assembly.name(e.context)
+                        );
+                    }
+                    captured.gone += 1;
                     continue;
                 }
             };
@@ -379,10 +751,30 @@ pub(crate) fn read(
                     .push("its placement is not rigid".to_owned());
                 continue;
             };
+            listed.insert(path.clone(), world);
             let (&last, parents) = path.split_last().expect("a path");
             let Some(occurrence) = assembly.occurrence(last) else {
                 continue;
             };
+            if crate::tracing() {
+                eprintln!(
+                    "import: captured position at {index} in {}: {}{} at {:?} (rows {:?}), stored {:?} (rows {:?})",
+                    assembly.name(e.context),
+                    path.iter()
+                        .map(|o| assembly.occurrence_name(*o))
+                        .collect::<Vec<_>>()
+                        .join("/"),
+                    if occurrence.grounded {
+                        " (grounded)"
+                    } else {
+                        ""
+                    },
+                    world.translation,
+                    world.linear,
+                    occurrence.transform.translation,
+                    occurrence.transform.linear,
+                );
+            }
             if occurrence.grounded {
                 captured
                     .left_out
@@ -408,6 +800,7 @@ pub(crate) fn read(
         }
     }
     read_steps(dump, components, assembly, outer, &mut out);
+    follow_own_steps(assembly, &mut out);
     // What the occurrences' placements say a captured position placed
     // beyond the positions decoded: all of them where none are (those of
     // joints' values), else those its paths do not name (an empty path).
@@ -458,6 +851,69 @@ pub(crate) fn read(
         captured.left_out.extend(grounded);
     }
     out
+}
+
+/// A captured position's decoded placement of an occurrence and where the
+/// occurrence's own placements put it after that item agree within the
+/// import's geometric tolerance (0.01 mm, mitcad#224).
+fn agrees(a: &Transform, b: &Transform) -> bool {
+    (0..3).all(|r| {
+        (0..3).all(|c| (a.linear[r][c] - b.linear[r][c]).abs() <= 1e-5)
+            && (a.translation[r] - b.translation[r]).abs() <= 0.01
+    })
+}
+
+/// Each captured position's occurrences where the occurrences' own
+/// placements put them after its item, where those say otherwise than the
+/// position decoded (mitcad#3057). The positions are what the captured
+/// position recorded; the occurrences' placements are where the file left
+/// them once its item was recomputed, and they win, as at the end of the
+/// timeline ([`Captures::last`]). In the reported assembly package a geared
+/// motor's captured position of joints' values records its motor group
+/// 58.52 mm along the motor's axis and turned 22.1° about it, with the
+/// motor's stator, which its own document grounds: the file keeps the
+/// stator, and the group joined to it, where they are (the occurrences'
+/// placements after the item: the bearing and gear where they were, no
+/// step at all for the gearbox's shell and lid). The decoded placements
+/// left the gearbox's lid, shell and bearing 58.52 mm off at the end, and
+/// the top design's two joints on the lids no longer held.
+fn follow_own_steps(assembly: &Assembly, out: &mut Captures) {
+    let mut indices: Vec<i64> = out.items.keys().copied().collect();
+    indices.sort_unstable();
+    for index in indices {
+        let positions = out.items[&index].positions.clone();
+        let mut followed = Vec::with_capacity(positions.len());
+        for (o, local) in positions {
+            let Some(step) = out
+                .placement_after(assembly, o, index)
+                .filter(|step| !agrees(step, &local))
+            else {
+                followed.push((o, local));
+                continue;
+            };
+            if crate::tracing() {
+                eprintln!(
+                    "import: captured position at {index} puts {} at {:?} (rows {:?}); its own placements have it at {:?} (rows {:?}) after the item: those taken",
+                    assembly.occurrence_name(o),
+                    local.translation,
+                    local.linear,
+                    step.translation,
+                    step.linear,
+                );
+            }
+            if let Some((_, by_index)) = out.placements.get_mut(&o) {
+                for (at, t) in by_index.iter_mut() {
+                    if *at == index {
+                        *t = step;
+                    }
+                }
+            }
+            followed.push((o, step));
+        }
+        if let Some(captured) = out.items.get_mut(&index) {
+            captured.positions = followed;
+        }
+    }
 }
 
 /// The occurrences' placements (mitcad#81): each step in the root
@@ -612,6 +1068,24 @@ fn read_steps(
         })
         .collect();
     out.local_steps = locals;
+    if crate::tracing() {
+        // Every occurrence's placements in its parent after the items that
+        // placed it (mitcad#4303).
+        let mut listed: Vec<(&OccurrenceUid, &Vec<(i64, Transform)>)> =
+            out.local_steps.iter().collect();
+        listed.sort_by_key(|(o, _)| **o);
+        for (o, steps) in listed {
+            let text: Vec<String> = steps
+                .iter()
+                .map(|(i, t)| format!("{i}: {:?}", t.translation))
+                .collect();
+            eprintln!(
+                "import: placements of {} in its parent: {}",
+                assembly.occurrence_name(*o),
+                text.join("; ")
+            );
+        }
+    }
 }
 
 /// Where one occurrence path is in the root component: after each item
@@ -654,7 +1128,14 @@ fn depth(assembly: &Assembly, occurrence: OccurrenceUid) -> usize {
 }
 
 /// The last placement in the root component of the (one) occurrence
-/// placing `component`; None for the root.
+/// placing `component`; None for the root, and None where a component
+/// on the way up is placed several times (no one placement in the root):
+/// before, such a level was taken for the root, so an occurrence two
+/// levels below a component placed several times was placed in its
+/// parent by its path's placement less its parent's local one only, the
+/// placement of the repeated level left in (mitcad#2492: the parts of a
+/// printed circuit board's sensor modules, placed six times, were off by
+/// the first module's placement turned by each module's own).
 fn parent_world(assembly: &Assembly, out: &Captures, component: ComponentUid) -> Option<Transform> {
     if component.is_root() {
         return None;
@@ -662,10 +1143,10 @@ fn parent_world(assembly: &Assembly, out: &Captures, component: ComponentUid) ->
     let o = only_placement_anywhere(assembly, component)?;
     let x = assembly.occurrence(o)?;
     let local = out.final_placement(o, x.transform);
-    Some(match parent_world(assembly, out, x.parent) {
-        Some(up) => up.after(&local),
-        None => local,
-    })
+    if x.parent.is_root() {
+        return Some(local);
+    }
+    parent_world(assembly, out, x.parent).map(|up| up.after(&local))
 }
 
 /// The one occurrence placing `component` anywhere, if there is one.
@@ -717,6 +1198,8 @@ fn resolve(
                 .is_some_and(|o| components.is_inserted(o.component));
             return Err(if inside {
                 Unresolved::Inside(path, e.guids.get(k..).unwrap_or_default().to_vec())
+            } else if id.is_none() && e.unknown.contains(&k) {
+                Unresolved::Gone
             } else {
                 Unresolved::Why("a position of an occurrence not in the occurrence tree".to_owned())
             });
@@ -741,8 +1224,17 @@ enum Unresolved {
     /// down to the one of that component, and the GUIDs of the levels
     /// inside it.
     Inside(Vec<OccurrenceUid>, Vec<String>),
+    /// An occurrence of this design that no occurrence object of the file
+    /// holds: one the design no longer has (mitcad#3003).
+    Gone,
 }
 
 /// Why a captured position inside a component of another document is left
 /// out of the replay.
 pub(crate) const INSIDE: &str = "a position inside a component of another document";
+
+/// The note of a captured position's positions of occurrences the design
+/// no longer has ([`Captured::gone`]): not left out, the file's own
+/// position places nothing either (mitcad#3003).
+pub const NO_LONGER: &str =
+    "a position of an occurrence no longer in the design (it places nothing in the file either)";

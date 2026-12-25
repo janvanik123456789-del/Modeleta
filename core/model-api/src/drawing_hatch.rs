@@ -5,6 +5,7 @@
 //! that touch differ (ISO 128-50).
 
 use mitcad_model::Document;
+use mitcad_model::drawing::hatch_def::{HatchChoice, body_hatch};
 use mitcad_model::ids::{BodyUid, OccurrenceUid};
 use mitcad_model::drawing::def::{Drawing, HatchPattern, Hatching};
 use mitcad_model::drawing::{P2, ViewProjection};
@@ -105,6 +106,7 @@ pub(super) fn styles<K: Kernel>(
     shown: &[Shown],
     projection: &ViewProjection,
     turns: &mut Turns,
+    choices: &[HatchChoice],
 ) -> Vec<HatchStyle> {
     let mut loops: Vec<Vec<&Vec<P2>>> = vec![Vec::new(); shown.len()];
     for (face, source) in projection.cuts.iter().zip(&projection.cut_sources) {
@@ -164,10 +166,20 @@ pub(super) fn styles<K: Kernel>(
             taken[i] = Some(variant);
         }
         let (turn, times) = variants[variant];
+        // A sheet's choice for the body (mitcad#3135, `edit_drawing_hatch`)
+        // over what the section and the parts' turns give.
+        let chosen = body_hatch(choices, s.body, &s.path);
         out[i] = HatchStyle {
             pattern,
-            angle: own.and_then(|p| p.angle).unwrap_or(base + turn),
-            spacing: own.and_then(|p| p.spacing).unwrap_or(spacing * times),
+            angle: chosen
+                .angle
+                .map(|a| a.degrees())
+                .or_else(|| own.and_then(|p| p.angle))
+                .unwrap_or(base + turn),
+            spacing: chosen
+                .spacing
+                .or_else(|| own.and_then(|p| p.spacing))
+                .unwrap_or(spacing * times),
         };
     }
     out

@@ -376,6 +376,25 @@ struct Call {
     result: Option<Value>,
 }
 
+/// The fields of an OpenAI-compatible tool call that are the service's own
+/// and go back unchanged on that call in the next requests: `extra_content`
+/// carries a Gemini model's `google.thought_signature`, which the service
+/// requires back on the call it came with (mitcad#5707).
+const KEPT_CALL_FIELDS: [&str; 1] = ["extra_content"];
+
+/// One tool call of an OpenAI-compatible answer as its chunks come.
+#[derive(Default)]
+struct StreamedCall {
+    /// Its index in the answer (the chunks name it).
+    index: u64,
+    id: String,
+    name: String,
+    arguments: String,
+    /// Its fields of [`KEPT_CALL_FIELDS`], merged across its chunks: never
+    /// in the call's input or a panel event, and never another call's.
+    kept: Map<String, Value>,
+}
+
 /// The answer being streamed.
 #[derive(Default)]
 struct Answer {
@@ -391,10 +410,9 @@ struct Answer {
     inputs: HashMap<usize, String>,
     stop_reason: String,
     complete: bool,
-    // An OpenAI-compatible answer: its text and calls (index, id, name,
-    // arguments).
+    // An OpenAI-compatible answer: its text and calls.
     text: String,
-    calls: Vec<(u64, String, String, String)>,
+    calls: Vec<StreamedCall>,
     finish: String,
     // An error the stream itself carried.
     error: Option<(String, Value)>,
@@ -410,6 +428,9 @@ struct Turn {
     start: usize,
     rounds: u32,
     answered: bool,
+    /// The message carried pictures (mitcad#3312): a refusal before any
+    /// answer says so.
+    pictures: bool,
     answer: Option<Answer>,
     calls: Vec<Call>,
 }
@@ -422,6 +443,8 @@ pub struct ApiStream {
     model: String,
     session: String,
     resume_failed: bool,
+    resume_handoff: String,
+    resume_handoff_given: bool,
     phase: Phase,
     next_mcp: u64,
     mcp: HashMap<u64, Mcp>,
@@ -430,6 +453,7 @@ pub struct ApiStream {
     messages: Vec<Value>,
     /// A message given before the tools were there.
     waiting: Vec<Value>,
+    correction: Option<(String, Value)>,
     turn: Option<Turn>,
     next_http: u64,
 }
@@ -450,6 +474,8 @@ impl ApiStream {
             model: String::new(),
             session: String::new(),
             resume_failed: false,
+            resume_handoff: String::new(),
+            resume_handoff_given: false,
             phase: Phase::Connecting,
             next_mcp: 0,
             mcp: HashMap::new(),
@@ -457,6 +483,7 @@ impl ApiStream {
             tools: Vec::new(),
             messages: Vec::new(),
             waiting: Vec::new(),
+            correction: None,
             turn: None,
             next_http: 0,
         }
@@ -470,6 +497,7 @@ impl ApiStream {
         match text_field(request, "op") {
             "start" => self.start(request),
             "message" => self.message(request),
+            "steer" => self.steer(request),
             "interrupt" => Ok(self.interrupt()),
             "http_line" => Ok(self.http_line(request)),
             "http_end" => Ok(self.http_end(request)),
@@ -516,6 +544,12 @@ impl ApiStream {
         } else {
             None
         };
+        let resume_failed = resume && restored.is_none();
+        let resume_handoff = if resume_failed {
+            text_field(request, "handoff").to_owned()
+        } else {
+            String::new()
+        };
         *self = ApiStream {
             name: cut(
                 if name.is_empty() {
@@ -528,7 +562,8 @@ impl ApiStream {
             base,
             model: model.to_owned(),
             session: session.to_owned(),
-            resume_failed: resume && restored.is_none(),
+            resume_failed,
+            resume_handoff,
             messages: restored.unwrap_or_default(),
             ..ApiStream::blank(self.provider, &self.agent)
         };
@@ -624,6 +659,7 @@ impl ApiStream {
                         "bridge": "connected",
                         "bridge_error": null,
                         "resume_failed": self.resume_failed,
+                        "handoff": self.resume_handoff_given,
                     })];
                     let waiting = std::mem::take(&mut self.waiting);
                     for content in waiting {
@@ -653,19 +689,30 @@ impl ApiStream {
         ]
     }
 
-    fn message(&mut self, request: &Value) -> Result<Vec<Value>, String> {
+    fn input(&self, request: &Value, resume_handoff: &str) -> Result<Value, String> {
         let text = text_field(request, "text").trim();
         if text.is_empty() {
             return Err("a message needs its text".to_owned());
         }
         let context = text_field(request, "context").trim();
+        // A restored conversation for the new session (mitcad#3289): the
+        // first text of the message.
         let images = pictures(request)?;
+        let handoff = text_field(request, "handoff").trim();
+        let handoff = if handoff.is_empty() {
+            resume_handoff.trim()
+        } else {
+            handoff
+        };
         let content = match self.provider {
             Provider::Anthropic => {
                 let mut blocks = Vec::new();
                 for (media, data) in &images {
                     blocks.push(json!({"type": "image",
                         "source": {"type": "base64", "media_type": media, "data": data}}));
+                }
+                if !handoff.is_empty() {
+                    blocks.push(json!({"type": "text", "text": cut(handoff, MAX_TEXT_CHARS)}));
                 }
                 blocks.push(json!({"type": "text", "text": cut(text, MAX_TEXT_CHARS)}));
                 if !context.is_empty() {
@@ -674,7 +721,11 @@ impl ApiStream {
                 Value::Array(blocks)
             }
             Provider::OpenAi => {
-                let mut parts = vec![json!({"type": "text", "text": cut(text, MAX_TEXT_CHARS)})];
+                let mut parts = Vec::new();
+                if !handoff.is_empty() {
+                    parts.push(json!({"type": "text", "text": cut(handoff, MAX_TEXT_CHARS)}));
+                }
+                parts.push(json!({"type": "text", "text": cut(text, MAX_TEXT_CHARS)}));
                 if !context.is_empty() {
                     parts.push(json!({"type": "text", "text": cut(context, MAX_TEXT_CHARS)}));
                 }
@@ -685,6 +736,34 @@ impl ApiStream {
                 Value::Array(parts)
             }
         };
+        Ok(content)
+    }
+
+    fn steer(&mut self, request: &Value) -> Result<Vec<Value>, String> {
+        let id = text_field(request, "id");
+        if id.is_empty() || self.correction.is_some() {
+            return Err("a correction is already waiting for the active turn".to_owned());
+        }
+        let content = self.input(request, "")?;
+        if self.turn.is_some() || !self.waiting.is_empty() {
+            self.correction = Some((id.to_owned(), content));
+            Ok(Vec::new())
+        } else {
+            Ok(vec![super::steering_event(id, "next", "")])
+        }
+    }
+
+    fn finish_correction(&mut self, state: &str) -> Vec<Value> {
+        self.correction
+            .take()
+            .map(|(id, _)| vec![super::steering_event(&id, state, "")])
+            .unwrap_or_default()
+    }
+
+    fn message(&mut self, request: &Value) -> Result<Vec<Value>, String> {
+        let content = self.input(request, &self.resume_handoff)?;
+        self.resume_handoff_given = !self.resume_handoff.is_empty();
+        self.resume_handoff.clear();
         match self.phase {
             Phase::Failed => Err("MitCad's tools did not start for this conversation".to_owned()),
             Phase::Connecting => {
@@ -702,9 +781,18 @@ impl ApiStream {
     /// first request.
     fn begin(&mut self, content: Value) -> Vec<Value> {
         let start = self.messages.len();
+        let pictures = content.as_array().is_some_and(|blocks| {
+            blocks.iter().any(|block| {
+                matches!(
+                    block.get("type").and_then(Value::as_str),
+                    Some("image" | "image_url")
+                )
+            })
+        });
         self.push_user(content);
         self.turn = Some(Turn {
             start,
+            pictures,
             ..Turn::default()
         });
         vec![self.request()]
@@ -960,7 +1048,7 @@ impl ApiStream {
             return events;
         }
         let account = account::classify(&json!({"status": status, "error": details}), message);
-        let text = match (status, message.is_empty()) {
+        let mut text = match (status, message.is_empty()) {
             (0, _) => message.to_owned(),
             (_, true) => format!("{} refused the request (HTTP {status}).", self.name),
             (_, false) => format!(
@@ -968,6 +1056,21 @@ impl ApiStream {
                 self.name
             ),
         };
+        // A message with pictures refused before any answer (mitcad#3312):
+        // a custom endpoint or a model that reads no pictures says so only
+        // now.
+        if account.is_none()
+            && (400..500).contains(&status)
+            && self
+                .turn
+                .as_ref()
+                .is_some_and(|turn| turn.pictures && !turn.answered)
+        {
+            if !text.ends_with('.') {
+                text.push('.');
+            }
+            text += " The message had pictures, which this model or service may not take.";
+        }
         match account {
             Some(account) => {
                 let mut events = vec![json!({"kind": "account_error", "account": account,
@@ -989,20 +1092,26 @@ impl ApiStream {
     /// conversation again (it is written again or differently); the
     /// conversation is given to keep.
     fn finish(&mut self, subtype: &str, error: bool, text: String) -> Vec<Value> {
+        // `unsent` (mitcad#3312): the message was refused before any answer
+        // and is not in the conversation; the panel can give it back.
+        let mut unsent = false;
         if let Some(turn) = self.turn.take()
             && error
             && !turn.answered
             && turn.start <= self.messages.len()
         {
             self.messages.truncate(turn.start);
+            unsent = true;
         }
-        let mut events = vec![json!({
+        let mut events = self.finish_correction(if error { "paused" } else { "next" });
+        events.push(json!({
             "kind": "turn_end",
             "error": error,
             "subtype": subtype,
             "text": cut(&text, MAX_TEXT_CHARS),
             "session": self.session,
-        })];
+            "unsent": unsent,
+        }));
         events.extend(self.transcript());
         events
     }
@@ -1107,7 +1216,14 @@ impl ApiStream {
     fn openai_answered(&mut self, answer: Answer) -> Vec<Value> {
         let mut calls = Vec::new();
         let mut listed = Vec::new();
-        for (index, (_, id, name, arguments)) in answer.calls.iter().enumerate() {
+        for (index, streamed) in answer.calls.iter().enumerate() {
+            let StreamedCall {
+                id,
+                name,
+                arguments,
+                kept,
+                ..
+            } = streamed;
             let id = if id.is_empty() {
                 format!("call_{}_{index}", answer.id)
             } else {
@@ -1125,8 +1241,16 @@ impl ApiStream {
                     Some("The call's arguments were not a JSON object.".to_owned()),
                 ),
             };
-            listed.push(json!({"id": id, "type": "function",
-                               "function": {"name": name, "arguments": arguments}}));
+            // The call as the conversation keeps it: the service's own fields
+            // (a thought signature) in their place on this call only.
+            let mut entry = kept.clone();
+            entry.insert("id".to_owned(), json!(id));
+            entry.insert("type".to_owned(), json!("function"));
+            entry.insert(
+                "function".to_owned(),
+                json!({"name": name, "arguments": arguments}),
+            );
+            listed.push(Value::Object(entry));
             calls.push(Call {
                 id,
                 name: cut(name, 100),
@@ -1343,7 +1467,13 @@ impl ApiStream {
                 format!("The model made {MAX_ROUNDS} requests for this message without finishing; it was stopped."),
             );
         }
-        vec![self.request()]
+        let mut events = Vec::new();
+        if let Some((id, content)) = self.correction.take() {
+            self.push_user(content);
+            events.push(super::steering_event(&id, "accepted", ""));
+        }
+        events.push(self.request());
+        events
     }
 
     /// The round's results as the conversation's next message(s).
@@ -1390,10 +1520,12 @@ impl ApiStream {
                 return Vec::new();
             }
             self.waiting.clear();
-            return vec![
+            let mut events = self.finish_correction("paused");
+            events.push(
                 json!({"kind": "turn_end", "error": true, "subtype": "interrupted",
-                               "text": "", "session": self.session}),
-            ];
+                       "text": "", "session": self.session}),
+            );
+            return events;
         };
         let mut events = Vec::new();
         if let Some(answer) = turn.answer.take() {
@@ -1693,15 +1825,16 @@ fn openai_event(answer: &mut Answer, data: &str) -> Vec<Value> {
             .get("index")
             .and_then(Value::as_u64)
             .unwrap_or(position as u64);
-        let slot = match answer.calls.iter().position(|entry| entry.0 == index) {
+        let slot = match answer.calls.iter().position(|entry| entry.index == index) {
             Some(slot) => slot,
             None => {
                 if answer.calls.len() >= 64 {
                     continue;
                 }
-                answer
-                    .calls
-                    .push((index, String::new(), String::new(), String::new()));
+                answer.calls.push(StreamedCall {
+                    index,
+                    ..StreamedCall::default()
+                });
                 answer.calls.len() - 1
             }
         };
@@ -1709,20 +1842,32 @@ fn openai_event(answer: &mut Answer, data: &str) -> Vec<Value> {
         if let Some(id) = call.get("id").and_then(Value::as_str)
             && !id.is_empty()
         {
-            entry.1 = id.to_owned();
+            entry.id = id.to_owned();
         }
         let function = call.get("function").unwrap_or(&Value::Null);
         if let Some(name) = function.get("name").and_then(Value::as_str) {
-            entry.2.push_str(name);
+            entry.name.push_str(name);
         }
         match function.get("arguments") {
             Some(Value::String(piece)) => {
-                if entry.3.len() + piece.len() < MAX_EVENT_DATA {
-                    entry.3.push_str(piece);
+                if entry.arguments.len() + piece.len() < MAX_EVENT_DATA {
+                    entry.arguments.push_str(piece);
                 }
             }
-            Some(object @ Value::Object(_)) => entry.3 = object.to_string(),
+            Some(object @ Value::Object(_)) => entry.arguments = object.to_string(),
             _ => {}
+        }
+        for field in KEPT_CALL_FIELDS {
+            let Some(piece) = call.get(field).filter(|piece| !piece.is_null()) else {
+                continue;
+            };
+            if piece.to_string().len() >= MAX_EVENT_DATA {
+                continue;
+            }
+            merge_kept(
+                entry.kept.entry(field.to_owned()).or_insert(Value::Null),
+                piece,
+            );
         }
     }
     if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
@@ -1731,8 +1876,28 @@ fn openai_event(answer: &mut Answer, data: &str) -> Vec<Value> {
     events
 }
 
-/// A kept conversation without its pictures (a view's picture is large and
-/// was of that moment).
+/// A later chunk's piece of a call's kept field: objects join key by key
+/// (the nesting stays as the service sent it), any other value is the one
+/// the chunk gives; a null leaves what is kept. Opaque values such as a
+/// thought signature are never changed or made up.
+fn merge_kept(kept: &mut Value, piece: &Value) {
+    match (kept, piece) {
+        (Value::Object(kept), Value::Object(piece)) => {
+            for (key, value) in piece {
+                if value.is_null() {
+                    continue;
+                }
+                merge_kept(kept.entry(key.clone()).or_insert(Value::Null), value);
+            }
+        }
+        (_, Value::Null) => {}
+        (kept, piece) => *kept = piece.clone(),
+    }
+}
+
+/// A kept conversation without its pictures (the View's picture, the
+/// user's attached pictures and pictures in tool results: large, and of
+/// that moment; mitcad#3312).
 fn without_pictures(message: &Value) -> Value {
     fn strip(value: &Value) -> Value {
         match value {
@@ -1741,7 +1906,7 @@ fn without_pictures(message: &Value) -> Value {
                     .iter()
                     .map(|item| match item.get("type").and_then(Value::as_str) {
                         Some("image") | Some("image_url") => {
-                            json!({"type": "text", "text": "[a picture of the view, not kept]"})
+                            json!({"type": "text", "text": "[a picture, not kept]"})
                         }
                         _ => strip(item),
                     })

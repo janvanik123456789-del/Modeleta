@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! The file's features as Mitcad features (the table in
-//! `commands.md`, *.solidcraft import*). Each feature's inputs are its
+//! `reference/import-export.md`, *.solidcraft import*). Each feature's inputs are its
 //! slots' parameters; references by point are found on the bodies
 //! ([`super::refs`]); bodies by the file's names.
 
@@ -75,10 +75,21 @@ impl<K: Kernel> Importer<'_, '_, K> {
                 self.made
                     .get(&f.id)
                     .map(|m| {
-                        m.features
+                        // A primitive's or a sketch-less feature's hidden
+                        // plane is not copied (it has no tool body; a
+                        // pattern of it failed, mitcad#3220), unless the
+                        // feature made nothing else.
+                        let tools: Vec<String> = m
+                            .features
                             .iter()
+                            .filter(|uid| !self.helpers.contains(uid))
                             .map(ToString::to_string)
-                            .collect::<Vec<_>>()
+                            .collect();
+                        if tools.is_empty() {
+                            m.features.iter().map(ToString::to_string).collect()
+                        } else {
+                            tools
+                        }
                     })
                     .filter(|v| !v.is_empty())
                     .ok_or_else(|| format!("{} did not come in", f.name))
@@ -87,8 +98,24 @@ impl<K: Kernel> Importer<'_, '_, K> {
             .map(|v| v.into_iter().flatten().collect())
     }
 
-    /// A feature's operation and participants.
-    fn operation(&self, op: Operation, targets: &[String]) -> Result<(Value, Value), String> {
+    /// A feature's operation and participants. A join with nothing to join
+    /// (no targets, or only `*`, and no body in its component yet) makes a
+    /// new body, as SolidCraft makes it (mitcad#4408); [`map_kind`] notes
+    /// it. A join with bodies or with named targets, a cut and an intersect
+    /// keep the file's operation.
+    fn operation(
+        &self,
+        op: Operation,
+        targets: &[String],
+        component: ComponentUid,
+    ) -> Result<(Value, Value), String> {
+        if op == Operation::Join
+            && targets.iter().all(|n| n.as_str() == "*")
+            && self.component_bodies(component).is_empty()
+        {
+            NOTHING_TO_JOIN.with(|c| c.set(true));
+            return Ok((json!(Operation::NewBody.as_str()), json!([])));
+        }
         Ok((json!(op.as_str()), json!(self.body_ids(targets)?)))
     }
 
@@ -108,8 +135,25 @@ impl<K: Kernel> Importer<'_, '_, K> {
     }
 }
 
+/// The first format whose Join extrudes To Object also joined the body
+/// they ran to: designs saved before it get `to_body_apart` as they are
+/// read (`third_party/solidcraft/format.rs`, `join_to_body_apart`).
+const LEGACY_JOIN_TO_BODY: u32 = 40;
+
 thread_local! {
-    pub(crate) static CURRENT: std::cell::RefCell<Option<Feature>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static CURRENT:std::cell::RefCell<Option<Feature>> = const { std::cell::RefCell::new(None) };
+}
+
+thread_local! {
+    /// Set by [`Importer::operation`] when the feature being mapped is a
+    /// join with no body to join, made a new body (mitcad#4408).
+    static NOTHING_TO_JOIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the feature being mapped is a join made a new body because it
+/// has no body to join (mitcad#4408).
+fn nothing_to_join() -> bool {
+    NOTHING_TO_JOIN.with(std::cell::Cell::get)
 }
 
 /// Maps one feature of the file.
@@ -119,11 +163,13 @@ pub(super) fn map<K: Kernel>(
     component: ComponentUid,
 ) -> MapResult {
     CURRENT.with(|c| *c.borrow_mut() = Some(f.clone()));
+    NOTHING_TO_JOIN.with(|c| c.set(false));
     let result = map_kind(im, f, component);
     if result.is_err() {
         im.params.forget_pending();
     }
     CURRENT.with(|c| *c.borrow_mut() = None);
+    NOTHING_TO_JOIN.with(|c| c.set(false));
     result
 }
 
@@ -213,6 +259,8 @@ fn map_kind<K: Kernel>(
         "frame_end_cap" => im.frame_end_cap(f, component)?,
         // Cell grids (mitcad#2238).
         "cell_grid" => cell_grid(im, f, component)?,
+        // Captured positions (format 69, mitcad#5520).
+        "capture_position" => im.capture_position(f, component)?,
         other if im.report.newer.is_some() => {
             return Err(NotMapped::Unmapped(format!(
                 "saved by a newer SolidCraft: a `{other}` feature, which this import does not know"
@@ -224,6 +272,10 @@ fn map_kind<K: Kernel>(
             )));
         }
     };
+    // A join with no body to join comes in as a new body (mitcad#4408).
+    if nothing_to_join() {
+        notes.push("a new body: it has no body to join".to_owned());
+    }
     if !notes.is_empty() {
         notes.append(&mut mapped.notes);
         mapped = Mapped::partial(notes);
@@ -241,8 +293,12 @@ fn extrude<K: Kernel>(
     im.add(&def, Some(&f.name), component)?;
     let mut notes = Vec::new();
     // A join that keeps the body it runs to apart and has no other target
-    // (mitcad#1603).
-    if e.operation == Operation::Join && def["operation"] == Operation::NewBody.as_str() {
+    // (mitcad#1603); one with no body to join at all is noted as such
+    // (mitcad#4408, in `map_kind`).
+    if e.operation == Operation::Join
+        && def["operation"] == Operation::NewBody.as_str()
+        && !nothing_to_join()
+    {
         notes.push(
             "a new body: it keeps the body it runs to apart and has no other body to join"
                 .to_owned(),
@@ -270,7 +326,12 @@ fn extrude<K: Kernel>(
     }
     // Where the other components stood when its object was picked (format
     // 57): MitCad measures against the placements the file shows.
-    if moved_since_picked(im.design, f.component, &e.extent.picked_placements) {
+    if moved_since_picked(
+        im.design,
+        &im.poses,
+        f.component,
+        &e.extent.picked_placements,
+    ) {
         notes.push(
             "it runs to its object where the components stand now, where the file measures against where they stood when the object was picked"
                 .to_owned(),
@@ -321,7 +382,12 @@ fn from_face_slanted<K: Kernel>(
 
 /// Whether a component of `pins` (an extrude's `picked_placements`,
 /// relative to its own component `own`) stands elsewhere now.
-fn moved_since_picked(design: &mitcad_solidcraft::Design, own: u64, pins: &[Value]) -> bool {
+fn moved_since_picked(
+    design: &mitcad_solidcraft::Design,
+    poses: &super::captures::Poses,
+    own: u64,
+    pins: &[Value],
+) -> bool {
     use mitcad_solidcraft::document::Mat;
     pins.iter().any(|pin| {
         let Some(component) = pin.get("component").and_then(Value::as_u64) else {
@@ -330,20 +396,22 @@ fn moved_since_picked(design: &mitcad_solidcraft::Design, own: u64, pins: &[Valu
         let Ok(placement) = serde_json::from_value::<Mat>(pin["placement"].clone()) else {
             return false;
         };
-        moved_since(design, own, component, &placement)
+        moved_since(design, poses, own, component, &placement)
     })
 }
 
-/// Whether component `other` stands elsewhere now than `placement`
-/// (relative to component `own`, saved when it was picked) puts it.
+/// Whether component `other` stands elsewhere now (at the point of the
+/// timeline being mapped, mitcad#5520) than `placement` (relative to
+/// component `own`, saved when it was picked) puts it.
 pub(super) fn moved_since(
     design: &mitcad_solidcraft::Design,
+    poses: &super::captures::Poses,
     own: u64,
     other: u64,
     placement: &mitcad_solidcraft::document::Mat,
 ) -> bool {
-    let then = mitcad_solidcraft::document::mat_mul(&design.component_world(own), placement);
-    let now = design.component_world(other);
+    let then = mitcad_solidcraft::document::mat_mul(&poses.world(design, own), placement);
+    let now = poses.world(design, other);
     then.iter()
         .flatten()
         .zip(now.iter().flatten())
@@ -382,15 +450,50 @@ pub(super) fn extrude_def<K: Kernel>(
         }
         v
     };
+    // Side two of two sides takes the same taper: side one's slot makes
+    // its parameter (`d7 = 2 deg`, side one's slots map first), side two
+    // names it (mitcad#4407: a second `d7 = …` is refused as a duplicate).
+    let taper2 = taper
+        .as_ref()
+        .map(|t| t.split_once(" = ").map_or(t.clone(), |(n, _)| n.to_owned()));
     let mut flip = false;
-    let extent = if x.through_all {
+    // A negative saved distance turns Through All over, as it turns an
+    // entered distance (SolidCraft's `through_all_side`, format 52 on);
+    // designs before that carry `through_all_by_direction` and take the
+    // side from Direction alone (mitcad#4458). A symmetric one without a
+    // second distance goes both ways either way.
+    let through_all_turned = x.through_all
+        && !x.through_all_by_direction
+        && im
+            .eval(x.distance.as_str(), Kind::Length)
+            .is_ok_and(|d| d < 0.0);
+    let extent = if x.through_all && x.distance2.is_some() {
+        // Two sides (GitHub mitcad/Mitcad#1533): the first through all the
+        // way Direction gives (turned over by a negative saved distance),
+        // the second `distance2` the other way, a negative one turned over
+        // to the first side's side, as SolidCraft reads it whatever the
+        // direction and in designs of every format (the second side of a
+        // side reached from the model goes the other way from where the
+        // first went): MitCad's signed sides. A symmetric direction with a
+        // second distance is no longer symmetric: its first side goes along
+        // the normal.
+        flip = (x.direction == Direction::Negative) != through_all_turned;
+        let d2 = im.slot(f, "/extent/distance2")?;
+        json!({"type": "two_sides",
+            "side1": with_taper(json!({"type": "through_all"}), &taper),
+            "side2": with_taper(json!({"type": "distance", "distance": d2}), &taper2),
+            "signed": true})
+    } else if x.through_all {
         match x.direction {
             Direction::Symmetric => json!({"type": "through_all", "both_sides": true}),
             Direction::Negative => {
-                flip = true;
+                flip = !through_all_turned;
                 json!({"type": "through_all"})
             }
-            Direction::Positive => json!({"type": "through_all"}),
+            Direction::Positive => {
+                flip = through_all_turned;
+                json!({"type": "through_all"})
+            }
         }
     } else if let Some(to) = x.to {
         // Towards the object, whichever way the direction says (SolidCraft
@@ -407,7 +510,7 @@ pub(super) fn extrude_def<K: Kernel>(
         let d2 = im.slot(f, "/extent/distance2")?;
         let mut two = json!({"type": "two_sides",
             "side1": with_taper(json!({"type": "distance", "distance": d1}), &taper),
-            "side2": with_taper(json!({"type": "distance", "distance": d2}), &taper)});
+            "side2": with_taper(json!({"type": "distance", "distance": d2}), &taper2)});
         if x.second_follows_first {
             // Designs before format 51: the first side goes where its sign
             // sends it, the second to the other side of it, each by its
@@ -436,11 +539,22 @@ pub(super) fn extrude_def<K: Kernel>(
             ),
         }
     };
-    let (mut operation, mut participants) = im.operation(e.operation, &e.targets)?;
-    // A Join To Object that keeps the body it runs to apart (format 49,
-    // and every design before format 40): only its targets take the tool.
+    let (mut operation, mut participants) = im.operation(e.operation, &e.targets, component)?;
+    // A Join To Object that keeps the body it runs to apart, in a design
+    // saved before format 40 (the field its upgrade step sets): only its
+    // targets take the tool, the body it runs to not even when it is one
+    // of them (mitcad#1603). Not when it has no body to join, which is a
+    // new body already (mitcad#4408). A design that saved the field itself
+    // (format 49 and later) keeps the body it runs to out of what the join
+    // reaches besides its targets: its targets, that body among them when
+    // it is one, and without targets its component's bodies take the tool
+    // (SolidCraft's `boolean_targets` and the `to_body` of its extrude,
+    // `crates/doc/src/eval.rs`), which is what MitCad's participants give
+    // (mitcad#5520).
     if x.to_body_apart
+        && im.report.format < LEGACY_JOIN_TO_BODY
         && e.operation == Operation::Join
+        && operation == Operation::Join.as_str()
         && let Some(to) = x.to
         && let Ok((apart, _)) = im.face_named(
             component,
@@ -467,7 +581,7 @@ pub(super) fn extrude_def<K: Kernel>(
         // of its own; MitCad's empty list would join every body, the one
         // kept apart too.
         if joined.is_empty() {
-            let (new_body, none) = im.operation(Operation::NewBody, &[])?;
+            let (new_body, none) = im.operation(Operation::NewBody, &[], component)?;
             operation = new_body;
             participants = none;
         } else {
@@ -702,7 +816,7 @@ pub(super) fn revolve_def<K: Kernel>(
     } else {
         json!({"type": "angle", "angle": im.slot(f, "/angle")?})
     };
-    let (operation, participants) = im.operation(r.operation, &r.targets)?;
+    let (operation, participants) = im.operation(r.operation, &r.targets, component)?;
     Ok(
         json!({"type": "revolve", "profiles": profiles, "axis": axis, "extent": extent,
         "operation": operation, "participants": participants}),
@@ -767,11 +881,18 @@ fn fillet<K: Kernel>(
     let mut notes = Vec::new();
     // Rounds that turn round a sharp side edge swept round it (format 51):
     // MitCad's meet as its fillet makes them.
-    if fl.turn.as_deref().is_some_and(|t| t != "mitre") {
-        notes.push(
+    // `auto` (format 68) sweeps them where that builds and mitres them
+    // elsewhere.
+    match fl.turn.as_deref() {
+        None | Some("mitre") => {}
+        Some("auto") => notes.push(
+            "two rounds meeting at a sharp side edge meet as MitCad's fillet makes them (the file sweeps them round the edge where that builds)"
+                .to_owned(),
+        ),
+        Some(_) => notes.push(
             "two rounds meeting at a sharp side edge meet as MitCad's fillet makes them (the file sweeps them round the edge)"
                 .to_owned(),
-        );
+        ),
     }
     // Each picked edge at its own radius (format 60): one set per edge,
     // each body's sets one fillet.
@@ -1159,8 +1280,17 @@ fn primitive<K: Kernel>(
             (json!(uid.to_string()), uv)
         }
     };
-    let (operation, _) = im.operation(op, &[])?;
-    let def = match f.kind.as_str() {
+    // The bodies its join, cut or intersection changes: the file's
+    // explicit participants (mitcad#2875), as SolidCraft takes them for a
+    // primitive, which has no targets of its own. None, or `*`, is every
+    // body, as before.
+    let participants: &[String] = if op == Operation::NewBody {
+        &[]
+    } else {
+        &f.participants
+    };
+    let (operation, participants) = im.operation(op, participants, component)?;
+    let mut def = match f.kind.as_str() {
         "box" => json!({"type": "box", "plane": plane, "corner": uv,
             "length": im.slot(f, "/length")?, "width": im.slot(f, "/width")?,
             "height": im.slot(f, "/height")?, "symmetric": centred, "operation": operation}),
@@ -1177,6 +1307,9 @@ fn primitive<K: Kernel>(
             "section_diameter": im.slot_of(f, "/minor", |n| format!("2 * {n}"))?,
             "position": "on_center", "operation": operation}),
     };
+    if participants.as_array().is_some_and(|p| !p.is_empty()) {
+        def["participants"] = participants;
+    }
     im.add(&def, Some(&f.name), component)?;
     Ok(Mapped::partial(notes))
 }
@@ -1194,10 +1327,43 @@ fn combine<K: Kernel>(
     }
     let target = im.body(&c.target)?;
     let tools = im.body_ids(&c.tools)?;
-    let def = json!({"type": "combine", "target": target.to_string(), "tools": tools,
+    let mut def = json!({"type": "combine", "target": target.to_string(), "tools": tools,
         "operation": c.operation.as_str(), "keep_tools": c.keep_tools});
+    // A join stays one body, as before (mitcad#2986).
+    if c.operation.as_str() == "join" {
+        def["one_body"] = json!(true);
+    }
+    // Tools of other components than the one the combine is built in (its
+    // target's, mitcad#5520) are linked where their occurrences show them:
+    // SolidCraft moves a tool into its target's frame where the design
+    // shows both (`tool_frame` in its `crates/doc/src/eval.rs`), as
+    // MitCad's `tool_links` read a tool through the placements.
+    let host = im.host.get().unwrap_or(component);
+    let mut links = serde_json::Map::new();
+    for name in c.tools.iter().filter(|n| n.as_str() != "*") {
+        let body = im.body(name)?;
+        let Some(owner) = im.doc.body_component(body) else {
+            continue;
+        };
+        if owner != host
+            && let Some(link) = im.occurrence_link(owner, host)
+        {
+            links.insert(body.to_string(), link);
+        }
+    }
+    let linked = !links.is_empty();
+    if linked {
+        def["tool_links"] = Value::Object(links);
+    }
     im.add(&def, Some(&f.name), component)?;
-    Ok(Mapped::parametric())
+    Ok(Mapped::partial(if linked {
+        vec![
+            "a tool of it is a body of another component, linked there so it is taken where that component stands"
+                .to_owned(),
+        ]
+    } else {
+        Vec::new()
+    }))
 }
 
 fn construction_plane<K: Kernel>(
@@ -1267,8 +1433,23 @@ fn construction_point<K: Kernel>(
         }
         k::PointDef::EdgeAndPlane { edge, plane } => json!({"type": "edge_and_plane",
             "line": im.geo(edge, component, &mut notes)?, "plane": im.geo(plane, component, &mut notes)?}),
-        k::PointDef::AlongPath { path, .. } => json!({"type": "along_path",
-            "path": im.path_of(path, component, &mut notes)?, "distance": im.slot(f, "/def/t")?, "physical": false}),
+        // With Tangent chain (format 80): along the chain's edges or curves.
+        k::PointDef::AlongPath { path, chain, .. } => {
+            let path = if *chain {
+                im.chain_path_of(path, component, &mut notes)?
+            } else {
+                im.path_of(path, component, &mut notes)?
+            };
+            json!({"type": "along_path", "path": path, "distance": im.slot(f, "/def/t")?, "physical": false})
+        }
+        // At the average of points (format 67): MitCad's own (mitcad#3969).
+        k::PointDef::Average { points } => {
+            let points = points
+                .iter()
+                .map(|p| im.geo(p, component, &mut notes))
+                .collect::<Result<Vec<_>, _>>()?;
+            json!({"type": "average", "points": points})
+        }
     };
     im.add(
         &json!({"type": "construction_point", "definition": definition}),
@@ -2192,7 +2373,7 @@ fn loft<K: Kernel>(
             }
         }
     }
-    let (operation, participants) = im.operation(l.operation, &l.targets)?;
+    let (operation, participants) = im.operation(l.operation, &l.targets, component)?;
     let def = json!({"type": "loft", "sections": sections, "ruled": true,
         "operation": operation, "participants": participants});
     im.add(&def, Some(&f.name), component)?;
@@ -2273,7 +2454,7 @@ pub(super) fn sweep_def<K: Kernel>(
         }
         _ => "perpendicular",
     };
-    let (operation, participants) = im.operation(s.operation, &s.targets)?;
+    let (operation, participants) = im.operation(s.operation, &s.targets, component)?;
     let mut def = json!({"type": "sweep", "profiles": profiles,
         "path": path, "orientation": orientation,
         "operation": operation, "participants": participants});
@@ -2324,7 +2505,7 @@ fn pipe<K: Kernel>(
         .get(&p.path_sketch)
         .ok_or("the path's sketch did not come in")?
         .path(&p.path)?;
-    let (operation, participants) = im.operation(p.operation, &p.targets)?;
+    let (operation, participants) = im.operation(p.operation, &p.targets, component)?;
     let mut def = json!({"type": "pipe", "path": path,
         "section": "circular", "size": im.slot(f, "/diameter")?,
         "operation": operation, "participants": participants});
@@ -2387,7 +2568,7 @@ fn coil<K: Kernel>(
         1 => "outside",
         _ => "on_center",
     };
-    let (operation, participants) = im.operation(c.operation, &c.targets)?;
+    let (operation, participants) = im.operation(c.operation, &c.targets, component)?;
     let def = json!({"type": "coil", "plane": plane.to_string(), "center": [0, 0],
         "diameter": im.slot(f, "/diameter")?,
         "helix": {"type": "revolutions_and_pitch", "revolutions": im.slot(f, "/turns")?, "pitch": im.slot(f, "/pitch")?},
@@ -2433,13 +2614,12 @@ fn rib<K: Kernel>(im: &mut Importer<'_, '_, K>, f: &Feature, component: Componen
 
 /// A cell grid (formats 56 and 57; mitcad#2238): MitCad's `cell_grid` with
 /// the file's profiles, shape, sides, rows of dots, size, web, angle,
-/// anchor (fixed where its expressions put it now), edge cells, margin,
-/// depth (a symmetric one, the file's total, half to each side) or through
-/// all, direction and targets. What differs is a note: snapped edge cells
-/// are cut along the cells' own lines where the file also moves straight
-/// edges onto the lattice's lines; one edge mode for the field and its
-/// keep-outs; no snap inset; a margin only with whole cells, as the file
-/// has it.
+/// anchor (fixed where its expressions put it now), edge cells and the
+/// keep-outs' own (mitcad#4775), margin, depth (a symmetric one, the
+/// file's total, half to each side) or through all, direction and targets.
+/// What differs is a note: snapped edge cells are cut along the cells' own
+/// lines where the file also moves straight edges onto the lattice's lines;
+/// no snap inset; a margin only with whole cells, as the file has it.
 fn cell_grid<K: Kernel>(
     im: &mut Importer<'_, '_, K>,
     f: &Feature,
@@ -2486,10 +2666,13 @@ fn cell_grid<K: Kernel>(
                 .to_owned(),
         );
     }
+    // The keep-outs' own edge cells (mitcad#4775): the loops nested in the
+    // field, as the file's keep-outs are.
     if let Some(own) = g.keepout_clip.as_deref().filter(|own| *own != clip) {
-        notes.push(format!(
-            "the keep-outs' edge cells are {clip} as the field's, not {own}"
-        ));
+        if !matches!(own, "whole" | "snap" | "free") {
+            return Err(NotMapped::Failed(format!("keep-out edge cells `{own}`")));
+        }
+        def["keepout_clip"] = json!(own);
     }
     let nonzero = |e: &Option<k::Expr>| {
         e.as_ref().is_some_and(|e| {
@@ -2504,6 +2687,13 @@ fn cell_grid<K: Kernel>(
     if g.margin.is_some() {
         if clip == "whole" {
             def["margin"] = json!(im.slot(f, "/margin")?);
+            if nonzero(&g.margin) && g.keepout_clip.as_deref() == Some("snap") {
+                notes.push(
+                    "its margin is kept from the keep-outs' snapped edge cells too, not only from \
+                     the whole ones"
+                        .to_owned(),
+                );
+            }
         } else if nonzero(&g.margin) {
             notes.push(format!(
                 "its margin is left out: the file keeps one only with whole cells, not {clip}"

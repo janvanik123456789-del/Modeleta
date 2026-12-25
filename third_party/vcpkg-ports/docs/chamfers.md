@@ -1,4 +1,4 @@
-# Chamfers wider than a face beside them: 0140–0149, 0380, 0381, 0480, 0481, 0530, 0531, 1090, 1100, 1110, 1120
+# Chamfers wider than a face beside them: 0140–0149, 0380, 0381, 0480, 0481, 0530, 0531, 1090, 1100, 1110, 1120, 2306, 2714
 
 The edge overflow of [0010 to 0019 and 0050 to 0077](fillet-edge-overflow.md)
 for chamfers (mitcad#240, mitcad#263). `geometry/tests/test_chamfer_overflow.cpp`
@@ -40,6 +40,27 @@ chamfer alone. Later chamfer cases from stored designs: 0440 in
   onto the copy of a closed edge's vertex nearest it on a periodic face,
   as 0149 did for the end snapped second only: a blind hole's rim
   bevelled or rounded as deep as the hole (mitcad#1117).
+- **2306** closes a corner where four or more planar chamfers meet round
+  a vertex, their sections there in one plane, with that plane: every
+  edge of an octahedron chamfered alike failed; and it blends a solid
+  whose own orientation is reversed as that solid oriented forward, whose
+  fillets and chamfers came out invalid (mitcad#2306).
+- **2714** builds a blend whose closed contact on a face runs along an arc
+  of the face's boundary for part of its length and inside the face for
+  the rest: a hole's rim chamfered out to the foot of a half-round notch
+  about the hole failed, alone and among other edges at once
+  (mitcad#2714).
+- **3426** runs a chamfer whose contact reaches the rim of a hole beside
+  its edge on over the hole, the hole's wall cutting the bevel, and joins
+  the two ends of a chamfer over a hole that breaks the edge's loop: every
+  such chamfer failed (mitcad#3426).
+- **3385** lets the chamfer's maker tell where its computation stopped, as
+  the fillet's does (0320, 0330): a failed chamfer was refused only as
+  "the distance may be too large for the edges" (mitcad#3385).
+- **3482** keeps a blend's walk on past its spine's end from coming round
+  a closed outline onto the spine's own edge: a spline outline's top loop
+  chamfered over a square notch wider than the notch's walls are long
+  failed from 100 across (mitcad#3482).
 
 ## 0140 to 0149: chamfers wider than a face beside them
 
@@ -432,6 +453,572 @@ past the vertex its corner failed. The plate's chamfer builds with both
 ends of its chain alike, valid and closed, its centre of mass on the
 plate's plane of symmetry within 1e-9 mm.
 
+## 2306: planar chamfers meeting round a corner; a reversed solid
+
+### 2306-chfi3d-corner-of-four-chamfers-meeting-in-a-plane-closed-by-a-planar-face
+
+The octahedron |x| + |y| + |z| <= 10 with all twelve edges chamfered
+sqrt(6) on both faces (a case of a public B-rep benchmark, mitcad#2273):
+four chamfers meet at each of the six vertices. Each chamfer is a plane
+(the one of the edge from (10, 0, 0) to (0, 10, 0) is x + y = 8), and the
+contact lines of two chamfers next to each other at a vertex cross on
+their common face (at (6, 2, 2) on x + y + z = 10). Cut there, each
+chamfer's section at the vertex is a straight segment, and the four
+segments bound a square in the plane x = 6: the exact corner, 26 planar
+faces in all.
+
+The vertex has more than three edges, so `PerformFilletOnVertex` takes
+the corner of many stripes, `PerformMoreThreeCorner`. Traced in DRAW
+(`chamf` on the twelve edges in their order): the stripes all build;
+at every vertex the corner finds the four crossings on the faces (each
+pair of neighbours meets, no connecting curve is needed) and puts the
+four sections into its n-sided plate (`GeomPlate_BuildPlateSurface`)
+as borders held G1 to each chamfer's surface. That plate is not done at
+any of the six vertices: no surface is tangent to the four planes along
+the square's sides, whose corners each have two planes there.
+`PerformFilletOnVertex` returns without the corner, every vertex is
+faulty, and the chamfer is not done.
+
+At a corner where every edge is chamfered (no sharp edge), each
+chamfer's surface data at the corner is a plane that meets both its
+neighbours on the faces between them, and the sections (the segments
+between those meetings) lie in one plane within the approximation
+tolerance (`SectionsOfChamfersInOnePlane`), the plate is now built G0 to
+the sections. Its starting surface is then the plane through them, and
+where that plane holds every end of the sections and the plate's curves
+end at them, within the same tolerance (`CornerPlane`), that plane is the
+corner's surface instead of the plate's approximation, with the plate's
+curves on it. Elsewhere nothing changes, and a fillet corner, a corner
+with a sharp edge or with a connecting curve on a face keeps its G1
+plate.
+
+The octahedron's chamfer builds one valid solid of 26 planar faces, its
+volume 917.33333333333292 (exact 2752/3) and its area 478.38025566004234
+(exact 64 sqrt(3) + 192 sqrt(2) + 96), the tolerances 2.2e-7 at most.
+
+That holds for the octahedron as a solid oriented forward around its
+sewn shell turned outward. The geometry test makes it otherwise: the
+solid of the sewn shell, which faces in, oriented by
+`BRepLib::OrientClosedSolid`, which reverses the solid itself. Every
+fillet or chamfer of a solid whose own orientation is reversed came out
+invalid (`BRepCheck_BadOrientationOfSubshape`): the blends were right,
+but the result is rebuilt in new solids (the builder's `MergeSolid`),
+which took the input solid's shells without the solid's own orientation,
+so every face of the input the blends did not make faced in. The
+octahedron's eight triangles faced in, the volume 490.67 with the area
+exact; a box made the same way, one edge chamfered 1, gave -945.67
+instead of 995, and a corner's three edges chamfered or rounded 1 were
+negative too, through corners the first part does not touch.
+
+`ChFi3d_Builder`'s constructor now takes a solid whose own orientation is
+reversed as the same solid oriented forward, holding its shells with that
+orientation composed into theirs (`ForwardSolid`). The faces are the same,
+each with the orientation it has within the solid given, so the blends
+are computed as before; the result is built from a forward solid. The
+reversed octahedron then gives the result above, and the reversed box
+gives the volumes and areas of the box given forward. Any other shape
+(a forward solid, a shell, a compound) is taken as before.
+
+## 2714: a closed contact along an arc of its face's boundary and inside it
+
+### 2714-chfi3d-closed-contact-along-an-arc-of-its-faces-boundary-and-inside-it
+
+A hole of radius 1.5 in a floor, beside it a raised block whose wall has a
+half-round notch of radius 3 about the hole's axis, the hole's rim
+chamfered by 1.5 (a design's base chamfers six such rims among 31 edges in
+one feature). The chamfer's contact on the floor is the circle of radius
+3: along the notch's foot for half the circle, where the floor is a half
+ring exactly as wide as the chamfer and is taken away, and inside the
+floor for the other half. The chamfer failed, at once and each rim alone.
+
+Traced in DRAW: the analytic blend (a cone) is split by the hatching of
+its contact lines (`SplitKPart`). The hatcher leaves the part of the
+floor's line that lies on the boundary out, so the cone covered only the
+half inside the floor and the rest went to the walk ("Chaining is
+impossible"). 0140's `HatchOnBoundary` takes, for a closed line, the
+domain of the line moved into the face (one domain all round) only where
+every sample of the line is on the boundary. It now takes it where no
+sample is off the face and at least two are on its boundary, as 0148 does
+for open lines: the cone is one surface data all round.
+
+`ChFi3d_ContactsAlongFaceEdges` then splits that surface data at the ends
+of the notch's arc (0148's `edgeEndOnContact`), so that the part along the
+arc becomes a blend on that edge (0014) and the rest stays on the floor.
+Three things kept that from working on a closed spine, where the arc may
+run across the contact's start (the rim's vertex):
+
+- the side of the arc along the contact was taken from the parameter of
+  the arc's other vertex, which on a closed contact can be the start or
+  lie beyond it; it is now where the contact, just past the vertex, lies
+  on the arc (the parameter's side where neither or both sides do);
+- once the surface data was split, the arc was taken as lying along the
+  contact only where all of it lay within the part the surface data
+  holds; on a closed contact line it is now taken where it lies on the
+  whole closed curve;
+- where the part along the arc starts the closed stripe at the arc's
+  vertex, the stripe's point there became that vertex
+  (`ChFi3d_StripeEndAtVertex`), but its other end, the same point on the
+  last surface data, kept its point beside the vertex, and the
+  topological build failed (`TopoDS_Builder::Add`); that end is now the
+  vertex too.
+
+With the rim's vertex at an end of the notch's arc, in its middle and
+inside the floor, the chamfer is the body less the cone frustum exactly
+(no boolean difference either way), valid. A chamfer of 1.49, its contact
+inside the floor all round, builds as before. On the design's base the
+31 edges at once build in 0.2 s, valid, 157512.96032 mm³ against the
+stored state's 157512.96061 (2e-9 relative, the same 782 faces, both
+boolean differences with the stored state empty); before, OCCT failed and
+MitCad's dressup path past narrow faces gave a result its check refused
+(16 s), and the import built the edges one at a time (19 s).
+
+## 2858: two chamfers along arcs meeting at a reflex corner
+
+### 2858-chfi3d-meeting-point-of-two-periodic-contact-lines
+
+GitHub #912: the start face of an extrusion chamfered by 1 with Tangent
+Chain. Its outline is a line from (-9, -9) to (14, -8), an arc of radius
+12 about (14, 4) from (14, -8) round to (2, 4) (270 degrees), an arc of
+radius 5 about (-3, 4) from (2, 4) to (0, 0), touching the first
+tangentially, and an arc of radius 9 about (0, -9) from (0, 0) to
+(-9, -9). The result had a self-intersecting wire on the bevel of the
+radius 9 arc, from two adjoining regions and from the one region of that
+outline alike (the report's working control had its edges in another
+order).
+
+Traced in DRAW (OCCT's chamfer alone): the result depends on the order of
+the edges. Every order starting with the line or the radius 12 arc gave
+the invalid bevel; every order starting with the radius 5 or the radius 9
+arc built cleanly, as did the line and the radius 9 arc alone added the
+other way round. OCCT runs the line's contour on over the two arcs (the
+line meets the radius 12 arc at 2.5 degrees), so two contours meet at
+(0, 0), a reflex corner where the convex radius 9 arc meets the concave
+radius 5 arc. Their contact circles on the start face (radii 8 and 6)
+cross twice: 1.05 mm from the vertex, at (0.308, -1.006), and 4.25 mm
+from it, at (-3.780, -1.949). `ChFi3d_IntTraces` keeps, for a periodic
+contact line, the crossing whose parameter is nearest the line's reference
+parameter, the end of its stripe's surface data; both stripes are extended
+about a radian past the corner, so both references lie far beyond the
+vertex. 0023 lets the vertex decide when the first, periodic, line and the
+second, non-periodic, one prefer different crossings; with both periodic,
+the first line's preference won, and when the concave arc's stripe came
+first that was the far crossing.
+
+The second line's parameter is now taken in the period of its reference
+when it is periodic (as the first's always was), and the vertex decides
+whenever the two lines prefer different crossings. Every order of the four
+edges gives one valid solid of 10 faces, 5630.14 mm³ (the prism
+5678.18 mm³); the line and the radius 9 arc alone give the same body in
+either order. The radius 9 arc alone fails to compute at 1 and 2 (its
+bare end against the radius 5 arc's wall), with and without the patch;
+that is not this case (patch 2933 below).
+
+## 2933: a chamfer's end at a reflex corner that the wall beyond cannot cut
+
+### 2933-chfi3d-chamfer-end-section-at-reflex-vertex
+
+mitcad#2933, found with mitcad#2858: on that prism the bottom edge along
+the radius 9 arc chamfered alone, by 1 or 2, failed to compute ("compute of
+chamfer failed"); 0.5 built.
+
+Traced in the OCCT lab: the stripe itself is computed; the corner at
+(0, 0) fails (PerformOneCorner: "OneCorner : bouchon non ecrit", cap not
+written, a Standard_NotImplemented). The end there is OnSame: the bevel's
+contact on the arc's wall leaves it across the vertical edge at the vertex
+(at (0, 0, d)), whose other face is the radius 5 arc's wall, and the
+corner cuts the bevel with that wall's surface where the bevel's other
+contact, on the bottom face, crosses it. The bottom contact is the circle
+of radius 9 - d about (0, -9) (the stripe extended past the vertex runs it
+on round to the line); the radius 5 arc's cylinder, which curves back over
+the bevel at this reflex corner, comes no nearer to (0, -9) than
+sqrt(3² + 13²) - 5 = 8.34, so the contact never meets it from d = 0.66 on
+(also not on the untrimmed surface the corner tries next). No cut of the
+face at the end exists at all: that cylinder stays between the bevel's
+contacts, entering the wedge at the vertex and leaving it through the
+arc's wall again at (-3.944, -0.910).
+
+The corner now closes such an end with the bevel's own end section
+(ChFi3d_CapAtEndSection): the bevel runs to its section through its point
+B on the vertical edge, the bottom contact's point A taken on that
+section (the blend surface's iso through B), and a triangle in the plane
+through the vertical edge's line and A closes it, a corner stripe like
+PerformCapAtTangentEndFace's: on the bottom face from A to the vertex, and
+along the vertical edge from B to the vertex on the radius 5 arc's wall,
+where it takes the place of the edge's part below B (the contact leaving
+the arc's wall at B drops that part); the arc's own edge is dropped from
+the vertex on, as at an end section at a vertex. Only where that edge is a
+line through the vertex, the bottom face a plane, the contacts isos of the
+bevel's surface and the end section in that plane; any other such end
+fails as before. ChFi3d_FilDS takes a corner stripe ending in a vertex,
+without a spine (its singular-end branches used the spine's edges).
+
+The arc's edge alone builds valid at 1, 1.5, 2 and 3: eight faces, the
+prism (5678.181 mm³) less the wedge between the bevel and the two faces
+from the section through the vertex to the line's wall, 5671.381,
+5663.184, 5652.059 and 5621.828 mm³ (the wedge integrated independently;
+OCCT's volumes agree within 0.002 mm³). 0.5 keeps its cut on the radius 5
+arc's cylinder (5676.480 mm³, seven faces), and the arc with the radius 5
+arc chamfered too is unchanged (5630.140 and 5490.580 mm³ at 1 and 2).
+The same edge rounded alone with radius 1 or 2 failed at the same corner
+(its section a quarter circle in the same plane); it builds valid now too,
+5675.220 and 5666.660 mm³, eight faces.
+
+## 2993: a guide whose end span runs along the spine's straight extension
+
+### 2993-chfi3d-guide-straight-past-an-end-span-on-the-spines-extension
+
+mitcad#2993, GitHub #978: a plate 60 × 50, 10 thick, with an opening of an
+elliptical arc (semiaxes 20 and 17.5 about (0, -22.5)) round the bottom from
+(-17.186, -13.550) to (17.186, -13.550), two arcs of radius 6 up to a line
+at y = -11.550 that they touch, and that line. The arcs meet the ellipse at
+7.59 degrees (slightly concave vertical edges there). The start face's
+edges chamfered by 0.3, Equal Distance: "compute of chamfer failed"; 1
+built only with the ellipse's edge given before the opening's straight
+chain, 2 always.
+
+Traced in the OCCT lab: the opening's rim fails alone, the outline builds;
+the ellipse's edge alone and the chain of the arcs and the line alone
+build. With both, the ellipse's stripe throws "PerformSurf : Fail of
+approximation!": the approximation finds no section at w 78.434 of its
+walked line. At each corner the two chamfers meet on the common face
+(OnSame at both ends), and ExtentSpineOnCommonFace extends each spine by
+its tangent past the vertex as far as the bevels' contacts on that face
+cross, times 3 (1.5 for the second): for edges meeting at 172.4 degrees
+only 3 × 0.3 / tan(86.2°) = 0.06. The ellipse's guide is a B-spline of
+degree 9 over -0.06 to 78.08 (the spine's arc length 78.019), its end spans
+exactly those 0.06 along the straight extensions. The walk of a stripe whose
+ends meet other stripes goes on past the guide's end (its target is beyond
+the guide, and the line is extended by about a hundredth of the guide past
+the vertices), and ChFiDS_ElSpine evaluated the curve there: its end span's
+polynomial, continued. On a span that short that is the approximation's
+error raised to the ninth power: 0.3 past the end the guide's derivative
+was 5.7 times too long, 0.5 past it turned back to the vertex. The walk
+from w 76.28 stepped past the end, and its section on the vertical edge at
+the vertex (the restriction) was solved on the turned-back guide at w
+78.59 instead of 78.019; the line's sections from there to its extension
+jumped about (contacts 20 mm apart, on the far side of the ellipse), and no
+surface approximates them. At 1 and 2 the extension is longer (0.2, 0.4)
+and the walk's steps fell otherwise.
+
+A guide whose first (last) span runs along the spine's straight extension
+before its start (past its end) now runs on straight past that end of the
+guide, along the curve's derivative there, as the spine does
+(ChFiDS_ElSpine::SetStraightPastEnds, set in ChFi3d_PerformElSpine where
+the spine has the tangent extension, ChFiDS_Spine::FirstTgtParameter and
+LastTgtParameter, and the guide's end span starts on it), where that end
+span is shorter than a hundredth of the guide's length. That is the stretch
+PerformSetOfSurfOnElSpine extends every guide by at each end ("to help
+rsnld"), so the walk evaluates the guide there: past more than a whole span
+the polynomial is the approximation's error multiplied, within about a
+span it follows the curve. A guide whose end span is longer, or also holds
+a stretch of the spine's edges, keeps its own continuation.
+
+Two earlier forms were too wide. The first ran every guide on a spine with
+a tangent extension straight: it moved the corner of three blends of the
+lab's fillet-wall-run-on tower (the top rounded with 2 and 1 and the legs'
+0.5) 0.002 to 0.003 mm off the stored body, which
+`test_fillet_top_chains`'s tower test holds within 0.001 (that guide's end
+span holds edge too). The second, without the length rule, changed a
+corpus design's chamfer along a fin's top chains (0.263 at 45 degrees,
+item 86 of the design in round 19 of mitcad#343): its guides end in spans
+of 1.5 and 45 on extensions of 18 and 115, against a hundredth of 0.22 and
+1.3 (read in the lab on the dressup dump's input body of that item). Its
+chamfer faces came out 0.17 mm² smaller, and a rounding after it built
+only on the file's stored state (the bundle check's f3d.corpus_designs).
+It also moved two fin-end roundings of the lab's set by 0.001 mm³. With the
+length rule none of these guides runs straight: the fin-end cases are as
+without the patch to the last digit, and the chamfer's guides are not
+touched.
+
+The walk now ends exactly at the vertex (w 78.019) and the line runs on
+straight 0.84 past it. The start face builds valid at 0.1, 0.2, 0.3, 0.4,
+0.5, 0.7, 1, 1.5, 2 and 3 in either order of the edges, 18 faces (the
+plate's ten and eight bevels); the rim alone likewise (14 faces). The
+volume taken away agrees with the bevels' (d²/2 times the edges' length,
+d³/6 times the angle the opening's curves turn through, less d³/3 at each
+of the outline's four corners and d³/3 tan(φ/2) more at each of the
+opening's two concave corners, φ = 7.59 degrees) within 2e-3 d mm³: at 0.3
+15.0016 against 15.0016, at 1 166.4843 against 166.4838. Unchanged: the
+ellipse's edge alone at 0.1 fails, and the straight chain alone at 3 gives
+an invalid solid, with and without the patch (neither is a face pick).
+The plate's end spans are 0.01 to 0.6 against a hundredth of 78 to 79. Of
+the lab's shared set (100 cases) only the plate's case changes. OCCT's
+blend, chamfer and draft groups (867 cases: 766 same, 48 failing in both,
+53 skipped) against the chain without the patch: nothing fixed, broken or
+changed.
+
+## 3426: a chamfer across a hole beside its edge
+
+### 3426-chfi3d-chamfer-across-a-hole-beside-its-edge
+
+mitcad#3426, follow-up of mitcad#3305 (the group "chamfer across a hole
+beside the edge" of [3305's traces](square-notch-rounding-3305.md#the-other-groups)).
+The case: a closed spline outline of 30 (through (30, 0), (22.7, 15.1),
+(0, 18), (-22.7, 15.1), (-30, 0), (-19.7, -13.1), (0, -22), (19.7, -13.1))
+extruded 25, holes of 3.2 at x = -26.8 (y = -4.8, 0 and 4.8), 10 deep, the
+top's outline chamfered 1.5 across the top and 0.75 down. The hole at
+y = -4.8 breaks the outline (the loop is two edges, from one of its
+vertices on the outline to the other). Where the bevel's contact on the
+top reached a hole's rim, StartSol took the rim for an obstacle and the
+walk turned to its form for a contact rolling on an edge, which a chamfer
+does not have (ChFi3d_ChBuilder::PerformSurf throws "PerformSurf Not
+Implemented"): every chamfer whose contact reaches a hole failed. A
+symmetric 1 built (its contact misses the holes); a rounding of 2 builds,
+rolling on the rims (ChFi3d_FilBuilder's form for an edge).
+
+A chamfer has no edge to roll on: its bevel runs on over the hole and the
+hole's wall cuts it, as 0055 does for an analytic blend over a hole. The
+patch:
+
+- **The bridge over a hole.** Where a chamfer's contact on one face reaches
+  an edge of that face into a face beyond, the other contact inside its
+  face, `PerformSetOfSurfOnElSpine` asks `WalkedBridgeOverGap` first: the
+  bevel walked on over the face's surface unbounded from the end of the
+  piece before up to where the contact comes back across an edge of the
+  face beyond, cut by it (`ChFi3d_KPartCutPiece`). For a chamfer the face
+  beyond need not continue the face tangentially (a hole's wall at a right
+  angle, a cut-out's side) and no ball is fitted. A wall at an angle bends
+  back over the bevel: the cut reaches along the bevel past the sections
+  where the contact leaves and comes back (with the contact through the
+  hole's centre, half the hole's width each way). There the bevel is walked
+  again from a section of the piece before, some way before the cut's
+  reach, and the part before the cut, the cut piece and the part after it
+  are pieces of that one walk's surface (one face); the piece before is cut
+  back to that section, and the walk after the last part solves its first
+  section (`CallPerformSurf`, as a walk from inside does). `StartSol` goes
+  on into the face from the end of such a piece as across a tangent edge.
+  Where no bridge is made (the contact comes back across no edge of the
+  face beyond: a square notch's wall), the step goes on as before with the
+  builder's state restored; the failed walk had left the builder not done,
+  and the outline of 1200 with a square notch at -y chamfered 128/64 (lab
+  case 3428-square-notch-chamfer-on-mitcad-outline, valid without the
+  patch) failed with it.
+- **The join over a hole that breaks the loop.** `JoinOverNarrowFaces` (0700,
+  2970) takes classic chamfers of one kind and size too: two ends at the
+  vertices where a hole breaks the edge's loop, the contact on the side face
+  leaving it at one vertex and coming back at the other while the contact on
+  the top passes beside the hole, are joined over it. The guide is the
+  spine up to the vertex, then the line where the two faces' surfaces meet
+  (the edge the hole took away, `GeomInt_IntSS`), then the other end's
+  spine; the walk's first section is solved on it. The hole's wall cuts the
+  joined bevel, also where the wall is two faces of one surface split at
+  the cylinder's seam line (no face holds both vertices): the cut piece is
+  split where the cut crosses their common edge, each part's side on its
+  face. Where `cutBetween` joins the cut from several lines of the
+  surfaces' intersection (two lines meeting at the wall's seam), its
+  p-curves are the joined 3d curve's projections on the two surfaces:
+  the 2d joins rescaled each piece to its neighbour's derivative, each its
+  own way, the three ranges differed and the cut was refused (the outline
+  of 30 at a fifteenth of its size, bundle check of geometry.port.3426).
+  Where a chamfer's walk past the cut ends sooner than half a width past it
+  (its contact on the top reaching the next hole), the meeting with the
+  other end's piece moves halfway into what was walked.
+- `PerformSetOfSurf` does not take a piece run on over a hole for the
+  symptom that sends a chamfer to `ChamferOverNarrowFace` (which cuts by
+  narrow faces only, and failed there, the stripe then computed again as
+  before).
+
+Results (OCCT alone, DRAW's `mitcadchamf`, each the chamfer of the body
+without the holes less the holes, volumes by Gauss-Kronrod at 1e-8):
+
+| Body | Chamfer | Before | After (expected) |
+|---|---|---|---|
+| outline of 30, holes of 3.2 | 1.5 / 0.75 | failed | valid, 46572.792 (46572.792) |
+| the same | 3.2 / 1.6, through the holes' centres | failed | valid, 46277.579 (46277.579) |
+| the same | 3.6 / 1.8 | failed | valid, 46179.553 (46179.553) |
+| the same | 2 / 2 | failed | valid, 46353.978 (46353.979) |
+| outline of 2, holes of 0.24, moved 10000 along x | 0.24 / 0.12 | failed | valid, 18.523 (18.523) |
+| the outline of 30 at a fifteenth of its size, holes of 0.24 | 0.24 / 0.12 | failed | valid, 16.428 (16.428) |
+| outline of 30, holes, a square notch of 3.8 on the top's edge | 3.2 / 1.6 with the notch's edges | failed | valid, 46177.153 (46177.153) |
+| outline of 1200, holes of 130, a notch of 150 | 128 / 64 with the notch's edges | failed | valid, 2962188602.8 (2962188598.8, within the integration's error) |
+| sphere of 4 cut at z = 1.2, holes of 0.32, a round notch on the rim | 0.32 / 0.16 | failed | valid, 29.332 (29.332) |
+
+These are the stress corpus' hole items of the group rebuilt in DRAW
+(DRAW's interpolated outline for MitCad's fitted one). Of the lab's shared
+set (122 cases with 3426's own) two others change, both to the exact result: 3172's chamfer at the
+plate's round notch (the notch breaks the loop) now equals the plate's
+chamfer less the notch (before 0.0219 mm³ off), and 3304's sphere cap
+chamfered 4/2 with a notch of 2.4 away from the seam takes 385.50 instead of
+412.26 (the cap chamfered without the notch less the notch: 385.51).
+OCCT's blend and chamfer groups against the chain without the patch (754
+cases): nothing fixed, broken or changed; 670 the same, 37 failing in
+both, 47 skipped.
+
+The six items on their own MitCad scripts (mitcad#3558,
+`tools/cli/tests/chamfer_across_holes_*.json`, each holed body checked
+against the same body chamfered first and holed after): the four without
+a notch build (the outline of 2: 18.492 mm³, also moved 10000 along x; the
+outline of 30: 46245.775; the sphere: 29.332). The two notched ones cut the
+holes before the notch, and their resolved scripts give the outline's lower
+piece and the notch's edges only; the outline's upper left piece, from the
+notch to the breaking hole, is reached only across the notch's turn, where
+a chamfer's chain stops. A chain ending so where a cut breaks the loop,
+its bevel wider than the cut reaches into the top, fails or gives an
+invalid shape with a box's cut as with a hole's (mitcad#3972). The whole
+loop, as the items mean it, builds in that order too (lab case
+3558-notched-holed-outline-whole-loop-holes-first: 46177.153 and
+2962188603.2), and the tests chamfer it.
+
+## 3385: where a chamfer's computation stopped
+
+### 3385-brepfilletapi-chamfer-says-where-it-fails
+
+mitcad#3385, follow-up of mitcad#3157. BRepFilletAPI_MakeChamfer runs
+the same ChFi3d_Builder as the fillet's maker, which records where its
+computation stopped (0320: the failure's kind and the contour; 0330: the
+faulty vertices' corners, the blends and sharp edges meeting there and the
+exception's message), but it keeps its builder private and told none of
+it. MitCad could only refuse a failed chamfer as "the distance may be too
+large for the edges", whatever stopped it: the stress corpus' plates with
+a boss overhanging the top's rim by 0.000001 mm, the rim and the boss's
+arc chamfered, were refused so. The patch adds Failure, FailedContour,
+NbFaultyVertices, FaultyVertex, FailedCorner, FailedCornerBlends,
+FailedCornerEdges and FailedCornerMessage to BRepFilletAPI_MakeChamfer,
+inline, from its builder (and includes TopoDS_Vertex.hxx for the inline
+FaultyVertex). The computation is unchanged.
+
+MitCad's chamfer (`geometry/src/dressup.cpp`, chamfer_failure) now says
+where it stopped in the fillet's words for a bevel: no start for the bevel
+along an edge, its walk stopping, bevels overlapping, crossing or
+intersecting, or the corner at a vertex and why (the corner's words with
+"bevel" for "rounding"), with the contour's edges and the faulty vertices
+as places. Without a record it says the old words.
+
+## 3972: a free end at a cut that breaks the edge's loop
+
+### 3972-chfi3d-chamfer-free-end-at-a-cut-breaking-its-loop
+
+mitcad#3972, follow-up of mitcad#3558. A chamfer chain ending at a hole or
+cut that breaks its edge's loop, the rest of the loop past the cut not
+chamfered, the bevel wider than the cut reaches into the top: the stress
+corpus' notched hole items chamfer the outline's lower piece and the
+notch's edges but not the upper left piece. Past the cut the bevel's
+edges have no edge of the body to follow; a hole's wall meets the bevel's
+contact on the top nowhere, and a box's plane wall met at a slant by the
+curved outline is not met by that contact walked on over the side's
+surface either (traced in the OCCT lab). Such ends gave invalid shapes or
+a corner failure naming no cause; the patch refuses them at the corner
+("the bevel runs on past the wall of the cut it ends at"), and MitCad
+says the bevel is wider than the cut reaches into the face beside it, so
+the cut's wall cannot end it. Narrower bevels, straight edges ending at
+plane walls, notches whose back is chamfered too and whole loops (joined
+over the cut, 3426) build as before. Results and the lab runs:
+[opencascade-patch-tests.md](opencascade-patch-tests.md#3972).
+
+## 3482: a walk past the spine's end round a closed outline
+
+### 3482-chfi3d-walked-piece-keeps-its-start-inside-the-face-on-a-closed-spine
+
+mitcad#3482, follow-up of mitcad#3428 (the stress corpus' square-notch
+chamfer group; the trace in
+[square-notch-rounding-3305.md](square-notch-rounding-3305.md#square-notch-chamfered)).
+
+MitCad's closed fitted-spline outline (the solver's clamped cubic B-spline
+through eight points, closing at +X) extruded 1000, with a square notch 150
+wide centred on its edge at +Y (side walls 75.97 long), its top's loop
+chamfered across the top and half that down. 76 to 90 across built, 100,
+110 and the corpus' 128 failed; with the notch at -Y, or on DRAW's
+interpolated outline, 128 built.
+
+The rim's stripe runs from the notch's -x vertex round the outline to its
++x vertex: two edges joined at the closing point. Its guide's extension
+before the spine's start is the first edge's curve extended back along
+itself, over the notch and round to the closing point, over the spine's
+own second edge (the guide ran from -1834.6 for a spine starting at 0). At
+the -x vertex the side contact leaves the rim's side face into the notch's
+wall while the contact on the top lies inside the top, so
+`ChFi3d_Builder::ComputeData` walks on back along the extension (`Continu`,
+the side unclassified, OCCT's own step for a contact that ends before the
+other):
+
+- With 90 the contact on the top stayed inside the face to where the walk
+  ended (1704 back, near the closing point). The walk on counted as not
+  completed, and the line was cut back where the side contact left its
+  face, at the vertex: the piece ran from 0.
+- From 100 the contact on the top crossed the rim there, the spine's own
+  first edge, about 130 from the closing point. The walk on counted as
+  completed, its start was kept on that edge, and the piece began 1696
+  before the spine's start, its contact on the top holding only the last
+  bevel width before the closing point. The corner at the -x vertex
+  (`PerformTwoCornerbyInter`) then found no crossing of the rim's and the
+  side wall's contacts on the top ("failed intersection of tangency lines
+  on common face"), and the chamfer failed.
+
+The patch: after the walk on past the spine's start (and the same past its
+end), a side that had reached no edge before and now reaches an edge of the
+spine itself, more than 10 tolesp past the spine's end, on a spine that is
+not periodic, is taken as having reached no edge (the line's extremity on
+that side a point on no edge, as a walk leaves it where a contact stays
+inside its face). A contact reaching the
+edge being blended past the spine's end has come round onto it; the blend
+does not end there. The walk on is then not completed
+(`backwContinueFailed`, `forwContinueFailed`) and OCCT's existing
+truncation cuts the line back where the other contact left its face, as
+with 90. The trace (`MITCAD_TRACE_FILLET_WALK`) says when it happens.
+
+Results (OCCT alone, DRAW's `mitcadchamf`, the notched body 3000630119.46
+by Gauss-Kronrod at 1e-8; "swept" is the bevel's triangle times its
+centroid's path along the top's loop, the loop's length less 2 pi times
+the centroid's distance from the edge):
+
+| Across / down | Before | After: volume taken | Taken / swept |
+|---|---|---|---|
+| 90 / 45 | valid, the same | 12888444.4 | 1.0003 |
+| 100 / 50 | failed | valid, 15859836.2 | 1.0003 |
+| 110 / 55 | failed | valid, 19127708.4 | 1.0004 |
+| 128 / 64 | failed | valid, 25747104.2 | 1.0004 |
+
+The notch at -Y and DRAW's interpolated outline build with 128 as before.
+Stress item S4659 (the same body with three holes of 130 at
+x = -1072, 400 deep) chamfered 128/64 is one valid solid holding exactly
+the notched body's chamfer less the holes (2960091780.4 against
+2960091779.8). Of the lab's shared set (135 cases with 3482's own) four
+others change, each a walk on past its spine's end that came round onto the
+spine's own edge: 3383's and 3484's variable rim roundings past a notch
+beside a cylinder's seam, invalid before, are valid (3484's rims away from
+the seam take 5e-5 less, 3425's spline-2 rounding 1.3e-7 more), and 3227's
+drafted notched prism's rim piece rounded alone, invalid before (vertices
+hundreds of mm away), is refused (mitcad#3227, unsolved either way). OCCT's
+blend and chamfer groups against the chain without the patch (754 cases):
+nothing fixed, broken or changed; 670 the same, 37 failing in both, 47
+skipped.
+
+## 4161: a slot's walls bevelled to meet on its middle line
+
+### 4161-chfi3d-bevels-meeting-on-one-contact-line-between-corners
+
+mitcad#4161, follow-up of mitcad#4125. A design's plate has a ring
+standing under it (radii 12 and 15), cut by three slots 3 wide, and its
+Chamfer1 bevels every edge of the plate's underside 1.5. In each slot the
+two walls' bevels meet exactly on the slot's middle line; the arcs' bevels
+on either side meet them at both ends of that line (on the circles of
+radius 10.5 and 16.5), so the underside falls into the disc of radius 10.5
+inside the ring and the rest. OCCT's chamfer failed at that size: the
+check of the stripes' interferences found the walls' bevels intersecting
+each other. Port patch 0270's pair of contours meeting on one line (the
+face going on past the line's ends) left the pair out for two reasons:
+the walls run opposite ways along the line (one out of the ring, the
+other back in), and other bevels (the arcs') reach the walls' vertices,
+which mitcad#1883 kept out for a box's top rounded to a full round with
+its vertical edges rounded too. MitCad's chamfer then built the bevels
+0.1 % smaller, which left a strip 0.003 wide of the underside in each
+slot: the underside one face, the body 60 faces against the file's 61.
+
+The patch records the pair where the second wall's line runs from the
+first's end to its start (ApplyRides already takes a ride against the
+line), and where the other stripes at the vertices bevel edges of the same
+face (in mitcad#1883 they were the box's vertical edges, not the top's).
+At the line's ends inside the face, the arcs' bevels on either side each
+end at their own point where the corners cut the face off; those points
+are recorded as 1340's part ride ends are, so that the arcs' contacts
+touching there are no crossing and their points are made one.
+
+On the file's own stored body before Chamfer1 (the OCCT lab's
+`mitcadchamfsel`), the chamfer is built: valid, 61 faces, volume
+494131.172 (the file's 494131.173), the underside in two faces of 346.361
+and 34113.700 mm² (the file's 346.361 and 34113.701). Results and the lab
+runs: [opencascade-patch-tests.md](opencascade-patch-tests.md#4161).
+
 ## Reports and tests
 
 - 0140 to 0149: mitcad#240, mitcad#263 and
@@ -466,3 +1053,78 @@ plate's plane of symmetry within 1e-9 mm.
   `TopoDS_Builder::Add`. Through the geometry facade the same, and the
   diagonal with the two edges beyond it on the earlier chamfer's face, a
   corner of two chamfers, which a guide on past every end broke).
+- 2306: mitcad#2306 and `geometry/tests/test_fillet_bench_cases.cpp`
+  (`chamfer/octahedron-all-edges`, OCCT's chamfer alone and MitCad's
+  Chamfer: the exact volume and area within 1e-6; both paths were known
+  failures before the patch, the plate of every corner not done, and with
+  the corner alone the test's reversed solid came out invalid with the
+  volume 490.67) and
+  `geometry/tests/port/p2306-corner-of-planar-chamfers-and-reversed-solid.cpp`
+  (ctest geometry.port.2306: the octahedron chamfered as a forward and as
+  a reversed solid, 26 planar faces, the exact volume and area within
+  1e-9; a reversed box's edge and corner chamfered and the corner rounded
+  as the box given forward).
+- 2714: mitcad#2714 and
+  `geometry/tests/port/p2714-hole-rim-under-a-notch.cpp` (ctest
+  geometry.port.2714: the hole's rim under the notch with its seam at an
+  end of the notch's arc, in its middle and inside the floor, plain and
+  with the contours stopped at turns, each the body less the cone frustum
+  exactly; the 1.49 chamfer as before) and
+  `geometry/tests/test_chamfer_far_edge_touch_case.cpp` (the import's
+  dumped 31-edge chamfer at once on a design's base: it builds, with the
+  stored state's volume); the OCCT lab's case
+  2714-hole-rim-under-a-notch.
+- 2933: mitcad#2933 and
+  `geometry/tests/port/p2933-chamfer-end-section-at-reflex-vertex.cpp`
+  (ctest geometry.port.2933: the radius 9 arc's edge alone at 1, 1.5, 2
+  and 3, a valid solid of eight faces and the prism less the integrated
+  wedge; 0.5 still cut by the radius 5 arc's wall) and
+  `geometry/tests/test_chamfer_two_region_extrude.cpp` (arc_edge_alone:
+  MitCad's chamfer of that edge by name at 1 and 2 on the extrusion of the
+  two regions and of the one region, valid, no note, the exact volume);
+  the OCCT lab's case 2933-chamfer-end-section-at-reflex-vertex.
+- 2993: mitcad#2993 and
+  `geometry/tests/port/p2993-guide-straight-past-an-end-span-on-the-spines-extension.cpp`
+  (ctest geometry.port.2993: the plate's start face and the opening's rim,
+  in two orders, at 0.1, 0.3, 0.5 and 1, and the face at 2, with OCCT's
+  chamfer alone: one valid solid, every edge bevelled, the volume of the
+  bevels), `geometry/tests/test_chamfer_elliptic_opening.cpp` (MitCad's
+  extrusion of the plate and Chamfer of its start face with the tangent
+  chain at 0.3 and 1: valid, eighteen faces, both boundaries at the
+  distance, the opening through, the volume) and
+  `tools/cli/tests/chamfer_elliptic_opening.json` (cli.chamfer_elliptic_opening:
+  the reported design's sketch rebuilt, chamfered at 0.3, edited to 1 and
+  back); the OCCT lab's case 2993-elliptic-opening-start-face-chamfer.
+- 3426: mitcad#3426 and
+  `geometry/tests/port/p3426-chamfer-across-a-hole-beside-its-edge.cpp`
+  (ctest geometry.port.3426: the outline of 30 with its holes chamfered
+  1.5/0.75, 3.2/1.6 and 3.6/1.8, the outline of 2 with holes of 0.24, and
+  the sphere's flat with holes and a round notch, with OCCT's chamfer
+  alone: one valid solid, the chamfer of the body without the holes less
+  the holes); the OCCT lab's case 3426-chamfer-across-holes-beside-the-edge.
+- 3385: mitcad#3385 and `geometry/tests/test_overhanging_boss_words.cpp`
+  (ctest geometry.overhanging_boss_words: the stress corpus' spline plate
+  with a boss overhanging its rim by 0.000001 mm at the outline's closing
+  point, the top's loop chamfered 0.4 across and 0.2 down through the
+  facade: built, or refused in the words of where the kernel stopped,
+  never the old guess).
+- 3482: mitcad#3482 and
+  `geometry/tests/port/p3482-square-notch-chamfer-on-a-fitted-outline.cpp`
+  (ctest geometry.port.3482: MitCad's outline with the notch chamfered
+  100/50 and 128/64 with OCCT's chamfer alone: one valid solid, the volume
+  taken within 2e-3 of the bevel's triangle swept along the top's loop) and
+  `tools/cli/tests/chamfer_square_notch_spline_past_its_walls.json`
+  (cli.chamfer_square_notch_spline_past_its_walls: MitCad's own body
+  chamfered 128/64, the volume of OCCT alone's result); the OCCT lab's
+  cases 3428-square-notch-chamfer-on-mitcad-outline and
+  3482-square-notch-chamfer-volumes-on-mitcad-outline.
+- 4161: mitcad#4161 and
+  `geometry/tests/port/p4161-slot-walls-bevelled-to-meet-between-arc-bevels.cpp`
+  (ctest geometry.port.4161: a plate with a ring cut by three slots 3 wide
+  standing under it, the underside's edges chamfered 1.5 with OCCT's
+  chamfer alone: one valid solid, the underside in the disc of radius 10.5
+  and the square less the disc of radius 16.5; at 1.4 one face as before)
+  and `tools/cli/f3d-slot-bevels-meet-test.cmake` (cli.f3d_slot_bevels_meet:
+  the reported design, Chamfer1 verified and its body with the file's 196
+  faces); the OCCT lab's cases 4161-slot-bevels-meet (the file's stored
+  body) and 4161-slotted-ring-under-a-plate.

@@ -13,14 +13,17 @@ use crate::contact::{ContactHit, ContactPairs, sweep};
 use crate::datum::Vec3;
 use crate::features::{AsBuiltJointDef, FeatureDef, ValueInput};
 use crate::ids::{ComponentUid, FeatureUid, OccurrenceUid};
-use crate::joints::{DofReport, Dragged, JointResult, Motion, dof_report, drag, path_component};
+use crate::joints::{
+    DofReport, DragTarget, Dragged, JointResult, Motion, dof_report, drag, path_component,
+};
 use crate::kernel::Kernel;
 // The joint origins and constraint rows before they are added (mitcad#778).
 use crate::constraints::{
-    Geo, RowCheck, RowReference, constraint_fits, fitting_types, measures, resolve_geo,
+    Geo, RowCheck, RowReference, RowTypeCheck, constraint_fits, fitting_types, measures,
+    resolve_geo,
 };
-use crate::features::{ConstraintType, FrameOverride, GeomRef, JointOrigin, OccurrencePath};
-use crate::joints::{OriginFrame, apply_override, origin_frame};
+use crate::features::{FrameOverride, GeomRef, JointOrigin, OccurrencePath, OriginDirection};
+use crate::joints::{OriginFrame, joint_origin_frame};
 
 /// The largest step (mm) of the grabbed point between two samples of a
 /// drag checked against the contact sets, and the most samples.
@@ -70,6 +73,15 @@ impl<K: Kernel> Document<K> {
         &self.result.joints.groups
     }
 
+    /// Whether a rigid group is in effect at the marker: one of
+    /// [`Document::rigid_groups`], or a group of the parts of Flexible
+    /// placements (mitcad#4009).
+    pub fn rigid_group_in_effect(&self, uid: FeatureUid) -> bool {
+        let joints = &self.result.joints;
+        joints.groups.iter().any(|(g, _, _)| *g == uid)
+            || joints.flex_groups.iter().any(|(g, _, _, _)| *g == uid)
+    }
+
     /// The joints, rigid groups and constraint rows in effect at the
     /// marker, as the joint solver takes them (the URDF export walks them,
     /// mitcad#2100).
@@ -113,6 +125,43 @@ impl<K: Kernel> Document<K> {
         self.add_feature_to(&FeatureDef::AsBuiltJoint(def), name, Some(component))
     }
 
+    /// `def` with a rigid group's members recorded where they are at the
+    /// marker (mitcad#2946): each member after the first in the first's
+    /// coordinates, which the group then holds. A definition that gives
+    /// them keeps them; an edit (`editing`, the group's uid) of the same
+    /// members in the same order keeps those the group has.
+    pub(crate) fn with_group_placements<'d>(
+        &self,
+        def: &'d FeatureDef<ValueInput>,
+        editing: Option<FeatureUid>,
+    ) -> std::borrow::Cow<'d, FeatureDef<ValueInput>> {
+        let FeatureDef::RigidGroup(group) = def else {
+            return std::borrow::Cow::Borrowed(def);
+        };
+        if group.relative.is_some() || group.occurrences.len() < 2 {
+            return std::borrow::Cow::Borrowed(def);
+        }
+        let mut group = group.clone();
+        let kept = editing
+            .and_then(|uid| self.state.entry(uid))
+            .and_then(|entry| match &entry.def {
+                FeatureDef::RigidGroup(old) if old.occurrences == group.occurrences => {
+                    old.relative.clone()
+                }
+                _ => None,
+            });
+        // Each member by its path: the parts of Flexible placements where
+        // that chain has them (mitcad#4009).
+        group.relative = Some(kept.unwrap_or_else(|| {
+            let first = inverse(&self.path_transform(&group.occurrences[0].0));
+            group.occurrences[1..]
+                .iter()
+                .map(|p| first.after(&self.path_transform(&p.0)))
+                .collect()
+        }));
+        std::borrow::Cow::Owned(FeatureDef::RigidGroup(group))
+    }
+
     /// A joint feature's definition with its parameters by name, to edit.
     fn joint_input(&self, uid: FeatureUid) -> Result<FeatureDef<ValueInput>, ModelError> {
         super::motion::joint_def(&self.state, uid)
@@ -130,6 +179,11 @@ impl<K: Kernel> Document<K> {
         values: &BTreeMap<Motion, Option<ValueInput>>,
     ) -> Result<Driven, ModelError> {
         let mut def = self.joint_input(uid)?;
+        // A kept move along the joint (mitcad#5279): not in Play, nor under
+        // a policy that keeps no moves.
+        if let Some(entry) = self.state.entry(uid) {
+            self.check_movement(entry.component, crate::policy::Movement::Joints)?;
+        }
         // A cam's follower follows the cam (mitcad#466).
         for (motion, value) in values {
             if value.is_none() {
@@ -240,6 +294,47 @@ impl<K: Kernel> Document<K> {
         grab: Option<Vec3>,
         target: Vec3,
     ) -> Result<Dragged, ModelError> {
+        self.joint_drag_from(path, grab, None, target)
+    }
+
+    /// [`Document::joint_drag_at`] with the contact sets checked from
+    /// `from` on (mitcad#3048): the point the grabbed point was last pulled
+    /// to without a contact (the previous preview's `reached` of the same
+    /// drag, in the parent's coordinates), the grabbed point when None. The
+    /// motion is sampled from there to `target`, so that each mouse move
+    /// and the release check only the way since the last preview. Pairs
+    /// that pass through each other where the drag starts (at the marker's
+    /// placements) are still left out. With a job's monitor, a cancel stops
+    /// the check between its samples and inside the kernel's overlap
+    /// ([`ModelError::Cancelled`]). Changes nothing.
+    pub fn joint_drag_from(
+        &self,
+        path: &[OccurrenceUid],
+        grab: Option<Vec3>,
+        from: Option<Vec3>,
+        target: Vec3,
+    ) -> Result<Dragged, ModelError> {
+        self.joint_drag_toward(path, grab, from, DragTarget::Point(target))
+    }
+
+    /// [`Document::joint_drag_from`] toward a point or the pointer's ray
+    /// (mitcad#4053, [`DragTarget::Ray`], in the parent's coordinates):
+    /// toward a ray, the grabbed point goes where the joints let it lie
+    /// nearest the ray, so that it stays under the pointer where they let
+    /// it (a planar joint: where the ray crosses the plane it moves in; a
+    /// slider: the point of its line nearest the ray; a turn: the angle
+    /// whose point lies nearest the ray; a ray along the plane moves it
+    /// across the ray only). The answer's `reached` is where the grabbed
+    /// point went; with contact sets, the way there from `from` is checked
+    /// as a drag toward that point, and a contact stops it short of there.
+    /// Changes nothing.
+    pub fn joint_drag_toward(
+        &self,
+        path: &[OccurrenceUid],
+        grab: Option<Vec3>,
+        from: Option<Vec3>,
+        target: DragTarget,
+    ) -> Result<Dragged, ModelError> {
         let occurrence = *path
             .last()
             .ok_or_else(|| invalid("no occurrence to drag"))?;
@@ -254,56 +349,144 @@ impl<K: Kernel> Document<K> {
             self.placement_after(prefix, occurrence)
                 .map_or([0.0; 3], |p| p.translation)
         });
-        if !grab.iter().chain(&target).all(|v| v.is_finite()) {
+        let from = from.unwrap_or(grab);
+        if !grab.iter().chain(&from).all(|v| v.is_finite()) {
             return Err(invalid("the points must be finite"));
         }
-        let drag_to = |t: f64| {
-            let at: Vec3 = std::array::from_fn(|i| grab[i] + (target[i] - grab[i]) * t);
+        match target {
+            DragTarget::Point(_) if !target.is_valid() => {
+                return Err(invalid("the points must be finite"));
+            }
+            DragTarget::Ray { .. } if !target.is_valid() => {
+                return Err(invalid("the ray must be finite and have a direction"));
+            }
+            _ => {}
+        }
+        // A drag starts where the occurrences are shown (mitcad#3345): where
+        // joints or constraint rows it holds do not hold there (a later
+        // constraint moved a side of an earlier joint off it), its first
+        // move would jump to another pose of the joints. Refused instead,
+        // naming them; nothing moves.
+        let conflict = crate::joints::drag_start_conflict(
+            &self.state.assembly,
+            &self.result.joints,
+            &self.result.placements,
+            path,
+            grab,
+            &held,
+        )
+        .map_err(invalid)?;
+        if !conflict.is_empty() {
+            return Err(invalid(drag_start_refusal(
+                &self.state,
+                occurrence,
+                &conflict,
+            )));
+        }
+        let solve = |toward: DragTarget| {
             drag(
                 &self.state.assembly,
                 &self.result.joints,
                 &self.result.placements,
                 path,
                 grab,
-                at,
+                toward,
                 &held,
             )
             .map_err(invalid)
+        };
+        // Toward the pointer's ray (mitcad#4053): the point the grabbed
+        // point goes to is where the joints let it lie nearest the ray; the
+        // way there is sampled as a drag toward that point.
+        let (target, whole) = match target {
+            DragTarget::Point(target) => (target, None),
+            DragTarget::Ray { .. } => {
+                let whole = solve(target)?;
+                (whole.reached.unwrap_or(grab), Some(whole))
+            }
+        };
+        let drag_to = |t: f64| {
+            if t >= 1.0
+                && let Some(whole) = &whole
+            {
+                return Ok(whole.clone());
+            }
+            let at: Vec3 = std::array::from_fn(|i| from[i] + (target[i] - from[i]) * t);
+            solve(DragTarget::Point(at)).map(|mut dragged| {
+                dragged.reached = Some(at);
+                dragged
+            })
         };
         // Contact sets (mitcad#454): the drag stops where bodies touch.
         let pairs = ContactPairs::new(&self.kernel, &self.state, &self.result);
         if pairs.is_empty() {
             return drag_to(1.0);
         }
-        let failed = |e: crate::kernel::KernelError| invalid(format!("contact check: {e}"));
-        let skip: BTreeSet<usize> = pairs
-            .overlapping(
-                &self.kernel,
-                &self.result.placements,
-                &self.result.joints.flexed,
-                &BTreeSet::new(),
-            )
-            .map_err(failed)?
-            .into_iter()
-            .map(|(p, _)| p)
-            .collect();
+        // A cancel of the job (the progress dialog's, or a preview given up
+        // for a newer one) stops the check (mitcad#3048).
+        let monitor = self.monitor();
+        let cancelled = || monitor.is_some_and(|m| m.is_cancelled());
+        let overlapping = |placements: &BTreeMap<OccurrenceUid, crate::transform::Transform>,
+                           flexed: &crate::joints::Flexed,
+                           asked: &dyn Fn(usize) -> bool|
+         -> Result<Vec<(usize, f64)>, ModelError> {
+            let ask = || pairs.overlapping_where(&self.kernel, placements, flexed, asked);
+            let found = match monitor {
+                Some(m) => self.kernel.interruptible(m, ask),
+                None => ask(),
+            };
+            found.map_err(|e| {
+                if cancelled() {
+                    ModelError::Cancelled
+                } else {
+                    invalid(format!("contact check: {e}"))
+                }
+            })
+        };
+        // Whether each pair passes through each other where the drag starts
+        // (those that do are left out), asked only of the pairs that pass
+        // through each other at a sample: a clear way asks nothing more.
+        let mut at_start: BTreeMap<usize, bool> = BTreeMap::new();
         let distance = (0..3)
-            .map(|i| (target[i] - grab[i]).powi(2))
+            .map(|i| (target[i] - from[i]).powi(2))
             .sum::<f64>()
             .sqrt();
         let samples = ((distance / DRAG_STEP).ceil() as usize).clamp(1, DRAG_SAMPLES);
         let stop = sweep(
             samples,
             |t| -> Result<(Dragged, Option<ContactHit>), ModelError> {
+                if cancelled() {
+                    return Err(ModelError::Cancelled);
+                }
+                // For tests: a step of a job that evaluates no features.
+                if let Some(m) = monitor {
+                    m.test_pause();
+                }
                 let dragged = drag_to(t)?;
                 let mut placements = self.result.placements.clone();
                 placements.extend(dragged.placements.iter().copied());
                 let mut flexed = self.result.joints.flexed.clone();
                 flexed.extend(dragged.flexed.iter().cloned());
-                let deepest = pairs
-                    .overlapping(&self.kernel, &placements, &flexed, &skip)
-                    .map_err(failed)?
+                let found = overlapping(&placements, &flexed, &|p| {
+                    !at_start.get(&p).copied().unwrap_or(false)
+                })?;
+                let unknown: BTreeSet<usize> = found
+                    .iter()
+                    .map(|(p, _)| *p)
+                    .filter(|p| !at_start.contains_key(p))
+                    .collect();
+                if !unknown.is_empty() {
+                    let before =
+                        overlapping(&self.result.placements, &self.result.joints.flexed, &|p| {
+                            unknown.contains(&p)
+                        })?;
+                    for p in unknown {
+                        at_start.insert(p, before.iter().any(|(q, _)| *q == p));
+                    }
+                }
+                let deepest = found
                     .into_iter()
+                    .filter(|(p, _)| !at_start.get(p).copied().unwrap_or(false))
                     .max_by(|a, b| a.1.total_cmp(&b.1));
                 Ok((dragged, deepest.map(|(p, v)| pairs.hit(p, v))))
             },
@@ -450,6 +633,13 @@ impl<K: Kernel> Document<K> {
     /// placement with no rotation near it moves nothing, and so does a
     /// drag after which a joint that held would fail in the timeline
     /// (mitcad#1666).
+    ///
+    /// A motion that returns on release (mitcad#2812, the limit's
+    /// `return_on_release`) goes back to its rest value instead: the drag
+    /// keeps no position for it and takes away one the joint had. A drag
+    /// that moved nothing but such motions leaves the occurrences'
+    /// placements as they were (no undo step when nothing changes); the
+    /// answer's values are then the rest values and its placements empty.
     pub fn drag_occurrence(
         &mut self,
         occurrence: OccurrenceUid,
@@ -470,13 +660,56 @@ impl<K: Kernel> Document<K> {
         grab: Option<Vec3>,
         target: Vec3,
     ) -> Result<Dragged, ModelError> {
-        let mut dragged = self.joint_drag_at(path, grab, target)?;
+        self.drag_occurrence_from(path, grab, None, target)
+    }
+
+    /// [`Document::drag_occurrence_at`] with the contact sets checked from
+    /// `from` on ([`Document::joint_drag_from`], mitcad#3048: the release
+    /// of a drag checks only the way since its last preview). A cancel
+    /// during the check changes nothing.
+    pub fn drag_occurrence_from(
+        &mut self,
+        path: &[OccurrenceUid],
+        grab: Option<Vec3>,
+        from: Option<Vec3>,
+        target: Vec3,
+    ) -> Result<Dragged, ModelError> {
+        self.drag_occurrence_toward(path, grab, from, DragTarget::Point(target))
+    }
+
+    /// [`Document::drag_occurrence_from`] toward a point or the pointer's
+    /// ray ([`Document::joint_drag_toward`], mitcad#4053): the release of a
+    /// drag that follows the pointer keeps where the grabbed point lies
+    /// nearest the ray.
+    pub fn drag_occurrence_toward(
+        &mut self,
+        path: &[OccurrenceUid],
+        grab: Option<Vec3>,
+        from: Option<Vec3>,
+        target: DragTarget,
+    ) -> Result<Dragged, ModelError> {
+        // A kept move along joints (mitcad#5279): not in Play, nor under a
+        // policy that keeps no moves, of the component that holds it.
+        if let Some(parent) = path
+            .last()
+            .and_then(|o| self.state.assembly.occurrence(*o))
+            .map(|o| o.parent)
+        {
+            self.check_movement(parent, crate::policy::Movement::Joints)?;
+        }
+        let mut dragged = self.joint_drag_toward(path, grab, from, target)?;
         let occurrence = *path.last().expect("a path to drag");
         let mut edits = Vec::new();
         let changed = |v: f64, was: f64| (v - was).abs() > 1e-12 * (1.0 + v.abs());
         // A carriage that follows another (mitcad#2274) takes its offset
         // from its leader's in this step (`build/follow.rs`).
         let released = crate::build::follow::released_joints(&self.state, &self.result.joints);
+        // The motions that go back to their rest values on release
+        // (mitcad#2812), with those values; and whether the drag keeps
+        // anything else (a joint's value, a start, a flexible occurrence's
+        // own values or placements).
+        let mut returned: Vec<(FeatureUid, Motion, f64)> = Vec::new();
+        let mut keeps_other = false;
         for joint in self
             .result
             .joints
@@ -484,12 +717,36 @@ impl<K: Kernel> Document<K> {
             .iter()
             .filter(|j| j.under.is_empty() && !released.contains(&j.uid))
         {
+            // Without motions there is nothing to keep: a rigid joint, or
+            // the relation that holds a rigid group's levels together
+            // (mitcad#4012), which is no joint feature.
+            if joint.motions.is_empty() {
+                continue;
+            }
             let Some(values) = dragged.values.get(&joint.uid) else {
                 continue;
             };
+            // Those the drag moved off their driven values (by more than a
+            // solve's noise) return: no position is kept for them, and one
+            // the joint has is taken away below, so that they are at their
+            // rest values. One the drag did not move keeps its position.
+            let returning: Vec<Motion> = joint
+                .motions
+                .iter()
+                .filter_map(|spec| {
+                    let rest = spec.release?;
+                    let v = *values.get(&spec.motion)?;
+                    let moved_off = spec.target.is_some_and(|t| (v - t).abs() > 1e-6);
+                    moved_off.then(|| {
+                        returned.push((joint.uid, spec.motion, rest));
+                        spec.motion
+                    })
+                })
+                .collect();
             let moved: BTreeMap<Motion, Option<ValueInput>> = joint
                 .motions
                 .iter()
+                .filter(|spec| spec.release.is_none())
                 .filter_map(|spec| {
                     let target = spec.target?;
                     // Within its limits, also by a rounding past one where
@@ -528,7 +785,16 @@ impl<K: Kernel> Document<K> {
             });
             let mut def = self.joint_input(joint.uid)?;
             let keeps_start = free_moved && matches!(def, FeatureDef::Joint(_));
-            if moved.is_empty() && !keeps_start {
+            keeps_other |= !moved.is_empty() || keeps_start;
+            let drops = {
+                let position = match &def {
+                    FeatureDef::Joint(j) => &j.position,
+                    FeatureDef::AsBuiltJoint(j) => &j.position,
+                    _ => unreachable!("a joint"),
+                };
+                returning.iter().any(|m| position.contains_key(m))
+            };
+            if moved.is_empty() && !keeps_start && !drops {
                 continue;
             }
             let position = match &mut def {
@@ -544,11 +810,15 @@ impl<K: Kernel> Document<K> {
             for (m, v) in moved {
                 position.insert(m, v.expect("a value"));
             }
+            for m in &returning {
+                position.remove(m);
+            }
             edits.push((joint.uid, def));
         }
         // The joints of flexible occurrences that moved (mitcad#1793): their
         // new values become the occurrences' own.
         let mut flex_edits: Vec<(OccurrenceUid, crate::assembly::Flex)> = Vec::new();
+        let mut returned_flex: Vec<(OccurrenceUid, FeatureUid, Motion, f64)> = Vec::new();
         for (f, by_joint) in &dragged.flex_values {
             let Some(mut flex) = self
                 .state
@@ -574,6 +844,22 @@ impl<K: Kernel> Document<K> {
                     let Some(v) = values.get(&spec.motion).copied() else {
                         continue;
                     };
+                    // One that returns on release (mitcad#2812): back to its
+                    // rest value, the occurrence's own position taken away.
+                    if let (Some(rest), Some(target)) = (spec.release, spec.target) {
+                        if (v - target).abs() > 1e-6 {
+                            let mut taken = false;
+                            if let Some(own) = flex.position.get_mut(&joint.uid) {
+                                taken = own.remove(&spec.motion).is_some();
+                                if own.is_empty() {
+                                    flex.position.remove(&joint.uid);
+                                }
+                            }
+                            any |= taken;
+                            returned_flex.push((*f, joint.uid, spec.motion, rest));
+                        }
+                        continue;
+                    }
                     let kept = match spec.target {
                         Some(target) => changed(v, target).then_some(&mut flex.position),
                         None => {
@@ -588,6 +874,7 @@ impl<K: Kernel> Document<K> {
                     if let Some(kept) = kept {
                         kept.entry(joint.uid).or_default().insert(spec.motion, v);
                         any = true;
+                        keeps_other = true;
                     }
                 }
             }
@@ -603,6 +890,7 @@ impl<K: Kernel> Document<K> {
             let Some(path) = self.free_part_moved(chain, *part, transform) else {
                 continue;
             };
+            keeps_other = true;
             let outer = chain[0];
             let at = match flex_edits.iter().position(|(o, _)| *o == outer) {
                 Some(at) => at,
@@ -626,6 +914,36 @@ impl<K: Kernel> Document<K> {
             flex_edits[at].1.keep_placement(path, base);
         }
         let name = self.state.assembly.occurrence_name(occurrence);
+        // The values the answer gives for the motions that returned on
+        // release (mitcad#2812): their rest values.
+        let any_returned = !returned.is_empty() || !returned_flex.is_empty();
+        for (uid, motion, rest) in &returned {
+            dragged
+                .values
+                .entry(*uid)
+                .or_default()
+                .insert(*motion, *rest);
+        }
+        for (f, uid, motion, rest) in &returned_flex {
+            dragged
+                .flex_values
+                .entry(*f)
+                .or_default()
+                .entry(*uid)
+                .or_default()
+                .insert(*motion, *rest);
+        }
+        // A drag that moved nothing but motions that return on release
+        // leaves every occurrence where it was: what it moved is where
+        // those motions put it, back at their rest values.
+        let back_only = any_returned && !keeps_other;
+        if back_only {
+            dragged.placements.clear();
+            dragged.flexed.clear();
+            if edits.is_empty() && flex_edits.is_empty() {
+                return Ok(dragged);
+            }
+        }
         // Kept as rotations and translations to rounding (mitcad#1664,
         // mitcad#1666): rounding that piled up over many drags once made
         // designs that no longer opened, and links that came apart.
@@ -673,13 +991,61 @@ impl<K: Kernel> Document<K> {
                 (!by.is_empty()).then(|| (*o, by.join(", ")))
             })
             .collect();
+        // An occurrence whose own placement an earlier feature's linked
+        // geometry reads before a joint places it (mitcad#3596: a sketch on
+        // another component's face) keeps its own placement too: written,
+        // it would move that geometry in its component the other way, and
+        // the joint would then place the occurrence elsewhere. The joint's
+        // start values put it where the drag left it, which the release
+        // check below makes sure of.
+        let read_by_links: Vec<OccurrenceUid> = placements
+            .iter()
+            .map(|(o, _)| *o)
+            .filter(|o| !positioned.iter().any(|(p, _)| p == o))
+            .filter(|o| own_placement_linked(&self.state, &self.result.joints, *o))
+            .collect();
+        // Where those are before the drag: with motions that returned on
+        // release (mitcad#2812), one may stay there instead.
+        let before: BTreeMap<OccurrenceUid, crate::transform::Transform> = if any_returned {
+            positioned
+                .iter()
+                .filter_map(|(o, _)| Some((*o, *self.result.placements.get(o)?)))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
+        // A placement written for a component that no joint, assembly
+        // constraint or rigid group holds is a free move (mitcad#5279):
+        // refused where only moves along joints are kept.
+        for (o, _) in &placements {
+            if positioned.iter().any(|(p, _)| p == o)
+                || read_by_links.contains(o)
+                || self.state.assembly.poses.is_joined(*o)
+            {
+                continue;
+            }
+            if let Some(parent) = self.state.assembly.occurrence(*o).map(|p| p.parent)
+                && let Some(why) = self.movement_refusal(parent, crate::policy::Movement::Free)
+            {
+                return Err(invalid(format!(
+                    "The drag would move a component that no joint holds. {why}"
+                )));
+            }
+        }
+        // The occurrences inside flexible occurrences the drag moved, where
+        // the preview showed them (mitcad#3473): the release check covers
+        // them as it covers the top-level ones.
+        let flexed = dragged.flexed.clone();
         self.apply_checked(
             |state| {
                 for (o, transform) in &placements {
-                    if positioned.iter().any(|(p, _)| p == o) {
+                    if positioned.iter().any(|(p, _)| p == o) || read_by_links.contains(o) {
                         continue;
                     }
                     state.assembly.occurrence_mut(*o).expect("exists").transform = *transform;
+                    // A pose it started from goes (mitcad#3494): the drag
+                    // keeps where it left it as its own placement.
+                    state.assembly.poses.reset(*o);
                 }
                 for (uid, def) in &edits {
                     state.edit_feature(*uid, def)?;
@@ -694,7 +1060,10 @@ impl<K: Kernel> Document<K> {
                 for (o, by) in &positioned {
                     let wanted = placements.iter().find(|(p, _)| p == o).map(|(_, t)| t);
                     let kept = match (wanted, result.placements.get(o)) {
-                        (Some(w), Some(at)) => same_placement(w, at),
+                        (Some(w), Some(at)) => {
+                            same_placement(w, at)
+                                || before.get(o).is_some_and(|b| same_placement(b, at))
+                        }
                         _ => false,
                     };
                     if !kept {
@@ -704,7 +1073,21 @@ impl<K: Kernel> Document<K> {
                         )));
                     }
                 }
-                joints_still_hold(state, result, &held, &name)
+                joints_still_hold(state, result, &held, &name)?;
+                // Every other occurrence the drag moved is where the
+                // preview showed it once recomputed (mitcad#3345), those
+                // inside flexible occurrences too (mitcad#3473): else the
+                // release would show it elsewhere than the drag left it.
+                // Motions that return on release (mitcad#2812) put what
+                // they move at their rest values instead.
+                if any_returned {
+                    return Ok(());
+                }
+                let unplaced: Vec<&(OccurrenceUid, crate::transform::Transform)> = placements
+                    .iter()
+                    .filter(|(o, _)| !positioned.iter().any(|(p, _)| p == o))
+                    .collect();
+                kept_where_dragged(state, result, (&unplaced, &flexed), &name)
             },
         )?;
         dragged.placements = placements;
@@ -730,7 +1113,9 @@ impl<K: Kernel> Document<K> {
             return None;
         }
         let joints = &self.result.joints;
-        let members = crate::joints::group_of(&joints.groups, last.component, part);
+        // With the rigid groups of components above on parts of the chain
+        // (mitcad#4009).
+        let members = crate::joints::group_within(joints, chain, last.component, part);
         if crate::joints::joined_in(joints, last.component, &members) {
             return None;
         }
@@ -752,6 +1137,55 @@ fn same_placement(a: &crate::transform::Transform, b: &crate::transform::Transfo
     let rotation = (0..3).all(|r| (0..3).all(|c| (a.linear[r][c] - b.linear[r][c]).abs() <= 1e-6));
     let translation = (0..3).all(|i| (a.translation[i] - b.translation[i]).abs() <= 1e-3);
     rotation && translation
+}
+
+/// Whether a feature before the first joint that places `occurrence`
+/// reads its own placement through linked geometry (mitcad#3596): a
+/// sketch on a face of another component, a linked projection or another
+/// link (`policy::feature_links`) whose source or target path goes through
+/// it, past the part both paths share (that part cancels out of the link's
+/// transform, `links.rs`). Only when that first joint is a Joint, which
+/// keeps a drag's free motions as its start values and so places the
+/// occurrence without its own placement: an as-built joint or a
+/// constraint set takes where the occurrence is from that placement.
+fn own_placement_linked(
+    state: &super::DocState,
+    joints: &crate::joints::JointsState,
+    occurrence: OccurrenceUid,
+) -> bool {
+    use crate::links::OccurrenceLinkExt;
+    let index = |uid: FeatureUid| state.features.iter().position(|f| f.uid == uid);
+    let Some(first) = joints
+        .active
+        .iter()
+        .filter(|j| j.under.is_empty() && j.a.iter().chain(&j.b).any(|o| *o == occurrence))
+        .filter_map(|j| index(j.uid))
+        .min()
+    else {
+        return false;
+    };
+    if !matches!(state.features[first].def, FeatureDef::Joint(_)) {
+        return false;
+    }
+    state.features[..first]
+        .iter()
+        .filter(|f| !f.suppressed)
+        .any(|f| {
+            crate::policy::feature_links(&f.def)
+                .into_iter()
+                .any(|link| {
+                    let Ok(target) = link.target_path(&state.assembly, f.component) else {
+                        return false;
+                    };
+                    let source = &link.source.0;
+                    let shared = source
+                        .iter()
+                        .zip(&target)
+                        .take_while(|(s, t)| s == t)
+                        .count();
+                    source[shared..].contains(&occurrence) || target[shared..].contains(&occurrence)
+                })
+        })
 }
 
 /// Refuses a drag after which a joint, as-built joint, rigid group,
@@ -791,6 +1225,112 @@ fn joints_still_hold<S>(
     )))
 }
 
+/// Why a drag of `occurrence` cannot start where the occurrences are
+/// shown (mitcad#3345, [`crate::joints::drag_start_conflict`]): the joints
+/// and constraint rows that do not hold there, by name.
+fn drag_start_refusal(
+    state: &super::DocState,
+    occurrence: OccurrenceUid,
+    conflict: &[(FeatureUid, Option<usize>)],
+) -> String {
+    let name = state.assembly.occurrence_name(occurrence);
+    let names: Vec<String> = conflict
+        .iter()
+        .map(|(uid, row)| crate::joints::relation_name(state, *uid, *row))
+        .collect();
+    match names.as_slice() {
+        [one] => format!(
+            "{name} cannot be dragged: {one} does not hold where the components are, so the \
+             drag would make them jump; edit or suppress what conflicts with it"
+        ),
+        _ => format!(
+            "{name} cannot be dragged: {} do not hold together where the components are, so \
+             the drag would make them jump; edit or suppress one of them",
+            crate::joints::listed(&names)
+        ),
+    }
+}
+
+/// Refuses a drag after which an occurrence it moved is elsewhere once the
+/// design is recomputed in timeline order (mitcad#3345): each top-level
+/// one of `moved` with where the drag left it, and each one inside
+/// flexible occurrences of `flexed` with where the drag left it for that
+/// chain of them (mitcad#3473). Names the joints and constraint rows on
+/// the moved occurrences that the recompute's frames do not let hold where
+/// the drag leaves them, or that do not hold in the recompute.
+fn kept_where_dragged<S>(
+    state: &super::DocState,
+    result: &crate::recompute::Recomputed<S>,
+    (moved, flexed): (
+        &[&(OccurrenceUid, crate::transform::Transform)],
+        &[crate::joints::FlexedChange],
+    ),
+    dragged: &str,
+) -> Result<(), ModelError> {
+    let assembly = &state.assembly;
+    let own = |o: OccurrenceUid| assembly.occurrence(o).map(|p| p.transform);
+    let top = moved.iter().find_map(|(o, wanted)| {
+        let at = result.placements.get(o).copied().or_else(|| own(*o));
+        (!at.is_some_and(|at| crate::joints::same_pose(wanted, &at)))
+            .then(|| assembly.occurrence_name(*o))
+    });
+    let inner = || {
+        flexed.iter().find_map(|((chain, part), wanted)| {
+            let at = crate::joints::flexed_step(&result.joints.flexed, chain, *part)
+                .or_else(|| result.placements.get(part).copied())
+                .or_else(|| own(*part));
+            (!at.is_some_and(|at| crate::joints::same_pose(wanted, &at))).then(|| {
+                let mut path = chain.clone();
+                path.push(*part);
+                assembly.path_name(&path)
+            })
+        })
+    };
+    let Some(other) = top.or_else(inner) else {
+        return Ok(());
+    };
+    // Where the drag leaves the occurrences, with the recompute's frames.
+    let mut shown = result.placements.clone();
+    shown.extend(moved.iter().map(|m| **m));
+    let mut shown_flexed = result.joints.flexed.clone();
+    shown_flexed.extend(flexed.iter().cloned());
+    // Those on the occurrences the drag moved that do not hold there, then
+    // those that do not hold in the recompute.
+    let mut loose: Vec<String> = Vec::new();
+    for (placements, flexed_at) in [
+        (&shown, &shown_flexed),
+        (&result.placements, &result.joints.flexed),
+    ] {
+        for joint in &result.joints.active {
+            let on_moved = joint.a.iter().chain(&joint.b).any(|p| {
+                moved.iter().any(|(m, _)| m == p) || flexed.iter().any(|((_, f), _)| f == p)
+            });
+            if !on_moved || crate::joints::relation_holds(joint, placements, flexed_at) {
+                continue;
+            }
+            let name = crate::joints::relation_name(state, joint.uid, joint.row);
+            if !loose.contains(&name) {
+                loose.push(name);
+            }
+        }
+    }
+    Err(invalid(match loose.as_slice() {
+        [] => format!(
+            "{dragged} was not moved: recomputed in timeline order, the joints would not keep \
+             {other} where the drag leaves it"
+        ),
+        [one] => format!(
+            "{dragged} was not moved: recomputed in timeline order, {one} would not hold, and \
+             {other} would not stay where the drag leaves it"
+        ),
+        _ => format!(
+            "{dragged} was not moved: recomputed in timeline order, {} would not hold together, \
+             and {other} would not stay where the drag leaves it",
+            crate::joints::listed(&loose)
+        ),
+    }))
+}
+
 // Joint origins and constraint rows before they are added (mitcad#778: the
 // api's `joint_frame` and `constraint_row` queries answer with these, and
 // the import calls them without the api).
@@ -820,9 +1360,45 @@ impl<K: Kernel> Document<K> {
         geometry: &GeomRef,
         frame_override: Option<&FrameOverride>,
     ) -> Result<OriginFrame, String> {
+        self.joint_frame_directed(from, occurrence, geometry, None, frame_override)
+    }
+
+    /// [`Document::joint_frame`] of an origin on a point with its
+    /// `direction` (mitcad#3185): the frame aimed along it, as the joint
+    /// resolves it. The direction must be geometry of the same component.
+    pub fn joint_frame_directed(
+        &self,
+        from: ComponentUid,
+        occurrence: &str,
+        geometry: &GeomRef,
+        direction: Option<&OriginDirection>,
+        frame_override: Option<&FrameOverride>,
+    ) -> Result<OriginFrame, String> {
         let a = self.assembly();
         let path = self.occurrence_path_from(from, occurrence)?;
         let at = path_component(a, from, &path)?;
+        self.geometry_in(at, geometry)?;
+        if let Some(d) = direction {
+            self.geometry_in(at, &d.geometry)?;
+        }
+        let origin = JointOrigin {
+            occurrence: OccurrencePath(path.clone()),
+            geometry: geometry.clone(),
+            direction: direction.cloned(),
+            frame_override: frame_override.copied(),
+        };
+        let local = joint_origin_frame(&mut self.resolver(), &origin)?;
+        Ok(OriginFrame {
+            component: at,
+            frame: self.path_transform(&path).after(&local),
+            local,
+        })
+    }
+
+    /// Fails unless `geometry` is the component `at`'s (or fixed
+    /// geometry, which is any component's).
+    fn geometry_in(&self, at: ComponentUid, geometry: &GeomRef) -> Result<(), String> {
+        let a = self.assembly();
         let owner = match geometry {
             GeomRef::Face { body, .. }
             | GeomRef::Edge { body, .. }
@@ -851,15 +1427,7 @@ impl<K: Kernel> Document<K> {
                 a.name(at)
             ));
         }
-        let mut local = origin_frame(&mut self.resolver(), geometry)?;
-        if let Some(o) = frame_override {
-            local = apply_override(&local, o)?;
-        }
-        Ok(OriginFrame {
-            component: at,
-            frame: self.path_transform(&path).after(&local),
-            local,
-        })
+        Ok(())
     }
 
     /// A reference of a constraint row at the marker, its frame placed by
@@ -873,6 +1441,7 @@ impl<K: Kernel> Document<K> {
         let origin = JointOrigin {
             occurrence: OccurrencePath(path.clone()),
             geometry: reference.geometry.clone(),
+            direction: None,
             frame_override: reference.frame_override,
         };
         let mut geo = resolve_geo(&mut self.resolver(), &origin)?;
@@ -884,8 +1453,10 @@ impl<K: Kernel> Document<K> {
     /// `component` (paths from it): their kinds, the types they fit (the
     /// likeliest first), what they measure where they are (an align's
     /// `offset`, the `angle` between their z axes, an insert's `twist`: the
-    /// turn a locked insert records), and for a `kind` whether they fit
-    /// it. A reference that does not resolve fails with its key (`a: …`).
+    /// turn a locked insert records), and for a type (a center held
+    /// parallel or not, mitcad#3495) whether they fit it, else why not and
+    /// which reference. A reference that does not resolve fails with its key
+    /// (`a: …`).
     pub fn constraint_row(
         &self,
         component: ComponentUid,
@@ -893,7 +1464,7 @@ impl<K: Kernel> Document<K> {
         b: &RowReference<'_>,
         a2: Option<&RowReference<'_>>,
         b2: Option<&RowReference<'_>>,
-        kind: Option<ConstraintType>,
+        check: Option<RowTypeCheck>,
     ) -> Result<RowCheck, String> {
         let geo = |key: &str, reference: &RowReference<'_>| {
             self.row_geo(component, reference)
@@ -906,7 +1477,8 @@ impl<K: Kernel> Document<K> {
         Ok(RowCheck {
             types: fitting_types(&a, &b),
             measures: measures(&a, &b),
-            fits: kind.map(|kind| constraint_fits(kind, &a, a2.as_ref(), &b, b2.as_ref())),
+            fits: check
+                .map(|c| constraint_fits(c.kind, &a, a2.as_ref(), &b, b2.as_ref(), c.parallel)),
             a,
             b,
         })

@@ -251,7 +251,7 @@ public:
         pad_ = new MouseTestPad;
         top->addWidget(pad_);
         top->addWidget(new QLabel(QCoreApplication::translate("cadcat", "The left button alone selects and the right button alone opens the menu: neither can be a view change.\n"
-            "The wheel always zooms about the cursor.")));
+            "In the classic scheme the wheel scrolls the tree (Ctrl + wheel zooms); in the others it zooms about the cursor.")));
         top->addStretch();
 
         const auto changed = [this] { refresh(); };
@@ -951,6 +951,11 @@ public:
         orientation_->addItem(QCoreApplication::translate("cadcat", "Landscape"), QStringLiteral("landscape"));
         orientation_->addItem(QCoreApplication::translate("cadcat", "Portrait"), QStringLiteral("portrait"));
         form->addRow(QCoreApplication::translate("cadcat", "Orientation:"), orientation_);
+        // A chosen format brings its usual way up: A4 upright, the others lying.
+        connect(size_, &QComboBox::activated, this, [this] {
+            orientation_->setCurrentIndex(orientation_->findData(size_->currentData().toString() == QLatin1String("A4") ? QStringLiteral("portrait")
+                                                                                                                      : QStringLiteral("landscape")));
+        });
         projection_ = new QComboBox;
         projection_->addItem(QCoreApplication::translate("cadcat", "Third angle (ASME)"), QStringLiteral("third_angle"));
         projection_->addItem(QCoreApplication::translate("cadcat", "First angle (ISO)"), QStringLiteral("first_angle"));

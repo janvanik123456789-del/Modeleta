@@ -17,6 +17,7 @@
 #include <QBuffer>
 #include <QFile>
 #include <QFileDialog>
+#include <QGuiApplication>
 #include <QImage>
 #include <QInputDialog>
 #include <QJsonDocument>
@@ -30,6 +31,9 @@
 #include <QSettings>
 #include <QShortcut>
 #include <QTimer>
+#include "NgChords.hpp"
+#include <QScrollBar>
+#include <QWheelEvent>
 #include <QTreeWidget>
 #include <QTreeWidgetItemIterator>
 
@@ -279,12 +283,68 @@ void NgDrawingStage::begin_tool(Tool tool) {
     changed();
 }
 
+bool NgDrawingStage::sheet_navigation(Sheet &sheet, QEvent &event) {
+    const auto type = event.type();
+    if (type == QEvent::ContextMenu) {   // a right click that joined the middle button opens no menu
+        return (QGuiApplication::mouseButtons() & Qt::MiddleButton) != Qt::NoButton;
+    }
+    if (type != QEvent::MouseButtonPress && type != QEvent::MouseButtonDblClick && type != QEvent::MouseMove
+        && type != QEvent::MouseButtonRelease) {
+        return false;
+    }
+    auto &mouse = static_cast<QMouseEvent &>(event);
+    const bool press = type == QEvent::MouseButtonPress || type == QEvent::MouseButtonDblClick;
+    const bool release = type == QEvent::MouseButtonRelease;
+    const bool middle = (mouse.buttons() & Qt::MiddleButton) || (release && mouse.button() == Qt::MiddleButton);
+    if (!middle) {
+        return false;
+    }
+    if (press && mouse.button() == Qt::MiddleButton) {
+        chords_.set_scheme(NgMouseScheme::load());
+    }
+    if (!chords_.scheme().classic()) {
+        return false;
+    }
+    const QPoint pos = mouse.position().toPoint();
+    if (press) {
+        chords_.press(mouse.buttons(), mouse.button());
+        sheet.setFocus(Qt::MouseFocusReason);
+    } else if (release) {
+        chords_.release(mouse.buttons(), mouse.button());
+        if (chords_.take_centre_click()) {   // a middle click brings the point clicked to the middle
+            sheet.panBy(QPointF(sheet.rect().center() - pos));
+        }
+    } else if (const QPoint delta = pos - chord_pos_; delta != QPoint()) {
+        chords_.moved();
+        const NgNavAction action = chords_.action(mouse.buttons(), mouse.modifiers());
+        if (action == NgNavAction::Pan) {
+            sheet.panBy(QPointF(delta) * chords_.scheme().pan_speed);
+        } else if (action == NgNavAction::Zoom) {   // drag up comes closer, about the middle of the window
+            sheet.zoomBy(std::exp(-delta.y() * chords_.scheme().zoom_speed * 0.008), QRectF(sheet.rect()).center());
+        }
+    }
+    chord_pos_ = pos;
+    return true;
+}
+
 bool NgDrawingStage::eventFilter(QObject *watched, QEvent *event) {
     Sheet *sheet = sheet_view();
     if (watched != sheet || sheet == nullptr) {
         return QWidget::eventFilter(watched, event);
     }
+    if (sheet_navigation(*sheet, *event)) {
+        return true;
+    }
     switch (event->type()) {
+    case QEvent::Wheel: {   // in the classic scheme the wheel scrolls the tree, as over the 3D view; Ctrl + wheel zooms
+        auto *wheel = static_cast<QWheelEvent *>(event);
+        if (NgMouseScheme::load().classic() && !(wheel->modifiers() & Qt::ControlModifier)) {
+            QScrollBar *bar = tree_->verticalScrollBar();
+            bar->setValue(bar->value() - wheel->angleDelta().y() * 3 * tree_->fontMetrics().height() / 120);
+            return true;
+        }
+        break;
+    }
     case QEvent::Resize:
         overlay_->resize(sheet->size());
         break;
@@ -1438,6 +1498,11 @@ void NgDrawingStage::setup_tree() {
         if (kind == QLatin1String("view") || kind == QLatin1String("note")) {
             tree_->setCurrentItem(item);
             emit sheet->contextMenuRequested(QPointF(), tree_->viewport()->mapToGlobal(where));
+        } else if (kind == QLatin1String("sheet")) {
+            const int index = item->data(0, kId).toInt();
+            const QPoint at = tree_->viewport()->mapToGlobal(where);
+            // The menu may delete the item: not from inside the tree's own signal.
+            QTimer::singleShot(0, this, [this, index, at] { workspace_->openSheetMenu(index, at); });
         }
     });
     QObject::connect(tree_, &QTreeWidget::itemDoubleClicked, this, [sheet](QTreeWidgetItem *item) {

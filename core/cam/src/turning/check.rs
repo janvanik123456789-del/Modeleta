@@ -30,7 +30,10 @@ pub struct TurnPlacement {
 /// zones and of both chucks where the sub-spindle holds the part (pulled
 /// back as the hand-over leaves it, [`super::HandOver::held_z`]), their
 /// places in `at` where the view draws them (the main spindle's work
-/// coordinates where the part was, [`super::HandOver::main_point`]).
+/// coordinates where the part was, [`super::HandOver::main_point`]). The
+/// main spindle's part-off the hand-over grips before
+/// ([`TurningProgram::hand_over_at`]) at both spindles' speeds: the
+/// sub-spindle turns with the main spindle through it (mitcad#2527).
 ///
 /// The sub-spindle's body and the zones moving with it (mitcad#2392,
 /// [`sub_spindle_hits`]): every operation's tool clear of them where the
@@ -53,10 +56,11 @@ pub fn check_lathe(
     };
     let main_speeds = [machine.spindle.min_rpm, machine.spindle.max_rpm];
     let sub_speeds = lathe.sub_spindle.speeds(main_speeds);
+    let grip_at = program.hand_over_at();
     // The hand-over: the sub-spindle's jaws' face where it grips and where
     // it pulls the part back to, in its travel; the synchronized speed
     // within both spindles' (mitcad#2375).
-    if let (Some(h), Some(index)) = (&program.hand_over, program.hand_over_at()) {
+    if let (Some(h), Some(index)) = (&program.hand_over, grip_at) {
         let name = &program.operations[index].name;
         if let Some([lo, hi]) = lathe.sub_spindle.travel {
             let beyond = [h.grip_z, h.grip_z + h.withdraw].into_iter().find(|z| {
@@ -117,25 +121,32 @@ pub fn check_lathe(
             }
             continue;
         }
-        let speeds = if op.sub { sub_speeds } else { main_speeds };
-        match op.spindle {
-            TurnSpindle::Css { max_rpm, .. } if max_rpm > speeds[1] => {
-                let message = if op.sub {
+        // The spindles an operation turns: the sub-spindle's operations on
+        // it; the main spindle's part-off under the hand-over on both, the
+        // sub-spindle gripping before it and turning with the main spindle
+        // through it (mitcad#2527); else the main spindle.
+        let over = |speeds: [f64; 2]| match op.spindle {
+            TurnSpindle::Css { max_rpm, .. } => max_rpm > speeds[1],
+            TurnSpindle::Rpm { rpm } => rpm < speeds[0] || rpm > speeds[1],
+        };
+        let main_over = !op.sub && over(main_speeds);
+        let sub_over = (op.sub || Some(i) == grip_at) && over(sub_speeds);
+        if main_over || sub_over {
+            let message = match (op.spindle, !main_over) {
+                (TurnSpindle::Css { .. }, true) => {
                     format!("{name}: the spindle limit is above what the sub-spindle can do.")
-                } else {
+                }
+                (TurnSpindle::Css { .. }, false) => {
                     format!("{name}: the spindle limit is above what the spindle can do.")
-                };
-                say(message, None);
-            }
-            TurnSpindle::Rpm { rpm } if rpm < speeds[0] || rpm > speeds[1] => {
-                let message = if op.sub {
+                }
+                (TurnSpindle::Rpm { .. }, true) => {
                     format!("{name}: the spindle speed is outside what the sub-spindle can do.")
-                } else {
+                }
+                (TurnSpindle::Rpm { .. }, false) => {
                     format!("{name}: the spindle speed is outside what the spindle can do.")
-                };
-                say(message, None);
-            }
-            _ => {}
+                }
+            };
+            say(message, None);
         }
         // A point's main spindle work Z where the part is as it cuts, and
         // where the view draws it.
@@ -676,6 +687,10 @@ pub struct ProgramCheck {
     /// (`G83`, `G87`) are listed in `cycles`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub live_moves: Vec<LiveRead>,
+    /// The manual blocks (mitcad#2506): the lines (1-based) of the
+    /// comments that open and close each, the lines between not read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manual: Vec<[usize; 2]>,
 }
 
 /// How a live tool's block was read.
@@ -761,6 +776,90 @@ fn words(line: &str) -> Result<Vec<(char, String)>, String> {
         return Err("a comment that is not closed".to_owned());
     }
     Ok(out)
+}
+
+/// A mode a program must not be in for some blocks: polar or cylindrical
+/// interpolation, or the tilted working plane. Each refusal is a whole
+/// message per mode (mitcad#4798), not the mode's words put into one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Held {
+    Polar,
+    Cylindrical,
+    Tilted,
+}
+
+impl Held {
+    fn program_ends(self) -> &'static str {
+        match self {
+            Self::Polar => "the program ends in polar coordinate interpolation",
+            Self::Cylindrical => "the program ends in cylindrical interpolation",
+            Self::Tilted => "the program ends in the tilted working plane",
+        }
+    }
+
+    fn tool_change(self) -> &'static str {
+        match self {
+            Self::Polar => "a tool change in polar coordinate interpolation",
+            Self::Cylindrical => "a tool change in cylindrical interpolation",
+            Self::Tilted => "a tool change in the tilted working plane",
+        }
+    }
+
+    fn g30(self) -> &'static str {
+        match self {
+            Self::Polar => "G30 in polar coordinate interpolation",
+            Self::Cylindrical => "G30 in cylindrical interpolation",
+            Self::Tilted => "G30 in the tilted working plane",
+        }
+    }
+}
+
+/// Polar or cylindrical interpolation, the modes of a live tool's moves,
+/// refused in whole messages per mode as [`Held`] (mitcad#4798).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Interpolation {
+    Polar,
+    Cylindrical,
+}
+
+impl From<Interpolation> for Held {
+    fn from(mode: Interpolation) -> Self {
+        match mode {
+            Interpolation::Polar => Self::Polar,
+            Interpolation::Cylindrical => Self::Cylindrical,
+        }
+    }
+}
+
+impl Interpolation {
+    fn drilling_cycle(self) -> &'static str {
+        match self {
+            Self::Polar => "a drilling cycle in polar coordinate interpolation",
+            Self::Cylindrical => "a drilling cycle in cylindrical interpolation",
+        }
+    }
+
+    fn rapid(self) -> &'static str {
+        match self {
+            Self::Polar => {
+                "a rapid (G0) in polar coordinate interpolation, which the control does not take"
+            }
+            Self::Cylindrical => {
+                "a rapid (G0) in cylindrical interpolation, which the control does not take"
+            }
+        }
+    }
+
+    fn while_turning(self) -> &'static str {
+        match self {
+            Self::Polar => {
+                "polar coordinate interpolation while the main spindle turns: stop it (M5) first"
+            }
+            Self::Cylindrical => {
+                "cylindrical interpolation while the main spindle turns: stop it (M5) first"
+            }
+        }
+    }
 }
 
 /// Reads a turning program back the way a Fanuc lathe control in G-code
@@ -858,6 +957,10 @@ pub fn check_program_as(
     let mut limit = false;
     let mut feed: Option<f64> = None;
     let mut at: [Option<f64>; 2] = [None, None];
+    // After G30 (mitcad#2765) until X and Z are both known again: the tool
+    // is at the controller's G30 position, which the program does not say.
+    let mut from_reference = false;
+    let after_reference = "the move after G30 must write both X and Z";
     let mut scale = 1.0;
     let mut units = false;
     // A G71 or G76 waiting for its second block.
@@ -882,15 +985,66 @@ pub fn check_program_as(
     let mut on_plane = false;
     let mut tilted = false;
     let mut at_y: Option<f64> = None;
+    // Manual code (mitcad#2506): the line of the comment that opened the
+    // block being passed over.
+    let begin = format!("({}", super::MANUAL_BEGIN);
+    let end = format!("({})", super::MANUAL_END);
+    let mut manual_from: Option<usize> = None;
     for (i, raw) in lines.iter().enumerate() {
         let n = i + 1;
         let l = raw.trim();
         if l.is_empty() {
             continue;
         }
+        // A manual block is not read; after it nothing is known but what
+        // the program says again, as at its start: the units, the modes,
+        // the spindle (stopped) and its limit, where the tool is.
+        if let Some(from) = manual_from {
+            if l == end {
+                check.manual.push([from, n]);
+                manual_from = None;
+                motion = None;
+                per_rev = false;
+                css = false;
+                limit = false;
+                feed = None;
+                at = [None, None];
+                from_reference = false;
+                scale = 1.0;
+                units = false;
+                diameter = !lcnc;
+                per_min = false;
+                main_running = false;
+                plane = 18;
+                polar = false;
+                cylindrical = false;
+                drilling = None;
+                at_c = None;
+                on_plane = false;
+                tilted = false;
+                at_y = None;
+            }
+            continue;
+        }
+        if l.starts_with(&begin) {
+            if pending.is_some() || skip_to.is_some() {
+                return Err(fail(n, "manual code inside a cycle".to_owned()));
+            }
+            manual_from = Some(n);
+            continue;
+        }
+        if l == end {
+            return Err(fail(
+                n,
+                "the end of manual code that did not begin".to_owned(),
+            ));
+        }
         if l == "%" {
             tape += 1;
             continue;
+        }
+        if at[0].is_some() && at[1].is_some() {
+            from_reference = false;
         }
         let ws = words(l).map_err(|e| fail(n, e))?;
         if ws.is_empty() {
@@ -995,15 +1149,17 @@ pub fn check_program_as(
         // The main spindle, and a tool change or the end in interpolation
         // (mitcad#2067).
         let interpolation = if polar {
-            Some("polar coordinate interpolation")
+            Some(Interpolation::Polar)
         } else if cylindrical {
-            Some("cylindrical interpolation")
+            Some(Interpolation::Cylindrical)
         } else {
             None
         };
         // Neither a tool change nor the end in the tilted working plane
         // (mitcad#2319).
-        let held = interpolation.or(tilted.then_some("the tilted working plane"));
+        let held = interpolation
+            .map(Held::from)
+            .or(tilted.then_some(Held::Tilted));
         // The sub-spindle stopped: it holds the part after the hand-over
         // (mitcad#2375).
         let block: Vec<(char, String)> = ws.iter().filter(|(c, _)| *c != 'N').cloned().collect();
@@ -1018,7 +1174,7 @@ pub fn check_program_as(
                 Ok(6) if lcnc => main_running = false,
                 Ok(2 | 30) => {
                     if let Some(mode) = held {
-                        return Err(fail(n, format!("the program ends in {mode}")));
+                        return Err(fail(n, mode.program_ends().to_owned()));
                     }
                 }
                 _ => {}
@@ -1027,7 +1183,7 @@ pub fn check_program_as(
         if let Some(mode) = held
             && get('T').is_some()
         {
-            return Err(fail(n, format!("a tool change in {mode}")));
+            return Err(fail(n, mode.tool_change().to_owned()));
         }
         if let Some(end) = skip_to {
             if i >= end {
@@ -1051,7 +1207,21 @@ pub fn check_program_as(
                         return Err(fail(n, "G71 needs a feed".to_owned()));
                     }
                     let u = num('U')?.unwrap_or(0.0);
-                    let end = check_contour(&lines, &labels, p as u32, q as u32, Some(u < 0.0), n)?;
+                    // The side from the contour against where the cycle
+                    // starts, as the post tells it: U is 0 with no stock
+                    // to leave, inside too (mitcad#2527). The start as an
+                    // X word: a diameter in the program's units.
+                    let Some(start) = at[0] else {
+                        return Err(fail(n, "G71 from where the tool is not known".to_owned()));
+                    };
+                    let end = check_contour(
+                        &lines,
+                        &labels,
+                        p as u32,
+                        q as u32,
+                        Some((2.0 * start / scale, u)),
+                        n,
+                    )?;
                     if end.0 != i + 1 {
                         return Err(fail(n, "the contour's blocks must follow G71".to_owned()));
                     }
@@ -1174,10 +1344,75 @@ pub fn check_program_as(
                     }
                     no_move = true;
                 }
+                // The tool change position by the controller's own G30
+                // (mitcad#2765): on a Fanuc control `G30 U0. W0.` (P2 or no
+                // P: the second reference point; without U and W it moves
+                // no axis, with other values or X and Z it goes through
+                // another point first), on LinuxCNC `G30` alone (axis words
+                // are a point to pass through there, and U and W are axes);
+                // nothing else in its block. The tool is then where the
+                // program does not say.
+                30 => {
+                    if let Some(mode) = held {
+                        return Err(fail(n, mode.g30().to_owned()));
+                    }
+                    if get('X').is_some() || get('Z').is_some() {
+                        return Err(fail(
+                            n,
+                            "G30 goes to the tool change position here: no X or Z with it"
+                                .to_owned(),
+                        ));
+                    }
+                    if lcnc {
+                        if get('U').is_some() || get('W').is_some() {
+                            return Err(fail(
+                                n,
+                                "G30 stands alone on this control, where U and W are axes"
+                                    .to_owned(),
+                            ));
+                        }
+                    } else {
+                        let zero = |w: char| -> Result<bool, CamError> {
+                            Ok(num(w)?.is_some_and(|v| v.abs() < 1e-9))
+                        };
+                        if !(zero('U')? && zero('W')?) {
+                            return Err(fail(
+                                n,
+                                "G30 needs U0. and W0. here, to go straight to the tool change position in both axes"
+                                    .to_owned(),
+                            ));
+                        }
+                        if num('P')?.is_some_and(|p| (p - 2.0).abs() > 1e-9) {
+                            return Err(fail(
+                                n,
+                                "G30 goes to the second reference point here (P2 or no P)"
+                                    .to_owned(),
+                            ));
+                        }
+                    }
+                    let allowed: &[char] = if lcnc {
+                        &['N', 'G']
+                    } else {
+                        &['N', 'G', 'U', 'W', 'P']
+                    };
+                    if gs.len() > 1
+                        || !gd.is_empty()
+                        || ws.iter().any(|(c, _)| !allowed.contains(c))
+                    {
+                        return Err(fail(
+                            n,
+                            "G30 goes to the tool change position here: nothing else in its block"
+                                .to_owned(),
+                        ));
+                    }
+                    at = [None, None];
+                    from_reference = true;
+                    no_move = true;
+                }
                 80 => drilling = None,
                 83 | 87 => {
                     if let Some(mode) = interpolation {
-                        return Err(fail(n, format!("a drilling cycle in {mode}")));
+                        return Err(fail(n, mode.drilling_cycle().to_owned()));
                     }
                     let depth = if g == 83 { 'Z' } else { 'X' };
                     for w in [depth, 'R', 'F'] {
@@ -1526,18 +1761,14 @@ pub fn check_program_as(
             continue;
         }
         // A live tool's move: in interpolation, or with the C axis.
-        if let Some(mode) = interpolation.or(c.map(|_| "")) {
-            if mo == 0 && !mode.is_empty() {
-                return Err(fail(
-                    n,
-                    format!("a rapid (G0) in {mode}, which the control does not take"),
-                ));
-            }
-            if main_running && !mode.is_empty() {
-                return Err(fail(
-                    n,
-                    format!("{mode} while the main spindle turns: stop it (M5) first"),
-                ));
+        if interpolation.is_some() || c.is_some() {
+            if let Some(mode) = interpolation {
+                if mo == 0 {
+                    return Err(fail(n, mode.rapid().to_owned()));
+                }
+                if main_running {
+                    return Err(fail(n, mode.while_turning().to_owned()));
+                }
             }
             let kind = if polar {
                 LiveMode::Polar
@@ -1550,6 +1781,17 @@ pub fn check_program_as(
             let lz = z.map(|v| v * scale).or(at[1]);
             let lc = c.map(|v| if polar { v * scale } else { v }).or(at_c);
             let (Some(lx), Some(lz), Some(lc)) = (lx, lz, lc) else {
+                // A live tool's approach from G30 (mitcad#2765): its
+                // rapids one leg at a time with the spindle standing, the
+                // axes it leaves out where G30 put them.
+                if from_reference && mo == 0 && !main_running {
+                    at = [lx, lz];
+                    at_c = lc;
+                    continue;
+                }
+                if from_reference {
+                    return Err(fail(n, after_reference.to_owned()));
+                }
                 return Err(fail(
                     n,
                     "a move from where the tool is not known".to_owned(),
@@ -1593,6 +1835,16 @@ pub fn check_program_as(
             z.map(|v| v * scale).or(at[1]),
         ];
         let (Some(tx), Some(tz)) = (to[0], to[1]) else {
+            // After G30 (mitcad#2765) a turning move writes both axes; a
+            // live tool's approach (the spindle standing) may come one
+            // rapid leg at a time.
+            if from_reference && mo == 0 && !main_running {
+                at = to;
+                continue;
+            }
+            if from_reference {
+                return Err(fail(n, after_reference.to_owned()));
+            }
             return Err(fail(
                 n,
                 "a move from where the tool is not known".to_owned(),
@@ -1667,6 +1919,9 @@ pub fn check_program_as(
     if pending.is_some() {
         return Err(CamError::new("The program ends in the middle of a cycle."));
     }
+    if manual_from.is_some() {
+        return Err(CamError::new("The program ends inside manual code."));
+    }
     if polar || cylindrical {
         return Err(CamError::new(
             "The program ends in polar or cylindrical interpolation.",
@@ -1686,15 +1941,17 @@ pub fn check_program_as(
 }
 
 /// Checks the blocks `p` to `q` a cycle runs and gives their lines
-/// (0-based): for G71 (`rough` with the side, `Some(inside)`) the first
-/// moves in X alone and X runs one way, out from the axis or towards it
-/// inside.
+/// (0-based): for G71 (`rough`: the X word where the cycle starts and the
+/// cycle's U) the first moves in X alone and X runs one way, out from the
+/// axis or towards it inside, and U, the allowance, is not on the other
+/// side. The side is the contour's: inside when its first block goes away
+/// from the axis (mitcad#2527).
 fn check_contour(
     lines: &[&str],
     labels: &[(u32, usize)],
     p: u32,
     q: u32,
-    rough: Option<bool>,
+    rough: Option<(f64, f64)>,
     n: usize,
 ) -> Result<(usize, usize), CamError> {
     let fail = |what: &str| CamError::new(format!("Line {n}: {what}."));
@@ -1705,9 +1962,20 @@ fn check_contour(
     if b < a {
         return Err(fail("the cycle's blocks are not where it runs them"));
     }
-    let Some(inside) = rough else {
+    let Some((start_x, u)) = rough else {
         return Ok((a, b));
     };
+    let first = words(lines[a]).map_err(|e| CamError::new(format!("Line {}: {e}.", a + 1)))?;
+    let inside = first
+        .iter()
+        .find(|(c, _)| *c == 'X')
+        .and_then(|(_, v)| word_value(v))
+        .is_some_and(|x| x > start_x + 1e-9);
+    if (inside && u > 0.0) || (!inside && u < 0.0) {
+        return Err(fail(
+            "G71's allowance (U) is on the other side of its contour",
+        ));
+    }
     let mut last_x: Option<f64> = None;
     for (k, l) in lines[a..=b].iter().enumerate() {
         let ws = words(l).map_err(|e| CamError::new(format!("Line {}: {e}.", a + k + 1)))?;

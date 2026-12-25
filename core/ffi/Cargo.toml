@@ -14,8 +14,17 @@ publish.workspace = true
 # waiting for their code, as it must for a static library.
 [lib]
 name = "mitcad_ffi_bridges"
-# The bridge needs the C++ geometry library to link, so it is tested through
-# the application build (ctest) instead of `cargo test`.
+# No test binary (mitcad#4433): a program of this crate links only with the
+# bridges' C++ side, the geometry library and OCCT. The Rust functions the
+# C++ side calls (the `extern "Rust"` blocks) stay in every program and call
+# into C++, and the crates' test builds (core.cargo_build) must not wait for
+# the C++ build, so `cargo test` cannot link this crate. The bridges are
+# tested through the application build (ctest: the C++ bridge tests,
+# cli.*, the UI tests). Logic of its own with a unit test goes into a crate
+# below it, where the test runs (the private file of `model_import`'s inline
+# bytes: `mitcad_mcp::model_import`, core.mcp; the MCP workspace's and the
+# live print import's folder rules: `mitcad_mcp::workspace` and
+# `mitcad_mcp::print_import`, mitcad#4488); a `#[test]` here never runs.
 test = false
 doctest = false
 
@@ -35,6 +44,8 @@ mitcad-f3d-design = { path = "../f3d-design" }
 mitcad-f3d = { path = "../f3d" }
 # The zip writer of the test files.
 mitcad-zip = { path = "../zip" }
+# The web browser resolves glTF companions through the reader.
+mitcad-gltf = { path = "../gltf" }
 # The .f3d import with the timeline (T1).
 mitcad-import = { path = "../import" }
 # The IFC import (mitcad#273, mitcad#775).
@@ -63,3 +74,15 @@ mitcad-dwg = { path = "../dwg", features = ["solids"] }
 mitcad-3dm = { path = "../3dm" }
 # The .serp import's test file with B-reps OCCT wrote (mitcad#1870).
 mitcad-serp = { path = "../serp" }
+# MitCad Cloud projects (mitcad#1957); the fake service serves mitcad-cli's
+# cloud-test-server for the UI tests.
+mitcad-cloud = { path = "../cloud", features = ["fake-server"] }
+# The view's display normals of mesh bodies (mitcad#2795).
+mitcad-preview = { path = "../preview" }
+# The .sldprt and .sldasm import (mitcad#2929): the containers, the XT
+# bodies and the component tree.
+mitcad-sldprt = { path = "../sldprt" }
+mitcad-xt = { path = "../xt" }
+# The .sldasm import's mates as joints, below the bridges where their tests
+# run (mitcad#4444).
+mitcad-import-sldprt = { path = "../import-sldprt" }

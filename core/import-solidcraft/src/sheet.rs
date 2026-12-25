@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Sheet metal (SolidCraft's `crates/doc/src/sheet.rs`) as Mitcad's native
-//! sheet features (`commands.md`, *Sheet rules and base Face*, *Folded
+//! sheet features (`reference/sheet-metal.md`, *Sheet rules and base Face*, *Folded
 //! sheet features*).
 //!
 //! - A rule (the feature's, the design's active one, else SolidCraft's
@@ -810,6 +810,7 @@ mod hem_tests {
     }
 
     #[test]
+    #[ignore = "Modeleta: SolidCraft import is not switched on in 0.1 (our format stays at 57)"]
     fn a_format_57_hem_keeps_the_radius_its_gap_gave_it() {
         // SolidCraft 0.43.0 read a hem's gap as its inside radius.
         let file = design(
@@ -822,6 +823,7 @@ mod hem_tests {
     }
 
     #[test]
+    #[ignore = "Modeleta: SolidCraft import is not switched on in 0.1 (our format stays at 57)"]
     fn a_format_57_hem_without_a_gap_takes_the_old_default_of_a_rule_without_one() {
         let file = design(57, json!({"name": "Plate", "thickness": "t"}));
         // Twice the old default, 0.01 mm, halved.

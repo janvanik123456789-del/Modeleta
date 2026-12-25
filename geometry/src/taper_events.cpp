@@ -2,8 +2,10 @@
 #include "taper_events.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -22,6 +24,7 @@
 #include <BRepBuilderAPI_MakeSolid.hxx>
 #include <BRepBuilderAPI_MakeWire.hxx>
 #include <BRepBuilderAPI_Sewing.hxx>
+#include <BRepClass3d_SolidClassifier.hxx>
 #include <BRepClass_FaceClassifier.hxx>
 #include <BRepFill.hxx>
 #include <BRepGProp.hxx>
@@ -72,6 +75,11 @@ constexpr const char* kVanishes =
 constexpr const char* kClosesPart =
     "the taper closes part of the profile on its way, and the geometry kernel could not build that; make the angle "
     "smaller";
+
+// (KernelError::TAPER_CLOSES_EMBOSS, mitcad#3868: a wrapped emboss's
+// narrowing taper that closes the whole profile before its depth.)
+constexpr const char* kClosesEmboss = "the taper closes the whole profile before the emboss reaches its Depth; make "
+                                      "the Depth smaller or the Taper Angle closer to zero";
 
 // A length or an angle in words: up to three decimals, no trailing zeros.
 std::string number_text(const double value) {
@@ -400,6 +408,93 @@ ShapePtr cut_named(const ShapePtr& prism, const std::vector<ShapePtr>& tools, do
   return namer.shape();
 }
 
+// Points well inside the bands the walls sweep (mitcad#3000): for each
+// straight or circular wall, halfway up the prism, a quarter of the top's
+// offset in from the middle of its edge, where the band spans half of it.
+// A narrowing taper cuts every band from the prism and a widening one adds
+// it, so none of these points may lie inside the narrowed solid and none
+// outside the widened one. Each lies at least `margin` from every face of
+// its band (else it is left out): a boolean that lost its tools, and gave
+// back the prism unchanged, valid and reaching the far end, shows in them.
+std::vector<gp_Pnt> band_probes(const std::vector<std::vector<Wall>>& loops, const gp_Dir& normal, const gp_Vec& up,
+                                double d, double angle, double margin) {
+  std::vector<gp_Pnt> probes;
+  const double across = 0.25 * std::abs(d) * std::cos(angle);
+  if (!(across > margin) || !(0.5 * up.Magnitude() > margin)) {
+    return probes;
+  }
+  for (const std::vector<Wall>& loop : loops) {
+    for (const Wall& wall : loop) {
+      const BRepAdaptor_Curve curve(wall.edge);
+      const GeomAbs_CurveType type = curve.GetType();
+      const double middle = 0.5 * (wall.first + wall.last);
+      double along = 0.0;
+      if (type == GeomAbs_Line) {
+        along = 0.5 * wall.at_first.Distance(wall.at_last);
+      } else if (type == GeomAbs_Circle) {
+        // The band is the section at the arc's start turned along it: the
+        // middle lies half the span from its ends. Toward the centre, the
+        // section halfway up must not have reached the centre yet.
+        const gp_Circ circle = curve.Circle();
+        const double r = circle.Radius();
+        const std::optional<gp_Vec> out = out_at(wall, normal, middle);
+        if (!out) {
+          continue;
+        }
+        const gp_Vec radial(circle.Location(), curve.Value(middle));
+        const double grows = radial.Magnitude() > 0.0 ? out->Dot(radial) / radial.Magnitude() : 0.0;
+        if (!(r + 0.5 * grows * d > margin)) {
+          continue;
+        }
+        const double half_span = std::min(0.5 * std::abs(wall.last - wall.first), 0.5 * 3.14159265358979323846);
+        along = 0.5 * r * std::sin(half_span);
+      } else {
+        continue;
+      }
+      if (!(along > margin)) {
+        continue;
+      }
+      const std::optional<gp_Vec> out = out_at(wall, normal, middle);
+      if (!out) {
+        continue;
+      }
+      probes.push_back(curve.Value(middle).Translated(up * 0.5).Translated(*out * (0.25 * d)));
+    }
+  }
+  return probes;
+}
+
+// Whether the taper's solid holds the bands as it must (band_probes): no
+// probe inside a narrowed solid, none outside a widened one. A probe the
+// classifier cannot place counts as neither.
+bool holds_bands(const TopoDS_Shape& shape, const std::vector<gp_Pnt>& probes, bool widening) {
+  if (probes.empty()) {
+    return true;
+  }
+  std::vector<std::unique_ptr<BRepClass3d_SolidClassifier>> classifiers;
+  for (TopExp_Explorer s(shape, TopAbs_SOLID); s.More(); s.Next()) {
+    classifiers.push_back(std::make_unique<BRepClass3d_SolidClassifier>(s.Current()));
+  }
+  for (const gp_Pnt& probe : probes) {
+    bool inside = false;
+    bool outside = true;
+    for (const std::unique_ptr<BRepClass3d_SolidClassifier>& classifier : classifiers) {
+      classifier->Perform(probe, Precision::Confusion());
+      const TopAbs_State state = classifier->State();
+      if (state == TopAbs_IN) {
+        inside = true;
+      }
+      if (state != TopAbs_OUT) {
+        outside = false;
+      }
+    }
+    if (widening ? outside : inside) {
+      return false;
+    }
+  }
+  return true;
+}
+
 } // namespace
 
 std::string taper_vanishes_error(const Shape& solid, int near, double angle, double height, double reached) {
@@ -430,6 +525,10 @@ std::string taper_vanishes_error(const Shape& solid, int near, double angle, dou
 
 std::string taper_closes_part(const std::string& detail, const std::vector<ErrorPlace>& places) {
   return placed_error(kClosesPart, std::string(kClosesPart) + " (" + detail + ")", places);
+}
+
+std::string taper_closes_emboss(const std::string& detail, const std::vector<ErrorPlace>& places) {
+  return placed_error(kClosesEmboss, std::string(kClosesEmboss) + " (" + detail + ")", places);
 }
 
 ShapePtr resolved_taper(const Shape& solid, const std::vector<bool>& leaned, int near, const gp_Pln& neutral,
@@ -534,8 +633,14 @@ ShapePtr resolved_taper(const Shape& solid, const std::vector<bool>& leaned, int
     return nullptr;
   }
 
+  taper_trace("resolved taper: the bands and mitres");
   std::vector<ShapePtr> pieces;
-  pieces.push_back(std::make_shared<Shape>(solid));
+  // The prism a working copy with curves on surfaces of its own: the
+  // booleans' result shares the prism's unsplit edges, and merging its
+  // faces in one plane (SimplifyResult) may give those edges p-curves on
+  // the merged faces' surfaces, which with the solid itself would change
+  // the caller's input (mitcad#5043).
+  pieces.push_back(working_copy(solid, true));
   try {
     OCC_CATCH_SIGNALS
     for (const std::vector<Wall>& loop : loops) {
@@ -604,6 +709,7 @@ ShapePtr resolved_taper(const Shape& solid, const std::vector<bool>& leaned, int
     return nullptr;
   }
 
+  taper_trace("resolved taper: " + std::to_string(pieces.size()) + " pieces checked");
   // Every piece a valid solid before the booleans meet them (a curve's
   // offset that loops, where the curve bends tighter than the offset,
   // makes a band whose top crosses itself): else as before.
@@ -613,16 +719,44 @@ ShapePtr resolved_taper(const Shape& solid, const std::vector<bool>& leaned, int
     }
   }
 
+  // Points inside the bands, which the result must have removed or added
+  // (mitcad#3000).
+  std::vector<gp_Pnt> probes;
+  try {
+    OCC_CATCH_SIGNALS
+    probes = band_probes(loops, normal, up, d, angle, std::max(1.0e-4, 1.0e-5 * scale));
+  } catch (const Standard_Failure&) {
+    probes.clear();
+  }
+
   // Widening: the prism with the bands; narrowing: without them. Exactly,
-  // then with the pieces' corners a little apart counted as one.
+  // then with the pieces' corners a little apart counted as one. A
+  // narrowing cut that leaves a band in place (OCCT's cut by many tools
+  // gave back the prism unchanged, a valid solid, mitcad#3000) is tried
+  // again as the cut of the bands' union, exactly and then fuzzy.
   const ShapePtr prism = pieces.front();
   const std::vector<ShapePtr> tools(pieces.begin() + 1, pieces.end());
+  const double loose = std::max(1.0e-7, 1.0e-7 * scale);
+  std::vector<std::pair<bool, double>> attempts{{false, 0.0}, {false, loose}};
+  if (d < 0.0) {
+    attempts.emplace_back(true, 0.0);
+    attempts.emplace_back(true, loose);
+  }
   ShapePtr result;
-  for (const double fuzzy : {0.0, std::max(1.0e-7, 1.0e-7 * scale)}) {
+  for (const auto& [united, fuzzy] : attempts) {
+    taper_trace(std::string("resolved taper: ") +
+                (d > 0.0 ? "the fuse" : united ? "the cut of the bands' union" : "the cut") +
+                (fuzzy > 0.0 ? " within " + number_text(fuzzy) + " mm" : ", exact"));
     ShapePtr built;
     try {
       OCC_CATCH_SIGNALS
-      built = d > 0.0 ? fused(pieces, "the taper", true, fuzzy) : cut_named(prism, tools, fuzzy);
+      if (d > 0.0) {
+        built = fused(pieces, "the taper", true, fuzzy);
+      } else if (united) {
+        built = cut_named(prism, {fused(tools, "the taper", true, fuzzy)}, fuzzy);
+      } else {
+        built = cut_named(prism, tools, fuzzy);
+      }
     } catch (const Cancelled&) {
       throw;
     } catch (const std::runtime_error& error) {
@@ -636,31 +770,76 @@ ShapePtr resolved_taper(const Shape& solid, const std::vector<bool>& leaned, int
     if (!built || built->occt().IsNull()) {
       continue;
     }
+    taper_trace("resolved taper: its result checked");
     int solids = 0;
     for (TopExp_Explorer it(built->occt(), TopAbs_SOLID); it.More(); it.Next()) {
       ++solids;
     }
     if (solids == 0) {
-      // Narrowing, nothing left at all.
+      // A widening taper only adds to the prism, so a fuse without a solid
+      // is the boolean's failure, not the profile closing (mitcad#3055):
+      // tried again with the tolerance, else null for the caller to explain
+      // (taper_failure). Narrowing: nothing left at all.
+      if (d > 0.0) {
+        continue;
+      }
       throw std::invalid_argument(taper_vanishes_error(solid, near, angle, height, 0.0));
     }
     if (!is_valid(built->occt())) {
       continue;
     }
+    taper_trace("resolved taper: the points inside the bands");
+    bool held = false;
+    try {
+      OCC_CATCH_SIGNALS
+      held = holds_bands(built->occt(), probes, d > 0.0);
+    } catch (const Standard_Failure&) {
+      held = false;
+    }
+    if (!held) {
+      continue;
+    }
+    // Nothing of the profile reaches the far end: a narrowing taper closes
+    // the whole profile there; a widened result that falls short (it
+    // holds the prism, which reaches the end) is a failed boolean, tried
+    // again as above (mitcad#3055).
+    GProp_GProps volume;
+    BRepGProp::VolumeProperties(built->occt(), volume);
+    const double reached = reach_of(built->occt(), neutral, pull);
+    if (!(volume.Mass() > tolerance * scale * scale) ||
+        reached < height - std::max(1.0e-6, 1.0e-7 * scale)) {
+      if (d > 0.0) {
+        continue;
+      }
+      throw std::invalid_argument(taper_vanishes_error(solid, near, angle, height, reached));
+    }
     result = built;
     break;
   }
-  if (!result) {
-    return nullptr;
-  }
-  GProp_GProps volume;
-  BRepGProp::VolumeProperties(result->occt(), volume);
-  const double reached = reach_of(result->occt(), neutral, pull);
-  if (!(volume.Mass() > tolerance * scale * scale) ||
-      reached < height - std::max(1.0e-6, 1.0e-7 * scale)) {
-    throw std::invalid_argument(taper_vanishes_error(solid, near, angle, height, reached));
-  }
   return result;
+}
+
+void taper_trace(const std::string& what) {
+  static const bool on = [] {
+#ifdef _MSC_VER
+    char* value = nullptr;
+    std::size_t length = 0;
+    if (_dupenv_s(&value, &length, "MITCAD_TAPER_TRACE") != 0 || value == nullptr) {
+      return false;
+    }
+    std::free(value);
+    return true;
+#else
+    return std::getenv("MITCAD_TAPER_TRACE") != nullptr;
+#endif
+  }();
+  if (!on) {
+    return;
+  }
+  static const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+  const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  std::fprintf(stderr, "taper-trace: %.3f s: %s\n", seconds, what.c_str());
+  std::fflush(stderr);
 }
 
 } // namespace mitcad::geometry::detail

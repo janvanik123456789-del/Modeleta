@@ -148,11 +148,30 @@ struct SurfacePoint {
 // outward normal there.
 SurfacePoint face_point_normal(const Shape& shape, const std::string& face, const gp_Pnt& near);
 
+// A point on a face, inside its edges, with the outward normal there (the
+// face's orientation and location applied): the middle of the face's
+// parameter range where that lies on the face, else the point of a 16 x 16
+// grid over the range nearest that middle that lies inside the face and has
+// a normal (not a cone's tip). Where the drag handle of a curved face's
+// Offset starts (Press Pull, Offset Face; mitcad#2478): the middle of a
+// cone's or a loft's bounding box lies on its axis, off the face. Null for
+// a mesh body's triangles and a face with no such point.
+std::optional<SurfacePoint> face_inner_point(const TopoDS_Face& face);
+
 // Display shapes: a square face of side `size` centred on the origin, an
 // edge of length `size` centred on the origin, a vertex.
 ShapePtr plane_shape(const gp_Pnt& origin, const gp_Dir& normal, const gp_Dir& x_axis,
                      double size);
 ShapePtr axis_shape(const gp_Pnt& origin, const gp_Dir& direction, double size);
 ShapePtr point_shape(const gp_Pnt& point);
+
+// The middle of a flat face (mitcad#5642): the centre of its area put on
+// the plane face_plane gives it, in the face's place (its location
+// applied). For a face stored as a plane and for a flat one stored as
+// another surface (a spline within 1e-6 mm of a plane, which picks call a
+// plane), the point the model's Face center and Move/Copy's points take of
+// a planar face (reference.hpp's face_plane). Null for other faces, a mesh
+// body's triangles and a face without area.
+std::optional<gp_Pnt> flat_face_middle(const TopoDS_Face& face);
 
 } // namespace mitcad::geometry

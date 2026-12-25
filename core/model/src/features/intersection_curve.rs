@@ -25,7 +25,23 @@
 //! Since mitcad#1777 either input may instead be faces, surface bodies or
 //! solid bodies ([`CurveSide::Geometry`]): both sides then meet as they are,
 //! the kernel's section of the shapes ([`Kernel::shape_section`]), and the
-//! curve runs from its end nearer to the component's origin.
+//! curve runs from its end nearer to the component's origin. Since
+//! mitcad#3532 an input of faces and bodies may instead be one origin or
+//! construction plane (or a fixed plane): the curve is then where the
+//! plane cuts the other input's faces and bodies ([`Kernel::section_curves`],
+//! as a sketch's Intersect takes the section into a sketch), a standalone
+//! section curve that follows the plane and the bodies.
+//!
+//! Since mitcad#4962 one input may be sketch curves and the other faces or
+//! bodies: the Projected Curve. The chain is swept along a direction (its
+//! sketch's normal, or the `direction` picked: an axis, a straight edge, a
+//! sketch line or a plane's normal), one way (`both_sides` false, against
+//! it with `flip`) or both ways, far enough to pass through the faces and
+//! bodies ([`face_refs::sweep_length`](super::face_refs)), and the swept
+//! surface is sectioned with them ([`Kernel::shape_section`]): the curves'
+//! shadow on the faces along the direction, joined into one curve that
+//! runs from its end nearer to where the chain starts. Its default name is
+//! `ProjectedCurve<n>` ([`IntersectionCurveDef::PROJECTED_BASE_NAME`]).
 
 use std::marker::PhantomData;
 
@@ -34,16 +50,19 @@ use serde_json::Value;
 
 use super::geom_ref::{GeomRef, Resolver, Want};
 use super::mapping::map_params;
-use super::path::{SketchCurves, chain};
-use super::{CheckContext, EvalContext, Evaluate, FeatureInfo, FeatureOutput, References};
-use crate::datum::{PathParameter, PathPoint, Vec3};
+use super::path::{SketchCurves, chain_within};
+use super::{
+    CheckContext, EvalContext, Evaluate, FeatureDef, FeatureInfo, FeatureOutput, References,
+    is_false,
+};
+use crate::datum::{OriginDatum, PathParameter, PathPoint, Vec3};
 use crate::ids::{BodyUid, FeatureUid};
 use crate::kernel::{Curve3, Kernel, SectionPart};
 use crate::parameters::ParamId;
 use crate::sweeps::PathCurve;
 use crate::topo::FaceName;
 use mitcad_model_base::curves::{
-    bspline_point, conic_point, curve_ends, helix_point, reversed_path, tolerance,
+    bspline_point, conic_point, curve_ends, helix_point, join_tolerance, reversed_path,
 };
 use mitcad_vec3::{add, cross, distance, dot, norm, scale, sub, unit};
 
@@ -68,9 +87,35 @@ pub struct IntersectionCurveDef<P = ParamId> {
     /// A chain of curves of another sketch, on a plane at an angle to the
     /// first's, swept along its normal; or faces and bodies.
     pub second: CurveSide,
+    /// A Projected Curve's direction (mitcad#4962): an axis, a straight
+    /// edge or a sketch line, or a plane or a planar face (its normal);
+    /// absent: the sketch's normal. Only with one input sketch curves and
+    /// the other faces or bodies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<GeomRef>,
+    /// A Projected Curve's curves swept both ways along the direction
+    /// (mitcad#4962); false: only along it (against it with `flip`).
+    /// Absent: both ways, as the sketches of an Intersection Curve sweep.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub both_sides: bool,
+    /// A Projected Curve's direction reversed (mitcad#4962).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub flip: bool,
     #[serde(skip)]
     pub values: PhantomData<P>,
 }
+
+fn yes() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+/// Directions closer than this (the sine of the angle) to the sketch's
+/// plane sweep a planar sketch's curves along themselves: refused.
+const IN_PLANE: f64 = 1e-6;
 
 /// One input of an Intersection Curve.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -145,6 +190,15 @@ impl CurveSide {
                 if geometry.is_empty() {
                     return Err("no faces or bodies are picked".to_owned());
                 }
+                // An origin or construction plane, alone (mitcad#3532).
+                if let Some(plane) = geometry.iter().find(|item| is_plane(item)) {
+                    if geometry.len() > 1 {
+                        return Err("a plane cuts the other input alone: pick the plane by \
+                                    itself, without faces or bodies beside it"
+                            .to_owned());
+                    }
+                    return plane.check(ctx, Want::Plane);
+                }
                 for (i, item) in geometry.iter().enumerate() {
                     if geometry[..i].contains(item) {
                         return Err("a face or a body is picked more than once".to_owned());
@@ -153,14 +207,25 @@ impl CurveSide {
                         GeomRef::Face { .. } => item.check(ctx, Want::Face)?,
                         GeomRef::Body(body) => ctx.body(*body)?,
                         _ => {
-                            return Err(
-                                item.error(|what| format!("{what} is neither a face nor a body"))
-                            );
+                            return Err(item.error(|what| {
+                                format!("{what} is neither a face, a body nor a plane")
+                            }));
                         }
                     }
                 }
                 Ok(())
             }
+        }
+    }
+
+    /// The origin or construction plane this input is (mitcad#3532), if
+    /// it is one.
+    fn plane(&self) -> Option<&GeomRef> {
+        match self {
+            Self::Geometry { geometry } if geometry.len() == 1 && is_plane(&geometry[0]) => {
+                geometry.first()
+            }
+            _ => None,
         }
     }
 
@@ -204,15 +269,54 @@ impl CurveSide {
     }
 }
 
+/// Whether a reference may be an origin or construction plane, or a fixed
+/// plane (mitcad#3532): what an input of faces and bodies may hold alone,
+/// cutting the other input. A construction feature that is no plane is
+/// refused by its check.
+fn is_plane(item: &GeomRef) -> bool {
+    matches!(
+        item,
+        GeomRef::Origin(OriginDatum::Xy | OriginDatum::Xz | OriginDatum::Yz)
+            | GeomRef::Datum(_)
+            | GeomRef::FixedPlane { .. }
+    )
+}
+
 impl<P> IntersectionCurveDef<P> {
     pub const TYPE: &'static str = "intersection_curve";
     pub const BASE_NAME: &'static str = "IntersectionCurve";
+    /// The base of a Projected Curve's default name (mitcad#4962):
+    /// `ProjectedCurve1`.
+    pub const PROJECTED_BASE_NAME: &'static str = "ProjectedCurve";
 
     pub fn new(first: SketchCurves, second: SketchCurves) -> Self {
         Self {
             first: CurveSide::Sketch(first),
             second: CurveSide::Sketch(second),
+            direction: None,
+            both_sides: true,
+            flip: false,
             values: PhantomData,
+        }
+    }
+
+    /// Whether it is a Projected Curve (mitcad#4962): one input sketch
+    /// curves, the other faces or bodies.
+    pub fn projects(&self) -> bool {
+        matches!(
+            (&self.first, &self.second),
+            (CurveSide::Sketch(_), CurveSide::Geometry { .. })
+                | (CurveSide::Geometry { .. }, CurveSide::Sketch(_))
+        )
+    }
+
+    /// The base of its default name: `ProjectedCurve` for a Projected
+    /// Curve (mitcad#4962), else [`Self::BASE_NAME`].
+    pub fn name_base(&self) -> &'static str {
+        if self.projects() {
+            Self::PROJECTED_BASE_NAME
+        } else {
+            Self::BASE_NAME
         }
     }
 
@@ -228,6 +332,9 @@ impl<P> IntersectionCurveDef<P> {
         IntersectionCurveDef {
             first: clone,
             second: clone,
+            direction: clone,
+            both_sides: clone,
+            flip: clone,
             values: phantom,
         }
     }
@@ -238,6 +345,9 @@ impl FeatureInfo for IntersectionCurveDef {
         let mut references = References::default();
         self.first.add_references(&mut references);
         self.second.add_references(&mut references);
+        if let Some(direction) = &self.direction {
+            direction.add_to(&mut references);
+        }
         references
     }
 
@@ -248,6 +358,21 @@ impl FeatureInfo for IntersectionCurveDef {
         self.second
             .check(ctx)
             .map_err(|e| format!("the second input: {e}"))?;
+        // A direction, one side and a flip are a Projected Curve's
+        // (mitcad#4962).
+        if !self.projects() && (self.direction.is_some() || !self.both_sides || self.flip) {
+            return Err(
+                "a direction, one side only or a flip is taken only when sketch \
+                        curves are projected onto faces or bodies"
+                    .to_owned(),
+            );
+        }
+        if let Some(direction) = &self.direction {
+            direction
+                .check(ctx, Want::Axis)
+                .or_else(|_| direction.check(ctx, Want::Plane))
+                .map_err(|e| format!("the projection direction: {e}"))?;
+        }
         match (&self.first, &self.second) {
             (CurveSide::Sketch(first), CurveSide::Sketch(second))
                 if first.sketch == second.sketch =>
@@ -259,10 +384,24 @@ impl FeatureInfo for IntersectionCurveDef {
                     entry.name
                 ))
             }
-            (CurveSide::Sketch(_), CurveSide::Geometry { .. })
-            | (CurveSide::Geometry { .. }, CurveSide::Sketch(_)) => Err(
-                "one input is sketch curves and the other faces or bodies: take both from \
-                 sketches, or both faces or bodies"
+            // A Projected Curve (mitcad#4962): the curves projected onto
+            // faces and bodies; a plane has no faces to section.
+            (CurveSide::Sketch(_), onto @ CurveSide::Geometry { .. })
+            | (onto @ CurveSide::Geometry { .. }, CurveSide::Sketch(_)) => {
+                if onto.plane().is_some() {
+                    return Err(
+                        "sketch curves are projected onto faces or bodies, not onto a \
+                                plane: pick the faces or bodies to project onto"
+                            .to_owned(),
+                    );
+                }
+                Ok(())
+            }
+            // A plane cuts faces and bodies (mitcad#3532); two planes meet
+            // in a straight line, which a construction axis gives.
+            _ if self.first.plane().is_some() && self.second.plane().is_some() => Err(
+                "both inputs are planes, which meet in a straight line: cut faces or bodies \
+                 with the plane, or make a construction axis where two planes meet"
                     .to_owned(),
             ),
             _ => Ok(()),
@@ -278,6 +417,12 @@ impl IntersectionCurveDef {
         &self,
         ctx: &mut EvalContext<'_, K>,
     ) -> Result<FeatureOutput<K::Shape>, String> {
+        // A plane's section of the other side (mitcad#3532).
+        match (self.first.plane(), self.second.plane()) {
+            (Some(plane), None) => return self.section(ctx, plane, &self.second),
+            (None, Some(plane)) => return self.section(ctx, plane, &self.first),
+            _ => {}
+        }
         let first = self.first.parts(ctx)?;
         let second = self.second.parts(ctx)?;
         let first_parts: Vec<SectionPart<'_, K::Shape>> = first
@@ -305,6 +450,168 @@ impl IntersectionCurveDef {
         }
         Ok(named_curve(ctx.uid, joined_curve(pieces, [0.0; 3])?))
     }
+
+    /// Where an origin or construction plane cuts the faces and bodies of
+    /// the other input (mitcad#3532): the kernel's section of each body by
+    /// the plane ([`Kernel::section_curves`], as a sketch's Intersect takes
+    /// it), of the picked faces only where faces are picked, joined into
+    /// one curve from its end nearer to the origin. The curve follows the
+    /// plane and the bodies.
+    fn section<K: Kernel>(
+        &self,
+        ctx: &mut EvalContext<'_, K>,
+        plane: &GeomRef,
+        cut: &CurveSide,
+    ) -> Result<FeatureOutput<K::Shape>, String> {
+        let plane = ctx.plane(plane)?;
+        let parts = cut.parts(ctx)?;
+        let mut pieces: Vec<PathCurve> = Vec::new();
+        for (shape, faces) in &parts {
+            let sections = if faces.is_empty() {
+                ctx.kernel.section_curves(shape, None, &plane)
+            } else {
+                let mut all = Vec::new();
+                for face in faces {
+                    match ctx.kernel.section_curves(shape, Some(face), &plane) {
+                        Ok(found) => all.extend(found),
+                        Err(e) => return Err(format!("intersection curve: {e}")),
+                    }
+                }
+                Ok(all)
+            }
+            .map_err(|e| format!("intersection curve: {e}"))?;
+            pieces.extend(
+                sections
+                    .into_iter()
+                    .filter(|section| !matches!(section.curve, Curve3::Point(_)))
+                    .map(|section| PathCurve {
+                        name: String::new(),
+                        curve: section.curve,
+                    }),
+            );
+        }
+        if pieces.is_empty() {
+            return Err(
+                "the plane does not cut the faces or bodies: they have no curve in common"
+                    .to_owned(),
+            );
+        }
+        Ok(named_curve(ctx.uid, joined_curve(pieces, [0.0; 3])?))
+    }
+
+    /// A Projected Curve (mitcad#4962): the chain of `curves` swept along
+    /// the direction (one way or both ways) far enough to pass through
+    /// the faces and bodies of `onto`, the swept surface sectioned with
+    /// them ([`Kernel::shape_section`]), the pieces joined into one curve
+    /// from its end nearer to where the chain starts.
+    fn projected<K: Kernel>(
+        &self,
+        ctx: &mut EvalContext<'_, K>,
+        curves: &SketchCurves,
+        onto: &CurveSide,
+    ) -> Result<FeatureOutput<K::Shape>, String> {
+        let (frame, pieces) = curves.curves(ctx)?;
+        let near = join_tolerance(&pieces);
+        let chain = chain_within(pieces, near).map_err(|e| format!("the curves: {e}"))?;
+        let normal = unit(frame.normal()).ok_or("the sketch has no normal")?;
+        let along = match &self.direction {
+            Some(reference) => projection_direction(ctx, reference)?,
+            None => normal,
+        };
+        // A planar sketch's curves swept along its own plane make no
+        // surface; a 3D sketch's lie in space and take any direction.
+        let spatial = matches!(
+            ctx.env.feature(curves.sketch).map(|f| &f.def),
+            Some(FeatureDef::SpatialSketch(_))
+        );
+        if !spatial && dot(along, normal).abs() <= IN_PLANE {
+            return Err(
+                "the projection direction lies in the sketch's plane: the curves would \
+                        sweep along themselves; pick a direction across the sketch's plane"
+                    .to_owned(),
+            );
+        }
+        let along = if self.flip { scale(along, -1.0) } else { along };
+        let parts = onto.parts(ctx)?;
+        let around: Vec<&K::Shape> = parts.iter().map(|(shape, _)| shape).collect();
+        let length = super::face_refs::sweep_length(ctx.kernel, &around, &chain, along);
+        // Both ways, or only along the direction from where the curves lie.
+        let mut spec = super::face_refs::sheet_spec(ctx.uid, &frame, along, length);
+        if !self.both_sides {
+            spec.side2 = None;
+        }
+        let start = chain
+            .first()
+            .and_then(|p| start_of(&p.curve))
+            .unwrap_or_default();
+        let sheet = ctx
+            .kernel
+            .extrude_sheet(&spec, std::slice::from_ref(&chain))
+            .map_err(|e| format!("projected curve: the curves could not be swept: {e}"))?;
+        let tool = [SectionPart {
+            shape: &sheet,
+            faces: &[],
+        }];
+        let targets: Vec<SectionPart<'_, K::Shape>> = parts
+            .iter()
+            .map(|(shape, faces)| SectionPart { shape, faces })
+            .collect();
+        let crossing = ctx
+            .kernel
+            .shape_section(&tool, &targets)
+            .map_err(|e| format!("projected curve: {e}"))?;
+        let pieces: Vec<PathCurve> = crossing
+            .into_iter()
+            .filter(|curve| !matches!(curve, Curve3::Point(_)))
+            .map(|curve| PathCurve {
+                name: String::new(),
+                curve,
+            })
+            .collect();
+        if pieces.is_empty() {
+            return Err(if self.both_sides {
+                "projected along the direction, the curves do not meet the faces or bodies: \
+                 pick another direction, or faces the curves lie over"
+                    .to_owned()
+            } else {
+                "projected one way along the direction, the curves do not meet the faces or \
+                 bodies: project the other way, or both ways"
+                    .to_owned()
+            });
+        }
+        let joined = join(pieces, start).map_err(|unjoined| match unjoined {
+            Unjoined::Forks(_) => "projected onto the faces or bodies, the curves give a curve \
+                                   that branches: it must be one curve without forks; pick \
+                                   fewer curves or faces"
+                .to_owned(),
+            Unjoined::Apart(stretches) => format!(
+                "projected onto the faces or bodies, the curves fall in {} separate pieces: it \
+                 must be one curve; project one way only where the direction meets the faces \
+                 twice, or pick only the faces the curve should lie on",
+                stretches.len()
+            ),
+            other => other.text(),
+        })?;
+        Ok(named_curve(ctx.uid, joined))
+    }
+}
+
+/// The unit direction of a Projected Curve (mitcad#4962) as Emboss takes
+/// its projection's: an axis's (an edge, a sketch line, a face of
+/// revolution), else a plane's normal (a planar face, an origin or
+/// construction plane).
+fn projection_direction<K: Kernel>(
+    ctx: &mut EvalContext<'_, K>,
+    reference: &GeomRef,
+) -> Result<Vec3, String> {
+    let along = match ctx.axis(reference) {
+        Ok(axis) => axis.direction,
+        Err(not_axis) => match ctx.plane(reference) {
+            Ok(plane) => plane.normal(),
+            Err(_) => return Err(format!("the projection direction: {not_axis}")),
+        },
+    };
+    unit(along).ok_or_else(|| "the projection direction has no length".to_owned())
 }
 
 /// The feature's output: the curve's pieces named `F5:curve1`, ... in
@@ -326,15 +633,24 @@ fn named_curve<S>(uid: FeatureUid, curve: Vec<PathCurve>) -> FeatureOutput<S> {
 
 impl<K: Kernel> Evaluate<K> for IntersectionCurveDef {
     fn evaluate(&self, ctx: &mut EvalContext<'_, K>) -> Result<FeatureOutput<K::Shape>, String> {
-        let (CurveSide::Sketch(first_curves), CurveSide::Sketch(second_curves)) =
-            (&self.first, &self.second)
-        else {
-            return self.of_geometry(ctx);
+        let (first_curves, second_curves) = match (&self.first, &self.second) {
+            (CurveSide::Sketch(first), CurveSide::Sketch(second)) => (first, second),
+            // A Projected Curve (mitcad#4962).
+            (CurveSide::Sketch(curves), onto @ CurveSide::Geometry { .. })
+            | (onto @ CurveSide::Geometry { .. }, CurveSide::Sketch(curves)) => {
+                return self.projected(ctx, curves, onto);
+            }
+            _ => return self.of_geometry(ctx),
         };
         let (first_frame, first) = first_curves.curves(ctx)?;
         let (second_frame, second) = second_curves.curves(ctx)?;
-        let first = chain(first).map_err(|e| format!("the first curves: {e}"))?;
-        let second = chain(second).map_err(|e| format!("the second curves: {e}"))?;
+        // Joined by the size of the curves, wherever they lie (mitcad#3555),
+        // as a path feature's are (mitcad#3563, mitcad#3581).
+        let (near_first, near_second) = (join_tolerance(&first), join_tolerance(&second));
+        let first =
+            chain_within(first, near_first).map_err(|e| format!("the first curves: {e}"))?;
+        let second =
+            chain_within(second, near_second).map_err(|e| format!("the second curves: {e}"))?;
         let (n1, n2) = (first_frame.normal(), second_frame.normal());
         if norm(cross(n1, n2)) <= PARALLEL {
             return Err(format!(
@@ -367,23 +683,62 @@ impl<K: Kernel> Evaluate<K> for IntersectionCurveDef {
 /// along it, from the end nearer to `start` (a closed curve as it comes).
 /// Points (where the surfaces only touch) are left out. The error says why
 /// they are not one curve: there are none, they branch (where), or they
-/// come in stretches apart (each from where to where).
+/// come in stretches apart (each from where to where). Ends join within
+/// [`join_tolerance`], as a path feature's pieces do (mitcad#3581): by the
+/// size of the pieces wherever they lie (mitcad#3555), and within 10 m of
+/// the origin never less than 1e-6 of the largest coordinate (the share a
+/// path feature keeps for imported edges, mitcad#3563).
 pub(crate) fn joined_curve(pieces: Vec<PathCurve>, start: Vec3) -> Result<Vec<PathCurve>, String> {
+    join(pieces, start).map_err(|unjoined| unjoined.text())
+}
+
+/// Why the pieces of a crossing are not one curve ([`join`]), so that a
+/// Projected Curve (mitcad#4962) can say it in its own words.
+enum Unjoined {
+    /// There are none.
+    Nothing,
+    /// They branch at these points.
+    Forks(Vec<Vec3>),
+    /// They come in these stretches apart (each from where to where).
+    Apart(Vec<String>),
+    /// Any other reason, in words.
+    Other(String),
+}
+
+impl Unjoined {
+    /// What [`joined_curve`] says.
+    fn text(self) -> String {
+        match self {
+            Self::Nothing => "the curves do not cross: swept along their sketches' normals, \
+                              their surfaces have no curve in common"
+                .to_owned(),
+            Self::Forks(forks) => format!(
+                "the curve branches at {}: it must be one curve without forks",
+                points_text(&forks)
+            ),
+            Self::Apart(stretches) => format!(
+                "the curves cross in {} separate stretches ({}): it must be one curve",
+                stretches.len(),
+                stretches.join("; ")
+            ),
+            Self::Other(text) => text,
+        }
+    }
+}
+
+/// [`joined_curve`], saying why the pieces are not one curve.
+fn join(pieces: Vec<PathCurve>, start: Vec3) -> Result<Vec<PathCurve>, Unjoined> {
     let pieces: Vec<PathCurve> = pieces
         .into_iter()
         .filter(|p| !matches!(p.curve, Curve3::Point(_)))
         .collect();
     if pieces.is_empty() {
-        return Err(
-            "the curves do not cross: swept along their sketches' normals, their surfaces \
-             have no curve in common"
-                .to_owned(),
-        );
+        return Err(Unjoined::Nothing);
     }
     if pieces.len() == 1 {
         return Ok(oriented(pieces, start));
     }
-    let tolerance = tolerance(&pieces);
+    let tolerance = join_tolerance(&pieces);
     let mut nodes: Vec<Vec3> = Vec::new();
     let mut node_of = |p: Vec3| -> usize {
         if let Some(i) = nodes.iter().position(|q| distance(*q, p) <= tolerance) {
@@ -409,10 +764,7 @@ pub(crate) fn joined_curve(pieces: Vec<PathCurve>, start: Vec3) -> Result<Vec<Pa
         .map(|(p, _)| *p)
         .collect();
     if !forks.is_empty() {
-        return Err(format!(
-            "the curve branches at {}: it must be one curve without forks",
-            points_text(&forks)
-        ));
+        return Err(Unjoined::Forks(forks));
     }
     // The stretches: the pieces joined through their nodes; a closed piece
     // is one of its own.
@@ -451,13 +803,10 @@ pub(crate) fn joined_curve(pieces: Vec<PathCurve>, start: Vec3) -> Result<Vec<Pa
         });
     }
     if stretches.len() > 1 {
-        return Err(format!(
-            "the curves cross in {} separate stretches ({}): it must be one curve",
-            stretches.len(),
-            stretches.join("; ")
-        ));
+        return Err(Unjoined::Apart(stretches));
     }
-    Ok(oriented(chain(pieces)?, start))
+    let chained = chain_within(pieces, tolerance).map_err(Unjoined::Other)?;
+    Ok(oriented(chained, start))
 }
 
 /// The curve run from its end nearer to `start`.
@@ -534,100 +883,212 @@ fn point(curve: &Curve3, t: f64) -> Vec3 {
     }
 }
 
-/// Points a drawn piece other than a line is sampled at.
-const DRAWN: usize = 64;
+/// How finely a drawn curve is cut (mitcad#3181), as the view cuts the
+/// lines of bodies (app/view/ViewEdges.hpp, mitcad#1633): a step turns at
+/// most [`DRAWN_ANGLE`] and its chord is off the curve by at most
+/// [`DRAWN_DEVIATION`] mm. Before, every piece other than a line was cut in
+/// 64 steps, whatever its shape: a Helix Curve of four turns (one piece)
+/// in 16 a turn, visibly a polygon.
+const DRAWN_ANGLE: f64 = 4.0 * std::f64::consts::PI / 180.0;
+const DRAWN_DEVIATION: f64 = 0.001;
+/// At most this many points a curve: a curve that would take more (a
+/// helix of many turns, a long curve of metres) is cut with a deviation
+/// four times as large, as often as [`DRAWN_COARSER`] allows, then its
+/// steps are thinned evenly to the bound, so that the cost of drawing it
+/// stays bounded however many turns it has (a helix of 20 turns of radius
+/// 10 still keeps its 0.001 mm, one of 90 turns its 4 degrees).
+const DRAWN_POINTS: usize = 8192;
+const DRAWN_COARSER: usize = 6;
+/// Points a B-spline's knot span is first looked at to find how much it
+/// turns; four times as many while two of them still turn by more than
+/// [`PROBE_ANGLE`] (a span of many turns), up to [`PROBES_MAX`].
+const PROBES: usize = 8;
+const PROBES_MAX: usize = 2048;
+const PROBE_ANGLE: f64 = 0.5;
 
-/// How far (mm) a drawn chord may run from its curve, and the cosine of the
-/// most it may bend at a point (5 degrees) (CADCAT).
-const DRAWN_SAG: f64 = 0.01;
-const DRAWN_BEND: f64 = 0.996_194_698;
-/// No more points than this are added by refining.
-const DRAWN_MOST: usize = 100_000;
-
-fn add_drawn(points: &mut Vec<Vec3>, p: Vec3) {
-    if points.last().is_none_or(|q| distance(*q, p) > 1e-9) {
-        points.push(p);
-    }
+/// A stretch of a piece's parameter that is cut in even steps for drawing:
+/// how far its tangent turns over it (radians), and how much it bends: a
+/// chord over 1/n of it is off the curve by about `bend / (8 n²)` (for an
+/// arc of length L that turns by θ, L θ; for a stretch Δt of an analytic
+/// curve, its largest curvature times speed² times Δt²).
+struct Stretch {
+    t0: f64,
+    t1: f64,
+    turn: f64,
+    bend: f64,
 }
 
-/// The points after `from` up to `to` (parameter and point), halved while
-/// the chord is too far from the curve or bends too much.
-fn refine(
-    curve: &Curve3,
-    from: (f64, Vec3),
-    to: (f64, Vec3),
-    depth: u32,
-    points: &mut Vec<Vec3>,
-) {
-    let t = (from.0 + to.0) / 2.0;
-    let middle = point(curve, t);
-    let (a, b, chord) = (sub(middle, from.1), sub(to.1, middle), sub(to.1, from.1));
-    let (la, lb, length) = (norm(a), norm(b), norm(chord));
-    let sag = if length > 1e-9 {
-        norm(cross(a, chord)) / length
-    } else {
-        la
+/// The angle between two directions; zero when either has no length.
+fn angle_between(a: Vec3, b: Vec3) -> f64 {
+    if norm(a) <= 1e-15 || norm(b) <= 1e-15 {
+        return 0.0;
+    }
+    norm(cross(a, b)).atan2(dot(a, b))
+}
+
+/// How a piece is cut for drawing, over its parameter range `(t0, t1)`: a
+/// line, a conic and a helix as one even stretch (turn and bend from their
+/// shape: an ellipse by its sharpest end, a helix by how steeply it
+/// rises), a B-spline by its knot spans, each as it is found to turn.
+fn stretches(curve: &Curve3, (t0, t1): (f64, f64)) -> Vec<Stretch> {
+    let dt = (t1 - t0).abs();
+    let even = |turn_rate: f64, sag: f64| {
+        vec![Stretch {
+            t0,
+            t1,
+            turn: turn_rate * dt,
+            bend: sag * dt * dt,
+        }]
     };
-    let bent = la > 1e-3 && lb > 1e-3 && dot(a, b) / (la * lb) < DRAWN_BEND;
-    if depth > 0 && points.len() < DRAWN_MOST && (sag > DRAWN_SAG || bent) {
-        refine(curve, from, (t, middle), depth - 1, points);
-        refine(curve, (t, middle), to, depth - 1, points);
-    } else {
-        add_drawn(points, to.1);
-    }
-}
-
-/// The points of one turn of a drawn helix (CADCAT).
-const DRAWN_PER_TURN: usize = 72;
-
-/// The curve as one polyline, for drawing it (the `feature_curves` query):
-/// a line's ends, other pieces at [`DRAWN`] points along their parameter,
-/// the point where two pieces meet once.
-pub fn curve_polyline(curve: &[PathCurve]) -> Vec<Vec3> {
-    let mut points: Vec<Vec3> = Vec::new();
-    for piece in curve {
-        let Some((t0, t1)) = range(&piece.curve) else {
-            continue;
-        };
-        // A B-spline is drawn knot span by knot span, so that one through
-        // many points stays as smooth as one through few (CADCAT).
-        let mut ends = vec![t0];
-        if let Curve3::BSpline { knots, .. } = &piece.curve {
-            for &t in knots {
-                if t > ends[ends.len() - 1] && t < t1 {
-                    ends.push(t);
-                }
+    match curve {
+        Curve3::Point(_) => Vec::new(),
+        Curve3::Line { .. } => even(0.0, 0.0),
+        Curve3::Conic { major, minor, .. } => {
+            let long = major.abs().max(minor.abs());
+            let short = major.abs().min(minor.abs());
+            if short > 1e-12 {
+                even(long / short, long)
+            } else {
+                even(1.0, long)
             }
         }
-        ends.push(t1);
-        let count = match piece.curve {
-            Curve3::Line { .. } => 1,
-            // At least a few points a span: `refine` adds what a bend needs. (24 a span made a spiral
-            // wound on a surface, 72 spans a turn, tens of thousands of points to draw - CADCAT.)
-            Curve3::BSpline { .. } => (DRAWN / (ends.len() - 1)).max(4),
-            // As fine on every turn, however many there are (CADCAT).
-            Curve3::Helix { .. } => {
-                (((t1 - t0).abs() / std::f64::consts::TAU * DRAWN_PER_TURN as f64).ceil() as usize)
-                    .max(DRAWN)
-            }
-            _ => DRAWN,
-        };
-        let curved = !matches!(piece.curve, Curve3::Line { .. });
-        for span in ends.windows(2) {
-            let mut before: Option<(f64, Vec3)> = None;
-            for i in 0..=count {
-                let t = span[0] + (span[1] - span[0]) * i as f64 / count as f64;
-                let p = point(&piece.curve, t);
-                match before {
-                    // Finer where the curve needs it: a wide or tight turn (CADCAT).
-                    Some(from) if curved => refine(&piece.curve, from, (t, p), 8, &mut points),
-                    _ => add_drawn(&mut points, p),
+        Curve3::Helix { radius, pitch, .. } => {
+            let speed = radius.hypot(pitch / std::f64::consts::TAU);
+            let rate = if speed > 1e-12 {
+                radius.abs() / speed
+            } else {
+                0.0
+            };
+            even(rate, radius.abs())
+        }
+        Curve3::BSpline { knots, .. } => {
+            let margin = 1e-12 * (1.0 + dt);
+            let mut cuts = vec![t0];
+            for &k in knots {
+                if k > t0 + margin && k < t1 - margin && cuts.last().is_some_and(|c| k > *c) {
+                    cuts.push(k);
                 }
-                before = Some((t, p));
+            }
+            cuts.push(t1);
+            cuts.windows(2).map(|w| probed(curve, w[0], w[1])).collect()
+        }
+    }
+}
+
+/// A stretch of a curve from `a` to `b`, its turn and length found from
+/// chords between points along it.
+fn probed(curve: &Curve3, a: f64, b: f64) -> Stretch {
+    let mut count = PROBES;
+    loop {
+        let points: Vec<Vec3> = (0..=count)
+            .map(|j| point(curve, a + (b - a) * j as f64 / count as f64))
+            .collect();
+        let chords: Vec<Vec3> = points.windows(2).map(|w| sub(w[1], w[0])).collect();
+        let angles: Vec<f64> = chords
+            .windows(2)
+            .map(|w| angle_between(w[0], w[1]))
+            .collect();
+        if count < PROBES_MAX && angles.iter().any(|t| *t > PROBE_ANGLE) {
+            count *= 4;
+            continue;
+        }
+        let length: f64 = chords.iter().map(|c| norm(*c)).sum();
+        // The chords miss half a chord's turn at each end.
+        let turn = angles.iter().sum::<f64>() * count as f64 / (count - 1) as f64;
+        return Stretch {
+            t0: a,
+            t1: b,
+            turn,
+            bend: turn * length,
+        };
+    }
+}
+
+/// The steps a stretch is cut in for the deviation given.
+fn steps(stretch: &Stretch, deviation: f64) -> usize {
+    let by_angle = stretch.turn / DRAWN_ANGLE;
+    let by_deviation = (stretch.bend / (8.0 * deviation)).sqrt();
+    // NaN (a degenerate piece) takes one step.
+    by_angle.max(by_deviation).ceil().clamp(1.0, 1e9) as usize
+}
+
+/// The curve as one polyline, for drawing it (the `feature_curves` query
+/// and the previews, mitcad#3181): a line's ends, other pieces cut by how
+/// they turn and bend ([`DRAWN_ANGLE`], [`DRAWN_DEVIATION`]), at most
+/// [`DRAWN_POINTS`] points in all, the point where two pieces meet once.
+/// Only what is drawn: the curve itself (a Sweep's or Pipe's path) keeps
+/// its exact pieces.
+pub fn curve_polyline(curve: &[PathCurve]) -> Vec<Vec3> {
+    let pieces: Vec<Vec<Stretch>> = curve
+        .iter()
+        .map(|piece| {
+            range(&piece.curve)
+                .map(|r| stretches(&piece.curve, r))
+                .unwrap_or_default()
+        })
+        .collect();
+    let counted = |deviation: f64| -> Vec<Vec<usize>> {
+        pieces
+            .iter()
+            .map(|piece| piece.iter().map(|s| steps(s, deviation)).collect())
+            .collect()
+    };
+    let total = |counts: &[Vec<usize>]| -> usize { counts.iter().flatten().sum::<usize>() + 1 };
+    let mut deviation = DRAWN_DEVIATION;
+    let mut counts = counted(deviation);
+    for _ in 0..DRAWN_COARSER {
+        if total(&counts) <= DRAWN_POINTS {
+            break;
+        }
+        deviation *= 4.0;
+        counts = counted(deviation);
+    }
+    let all = total(&counts);
+    if all > DRAWN_POINTS {
+        let share = DRAWN_POINTS as f64 / all as f64;
+        for n in counts.iter_mut().flatten() {
+            *n = ((*n as f64 * share).floor() as usize).max(1);
+        }
+    }
+    let mut points: Vec<Vec3> = Vec::new();
+    for ((piece, stretches), counts) in curve.iter().zip(&pieces).zip(&counts) {
+        for (stretch, &count) in stretches.iter().zip(counts) {
+            for i in 0..=count {
+                let t = stretch.t0 + (stretch.t1 - stretch.t0) * i as f64 / count as f64;
+                let p = point(&piece.curve, t);
+                if points.last().is_none_or(|q| distance(*q, p) > 1e-9) {
+                    points.push(p);
+                }
             }
         }
     }
     points
+}
+
+/// The curve as polylines, one for each run of pieces that join end to
+/// start (within 1e-6 mm), as [`curve_polyline`] draws each run: the
+/// curves of an Isoparametric Curve that are apart (mitcad#2522: several
+/// curves, or one cut by a hole of its face) each a polyline of its own.
+pub fn curve_polylines(curve: &[PathCurve]) -> Vec<Vec<Vec3>> {
+    let mut runs: Vec<Vec<PathCurve>> = Vec::new();
+    let mut last_end: Option<Vec3> = None;
+    for piece in curve {
+        let Some((t0, t1)) = range(&piece.curve) else {
+            continue;
+        };
+        let (start, end) = (point(&piece.curve, t0), point(&piece.curve, t1));
+        let joins = last_end.is_some_and(|q| distance(q, start) <= 1e-6);
+        match runs.last_mut() {
+            Some(run) if joins => run.push(piece.clone()),
+            _ => runs.push(vec![piece.clone()]),
+        }
+        last_end = Some(end);
+    }
+    runs.iter()
+        .map(Vec::as_slice)
+        .map(curve_polyline)
+        .filter(|points| points.len() >= 2)
+        .collect()
 }
 
 /// Where a curve starts.
@@ -680,8 +1141,9 @@ fn derivative(curve: &Curve3, t: f64) -> Vec3 {
 }
 
 /// A point of a B-spline in homogeneous coordinates (de Boor), as
-/// [`bspline_point`] finds it; `knots` the full knot vector.
-fn de_boor(degree: usize, points: &[[f64; 4]], knots: &[f64], t: f64) -> [f64; 4] {
+/// [`bspline_point`] finds it; `knots` the full knot vector. A Blend
+/// Curve's end derivatives use it too (mitcad#3116).
+pub(crate) fn de_boor(degree: usize, points: &[[f64; 4]], knots: &[f64], t: f64) -> [f64; 4] {
     let n = points.len();
     let p = degree;
     let mut k = p;
@@ -970,7 +1432,7 @@ impl CurveChain {
             (Some(first), _) if curve_ends(&first.curve).is_none() => true,
             (Some(first), Some(last)) => {
                 match (curve_ends(&first.curve), curve_ends(&last.curve)) {
-                    (Some((a, _)), Some((_, b))) => distance(a, b) <= tolerance(curve),
+                    (Some((a, _)), Some((_, b))) => distance(a, b) <= join_tolerance(curve),
                     _ => false,
                 }
             }
@@ -981,6 +1443,12 @@ impl CurveChain {
 
     pub(crate) fn length(&self) -> f64 {
         self.pieces.last().map_or(0.0, Measured::end)
+    }
+
+    /// Whether the chain ends where it starts ([`Self::at`] goes round it
+    /// again).
+    pub(crate) fn closed(&self) -> bool {
+        self.closed
     }
 
     /// The point and the unit tangent at arc length `s`; before the start
@@ -1053,7 +1521,7 @@ pub(crate) fn curve_plane(
     let Some(&start) = points.first() else {
         return Err("the curve has no points".to_owned());
     };
-    let tolerance = tolerance(curve);
+    let tolerance = join_tolerance(curve);
     let farthest = |from: &dyn Fn(Vec3) -> f64| {
         points
             .iter()
@@ -1143,6 +1611,88 @@ mod tests {
             "starts at the end nearer to the start given"
         );
         assert_eq!(curve_ends(&curve[2].curve).unwrap().1, [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn pieces_far_from_the_origin_join_by_their_size() {
+        // Three 10 mm pieces at the origin and 215 km from it (mitcad#3555):
+        // one curve of three, its ends 10 mm apart, so not closed. A share
+        // of the distance from the origin (215 mm there) joined all four
+        // ends into one and called it a branch.
+        for x0 in [0.0, -215_000_000.0] {
+            let pieces = vec![
+                line([x0 + 10.0, 5.0, 0.0], [x0 + 10.0, -5.0, 0.0]),
+                line([x0, -5.0, 0.0], [x0, 5.0, 0.0]),
+                line([x0, 5.0, 0.0], [x0 + 10.0, 5.0, 0.0]),
+            ];
+            let curve = joined_curve(pieces, [x0, -6.0, 0.0]).unwrap();
+            assert_eq!(curve.len(), 3, "at {x0}");
+            assert_eq!(
+                curve_ends(&curve[0].curve).unwrap().0,
+                [x0, -5.0, 0.0],
+                "at {x0}"
+            );
+            assert_eq!(
+                curve_ends(&curve[2].curve).unwrap().1,
+                [x0 + 10.0, -5.0, 0.0],
+                "at {x0}"
+            );
+            assert!(!CurveChain::new(&curve).unwrap().closed, "at {x0}");
+        }
+    }
+
+    #[test]
+    fn pieces_join_as_a_path_features_do() {
+        // mitcad#3581: `curves::join_tolerance`, as Sweep, Pipe and the other
+        // path features join (mitcad#3563). 200 km from the origin a square
+        // of four 10 mm pieces is one closed curve, and pieces 0.05 mm apart
+        // stay apart there (0.01 mm at most joins).
+        let x0 = -200_000_000.0;
+        let corners = [
+            [x0, 0.0, 0.0],
+            [x0 + 10.0, 0.0, 0.0],
+            [x0 + 10.0, 10.0, 0.0],
+            [x0, 10.0, 0.0],
+        ];
+        let mut square: Vec<PathCurve> = (0..4)
+            .map(|i| line(corners[i], corners[(i + 1) % 4]))
+            .collect();
+        square.swap(0, 2);
+        let curve = joined_curve(square, [x0, 0.0, 0.0]).unwrap();
+        assert_eq!(curve.len(), 4);
+        assert!(CurveChain::new(&curve).unwrap().closed);
+        let apart = vec![
+            line([x0, 0.0, 0.0], [x0 + 10.0, 0.0, 0.0]),
+            line([x0 + 10.05, 0.0, 0.0], [x0 + 20.0, 0.0, 0.0]),
+        ];
+        let error = joined_curve(apart, [x0, 0.0, 0.0]).unwrap_err();
+        assert!(error.contains("2 separate stretches"), "{error}");
+        // 5 m from the origin, 1 mm pieces whose ends miss by 2 µm (as
+        // imported edges may) still make one curve, and a square of them
+        // that misses its start by 2 µm is closed: within 10 m of the
+        // origin ends join within 1e-6 of the largest coordinate, as a path
+        // feature's do. By their size alone (about 1.5 nm) they came in
+        // three stretches.
+        let x0 = 5000.0;
+        let gap = 0.002;
+        let pieces = vec![
+            line([x0 + 1.0, gap, 0.0], [x0 + 1.0, 1.0, 0.0]),
+            line([x0, 0.0, 0.0], [x0 + 1.0, 0.0, 0.0]),
+            line([x0 + 1.0, 1.0 + gap, 0.0], [x0, 1.0 + gap, 0.0]),
+        ];
+        let curve = joined_curve(pieces, [x0, -1.0, 0.0]).unwrap();
+        assert_eq!(curve.len(), 3);
+        assert_eq!(curve_ends(&curve[0].curve).unwrap().0, [x0, 0.0, 0.0]);
+        assert!(!CurveChain::new(&curve).unwrap().closed);
+        let ring = vec![
+            line([x0, 0.0, 0.0], [x0 + 1.0, 0.0, 0.0]),
+            line([x0 + 1.0, 0.0, 0.0], [x0 + 1.0, 1.0, 0.0]),
+            line([x0 + 1.0, 1.0, 0.0], [x0, 1.0, 0.0]),
+            line([x0, 1.0, 0.0], [x0, gap, 0.0]),
+        ];
+        let curve = joined_curve(ring, [x0, 0.0, 0.0]).unwrap();
+        assert_eq!(curve.len(), 4);
+        assert!(CurveChain::new(&curve).unwrap().closed);
     }
 
     #[test]
@@ -1321,5 +1871,177 @@ mod tests {
         ];
         let error = curve_plane(&bent, &[]).unwrap_err();
         assert!(error.contains("does not lie in one plane"), "{error}");
+    }
+
+    /// A right-handed helix about Z through (radius, 0, 0) of `turns` turns.
+    fn helix(radius: f64, pitch: f64, turns: f64) -> PathCurve {
+        PathCurve {
+            name: String::new(),
+            curve: Curve3::Helix {
+                center: [0.0; 3],
+                axis: [0.0, 0.0, 1.0],
+                x_axis: [1.0, 0.0, 0.0],
+                radius,
+                pitch,
+                start: 0.0,
+                end: std::f64::consts::TAU * turns,
+            },
+        }
+    }
+
+    /// The largest turn between two neighbouring steps of a polyline.
+    fn largest_turn(points: &[Vec3]) -> f64 {
+        points
+            .windows(3)
+            .map(|w| angle_between(sub(w[1], w[0]), sub(w[2], w[1])))
+            .fold(0.0, f64::max)
+    }
+
+    /// How far a step's middle is inside a circle of `radius` about Z at
+    /// most: the polyline's deviation from a curve on that cylinder.
+    fn largest_sag(points: &[Vec3], radius: f64) -> f64 {
+        points
+            .windows(2)
+            .map(|w| {
+                let mid = scale(add(w[0], w[1]), 0.5);
+                radius - mid[0].hypot(mid[1])
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// mitcad#3181: the reported Helix Curve, radius 10, pitch 5, four
+    /// turns, drawn as the view draws the lines of bodies: no step turns by
+    /// more than 4 degrees or leaves the curve by more than 0.001 mm (it
+    /// was 64 points, 16 a turn, each step turning 22.5 degrees). Its ends
+    /// are the curve's.
+    #[test]
+    fn a_helix_of_four_turns_is_drawn_smoothly() {
+        let curve = [helix(10.0, 5.0, 4.0)];
+        let points = curve_polyline(&curve);
+        assert!(points.len() >= 4 * 90, "{} points", points.len());
+        assert!(points.len() <= DRAWN_POINTS, "{} points", points.len());
+        assert!(largest_turn(&points) <= DRAWN_ANGLE + 1e-9);
+        assert!(largest_sag(&points, 10.0) <= DRAWN_DEVIATION + 1e-9);
+        assert!(distance(points[0], [10.0, 0.0, 0.0]) < 1e-9);
+        assert!(distance(*points.last().unwrap(), [10.0, 0.0, 20.0]) < 1e-9);
+    }
+
+    /// A longer helix keeps the detail a turn: 20 turns the 0.001 mm, 90
+    /// turns the 4 degrees; one of 100 000 turns stays within the bound
+    /// of points, still from end to end.
+    #[test]
+    fn a_long_helix_keeps_its_detail_and_a_huge_one_its_bound() {
+        let points = curve_polyline(&[helix(10.0, 5.0, 20.0)]);
+        assert!(points.len() <= DRAWN_POINTS, "{} points", points.len());
+        assert!(largest_sag(&points, 10.0) <= DRAWN_DEVIATION + 1e-9);
+        let points = curve_polyline(&[helix(10.0, 5.0, 90.0)]);
+        assert!(points.len() <= DRAWN_POINTS, "{} points", points.len());
+        assert!(largest_turn(&points) <= DRAWN_ANGLE + 1e-9);
+        let points = curve_polyline(&[helix(10.0, 0.5, 100_000.0)]);
+        assert!(points.len() <= DRAWN_POINTS, "{} points", points.len());
+        assert!(points.len() >= DRAWN_POINTS / 2, "{} points", points.len());
+        assert!(distance(points[0], [10.0, 0.0, 0.0]) < 1e-9);
+        let top = [10.0, 0.0, 50_000.0];
+        assert!(distance(*points.last().unwrap(), top) < 1e-6);
+    }
+
+    /// A line stays its two ends; a short arc a few steps, not 64.
+    #[test]
+    fn a_line_is_its_ends_and_a_short_arc_a_few_steps() {
+        let points = curve_polyline(&[line([0.0; 3], [100.0, 0.0, 0.0])]);
+        assert_eq!(points, vec![[0.0; 3], [100.0, 0.0, 0.0]]);
+        let arc = PathCurve {
+            name: String::new(),
+            curve: Curve3::Conic {
+                center: [0.0; 3],
+                normal: [0.0, 0.0, 1.0],
+                x_axis: [1.0, 0.0, 0.0],
+                major: 1.0,
+                minor: 1.0,
+                start: 0.0,
+                end: 0.2,
+                closed: false,
+            },
+        };
+        let points = curve_polyline(&[arc]);
+        assert!((3..=8).contains(&points.len()), "{} points", points.len());
+        assert!(largest_turn(&points) <= DRAWN_ANGLE + 1e-9);
+    }
+
+    /// A tapered helix as the kernel gives it, a B-spline of many knot
+    /// spans (here a cubic one whose poles run ten turns out from radius 10
+    /// to 30), and a whole circle as a rational B-spline of four spans: cut
+    /// by how each span turns, smoothly, within the bound.
+    #[test]
+    fn b_splines_are_drawn_by_how_their_spans_turn() {
+        let per_turn = 20;
+        let turns = 10;
+        let count = per_turn * turns + 1;
+        let poles: Vec<Vec3> = (0..count)
+            .map(|i| {
+                let f = i as f64 / per_turn as f64;
+                let a = std::f64::consts::TAU * f;
+                let r = 10.0 + 2.0 * f;
+                [r * a.cos(), r * a.sin(), 5.0 * f]
+            })
+            .collect();
+        let degree = 3;
+        let inner = count - degree - 1;
+        let mut knots = vec![0.0; degree + 1];
+        knots.extend((1..=inner).map(|k| k as f64));
+        knots.extend(std::iter::repeat_n((inner + 1) as f64, degree + 1));
+        let spline = PathCurve {
+            name: String::new(),
+            curve: Curve3::BSpline {
+                degree: degree as u32,
+                poles: poles.clone(),
+                weights: Vec::new(),
+                knots,
+            },
+        };
+        let points = curve_polyline(&[spline]);
+        assert!(points.len() >= turns * 90, "{} points", points.len());
+        assert!(points.len() <= DRAWN_POINTS, "{} points", points.len());
+        assert!(
+            largest_turn(&points) <= 1.5 * DRAWN_ANGLE,
+            "{}",
+            largest_turn(&points)
+        );
+        assert!(distance(points[0], poles[0]) < 1e-9);
+        assert!(distance(*points.last().unwrap(), poles[count - 1]) < 1e-9);
+
+        let r = 50.0;
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let circle = PathCurve {
+            name: String::new(),
+            curve: Curve3::BSpline {
+                degree: 2,
+                poles: vec![
+                    [r, 0.0, 0.0],
+                    [r, r, 0.0],
+                    [0.0, r, 0.0],
+                    [-r, r, 0.0],
+                    [-r, 0.0, 0.0],
+                    [-r, -r, 0.0],
+                    [0.0, -r, 0.0],
+                    [r, -r, 0.0],
+                    [r, 0.0, 0.0],
+                ],
+                weights: vec![1.0, w, 1.0, w, 1.0, w, 1.0, w, 1.0],
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0],
+            },
+        };
+        let points = curve_polyline(&[circle]);
+        assert!(points.len() >= 90, "{} points", points.len());
+        assert!(
+            largest_turn(&points) <= 1.5 * DRAWN_ANGLE,
+            "{}",
+            largest_turn(&points)
+        );
+        assert!(
+            largest_sag(&points, r) <= 5.0 * DRAWN_DEVIATION,
+            "{}",
+            largest_sag(&points, r)
+        );
     }
 }

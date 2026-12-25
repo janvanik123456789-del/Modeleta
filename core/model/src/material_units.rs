@@ -2,7 +2,10 @@
 //! Units of materials' properties (mitcad#1213). The model keeps a
 //! material's values in one set of units: the density in g/cm³, stresses
 //! (Young's modulus, the yield strength) in MPa, temperatures in °C and the
-//! coefficient of thermal expansion in µm/(m·°C). They are shown in the
+//! coefficient of thermal expansion in µm/(m·°C), the thermal conductivity
+//! in W/(m·K) (BTU/(h·ft·°F) in an inch design), the elongation at break in
+//! % (in both systems) and the specific heat capacity in J/(kg·K)
+//! (BTU/(lb·°F) in an inch design; mitcad#5713). They are shown in the
 //! design's unit system: a metric design (millimetres, centimetres, metres)
 //! in those, an inch design (inches, feet, mils) in psi, lb/in³ and
 //! µin/(in·°F); temperatures in °C or °F as the user prefers, whatever the
@@ -134,6 +137,13 @@ pub enum Quantity {
     Expansion,
     /// A number without a unit (Poisson's ratio).
     Ratio,
+    /// A thermal conductivity: W/(m·K) in the model (mitcad#3277).
+    Conductivity,
+    /// A strain as a share of the length, the elongation at break: % in
+    /// the model (mitcad#5713).
+    Strain,
+    /// A specific heat capacity: J/(kg·K) in the model (mitcad#5713).
+    SpecificHeat,
 }
 
 impl Quantity {
@@ -146,15 +156,21 @@ impl Quantity {
             Quantity::Temperature => "temperature",
             Quantity::Expansion => "expansion",
             Quantity::Ratio => "ratio",
+            Quantity::Conductivity => "conductivity",
+            Quantity::Strain => "strain",
+            Quantity::SpecificHeat => "specific_heat",
         }
     }
 
     /// The quantities that have units, in the order files list them.
-    pub const WITH_UNITS: [Quantity; 4] = [
+    pub const WITH_UNITS: [Quantity; 7] = [
         Quantity::Stress,
         Quantity::Density,
         Quantity::Temperature,
         Quantity::Expansion,
+        Quantity::Conductivity,
+        Quantity::Strain,
+        Quantity::SpecificHeat,
     ];
 }
 
@@ -203,6 +219,20 @@ const FAHRENHEIT: ShownUnit = ShownUnit {
 const UM_M_C: ShownUnit = ShownUnit::new("µm/(m·°C)", 1.0);
 const UIN_IN_F: ShownUnit = ShownUnit::new("µin/(in·°F)", 1.0 / 1.8);
 const RATIO: ShownUnit = ShownUnit::new("", 1.0);
+const W_MK: ShownUnit = ShownUnit::new("W/(m·K)", 1.0);
+/// W/(m·K) in a BTU/(h·ft·°F): a BTU (1055.05585262 J) an hour (3600 s)
+/// over a foot (0.3048 m) and a Fahrenheit degree (1/1.8 K).
+const W_MK_PER_BTU_HFTF: f64 = 1_055.055_852_62 / 3600.0 / 0.3048 * 1.8;
+const BTU_HFTF: ShownUnit = ShownUnit::new("BTU/(h·ft·°F)", 1.0 / W_MK_PER_BTU_HFTF);
+/// A strain in per cent (mitcad#5713), or as a share of 1 (`0.07` is 7 %).
+const PERCENT: ShownUnit = ShownUnit::new("%", 1.0);
+const FRACTION: ShownUnit = ShownUnit::new("fraction", 0.01);
+const J_KGK: ShownUnit = ShownUnit::new("J/(kg·K)", 1.0);
+const KJ_KGK: ShownUnit = ShownUnit::new("kJ/(kg·K)", 1e-3);
+/// J/(kg·K) in a BTU/(lb·°F): a BTU (1055.05585262 J) over a pound
+/// (0.45359237 kg) and a Fahrenheit degree (1/1.8 K), 4186.8.
+const J_KGK_PER_BTU_LBF: f64 = 1_055.055_852_62 / 0.453_592_37 * 1.8;
+const BTU_LBF: ShownUnit = ShownUnit::new("BTU/(lb·°F)", 1.0 / J_KGK_PER_BTU_LBF);
 
 /// The unit a quantity is shown in: the design's system's, temperatures in
 /// `temperature`.
@@ -220,6 +250,11 @@ pub fn shown_unit(
         (Quantity::Expansion, UnitSystem::Imperial) => UIN_IN_F,
         (Quantity::Temperature, _) => temperature_unit(temperature),
         (Quantity::Ratio, _) => RATIO,
+        (Quantity::Conductivity, UnitSystem::Metric) => W_MK,
+        (Quantity::Conductivity, UnitSystem::Imperial) => BTU_HFTF,
+        (Quantity::Strain, _) => PERCENT,
+        (Quantity::SpecificHeat, UnitSystem::Metric) => J_KGK,
+        (Quantity::SpecificHeat, UnitSystem::Imperial) => BTU_LBF,
     }
 }
 
@@ -280,6 +315,23 @@ pub fn parse_unit(quantity: Quantity, text: &str) -> Option<ShownUnit> {
             _ => return None,
         },
         Quantity::Ratio => RATIO,
+        Quantity::Conductivity => match word.as_str() {
+            "w/(m*k)" | "w/m/k" | "w/(m*c)" | "w/m/c" => W_MK,
+            "btu/(h*ft*f)" | "btu/h/ft/f" => BTU_HFTF,
+            _ => return None,
+        },
+        Quantity::Strain => match word.as_str() {
+            "%" | "percent" => PERCENT,
+            "fraction" | "mm/mm" | "in/in" => FRACTION,
+            _ => return None,
+        },
+        Quantity::SpecificHeat => match word.as_str() {
+            "j/(kg*k)" | "j/kg/k" | "j/(kg*c)" | "j/kg/c" => J_KGK,
+            "kj/(kg*k)" | "kj/kg/k" | "kj/(kg*c)" | "kj/kg/c" | "j/(g*k)" | "j/g/k" | "j/(g*c)"
+            | "j/g/c" => KJ_KGK,
+            "btu/(lb*f)" | "btu/lb/f" => BTU_LBF,
+            _ => return None,
+        },
     };
     Some(unit)
 }
@@ -295,6 +347,11 @@ pub fn file_unit(unit: ShownUnit) -> &'static str {
         "°F" => "F",
         "µm/(m·°C)" => "um/(m*C)",
         "µin/(in·°F)" => "uin/(in*F)",
+        "W/(m·K)" => "W/(m*K)",
+        "BTU/(h·ft·°F)" => "BTU/(h*ft*F)",
+        "J/(kg·K)" => "J/(kg*K)",
+        "kJ/(kg·K)" => "kJ/(kg*K)",
+        "BTU/(lb·°F)" => "BTU/(lb*F)",
         other => other,
     }
 }
@@ -400,6 +457,26 @@ mod tests {
             (metric.symbol, metric.from_model(12.0)),
             ("µm/(m·°C)", 12.0)
         );
+        // The thermal conductivity: 1 BTU/(h·ft·°F) is 1.7307 W/(m·K).
+        let conductivity = shown_unit(
+            Quantity::Conductivity,
+            UnitSystem::Imperial,
+            TemperatureUnit::Celsius,
+        );
+        assert_eq!(conductivity.symbol, "BTU/(h·ft·°F)");
+        assert!((conductivity.to_model(1.0) - 1.730_735).abs() < 1e-6);
+        assert!(close(
+            conductivity.to_model(conductivity.from_model(50.0)),
+            50.0
+        ));
+        assert_eq!(
+            parse_unit(Quantity::Conductivity, "W/(m*K)"),
+            Some(shown_unit(
+                Quantity::Conductivity,
+                UnitSystem::Metric,
+                TemperatureUnit::Celsius
+            ))
+        );
     }
 
     #[test]
@@ -451,6 +528,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// mitcad#5713: the elongation in per cent in both systems, read as a
+    /// share of 1 too; the specific heat in J/(kg·K) or BTU/(lb·°F).
+    #[test]
+    fn the_elongation_and_the_specific_heat_convert() {
+        for system in [UnitSystem::Metric, UnitSystem::Imperial] {
+            let strain = shown_unit(Quantity::Strain, system, TemperatureUnit::Celsius);
+            assert_eq!((strain.symbol, strain.from_model(7.0)), ("%", 7.0));
+        }
+        let fraction = parse_unit(Quantity::Strain, "fraction").unwrap();
+        assert!(close(fraction.to_model(0.07), 7.0));
+        assert_eq!(parse_unit(Quantity::Strain, "percent"), Some(PERCENT));
+        assert_eq!(parse_unit(Quantity::Strain, "mm"), None);
+        let heat = shown_unit(
+            Quantity::SpecificHeat,
+            UnitSystem::Imperial,
+            TemperatureUnit::Celsius,
+        );
+        assert_eq!(heat.symbol, "BTU/(lb·°F)");
+        // 1 BTU/(lb·°F) is 4186.8 J/(kg·K).
+        assert!(close(heat.to_model(1.0), 4_186.8));
+        assert!(close(heat.from_model(486.0), 486.0 / 4_186.8));
+        assert_eq!(parse_unit(Quantity::SpecificHeat, "J/(kg·K)"), Some(J_KGK));
+        let kj = parse_unit(Quantity::SpecificHeat, "kJ/(kg*K)").unwrap();
+        assert!(close(kj.to_model(0.486), 486.0));
+        assert_eq!(
+            parse_unit(Quantity::SpecificHeat, "BTU/(lb*F)"),
+            Some(BTU_LBF)
+        );
     }
 
     #[test]

@@ -10,15 +10,13 @@
 //!
 //! The kernel gives a face's silhouettes seen along a direction
 //! (`Kernel::face_silhouettes`), kept per body version and direction in
-//! the drawing's projection cache; a pick asks only for the faces by the
-//! pointer (CADCAT). Each is seen here in the view's plane:
+//! the drawing's projection cache. Each is seen here in the view's plane:
 //! a line, or a circle or an arc seen end on where it is one (a torus's
 //! outline seen along its axis and a sphere's are their circles, taken
 //! from the surface, as the kernel's outline curves approximate them),
 //! else a curve known by its points; its extreme points are found on the
 //! curve itself, not on its points.
 
-use std::collections::HashMap;
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
@@ -26,7 +24,7 @@ use mitcad_model::Document;
 use mitcad_model::datum::{SurfaceGeometry, Vec3};
 use mitcad_model::ids::BodyUid;
 use mitcad_model::internal::fingerprint::Fingerprint;
-use mitcad_model::kernel::{BoundingBox, Curve3, Kernel};
+use mitcad_model::kernel::{Curve3, Kernel};
 use mitcad_model::topo::FaceName;
 use mitcad_model::transform::Transform;
 use mitcad_model_drawing::annotate::{BodyGeometry, CurvedFace, Seen, segment_distance};
@@ -39,129 +37,81 @@ use mitcad_vec3::vec2::{dot as dot2, norm as len2, sub as sub2};
 /// edge: the kernel's outline curves approximate the surface.
 pub(super) const ON_EDGE: f64 = 1e-4;
 
-/// The silhouettes of those of a body's curved faces that are `wanted`,
-/// seen along `toward` (a unit vector in the body's coordinates: toward the
-/// view's eye), in the faces' order, from the projection cache or the
-/// kernel: a face's is worked out when first wanted (CADCAT: a part of many
-/// free-form faces takes seconds for them all). A torus whose axis lies
-/// square to the direction has none here: its outline seen from the side is
-/// its tube's arcs (`seen_torus`, mitcad#1694). A face the kernel gives
-/// none of, or cannot work out, is left out.
+/// The silhouettes of a body's curved faces seen along `toward` (a unit
+/// vector in the body's coordinates: toward the view's eye), from the
+/// projection cache or the kernel. A torus whose axis lies square to the
+/// direction has none here: its outline seen from the side is its tube's
+/// arcs (`seen_torus`, mitcad#1694). A face the kernel gives none of, or
+/// cannot work out, is left out.
 pub(super) fn body_silhouettes<K: Kernel>(
     doc: &Document<K>,
     body: BodyUid,
     geometry: &BodyGeometry,
     toward: Vec3,
-    wanted: impl Fn(usize, &CurvedFace) -> bool,
-) -> Silhouettes {
+) -> Arc<Silhouettes> {
     let Some(shape) = doc.body_shape(body) else {
-        return Silhouettes::default();
+        return Arc::default();
     };
-    let mut fp = Fingerprint::new("drawing-silhouettes-v2");
+    let mut fp = Fingerprint::new("drawing-silhouettes-v1");
     fp.str(&body.to_string());
     fp.u128(doc.body_version(body).unwrap_or(0));
     for v in toward {
         fp.f64(v);
     }
     let key = fp.finish();
-    // Every face worked out so far, one without silhouettes too.
-    let kept = doc.drawing_cache().silhouettes(key).unwrap_or_default();
-    let known: HashMap<&FaceName, &Vec<Curve3>> = kept.iter().map(|(f, c)| (f, c)).collect();
+    if let Some(found) = doc.drawing_cache().silhouettes(key) {
+        return found;
+    }
     let mut out: Silhouettes = Vec::new();
-    let mut new: Silhouettes = Vec::new();
-    for (i, face) in geometry.curved.iter().enumerate() {
-        if !wanted(i, face) {
-            continue;
-        }
+    // The kernel's time by the kind of surface (mitcad#5041), for the
+    // trace: how many faces of each kind, and their ms.
+    let tracing = super::drawings::tracing();
+    let mut kinds: [(usize, f64); 5] = [(0, 0.0); 5];
+    for face in &geometry.curved {
         if let SurfaceGeometry::Torus { axis, .. } = face.surface {
             let axis = mitcad_vec3::unit(axis).unwrap_or(axis);
             if mitcad_vec3::dot(axis, toward).abs() <= 1e-6 {
                 continue;
             }
         }
-        let curves = match known.get(&face.face) {
-            Some(curves) => (*curves).clone(),
-            None => {
-                let curves = doc
-                    .kernel()
-                    .face_silhouettes(shape, &face.face, toward)
-                    .unwrap_or_default();
-                new.push((face.face.clone(), curves.clone()));
-                curves
-            }
-        };
-        if !curves.is_empty() {
+        let started = std::time::Instant::now();
+        let found = doc.kernel().face_silhouettes(shape, &face.face, toward);
+        if tracing {
+            let kind = match face.surface {
+                SurfaceGeometry::Cylinder { .. } | SurfaceGeometry::Cone { .. } => 0,
+                SurfaceGeometry::Sphere { .. } => 1,
+                SurfaceGeometry::Torus { .. } => 2,
+                SurfaceGeometry::Other { .. } => 3,
+                _ => 4,
+            };
+            kinds[kind].0 += 1;
+            kinds[kind].1 += started.elapsed().as_secs_f64() * 1e3;
+        }
+        if let Ok(curves) = found
+            && !curves.is_empty()
+        {
             out.push((face.face.clone(), curves));
         }
     }
-    if !new.is_empty() {
-        let mut all = (*kept).clone();
-        all.append(&mut new);
-        doc.drawing_cache().keep_silhouettes(key, Arc::new(all));
-    }
-    out
-}
-
-/// The boxes of a body's curved faces, in their order (its coordinates).
-type FaceBoxes = Arc<Vec<Option<BoundingBox>>>;
-
-/// How many bodies' face boxes are kept.
-const KEPT_BOXES: usize = 64;
-
-thread_local! {
-    static BOXES: std::cell::RefCell<Vec<(u128, FaceBoxes)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// A box round each of a body's curved faces, kept per body version; none
-/// where the kernel gives no boxes (then every face is to be taken).
-pub(super) fn curved_boxes<K: Kernel>(
-    doc: &Document<K>,
-    body: BodyUid,
-    geometry: &BodyGeometry,
-) -> Option<FaceBoxes> {
-    let mut fp = Fingerprint::new("drawing-face-boxes-v1");
-    fp.str(&body.to_string());
-    fp.u128(doc.body_version(body).unwrap_or(0));
-    fp.u64(geometry.curved.len() as u64);
-    let key = fp.finish();
-    let found = BOXES.with(|kept| {
-        let kept = kept.borrow();
-        kept.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone())
-    });
-    if found.is_some() {
-        return found;
-    }
-    let shape = doc.body_shape(body)?;
-    // Both list the shape's faces in one order.
-    let faces = doc.kernel().face_geometries(shape).ok()?;
-    let bounds = doc.kernel().face_boxes(shape).ok()?;
-    if faces.len() != bounds.len() {
-        return None;
-    }
-    let mut named: HashMap<&str, BoundingBox> = HashMap::new();
-    for ((names, _), [min, max]) in faces.iter().zip(bounds) {
-        for name in names {
-            let held = named.entry(name).or_insert(BoundingBox { min, max });
-            held.min = [0, 1, 2].map(|k| held.min[k].min(min[k]));
-            held.max = [0, 1, 2].map(|k| held.max[k].max(max[k]));
-        }
-    }
-    let boxes = Arc::new(
-        geometry
-            .curved
+    let total: f64 = kinds.iter().map(|(_, ms)| ms).sum();
+    if tracing && total >= 50.0 {
+        // Cylinders and cones as "ruled".
+        let names = ["ruled", "spheres", "tori", "free-form", "others"];
+        let parts: Vec<String> = kinds
             .iter()
-            .map(|c| named.get(c.face.to_string().as_str()).copied())
-            .collect::<Vec<_>>(),
-    );
-    BOXES.with(|kept| {
-        let mut kept = kept.borrow_mut();
-        if kept.len() >= KEPT_BOXES {
-            kept.remove(0);
-        }
-        kept.push((key, boxes.clone()));
-    });
-    Some(boxes)
+            .zip(names)
+            .filter(|((n, _), _)| *n > 0)
+            .map(|((n, ms), name)| format!("{n} {name} {ms:.1} ms"))
+            .collect();
+        eprintln!(
+            "drawing-trace: silhouettes of a body's {} curved faces from the kernel, {total:.1} ms: {}",
+            geometry.curved.len(),
+            parts.join(", ")
+        );
+    }
+    let out = Arc::new(out);
+    doc.drawing_cache().keep_silhouettes(key, Arc::clone(&out));
+    out
 }
 
 /// The curved face of this name among a body's, if it has one.

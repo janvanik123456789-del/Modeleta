@@ -222,15 +222,26 @@ impl<S> Cache<S> {
                     Read::JoinTolerance(bits) => state.join_tolerance.map(f64::to_bits) == *bits,
                     Read::Source(id, version) => state.library_sources.version(*id) == *version,
                     Read::PrintBed(uid, face) => {
-                        super::print_bed_of(&state.body_attributes, *uid) == face.as_ref()
+                        super::print_bed_of(&state.body_attributes, *uid) == *face
                     }
                     Read::PrintLayer(bits) => {
                         state.design_layer_height().map(f64::to_bits) == *bits
                     }
                     Read::Gravity(bits) => super::gravity_bits(state) == *bits,
+                    Read::PrintVolume(bits) => super::print_volume_bits(state) == *bits,
                     // Later Corner Relief definitions (mitcad#2342).
                     Read::CornerReliefs(flange, key) => {
                         crate::sheet::folded::corner_reliefs_key(&state.features, *flange) == *key
+                    }
+                    // A table's cells (a table pattern's rows, mitcad#2691).
+                    Read::Table(name, key) => {
+                        crate::tables::fingerprint(state.tables.get(name)) == *key
+                    }
+                    // A feature's suppression condition (mitcad#2691).
+                    Read::Condition(uid, key) => {
+                        super::condition_key(
+                            state.bindings.suppressed_when.get(uid).map(String::as_str),
+                        ) == *key
                     }
                     // A later flange's definition (mitcad#1776).
                     Read::WallFlange(plane, key) => {
@@ -326,11 +337,17 @@ fn role<S>(
                 | FeatureDef::JointOrigin(_)
                 | FeatureDef::PatternAtPoints(_)
                 | FeatureDef::BoundLength(_)
+                // A Measured Parameter sets its parameter (mitcad#4708).
+                | FeatureDef::MeasuredParameter(_)
                 | FeatureDef::EdgeFrame(_)
                 | FeatureDef::BodyTransfer(_)
                 // A Flex item measures its length (mitcad#1713).
                 | FeatureDef::Flex(_)
         )
+        // A wood joint or a mortise and tenon between parts placed in
+        // other components changes their bodies (mitcad#2825).
+        || matches!(def, FeatureDef::WoodJoint(w) if w.reaches_other_components())
+        || matches!(def, FeatureDef::MortiseTenon(m) if m.reaches_other_components())
         || def.active_cut_scope().is_some()
         || matches!(def, FeatureDef::Sketch(s) if s.dimensions.iter().any(|d| d.reference.is_some()))
         || newest.is_some_and(|output| {
@@ -360,6 +377,11 @@ fn role<S>(
                 | Read::BodiesIn(..)
                 | Read::Placement(..)
                 | Read::Flexed(..)
+                // A saved Position's (mitcad#3395).
+                | Read::InPosition(..)
+                | Read::PositionProblem(..)
+                // A saved explicit cut scope's places (mitcad#4588).
+                | Read::CutScope(..)
                 | Read::Assembly(_) => {
                     true
                 }
@@ -678,7 +700,7 @@ fn speculate<K: Kernel>(
             .get(&entry.component)
             .cloned()
             .unwrap_or_default();
-        let env = walk.env(state, &own, &[]);
+        let env = walk.env(state, entry, &own, &[]);
         let found = cached
             .iter()
             .find(|output| output.reads.iter().all(|read| read.matches(&env)))

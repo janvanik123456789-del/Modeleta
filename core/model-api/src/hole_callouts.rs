@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Hole callouts on the model (mitcad#902; `annotations.rs`, commands.md
+//! Hole callouts on the model (mitcad#902; `annotations.rs`, reference/drawing-annotations.md
 //! "Hole callouts"): an annotation of the kind `hole_callout` on a hole's
 //! round face or edge, whose text comes from the feature that made the
 //! hole, written by the exported drawing's engine
@@ -9,7 +9,8 @@
 //! counterbore (`⌴ Ø11 ↧ 6.8`) or countersink (`⌵ Ø12 × 90°`). It is worked
 //! out whenever the annotations are asked for, so it follows the hole's
 //! size, depth and thread. A round face of a thread feature gives the
-//! thread; any other round face or edge its diameter.
+//! thread; a face of a shaft spline its designation (mitcad#2646); any
+//! other round face or edge its diameter.
 
 use mitcad_vec3::{add_scaled, dot, sub, unit};
 
@@ -19,6 +20,7 @@ use super::prelude::*;
 use mitcad_model::datum::Vec3;
 use mitcad_model::features::{
     FeatureDef, HoleDef, HoleExtent, HoleKind, HoleThread, ThreadData, ThreadSize,
+    thread::CustomSize,
 };
 use mitcad_model::ids::FeatureUid;
 use mitcad_model::kernel::Kernel;
@@ -56,7 +58,9 @@ fn hole_of(face: &FaceName) -> Option<(FeatureUid, usize)> {
 
 /// A thread's designation as a callout writes it: `M6x1 - 6H`, a
 /// left-handed one's `LH` after it, a multi-start one's starts
-/// (`10x3 2 STARTS`).
+/// (`10x3 2 STARTS`). A custom thread's designation is its own when it has
+/// one (`M10x0.5 - 6H LH`, mitcad#4503), else its numerical one
+/// (`10x0.5 - 6H`).
 fn thread_words(size: &ThreadSize, data: &ThreadData, starts: u32) -> String {
     let mut words = data.designation.clone();
     if let Some(class) = size
@@ -110,7 +114,7 @@ trait HoleCalloutsLocal<K: Kernel> {
     fn thread_data(
         &self,
         size: &ThreadSize,
-        custom: Option<(ParamId, ParamId)>,
+        custom: Option<&CustomSize>,
         starts: Option<ParamId>,
     ) -> Option<(ThreadData, u32)>;
 
@@ -137,13 +141,15 @@ impl<K: Kernel> HoleCalloutsLocal<K> for Document<K> {
     fn thread_data(
         &self,
         size: &ThreadSize,
-        custom: Option<(ParamId, ParamId)>,
+        custom: Option<&CustomSize>,
         starts: Option<ParamId>,
     ) -> Option<(ThreadData, u32)> {
+        // (A custom one's on its basis, named by its designation,
+        // mitcad#4503.)
         let data = match custom {
-            Some((major, pitch)) => {
-                ThreadData::custom(self.param_value(major)?, self.param_value(pitch)?).ok()?
-            }
+            Some(c) => c
+                .data(self.param_value(c.major)?, self.param_value(c.pitch)?)
+                .ok()?,
             None => size.data().ok()?,
         };
         let starts = starts
@@ -179,7 +185,7 @@ impl<K: Kernel> HoleCalloutsLocal<K> for Document<K> {
         }
         let thread: Option<&HoleThread> = def.thread.as_ref();
         let sized = thread.and_then(|t| {
-            let custom = t.custom.as_ref().map(|c| (c.major, c.pitch));
+            let custom = t.custom.as_ref();
             self.thread_data(&t.size(), custom, t.starts)
                 .map(|(data, starts)| (t, data, starts))
         });
@@ -239,11 +245,18 @@ impl<K: Kernel> HoleCalloutsLocal<K> for Document<K> {
             thread: sized
                 .as_ref()
                 .map(|(t, data, starts)| thread_words(&t.size(), data, *starts)),
+            thread_depth,
         };
         Ok(hole_callout(
             &input,
-            def.count(),
-            thread_depth,
+            // A hole on every point of its sketch (mitcad#4777): its points.
+            def.count_with(
+                |sketch| match self.feature(sketch).map(|entry| &entry.def) {
+                    Some(FeatureDef::Sketch(def)) => Some(def),
+                    _ => None,
+                },
+            ),
+            input.thread_depth,
             units,
             CalloutStyle::Symbols,
         ))
@@ -289,7 +302,7 @@ impl<K: Kernel> HoleCalloutsOps<K> for Document<K> {
             {
                 continue;
             }
-            let custom = def.custom.as_ref().map(|c| (c.major, c.pitch));
+            let custom = def.custom.as_ref();
             let Some((data, starts)) = self.thread_data(&def.thread, custom, def.starts) else {
                 continue;
             };
@@ -298,6 +311,44 @@ impl<K: Kernel> HoleCalloutsOps<K> for Document<K> {
                 Some(length) => format!("{words} ↧ {}", units.length(length)),
                 None => words,
             }]);
+        }
+        // A face of a shaft spline (mitcad#2646): its designation, an
+        // internal spline's when its tips are a hole's (concave) faces.
+        for face in &faces {
+            let Some(entry) = self.feature(face.feature) else {
+                continue;
+            };
+            let FeatureDef::ShaftSpline(def) = &entry.def else {
+                continue;
+            };
+            if self.status(entry.uid) != Some(&FeatureStatus::Ok) {
+                return Err(format!("{} is not built", entry.name));
+            }
+            let mate = def
+                .mate
+                .and_then(|uid| self.feature(uid))
+                .and_then(|m| match &m.def {
+                    FeatureDef::ShaftSpline(mate) => Some(mate),
+                    _ => None,
+                });
+            // Tooth 1's tip: on the major circle outside, the minor one
+            // inside a bore.
+            let internal = pick
+                .body
+                .and_then(|body| self.body_shape(body))
+                .and_then(|shape| {
+                    let tip: FaceName = format!("{}:tip(1)", entry.uid).parse().ok()?;
+                    self.kernel().face_cylinder(shape, &tip).ok()
+                })
+                .map_or(def.mate.is_some(), |c| c.internal);
+            if let Some(words) = mitcad_model::features::shaft_spline::callout(
+                def,
+                mate,
+                &|id| self.param_value(id),
+                internal,
+            ) {
+                return Ok(vec![words]);
+            }
         }
         // Any other round face or edge: its diameter.
         let radius = picks

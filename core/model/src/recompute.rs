@@ -41,7 +41,7 @@
 //! time. Not where workers evaluate ahead, nor for a preview.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -65,6 +65,16 @@ mod ahead;
 // Bodies handed out as soon as no later feature changes them (mitcad#881).
 mod final_bodies;
 pub use final_bodies::{FinalBodies, FinalBody};
+// Which features may change which bodies, read by a body's timeline
+// (mitcad#3834, `document/body_clone.rs`).
+pub(crate) use final_bodies::{Writes, writes};
+// The saved assembly Positions the features see geometry in (mitcad#3395).
+mod positions;
+pub(crate) use positions::{
+    PositionState, PositionStates, checked as position_checked, uses_positions,
+};
+// Constraint rows a later Move or captured position moves off (mitcad#3727).
+mod moved_off;
 
 /// Identity of a computed result, sketch output or body shape: a
 /// fingerprint of what made it (see the module comment).
@@ -341,6 +351,9 @@ pub struct Output<S> {
     pub datum: Option<Versioned<Datum>>,
     /// Occurrences the feature moves (F6).
     pub placements: Vec<PlacementChange>,
+    /// A Pocket Insert's computed joint and preview frames. Re-evaluated
+    /// with the cut, so these are never read from the result store.
+    pub pocket_joint: Option<crate::features::pocket_insert::PocketJointFrames>,
     /// A derived part's mount frames (mitcad#375).
     pub mounts: Option<crate::features::derived_part::Mounts>,
     pub end_tilts: [Option<crate::features::derived_part::Tilt>; 2],
@@ -352,7 +365,8 @@ pub struct Output<S> {
     pub split_pieces: Option<Arc<Vec<crate::features::PieceGroup>>>,
     pub changed_pieces: Vec<(BodyUid, String)>,
     /// A tapped hole's walls whose modelled thread has its crest off them,
-    /// as they were (mitcad#436, mitcad#628).
+    /// or with a thread undercut's recess (mitcad#3137), as they were
+    /// (mitcad#436, mitcad#628).
     pub threaded_walls: Vec<crate::features::hole::ThreadedWall>,
     /// A thread's faces that do not fit it, with what sets each
     /// (mitcad#1632).
@@ -377,7 +391,70 @@ pub struct Output<S> {
     pub drawn: Option<crate::features::construction::DrawnExtent>,
     /// The occurrences an assembly cut machined (mitcad#2131).
     pub machined: Vec<crate::assembly_cut::MachinedChange>,
+    /// The pieces a Split Body made before it kept some, also when it
+    /// failed (mitcad#2504): the panel's dots.
+    pub piece_choices: Vec<crate::features::split_body::PieceChoice>,
+    /// A Midsurface's patches with their walls' thicknesses (mitcad#2643).
+    pub midsurface: Vec<crate::kernel::MidsurfacePatch>,
+    /// Where a pattern's elements are, by number as `elements`
+    /// (mitcad#3050): its panel's dots.
+    pub element_points: Vec<Option<[f64; 3]>>,
+    /// What a pattern with a Boundary or increments made of its elements
+    /// (mitcad#5454): the copies a pattern or mirror of it repeats, with
+    /// their values.
+    pub copy_steps: Option<crate::features::pattern_steps::CopySteps>,
+    /// Where a path pattern's copies run along its path (mitcad#3419),
+    /// also when the pattern failed: its panel's Start Point markers.
+    pub path_run: Option<crate::features::pattern::PathRun>,
+    /// Where a flange's sizes are drawn while its panel is open
+    /// (mitcad#3717), also when it failed after its bend was placed.
+    pub flange_sizes: Option<crate::features::sheet_folded::FlangeSizes>,
+    /// The corners a Fillet or Chamfer sets back with their worked-out
+    /// setbacks (mitcad#3952), also when it failed: its panel's Setback
+    /// Corners start at them.
+    pub setback_corners: Option<Vec<crate::kernel::CornerSetback>>,
+    /// The body each new body was made from (mitcad#3103,
+    /// [`crate::features::FeatureOutput::made_from`]).
+    pub made_from: BTreeMap<BodyUid, BodyUid>,
+    /// What a Kerf Cuts feature's evaluation found (mitcad/Mitcad#964): its layout
+    /// and the board, also when its cut failed. Not kept in the result
+    /// store.
+    pub kerf_cuts: Option<Arc<crate::features::KerfCutsOutput>>,
+    /// A Router Edge's bit and centre lines, which the Router Edge milling
+    /// operation runs (mitcad#2604, step 7). Not kept in the result store.
+    pub router: Option<Arc<crate::features::RouterRun>>,
+    /// The edges of bodies the evaluation found by their names, each as
+    /// the definition names it, also when it failed later (mitcad#3673):
+    /// the cache keeps them per feature ([`Cache::found_edges`]).
+    pub found_edges: Vec<crate::topo::EdgeName>,
+    /// Edges whose earlier observation explains why this evaluation failed.
+    pub(crate) gone_edges: Vec<crate::topo::EdgeName>,
+    /// The middles of the edges the evaluation found by their names, each
+    /// as the definition names it (mitcad#4547): the cache keeps them per
+    /// feature ([`Cache::edge_places`]).
+    pub(crate) edge_places: Vec<(crate::topo::EdgeName, [f64; 3])>,
+    /// Where Plane Along Path's path begins and ends (mitcad#3529). Not
+    /// kept in the result store (construction features are not storable).
+    pub path_limits: Option<crate::features::construction::PathLimits>,
+    /// The 3D Equation Curve each piece of `curve` is made from
+    /// (mitcad#3866, [`crate::features::FeatureOutput::curve_equations`]).
+    /// Not kept in the result store (curve features are not storable).
+    pub(crate) curve_equations: Option<Vec<Option<crate::features::path::EquationSource>>>,
+    /// The sources of a Mirror of components whose copies came out turned
+    /// (mitcad#5521, [`crate::features::FeatureOutput::unmirrored`]). Not
+    /// kept in the result store (mirrors of components are not storable).
+    pub(crate) unmirrored: Vec<crate::features::component_pattern::Unmirrored>,
 }
+
+/// The edges each feature has found by their names ([`Cache::found_edges`],
+/// mitcad#3673), in deterministic order for design files.
+pub(crate) type FoundEdges = BTreeMap<FeatureUid, BTreeSet<crate::topo::EdgeName>>;
+
+/// Where each feature's edges were when their names last found them, by
+/// the names as the definitions hold them: each edge's middle
+/// ([`Cache::edge_places`], mitcad#4547), in deterministic order for
+/// design files.
+pub(crate) type EdgePlaces = BTreeMap<FeatureUid, BTreeMap<crate::topo::EdgeName, [f64; 3]>>;
 
 pub struct FeatureResult<S> {
     pub uid: FeatureUid,
@@ -471,8 +548,9 @@ pub enum Read {
     /// (mitcad#408): the fingerprints the result fits, the memory it was
     /// evaluated with and the memory it leaves.
     Pieces(FeatureUid, Vec<u128>),
-    /// A body's print bed face as it was assigned, None without one
-    /// (print-shaped holes, mitcad#1515).
+    /// A body's print orientation as it was assigned, None without one
+    /// (print-shaped holes, mitcad#1515): its print bed face's name, or
+    /// its direction's key (mitcad#2910).
     PrintBed(BodyUid, Option<String>),
     /// The layer height the design prints with (as bits), None without one
     /// (print-bridged holes, mitcad#1516).
@@ -494,6 +572,63 @@ pub enum Read {
     /// (mitcad#2342): definitions later in the timeline, which take the
     /// flange's corners from the rules' automatic corner relief.
     CornerReliefs(FeatureUid, Option<u128>),
+    /// The design's printer's bed and height (as bits), None without a
+    /// bed size (Split for the print bed, mitcad#2691).
+    PrintVolume(Option<[u64; 3]>),
+    /// A table of the design by its name and its fingerprint
+    /// (`tables::fingerprint`), None when there is none (a table pattern's
+    /// rows, mitcad#2691).
+    Table(String, Option<u128>),
+    /// The condition under which a feature is suppressed
+    /// (`Bindings::suppressed_when`) by the feature and the condition's
+    /// fingerprint ([`condition_key`]), None without one (a table
+    /// pattern's rows that leave the feature out, mitcad#2691).
+    Condition(FeatureUid, Option<u128>),
+    /// A read in a saved assembly Position (mitcad#3395): a placement, a
+    /// placement inside flexible occurrences, or bodies of another
+    /// component, as the Position has them (`recompute/positions.rs`).
+    InPosition(u32, Box<Read>),
+    /// Whether a saved Position can be used (mitcad#3395): None when it
+    /// can, else the fingerprint of why not ([`position_problem_key`]).
+    PositionProblem(u32, Option<u128>),
+    /// What a saved explicit cut scope read of the assembly (mitcad#4588):
+    /// its places and their key
+    /// ([`crate::features::extrude_scope::scope_key`]). It holds in a
+    /// recompute only, not in the open command's preview of the feature,
+    /// which lists every component the cut reaches
+    /// ([`crate::features::Env::lists_targets`]).
+    CutScope(Box<crate::features::extrude_scope::ScopePlaces>, u128),
+    /// That the open command's preview of the feature listed every
+    /// component a saved explicit cut scope reaches
+    /// ([`crate::features::Env::lists_targets`], mitcad#5464): it read the
+    /// whole assembly for that list, where a recompute reads only what the
+    /// scope names ([`Read::CutScope`]). It holds in that preview only, so
+    /// a recompute (the OK of the command, a drag's release, an undo)
+    /// never takes the preview's result, whose reads change with every
+    /// placement, as its own: its own evaluation reads what the scope names.
+    ListsTargets,
+}
+
+/// What [`Read::PositionProblem`] records of a saved Position: None when it
+/// is evaluated, else the fingerprint of its problem, or of its absence.
+pub(crate) fn position_problem_key<S>(positions: &PositionStates<S>, id: u32) -> Option<u128> {
+    match positions.get(&id) {
+        Some(Ok(_)) => None,
+        Some(Err(problem)) => Some(Fingerprint::new("position").str(problem).finish()),
+        None => Some(Fingerprint::new("position").str("missing").finish()),
+    }
+}
+
+/// The fingerprint of a feature's suppression condition, for
+/// [`Read::Condition`]; None without one.
+pub(crate) fn condition_key(text: Option<&str>) -> Option<u128> {
+    text.map(|text| Fingerprint::new("condition").str(text).finish())
+}
+
+/// The design's printer's bed and height as bits, for
+/// [`Read::PrintVolume`] (mitcad#2691).
+pub(crate) fn print_volume_bits(state: &DocState) -> Option<[u64; 3]> {
+    state.design_print_volume().map(|v| v.map(f64::to_bits))
 }
 
 /// The design's direction of gravity as bits, for [`Read::Gravity`].
@@ -504,13 +639,14 @@ pub(crate) fn gravity_bits(state: &DocState) -> Option<[u64; 3]> {
         .map(|g| g.direction.map(f64::to_bits))
 }
 
-/// A body's print bed face as it was assigned (mitcad#731), for
-/// [`Read::PrintBed`].
+/// A body's print orientation as it was assigned, for [`Read::PrintBed`]:
+/// its print bed face's name (mitcad#731), or its direction's key
+/// (mitcad#2910, `PrintOrientation::key`).
 pub(crate) fn print_bed_of(
     attributes: &BTreeMap<BodyUid, crate::document::BodyAttributes>,
     body: BodyUid,
-) -> Option<&String> {
-    attributes.get(&body)?.print_bed_face.as_ref()
+) -> Option<String> {
+    crate::document::PrintOrientation::of(attributes.get(&body)?).map(|o| o.key())
 }
 
 /// A placement's matrix as bits, for [`Read::Placement`].
@@ -584,9 +720,10 @@ impl Read {
             Self::Pieces(uid, fits) => fits.contains(&crate::features::pieces::fingerprint(
                 env.split_pieces.get(uid),
             )),
-            Self::PrintBed(uid, face) => print_bed_of(env.body_attributes, *uid) == face.as_ref(),
+            Self::PrintBed(uid, face) => print_bed_of(env.body_attributes, *uid) == *face,
             Self::PrintLayer(bits) => env.layer_height.map(f64::to_bits) == *bits,
             Self::Gravity(bits) => env.gravity.map(|g| g.map(f64::to_bits)) == *bits,
+            Self::PrintVolume(bits) => env.print_volume.map(|v| v.map(f64::to_bits)) == *bits,
             Self::WallFlange(plane, key) => {
                 crate::sheet::folded::wall_flange_key(env.features, env.index, env.params, *plane)
                     == *key
@@ -595,6 +732,27 @@ impl Read {
             Self::CornerReliefs(flange, key) => {
                 crate::sheet::folded::corner_reliefs_key(env.features, *flange) == *key
             }
+            Self::Table(name, key) => crate::tables::fingerprint(env.tables.get(name)) == *key,
+            Self::Condition(uid, key) => {
+                condition_key(env.conditions.get(uid).map(String::as_str)) == *key
+            }
+            // In a saved Position (mitcad#3395): against its placements
+            // and bodies.
+            Self::InPosition(id, read) => match env.positions.get(id) {
+                Some(Ok(state)) => read.matches(&Env {
+                    placements: &state.placements,
+                    flexed: &state.flexed,
+                    components: &state.components,
+                    ..*env
+                }),
+                _ => false,
+            },
+            Self::PositionProblem(id, key) => position_problem_key(env.positions, *id) == *key,
+            Self::CutScope(places, key) => {
+                !env.lists_targets && crate::features::extrude_scope::scope_key(env, places) == *key
+            }
+            // The open command's preview listing every target (mitcad#5464).
+            Self::ListsTargets => env.lists_targets,
         }
     }
 
@@ -709,6 +867,40 @@ impl Read {
                 fingerprint.u8(20).u64(flange.0).option(*key, |f, k| {
                     f.u128(k);
                 });
+            }
+            Self::PrintVolume(bits) => {
+                fingerprint.u8(21).option(*bits, |f, b| {
+                    for v in b {
+                        f.u64(v);
+                    }
+                });
+            }
+            Self::Table(name, key) => {
+                fingerprint.u8(22).str(name).option(*key, |f, k| {
+                    f.u128(k);
+                });
+            }
+            Self::Condition(uid, key) => {
+                fingerprint.u8(23).u64(uid.0).option(*key, |f, k| {
+                    f.u128(k);
+                });
+            }
+            Self::InPosition(id, read) => {
+                fingerprint.u8(24).u32(*id);
+                read.fingerprint(fingerprint, params);
+            }
+            Self::PositionProblem(id, key) => {
+                fingerprint.u8(25).u32(*id).option(*key, |f, k| {
+                    f.u128(k);
+                });
+            }
+            Self::CutScope(places, key) => {
+                fingerprint.u8(26);
+                serde_json::to_writer(&mut *fingerprint, places).expect("places serialize");
+                fingerprint.u128(*key);
+            }
+            Self::ListsTargets => {
+                fingerprint.u8(27);
             }
         }
     }
@@ -841,6 +1033,27 @@ pub struct Cache<S> {
     /// `recompute/final_bodies.rs`); taken by the next recompute, which
     /// closes it. Not forked.
     pub(crate) final_bodies: Option<FinalBodies<S>>,
+    /// The edges each feature found by their names, read from the design
+    /// and gathered from the evaluations' [`Output::found_edges`]
+    /// (mitcad#3673): an edge a feature found before whose two faces are
+    /// still on the body but no longer meet is refused as gone because they
+    /// no longer meet; one it never found (a name that was never an edge)
+    /// keeps the general refusal. Not results: no budget drops them,
+    /// forks and Recompute All keep them, and a recompute reads them as
+    /// they were when it began.
+    pub(crate) found_edges: Arc<FoundEdges>,
+    /// The earlier observations needed to explain edges actually found
+    /// gone. Suppressing a feature or passing it with the marker is not an
+    /// observation; its next evaluation may find the edge again.
+    pub(crate) gone_edges: Arc<FoundEdges>,
+    /// Where each feature's edges were when their names last found them
+    /// (mitcad#4547), read from the design and gathered from the
+    /// evaluations' [`Output::edge_places`]: a name a sketch change left
+    /// tied between edges takes the one nearest to its place
+    /// (`renamed::find_edge_near`). Kept as the found edges are: no budget
+    /// drops them, forks and Recompute All keep them, and a recompute reads
+    /// them as they were when it began.
+    pub(crate) edge_places: Arc<EdgePlaces>,
 }
 
 /// Results kept per feature: enough for a few undo steps and value changes.
@@ -863,6 +1076,9 @@ impl<S> Default for Cache<S> {
             preview: None,
             workers: ahead::default_workers(),
             final_bodies: None,
+            found_edges: Arc::default(),
+            gone_edges: Arc::default(),
+            edge_places: Arc::default(),
         }
     }
 }
@@ -935,6 +1151,9 @@ impl<S> Cache<S> {
             preview: None,
             workers: 1,
             final_bodies: None,
+            found_edges: Arc::clone(&self.found_edges),
+            gone_edges: Arc::clone(&self.gone_edges),
+            edge_places: Arc::clone(&self.edge_places),
         }
     }
 
@@ -974,6 +1193,80 @@ impl<S> Cache<S> {
         }
         self.trim();
         adopted
+    }
+}
+
+// The edges features found (mitcad#3673).
+impl<S> Cache<S> {
+    pub(crate) fn with_gone_edges(gone_edges: Arc<FoundEdges>) -> Self {
+        Self {
+            found_edges: Arc::clone(&gone_edges),
+            gone_edges,
+            ..Self::default()
+        }
+    }
+
+    /// Keeps the edges a result of feature `uid` found by their names
+    /// with those it found before ([`Cache::found_edges`]): the map is
+    /// copied (once per recompute, which holds the copy it began with)
+    /// only when one of them is new.
+    pub(crate) fn note_found_edges(&mut self, uid: FeatureUid, edges: &[crate::topo::EdgeName]) {
+        let known = self.found_edges.get(&uid);
+        if edges.iter().all(|e| known.is_some_and(|k| k.contains(e))) {
+            return;
+        }
+        Arc::make_mut(&mut self.found_edges)
+            .entry(uid)
+            .or_default()
+            .extend(edges.iter().cloned());
+    }
+
+    /// Keeps where the edges a result of feature `uid` found by their
+    /// names were (mitcad#4547, [`Cache::edge_places`]), in place of the
+    /// places it kept for them before: the map is copied only when a place
+    /// is new or moved.
+    pub(crate) fn note_edge_places(
+        &mut self,
+        uid: FeatureUid,
+        places: &[(crate::topo::EdgeName, [f64; 3])],
+    ) {
+        let known = self.edge_places.get(&uid);
+        if places
+            .iter()
+            .all(|(edge, at)| known.and_then(|k| k.get(edge)) == Some(at))
+        {
+            return;
+        }
+        Arc::make_mut(&mut self.edge_places)
+            .entry(uid)
+            .or_default()
+            .extend(places.iter().cloned());
+    }
+
+    fn note_gone_edges(
+        &mut self,
+        uid: FeatureUid,
+        found: &[crate::topo::EdgeName],
+        gone: &[crate::topo::EdgeName],
+    ) {
+        let before = self.gone_edges.get(&uid);
+        if gone.is_empty() && !before.is_some_and(|edges| found.iter().any(|e| edges.contains(e))) {
+            return;
+        }
+        let mut edges = before.cloned().unwrap_or_default();
+        for edge in found {
+            edges.remove(edge);
+        }
+        edges.extend(gone.iter().cloned());
+        if before == Some(&edges) {
+            return;
+        }
+        let known = Arc::make_mut(&mut self.gone_edges);
+        if edges.is_empty() {
+            known.remove(&uid);
+        } else {
+            known.insert(uid, edges);
+        }
     }
 }
 
@@ -1071,9 +1364,12 @@ impl<S: Clone> Recomputed<S> {
                 .collect(),
             bodies: self.bodies.clone(),
             owners: self.owners.clone(),
+            owned: self.owned.clone(),
             sketches: self.sketches.clone(),
             datums: self.datums.clone(),
             placements: self.placements.clone(),
+            as_built: self.as_built.clone(),
+            unposed: self.unposed.clone(),
             evaluated: Vec::new(),
             times: Vec::new(),
             restored: Vec::new(),
@@ -1086,6 +1382,7 @@ impl<S: Clone> Recomputed<S> {
             machined: self.machined.clone(),
             preview_tool: self.preview_tool.clone(),
             resume: None,
+            position_reads: self.position_reads.clone(),
         }
     }
 
@@ -1108,6 +1405,7 @@ impl<S: Clone> Recomputed<S> {
                 })
                 .collect(),
             owners: self.owners.clone(),
+            owned: self.owned.clone(),
             sketches: self.sketches.clone(),
             datums: self.datums.clone(),
             placements: self.placements.clone(),
@@ -1124,6 +1422,8 @@ impl<S: Clone> Recomputed<S> {
             changed_pieces: self.changed_pieces.clone(),
             gone_pieces: self.gone_pieces.clone(),
             machined: self.machined.clone(),
+            // Where the posed occurrences are built (mitcad#4340).
+            unposed: self.unposed.clone(),
             ..Self::default()
         }
     }
@@ -1134,8 +1434,8 @@ impl<S: Clone> Recomputed<S> {
 /// new IDs for an earlier definition, so geometry/placement reads alone
 /// are not a sufficient cache key.
 fn never_cached(def: &FeatureDef) -> bool {
-    matches!(def, FeatureDef::PatternAtPoints(p)
-        if matches!(p.objects, crate::features::PatternObjects::Components { .. }))
+    // Patterns and mirrors of components too (mitcad#3111).
+    crate::features::component_pattern::places_components(def)
 }
 
 impl<S> Cache<S> {
@@ -1244,12 +1544,16 @@ impl<S> Cache<S> {
 
     /// An empty cache with this one's budget, workers and counts, without
     /// its results or result store: a recompute with it evaluates every
-    /// feature again (Recompute All, mitcad#1982).
+    /// feature again (Recompute All, mitcad#1982). The edges features
+    /// found stay (mitcad#3673): no result, they say why an edge is gone.
     pub(crate) fn emptied(&self) -> Self {
         Self {
             budget: self.budget,
             stats: self.stats,
             workers: self.workers,
+            found_edges: Arc::clone(&self.found_edges),
+            gone_edges: Arc::clone(&self.gone_edges),
+            edge_places: Arc::clone(&self.edge_places),
             ..Self::default()
         }
     }
@@ -1329,14 +1633,28 @@ pub struct Recomputed<S> {
     /// The bodies at the marker, of every component, each in its
     /// component's coordinates.
     pub bodies: Arc<BodyState<S>>,
-    /// The component each body at the marker belongs to (F6).
+    /// The component each body at the marker belongs to (F6). Changed
+    /// only through [`Recomputed::own`] and [`Recomputed::disown`], which
+    /// keep `owned` with it.
     pub owners: BTreeMap<BodyUid, ComponentUid>,
+    /// `owners` by component (mitcad#3721): each component's bodies at
+    /// the marker, for [`crate::Document::component_bodies`], which went
+    /// through every body for each occurrence.
+    pub(crate) owned: BTreeMap<ComponentUid, BTreeSet<BodyUid>>,
     pub sketches: BTreeMap<FeatureUid, Versioned<Arc<SketchOutput>>>,
     /// The datums of construction features before the marker.
     pub datums: BTreeMap<FeatureUid, Versioned<Datum>>,
     /// Every occurrence's placement at the marker: its own transform, moved
     /// by the timeline features before the marker.
     pub placements: BTreeMap<OccurrenceUid, Transform>,
+    /// Where each occurrence a joint, constraint set or rigid group moved
+    /// was before the first of them moved it (mitcad#3494: where it is
+    /// built, shown while its Assembly Pose is off).
+    pub as_built: BTreeMap<OccurrenceUid, Transform>,
+    /// Where the posed occurrences are built (mitcad#4340): what the
+    /// features that build geometry read in place of the poses, so that a
+    /// pose changes no shape (`assembly_pose::Unposed`).
+    pub(crate) unposed: crate::assembly_pose::Unposed,
     /// Features evaluated by this recompute (cache misses), in order.
     pub evaluated: Vec<FeatureUid>,
     /// How long each of `evaluated` took (P10: which features make a
@@ -1372,6 +1690,12 @@ pub struct Recomputed<S> {
     /// (mitcad#2131): the document shows their pieces in place of the
     /// bodies they stand for.
     pub machined: crate::assembly_cut::Machined,
+    /// What the features of each saved Position's evaluation read, by the
+    /// Position's id (mitcad#5094, `recompute/positions.rs`): a parameter
+    /// edit keeps these results without going through the timeline also
+    /// where features see geometry in Positions, when none of those reads
+    /// changed either (`document/history_reuse.rs`).
+    pub(crate) position_reads: Arc<positions::PositionReads>,
 }
 
 /// Where a recompute ended, for one that goes on after its features
@@ -1394,9 +1718,12 @@ impl<S> Default for Recomputed<S> {
             results: Vec::new(),
             bodies: Arc::new(BTreeMap::new()),
             owners: BTreeMap::new(),
+            owned: BTreeMap::new(),
             sketches: BTreeMap::new(),
             datums: BTreeMap::new(),
             placements: BTreeMap::new(),
+            as_built: BTreeMap::new(),
+            unposed: crate::assembly_pose::Unposed::default(),
             evaluated: Vec::new(),
             times: Vec::new(),
             restored: Vec::new(),
@@ -1409,13 +1736,104 @@ impl<S> Default for Recomputed<S> {
             preview_tool: None,
             resume: None,
             machined: crate::assembly_cut::Machined::default(),
+            position_reads: Arc::default(),
         }
     }
 }
 
 impl<S> Recomputed<S> {
+    /// The parameters this recompute's driven dimensions and bound lengths
+    /// measured (mitcad#5094, `document/history_reuse.rs`): those that
+    /// differ from their reference parameters, and with a resume point
+    /// every one of them.
+    pub(crate) fn measured_params(&self) -> impl Iterator<Item = ParamId> + '_ {
+        self.measured.iter().map(|(id, _)| *id).chain(
+            self.resume
+                .iter()
+                .flat_map(|point| point.measured.iter().map(|(id, _)| *id)),
+        )
+    }
+
     pub fn result(&self, uid: FeatureUid) -> Option<&FeatureResult<S>> {
         self.results.iter().find(|r| r.uid == uid)
+    }
+
+    /// The bodies of a component at the marker, in the order of their uids
+    /// (mitcad#3721: through `owned`, not through every body).
+    pub fn bodies_of(&self, component: ComponentUid) -> Vec<BodyUid> {
+        self.owned
+            .get(&component)
+            .map(|bodies| bodies.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Gives `body` to `component`; the component it belonged to before,
+    /// if any.
+    fn own(&mut self, body: BodyUid, component: ComponentUid) -> Option<ComponentUid> {
+        let old = self.owners.insert(body, component);
+        if let Some(old) = old
+            && old != component
+            && let Some(bodies) = self.owned.get_mut(&old)
+        {
+            bodies.remove(&body);
+            if bodies.is_empty() {
+                self.owned.remove(&old);
+            }
+        }
+        self.owned.entry(component).or_default().insert(body);
+        old
+    }
+
+    /// Takes `body` from its component; that component, if any.
+    fn disown(&mut self, body: BodyUid) -> Option<ComponentUid> {
+        let old = self.owners.remove(&body)?;
+        if let Some(bodies) = self.owned.get_mut(&old) {
+            bodies.remove(&body);
+            if bodies.is_empty() {
+                self.owned.remove(&old);
+            }
+        }
+        Some(old)
+    }
+
+    /// Makes these results, those of a state with the assembly `before`,
+    /// the results of `assembly`, which evaluates as `before` does
+    /// (mitcad#3631: other names, another active component, empty
+    /// components made or deleted; the document checks it): the
+    /// occurrences no longer there lose their placements, the new ones are
+    /// where they are placed, as a recompute from the start would have
+    /// them, and when these results were made in `before` itself, a later
+    /// recompute goes on after their features ([`recompute_after`]) in the
+    /// new assembly.
+    pub(crate) fn take_alike_assembly(
+        &mut self,
+        before: &crate::assembly::Assembly,
+        assembly: &crate::assembly::Assembly,
+    ) {
+        self.placements
+            .retain(|uid, _| assembly.occurrence(*uid).is_some());
+        for occurrence in assembly.occurrences.iter().filter(|o| o.pattern.is_none()) {
+            self.placements
+                .entry(occurrence.uid)
+                .or_insert(occurrence.transform);
+        }
+        self.unposed.rebuild(&self.placements);
+        // (Results of an older assembly, which a command changed without a
+        // recompute in another way, keep it: a later recompute then goes
+        // through the timeline and checks each feature's reads.)
+        if let Some(point) = &mut self.resume
+            && point.assembly == *before
+        {
+            point.assembly = assembly.clone();
+        }
+    }
+
+    /// The number of features a recompute of `state` takes from these
+    /// results instead of going through them ([`recompute_after`]); None
+    /// when it goes through the timeline from the start (tests).
+    #[cfg(test)]
+    pub(crate) fn resumes_after(&self, state: &DocState) -> Option<usize> {
+        resume_point(self, state, None).map(|point| point.features.len())
     }
 }
 
@@ -1453,11 +1871,16 @@ pub(crate) fn recompute_after<K: Kernel>(
     before: Option<&Recomputed<K::Shape>>,
 ) -> Result<Recomputed<K::Shape>, Cancelled> {
     let total = state.marker.min(state.features.len());
+    // The saved Positions the features see geometry in, each evaluated as
+    // the design with its values (mitcad#3395); none and no work without
+    // such features.
+    let (positions, position_reads) = positions::evaluate(kernel, state, cache, monitor)?;
+    let positions = Arc::new(positions);
     // (A copy: the evaluations below borrow it while the cache changes.)
     let written_from = cache.written_from.clone();
     let resumed = match before {
         Some(before) if cache.preview.is_none() => {
-            resume_point(before, state).map(|point| (before, point))
+            resume_point(before, state, Some(positions.as_ref())).map(|point| (before, point))
         }
         _ => None,
     };
@@ -1477,6 +1900,9 @@ pub(crate) fn recompute_after<K: Kernel>(
                 unpacker: None,
                 pending: BTreeMap::new(),
                 planner: None,
+                found_edges: Arc::clone(&cache.found_edges),
+                edge_places: Arc::clone(&cache.edge_places),
+                positions: Arc::clone(&positions),
             }
         }
         None => {
@@ -1486,8 +1912,17 @@ pub(crate) fn recompute_after<K: Kernel>(
                 .occurrences
                 .iter()
                 .filter(|o| o.pattern.is_none())
-                .map(|o| (o.uid, o.transform))
+                // A posed occurrence starts where it is posed
+                // (mitcad#3494): the timeline's features and joints move
+                // it from there.
+                .map(|o| {
+                    let start = state.assembly.poses.start(o.uid);
+                    (o.uid, start.unwrap_or(o.transform))
+                })
                 .collect();
+            // Where the posed ones are built, which the features that
+            // build geometry read (mitcad#4340): a pose changes no shape.
+            let unposed = crate::assembly_pose::Unposed::start(&state.assembly, &placements);
             // The free parts of flexible occurrences where drags left
             // them (mitcad#2016).
             let joints = crate::joints::JointsState {
@@ -1497,6 +1932,7 @@ pub(crate) fn recompute_after<K: Kernel>(
             Walk {
                 done: Recomputed {
                     placements,
+                    unposed,
                     joints,
                     ..Recomputed::default()
                 },
@@ -1508,6 +1944,9 @@ pub(crate) fn recompute_after<K: Kernel>(
                 unpacker: None,
                 pending: BTreeMap::new(),
                 planner: None,
+                found_edges: Arc::clone(&cache.found_edges),
+                edge_places: Arc::clone(&cache.edge_places),
+                positions: Arc::clone(&positions),
             }
         }
     };
@@ -1581,6 +2020,9 @@ pub(crate) fn recompute_after<K: Kernel>(
         unpacker: _,
         pending: _,
         planner: _,
+        found_edges: _,
+        edge_places: _,
+        positions: _,
     } = walk;
     let all = match resumed {
         // The earlier result's bodies with those the features after it
@@ -1613,9 +2055,13 @@ pub(crate) fn recompute_after<K: Kernel>(
         }
     };
     done.bodies = Arc::new(all);
+    // What the Positions' evaluations read (mitcad#5094).
+    done.position_reads = Arc::new(position_reads);
     // The joints' frames and values where the occurrences are at the
     // marker.
     crate::joints::finish(&mut done.joints, &done.placements);
+    // The rows a later feature moved off warn on their sets (mitcad#3727).
+    moved_off::warn(state, &mut done);
     if let Some(monitor) = monitor {
         monitor.finish(total);
     }
@@ -1749,6 +2195,17 @@ struct Walk<'s, S> {
     /// Puts the bodies no later feature changes into the feed the cache
     /// was given (mitcad#881); None without one, and on a worker's copy.
     planner: Option<final_bodies::Planner<S>>,
+    /// The edges each feature found in the recomputes before, as the
+    /// cache held them when this one began (mitcad#3673): what the
+    /// features read ([`Env::found_edges`]).
+    found_edges: Arc<FoundEdges>,
+    /// Where each feature's edges were when their names last found them, as
+    /// the cache held them when this one began (mitcad#4547): what the
+    /// features read ([`Env::edge_places`]).
+    edge_places: Arc<EdgePlaces>,
+    /// The saved Positions the features see geometry in (mitcad#3395),
+    /// evaluated before the walk ([`Env::positions`]).
+    positions: Arc<PositionStates<S>>,
 }
 
 /// Where a feature's result came from, for the recompute's lists.
@@ -1816,8 +2273,12 @@ fn step<K: Kernel>(
         .unwrap_or_default();
     // The result from the cache or the result store; else the definition's
     // fingerprint, to evaluate it with.
+    // The open command's preview of the feature lists every component a
+    // saved explicit cut reaches (mitcad#4588).
+    let lists_targets = cache.preview == Some(entry.uid);
     let found = {
-        let env = walk.env(state, &own, run.written_from);
+        let mut env = walk.env(state, entry, &own, run.written_from);
+        env.lists_targets = lists_targets;
         match cache.lookup(entry, &env) {
             Some(output) => Ok((output, Came::Cache)),
             None => {
@@ -1856,12 +2317,16 @@ fn step<K: Kernel>(
     };
     // (An evaluation unpacks what it reads of bodies whose restored shapes
     // are still packed as it reads them, mitcad#886: `EvalContext::body`.)
-    let env = walk.env(state, &own, run.written_from);
+    let mut env = walk.env(state, entry, &own, run.written_from);
+    env.lists_targets = lists_targets;
     let (output, came) = match found {
         Ok(found) => found,
         Err(def_fp) => {
             if let Some(monitor) = monitor {
                 monitor.evaluating(&entry.name);
+                // Its time, where the monitor gives it one (mitcad#4929,
+                // `RecomputeMonitor::limit_evaluations`).
+                monitor.evaluating_feature(entry.uid);
             }
             // A worker's result where one evaluated the feature ahead
             // and what it read holds here (mitcad#842).
@@ -1888,6 +2353,9 @@ fn step<K: Kernel>(
                 && !out_of_memory
             {
                 monitor.evaluation_done()?;
+            }
+            if let Some(monitor) = monitor {
+                monitor.evaluated_feature(entry.uid);
             }
             // Nor is a failure for lack of memory: the feature may
             // build once memory is free again (mitcad#80).
@@ -1918,6 +2386,16 @@ fn step<K: Kernel>(
     if let Some(tool) = preview_tool {
         walk.done.preview_tool = tool;
     }
+    // The edges it found, for a later recompute's refusal of one of them
+    // that is gone (mitcad#3673).
+    if !output.found_edges.is_empty() {
+        cache.note_found_edges(entry.uid, &output.found_edges);
+    }
+    cache.note_gone_edges(entry.uid, &output.found_edges, &output.gone_edges);
+    // Where they were, for a later evaluation whose name ties (mitcad#4547).
+    if !output.edge_places.is_empty() {
+        cache.note_edge_places(entry.uid, &output.edge_places);
+    }
     // The bodies whose shapes the evaluation unpacked hold them from here
     // on (mitcad#886); the others stay packed.
     if matches!(came, Came::Evaluated(_)) && !walk.pending.is_empty() {
@@ -1946,15 +2424,30 @@ fn step<K: Kernel>(
             &walk.pending,
         );
     }
+    // A failure where the monitor wants the feature built stops the
+    // recompute (mitcad#4795, `RecomputeMonitor::stop_at_failure_of`).
+    if let Some(monitor) = monitor
+        && walk
+            .done
+            .results
+            .last()
+            .is_some_and(|r| r.uid == entry.uid && matches!(r.status, FeatureStatus::Failed(_)))
+    {
+        monitor.feature_failed(entry.uid)?;
+    }
     Ok(())
 }
 
 impl<'s, S> Walk<'s, S> {
     /// What the feature evaluated next reads: `own`, its component's
     /// bodies, and what the timeline before it made.
+    /// What the feature `entry` evaluates in: the occurrences where they
+    /// are built, or where they are posed for a feature that places
+    /// occurrences (mitcad#4340, `assembly_pose::reads_pose`).
     fn env<'a>(
         &'a self,
         state: &'a DocState,
+        entry: &FeatureEntry,
         own: &'a BodyState<S>,
         written_from: &'a [(Brep, S)],
     ) -> Env<'a, S> {
@@ -1972,7 +2465,10 @@ impl<'s, S> Walk<'s, S> {
             index: &state.feature_index,
             history: &self.done.results,
             components: &self.components,
-            placements: &self.done.placements,
+            placements: self
+                .done
+                .unposed
+                .placements(&entry.def, &self.done.placements),
             flexed: &self.done.joints.flexed,
             written_from,
             join_tolerance: state.join_tolerance,
@@ -1983,7 +2479,15 @@ impl<'s, S> Walk<'s, S> {
             body_attributes: &state.body_attributes,
             layer_height: state.design_layer_height(),
             gravity: state.gravity.as_ref().map(|g| g.direction),
+            print_volume: state.design_print_volume(),
             machined: &self.done.machined,
+            tables: &state.tables,
+            conditions: &state.bindings.suppressed_when,
+            found_edges: &self.found_edges,
+            edge_places: &self.edge_places,
+            positions: &self.positions,
+            body_names: &state.body_names,
+            lists_targets: false,
         }
     }
 }
@@ -2002,6 +2506,9 @@ impl<'s, S: Clone + Send + Sync> Walk<'s, S> {
             unpacker: None,
             pending: BTreeMap::new(),
             planner: None,
+            found_edges: Arc::clone(&self.found_edges),
+            edge_places: Arc::clone(&self.edge_places),
+            positions: Arc::clone(&self.positions),
         }
     }
 
@@ -2084,11 +2591,29 @@ impl<'s, S: Clone + Send + Sync> Walk<'s, S> {
         // not key on: they are applied here.
         // A move takes the occurrences rigid groups join to the moved one
         // along (mitcad#55).
-        let placements = if done.joints.groups.is_empty() {
+        let placements = if done.joints.groups.is_empty() && done.joints.level_groups.is_empty() {
             output.placements.clone()
         } else {
-            crate::joints::with_groups(&done.joints.groups, entry.component, &output.placements)
+            crate::joints::with_groups(
+                &done.joints.groups,
+                &done.joints.level_groups,
+                entry.component,
+                &output.placements,
+            )
         };
+        // Where the members of rigid groups across levels are before a
+        // Move: it carries those it leaves along (mitcad#4036).
+        let levels_before = (matches!(entry.def, FeatureDef::MoveOccurrence(_))
+            && !done.joints.level_groups.is_empty())
+        .then(|| crate::joints::level_members_at(&done.joints, &done.placements));
+        // Where the occurrences are before a joint, a constraint set or a
+        // rigid group places them (mitcad#3494): the first such placement
+        // of each is where it is built.
+        let joint_family = crate::joints::applies(&entry.def);
+        let before_joints = joint_family.then(|| done.placements.clone());
+        // Where the occurrences are before the feature, while one is posed:
+        // where the posed ones are built follows its Moves (mitcad#4340).
+        let before_unposed = (!done.unposed.is_empty()).then(|| done.placements.clone());
         if status.is_ok()
             && let Err(message) = place(state, entry, &placements, &mut done.placements)
         {
@@ -2099,11 +2624,35 @@ impl<'s, S: Clone + Send + Sync> Walk<'s, S> {
         if status.is_ok() && matches!(entry.def, FeatureDef::MoveOccurrence(_)) {
             crate::joints::move_free_parts(assembly, &mut done.joints, &placements);
         }
+        if status.is_ok()
+            && let Some(before) = &levels_before
+            && let Err(message) = crate::joints::carry_levels(
+                assembly,
+                &mut done.joints,
+                &mut done.placements,
+                before,
+            )
+        {
+            status = FeatureStatus::failed(message);
+        }
+        // The constraint rows it moves a side of are checked where it
+        // leaves the occurrences (mitcad#3727); joints and constraint sets
+        // solve the rows in effect with their own.
+        if status.is_ok() && !joint_family && !placements.is_empty() {
+            moved_off::check(entry.uid, &placements, done);
+        }
         // Joints and rigid groups (mitcad#55) read the placements and the
         // other components' bodies at this point: applied here too.
         let mut applied_warnings = None;
         if status.is_ok() && crate::joints::applies(&entry.def) {
-            match crate::joints::apply(kernel, state, entry, &self.components, done) {
+            match crate::joints::apply(
+                kernel,
+                state,
+                entry,
+                &self.components,
+                output.pocket_joint,
+                done,
+            ) {
                 Ok(warnings) if !warnings.is_empty() => {
                     let mut all = output.warnings.clone();
                     for warning in warnings {
@@ -2117,7 +2666,21 @@ impl<'s, S: Clone + Send + Sync> Walk<'s, S> {
                 Err(message) => status = FeatureStatus::failed(message),
             }
         }
-        if status.is_ok() || output.placements.is_empty() {
+        if let Some(before) = before_joints {
+            for (uid, at) in &done.placements {
+                if let Some(was) = before.get(uid)
+                    && was != at
+                    && !done.as_built.contains_key(uid)
+                {
+                    done.as_built.insert(*uid, *was);
+                }
+            }
+        }
+        if let Some(before) = before_unposed {
+            done.unposed.follow(&before, &placements, &done.placements);
+        }
+        let mut left_sheet_list: Vec<String> = Vec::new();
+        if status.is_ok() || (output.placements.is_empty() && output.pocket_joint.is_none()) {
             if status.is_ok()
                 && let Some(rules) = &output.sheet_rules
             {
@@ -2155,6 +2718,16 @@ impl<'s, S: Clone + Send + Sync> Walk<'s, S> {
                     ChangeHead::Set(uid, version) => {
                         self.touched.push(uid);
                         let target = output.owners.get(&uid).copied().unwrap_or(target);
+                        // A Panelize's sheet part this feature takes out
+                        // of the sheet list says so (mitcad#3337).
+                        let was_part = done.sheets.get(&uid).is_some_and(|s| {
+                            crate::features::panelize::is_panel_sheet(&s.value, &|f| {
+                                matches!(
+                                    state.entry(f).map(|e| &e.def),
+                                    Some(crate::features::FeatureDef::Panelize(_))
+                                )
+                            })
+                        });
                         crate::sheet::publish(
                             &mut done.sheets,
                             uid,
@@ -2163,7 +2736,15 @@ impl<'s, S: Clone + Send + Sync> Walk<'s, S> {
                             entry.uid,
                             output.sheets.get(&uid),
                         );
-                        if let Some(old) = done.owners.insert(uid, target)
+                        if was_part
+                            && let Some(warning) = crate::features::panelize::left_sheet_list(
+                                uid,
+                                done.sheets.get(&uid).map(|s| &s.value),
+                            )
+                        {
+                            left_sheet_list.push(warning);
+                        }
+                        if let Some(old) = done.own(uid, target)
                             && old != target
                             && let Some(bodies) = self.components.get_mut(&old)
                         {
@@ -2192,7 +2773,7 @@ impl<'s, S: Clone + Send + Sync> Walk<'s, S> {
                         self.touched.push(uid);
                         self.pending.remove(&uid);
                         done.sheets.remove(&uid);
-                        if let Some(old) = done.owners.remove(&uid)
+                        if let Some(old) = done.disown(uid)
                             && let Some(bodies) = self.components.get_mut(&old)
                         {
                             Arc::make_mut(bodies).remove(&uid);
@@ -2217,6 +2798,15 @@ impl<'s, S: Clone + Send + Sync> Walk<'s, S> {
                 &error.message,
             );
         }
+        if status.is_ok() && !left_sheet_list.is_empty() {
+            let mut all = applied_warnings.unwrap_or_else(|| output.warnings.clone());
+            for warning in left_sheet_list {
+                if !all.contains(&warning) {
+                    all.push(warning);
+                }
+            }
+            applied_warnings = Some(all);
+        }
         done.results.push(FeatureResult {
             uid: entry.uid,
             status,
@@ -2235,7 +2825,17 @@ impl<'s, S: Clone + Send + Sync> Walk<'s, S> {
 /// pieces of their splits. A recompute from the start then finds each of
 /// their results in the cache (their reads match, by induction over the
 /// timeline) and does with them what the earlier recompute did.
-fn resume_point<'b, S>(before: &'b Recomputed<S>, state: &DocState) -> Option<&'b ResumePoint<S>> {
+///
+/// `positions` are the saved Positions as this recompute evaluated them
+/// (mitcad#5094): a read in a Position holds when the Position still
+/// places and builds what the read saw there, so that a design with
+/// Positions goes on after its features too. None: such a read does not
+/// hold.
+fn resume_point<'b, S>(
+    before: &'b Recomputed<S>,
+    state: &DocState,
+    positions: Option<&PositionStates<S>>,
+) -> Option<&'b ResumePoint<S>> {
     let point = before.resume.as_ref()?;
     let count = point.features.len();
     if before.results.len() != count || state.features.len() < count || state.marker < count {
@@ -2257,42 +2857,111 @@ fn resume_point<'b, S>(before: &'b Recomputed<S>, state: &DocState) -> Option<&'
     {
         return None;
     }
-    let reads_hold = before
+    reads_hold(before, state, positions).then_some(point)
+}
+
+/// Whether every read of the features `before` evaluated still holds in
+/// `state`, judged from the state alone (see [`resume_point`]): the
+/// parameters they read, the join tolerance, the library sources, the
+/// pieces of their splits, the print settings, the gravity, the flange
+/// walls and corner reliefs that later features may name, the tables and
+/// the suppression conditions. What earlier features made and the
+/// assembly are taken as the same: the caller compares them. A read in a
+/// saved Position holds against `positions` (mitcad#5094), never without
+/// them.
+pub(crate) fn reads_hold<S>(
+    before: &Recomputed<S>,
+    state: &DocState,
+    positions: Option<&PositionStates<S>>,
+) -> bool {
+    before
         .results
         .iter()
         .filter_map(|r| r.output.as_ref())
         .flat_map(|output| &output.reads)
-        .all(|read| match read {
-            Read::Param(id, bits) => params.read_bits(*id) == *bits,
-            Read::JoinTolerance(bits) => state.join_tolerance.map(f64::to_bits) == *bits,
-            Read::Source(id, version) => state.library_sources.version(*id) == *version,
-            Read::Pieces(uid, fits) => fits.contains(&crate::features::pieces::fingerprint(
-                state.split_pieces.get(uid),
-            )),
-            Read::PrintBed(uid, face) => {
-                print_bed_of(&state.body_attributes, *uid) == face.as_ref()
-            }
-            Read::PrintLayer(bits) => state.design_layer_height().map(f64::to_bits) == *bits,
-            Read::Gravity(bits) => gravity_bits(state) == *bits,
-            // A flange appended after the features may name a profile on a
-            // flange-wall plane among them (mitcad#1776).
-            Read::WallFlange(plane, key) => {
-                crate::sheet::folded::wall_flange_key(
-                    &state.features,
-                    &state.feature_index,
-                    params,
-                    *plane,
-                ) == *key
-            }
-            // A Corner Relief appended after the features may name a
-            // flange's corner among them (mitcad#2342).
-            Read::CornerReliefs(flange, key) => {
-                crate::sheet::folded::corner_reliefs_key(&state.features, *flange) == *key
-            }
-            // What earlier features made and the assembly: the same.
-            _ => true,
-        });
-    reads_hold.then_some(point)
+        .all(|read| read_holds(read, state, positions))
+}
+
+/// Whether one read holds in `state` as [`reads_hold`] judges it.
+pub(crate) fn read_holds<S>(
+    read: &Read,
+    state: &DocState,
+    positions: Option<&PositionStates<S>>,
+) -> bool {
+    let params = &state.parameters;
+    match read {
+        Read::Param(id, bits) => params.read_bits(*id) == *bits,
+        Read::JoinTolerance(bits) => state.join_tolerance.map(f64::to_bits) == *bits,
+        Read::Source(id, version) => state.library_sources.version(*id) == *version,
+        Read::Pieces(uid, fits) => fits.contains(&crate::features::pieces::fingerprint(
+            state.split_pieces.get(uid),
+        )),
+        Read::PrintBed(uid, face) => print_bed_of(&state.body_attributes, *uid) == *face,
+        Read::PrintLayer(bits) => state.design_layer_height().map(f64::to_bits) == *bits,
+        Read::Gravity(bits) => gravity_bits(state) == *bits,
+        Read::PrintVolume(bits) => print_volume_bits(state) == *bits,
+        // A flange appended after the features may name a profile on a
+        // flange-wall plane among them (mitcad#1776).
+        Read::WallFlange(plane, key) => {
+            crate::sheet::folded::wall_flange_key(
+                &state.features,
+                &state.feature_index,
+                params,
+                *plane,
+            ) == *key
+        }
+        // A Corner Relief appended after the features may name a
+        // flange's corner among them (mitcad#2342).
+        Read::CornerReliefs(flange, key) => {
+            crate::sheet::folded::corner_reliefs_key(&state.features, *flange) == *key
+        }
+        // A table's cells (a table pattern's rows, mitcad#2691).
+        Read::Table(name, key) => crate::tables::fingerprint(state.tables.get(name)) == *key,
+        // A feature's suppression condition (a table pattern's rows,
+        // mitcad#2691).
+        Read::Condition(uid, key) => {
+            condition_key(state.bindings.suppressed_when.get(uid).map(String::as_str)) == *key
+        }
+        // A saved Position (mitcad#3395), evaluated with the state
+        // before the features are gone through: what the read saw
+        // there, where it is now (mitcad#5094).
+        Read::InPosition(id, read) => match positions.and_then(|p| p.get(id)) {
+            Some(Ok(position)) => holds_in_position(read, position),
+            _ => false,
+        },
+        Read::PositionProblem(id, key) => {
+            positions.is_some_and(|p| position_problem_key(p, *id) == *key)
+        }
+        // What earlier features made and the assembly: the same.
+        _ => true,
+    }
+}
+
+/// Whether a read a feature made in a saved Position (the placements,
+/// placements inside flexible occurrences and bodies of other components
+/// that `EvalContext::linked` reads there) holds in the Position as it is
+/// evaluated now. Any other read does not.
+fn holds_in_position<S>(read: &Read, position: &PositionState<S>) -> bool {
+    match read {
+        Read::Placement(uid, bits) => position.placements.get(uid).map(placement_bits) == *bits,
+        Read::Flexed(key, bits) => position.flexed.get(key).map(placement_bits) == *bits,
+        Read::BodyIn(component, uid, version) => {
+            position
+                .components
+                .get(component)
+                .and_then(|bodies| bodies.get(uid))
+                .map(|b| b.version)
+                == *version
+        }
+        Read::BodiesIn(component, bodies) => position
+            .components
+            .get(component)
+            .into_iter()
+            .flat_map(|b| b.iter())
+            .map(|(uid, b)| (*uid, b.version))
+            .eq(bodies.iter().copied()),
+        _ => false,
+    }
 }
 
 /// Keeps the pieces of splits up to date after a feature that succeeded
@@ -2421,6 +3090,30 @@ pub(crate) fn place(
     Ok(())
 }
 
+/// Whether `MITCAD_LOG_TIMING` (not `0`) asks for a line on standard error
+/// per evaluated feature (mitcad#2444), as the application's timing lines.
+fn log_timing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("MITCAD_LOG_TIMING").is_some_and(|v| v != "0" && !v.is_empty())
+    })
+}
+
+/// One whole line on standard error, written at once (mitcad#2673).
+/// `eprintln!` writes its pieces one by one (standard error is not
+/// buffered), so a line the application wrote from another thread at the
+/// same time (a drag proxy's, while a preview evaluated here) landed in the
+/// middle of this one, and both lines were broken in the log. (A log, as
+/// `eprintln!`: the translations' message scan passes its text by.)
+macro_rules! stderr_line {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let mut text = format!($($arg)*);
+        text.push('\n');
+        let _ = std::io::stderr().lock().write_all(text.as_bytes());
+    }};
+}
+
 fn evaluate<K: Kernel>(
     kernel: &K,
     entry: &FeatureEntry,
@@ -2429,17 +3122,32 @@ fn evaluate<K: Kernel>(
 ) -> Arc<Output<K::Shape>> {
     let params = env.params;
     let start = Instant::now();
+    if log_timing() {
+        stderr_line!("Timing evaluate {} {}: started", entry.uid, entry.name);
+    }
     let mut ctx = EvalContext::new(kernel, entry.uid, env);
     crate::sheet::footprint(&entry.def, &mut ctx);
     let mut result = entry.def.evaluator::<K>().evaluate(&mut ctx);
     if let Ok(produced) = &mut result {
-        crate::sheet::adapt(&mut ctx, produced);
+        crate::sheet::adapt(&mut ctx, &entry.def, produced);
         crate::sheet::complete_changes(&ctx, produced);
     }
     // (Not the restored shapes it unpacked as it read them, mitcad#886.)
     let time = start.elapsed().saturating_sub(ctx.unpack_time);
+    // Where a recompute's or a preview's time goes, by feature
+    // (mitcad#2444), with MITCAD_LOG_TIMING.
+    if log_timing() {
+        stderr_line!(
+            "Timing evaluate {} {}: {:.2} ms",
+            entry.uid,
+            entry.name,
+            time.as_secs_f64() * 1e3
+        );
+    }
     // (Records the memory of pieces as read, mitcad#408.)
     let (split_pieces, changed_pieces) = ctx.finish_pieces();
+    // The bodies its pieces of bodies were made from (mitcad#3103).
+    let piece_sources = std::mem::take(&mut ctx.pieces.made_from);
     let reads = std::mem::take(&mut ctx.reads);
     let warnings = std::mem::take(&mut ctx.warnings);
     let infos = std::mem::take(&mut ctx.infos);
@@ -2453,6 +3161,29 @@ fn evaluate<K: Kernel>(
     // A Flex item's nodes and route, also of one whose solid failed
     // (mitcad#1713).
     let flex = ctx.flex.take().map(Arc::new);
+    // A Split Body's pieces before it kept some, also of one that kept
+    // none (mitcad#2504).
+    let piece_choices = std::mem::take(&mut ctx.piece_choices);
+    // A Midsurface's patches (mitcad#2643).
+    let midsurface = std::mem::take(&mut ctx.midsurface);
+    let element_points = std::mem::take(&mut ctx.element_points);
+    // What a pattern with a Boundary or increments made (mitcad#5454).
+    let copy_steps = ctx.copy_steps.take();
+    // A path pattern's run, also of one whose copies failed (mitcad#3419).
+    let path_run = ctx.path_run.take();
+    // A flange's sizes, also of one that failed (mitcad#3717).
+    let flange_sizes = ctx.flange_sizes.take();
+    // The corners a fillet or chamfer sets back, also of one that failed
+    // (mitcad#3952).
+    let setback_corners = ctx.setback_corners.take();
+    // A Kerf Cuts feature's layout, also of one whose cut failed
+    // (mitcad/Mitcad#964).
+    let kerf_cuts = ctx.kerf_cuts.take().map(Arc::new);
+    // The edges it found by their names, also of one that failed later
+    // (mitcad#3673).
+    let found_edges = std::mem::take(&mut ctx.found_edges);
+    // Where they were (mitcad#4547).
+    let edge_places = std::mem::take(&mut ctx.edge_places);
     let version = output_version(entry.uid, def_fp, &reads, params);
     let output = match result {
         Ok(produced) => Output {
@@ -2503,6 +3234,7 @@ fn evaluate<K: Kernel>(
                 value: datum,
             }),
             placements: produced.placements,
+            pocket_joint: produced.pocket_joint,
             mounts: (!produced.mounts.is_empty()).then(|| std::sync::Arc::new(produced.mounts)),
             end_tilts: produced.end_tilts,
             measured: produced.measured,
@@ -2516,6 +3248,26 @@ fn evaluate<K: Kernel>(
             flex,
             drawn: produced.drawn,
             machined: produced.machined,
+            piece_choices,
+            midsurface,
+            element_points,
+            copy_steps,
+            path_run,
+            flange_sizes,
+            setback_corners,
+            made_from: {
+                let mut made_from = piece_sources;
+                made_from.extend(produced.made_from);
+                made_from
+            },
+            kerf_cuts,
+            router: produced.router.map(Arc::new),
+            found_edges,
+            gone_edges: Vec::new(),
+            edge_places,
+            path_limits: produced.path_limits,
+            curve_equations: produced.curve_equations,
+            unmirrored: produced.unmirrored,
         },
         Err(message) => Output {
             sheet_rules: None,
@@ -2547,6 +3299,7 @@ fn evaluate<K: Kernel>(
             tool: None,
             datum: None,
             placements: Vec::new(),
+            pocket_joint: None,
             mounts: None,
             end_tilts: [None; 2],
             measured: Vec::new(),
@@ -2561,6 +3314,27 @@ fn evaluate<K: Kernel>(
             flex,
             drawn: None,
             machined: Vec::new(),
+            // The pieces it found, none of which it could keep (mitcad#2504).
+            piece_choices,
+            midsurface: Vec::new(),
+            element_points: Vec::new(),
+            copy_steps: None,
+            // Where the run was (mitcad#3419).
+            path_run,
+            // Where its bend was placed (mitcad#3717).
+            flange_sizes,
+            // The corners it sets back (mitcad#3952).
+            setback_corners,
+            made_from: BTreeMap::new(),
+            kerf_cuts,
+            router: None,
+            // Those before the edge or the step that failed (mitcad#3673).
+            found_edges,
+            gone_edges: ctx.gone_edges,
+            edge_places,
+            path_limits: None,
+            curve_equations: None,
+            unmirrored: Vec::new(),
         },
     };
     Arc::new(output)

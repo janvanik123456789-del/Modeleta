@@ -463,7 +463,8 @@ impl<'b, 'a> Builder<'b, 'a> {
                     cage: None,
                     material: None,
                     appearance: None,
-                    face_appearances: Default::default(),
+                    face_appearances: std::collections::BTreeMap::new(),
+                    source: None,
                 }]);
                 if let Op::With(o, participants) = &op {
                     def.operation = match *o {
@@ -566,9 +567,14 @@ impl<'b, 'a> Builder<'b, 'a> {
     /// Each target combined with the tools (kept until the last).
     fn combine(&mut self, op: &str, targets: &[BodyUid], tools: &[BodyUid]) -> Result<(), String> {
         for (i, target) in targets.iter().enumerate() {
-            let def = json!({"type": "combine", "target": target.to_string(),
+            let mut def = json!({"type": "combine", "target": target.to_string(),
                 "tools": tools.iter().map(ToString::to_string).collect::<Vec<_>>(),
                 "operation": op, "keep_tools": i + 1 < targets.len()});
+            // The file's union is one shape, its pieces apart in it
+            // (mitcad#2986).
+            if op == "join" {
+                def["one_body"] = json!(true);
+            }
             let name = format!("{} {op}", self.label);
             self.add(def, &name)?;
         }

@@ -113,8 +113,9 @@ fn run_steps<K: Kernel>(
     })?;
     let count = steps.len();
     let mut results = Vec::new();
+    let mut kept = super::script::Kept::new();
     for (i, step) in steps.into_iter().enumerate() {
-        let outcome = match super::script::run_step(doc, step) {
+        let outcome = match super::script::run_step(doc, step, &mut kept) {
             Ok(_) if doc.undo_depth() < depth => Err(ApiError(
                 "it undoes a change made before the script".to_owned(),
             )),
@@ -271,8 +272,30 @@ pub fn export_script<K: Kernel>(
         exported.len()
     )}));
     let length = params.context().default_length_unit;
-    if length.symbol() != "mm" {
-        script.push(json!({"cmd": "set_units", "length": length.symbol()}));
+    // With the decimal places of sketch lengths the units have of their own
+    // (mitcad#3401).
+    let decimals = doc.saved_sketch_length_decimals();
+    // With the trailing zeros and the angles' places when not as before
+    // (mitcad#3618).
+    let mut units = json!({"cmd": "set_units", "length": length.symbol()});
+    if !decimals.is_empty() {
+        units["sketch_length_decimals"] = json!(decimals);
+    }
+    if doc.sketch_length_trim() {
+        units["sketch_length_trim"] = json!(true);
+    }
+    if doc.sketch_angle_decimals() != 4 {
+        units["sketch_angle_decimals"] = json!(doc.sketch_angle_decimals());
+    }
+    if doc.sketch_angle_trim() {
+        units["sketch_angle_trim"] = json!(true);
+    }
+    if units.as_object().is_some_and(|fields| fields.len() > 2) || length.symbol() != "mm" {
+        script.push(units);
+    }
+    // How the design shows lengths (mitcad#3252), when not as decimals.
+    if !doc.length_display().is_decimal() {
+        script.push(json!({"cmd": "set_length_display", "display": doc.length_display().name()}));
     }
     if assembly.root_name != ROOT_NAME {
         script.push(json!({"cmd": "rename_component", "component": "C0",
@@ -382,12 +405,20 @@ pub fn export_script<K: Kernel>(
     let active = placing.active;
     add_ready_parameters(doc, &mut pending, &mut defined, &mut script);
     // What is left uses parameters of features the script does not add.
-    for p in pending {
+    for p in &pending {
         omitted.push(format!(
             "the parameter {}: it uses parameters of features the script does not add",
             p.name()
         ));
     }
+    // The form's conditions and formulas and the groups' form properties
+    // (mitcad#2691), with every parameter the script added there.
+    let added: HashSet<ParamId> = params
+        .iter()
+        .filter(|p| params.owner(p.id()).is_none() && defined.contains(&p.id()))
+        .map(Parameter::id)
+        .collect();
+    form_steps(doc, &added, &mut script);
 
     let kept: HashSet<FeatureUid> = exported.iter().map(|i| features[*i].uid).collect();
     for group in &state.groups {
@@ -409,6 +440,12 @@ pub fn export_script<K: Kernel>(
     for (uid, size) in &state.datum_display_sizes {
         if kept.contains(uid) {
             script.push(json!({"cmd": "set_datum_display_size", "uid": uid, "size": size}));
+        }
+    }
+    // Keep Screen Size (mitcad#4634).
+    for uid in &state.datum_screen_sizes {
+        if kept.contains(uid) {
+            script.push(json!({"cmd": "set_datum_screen_size", "uid": uid, "on": true}));
         }
     }
     for o in &assembly.occurrences {
@@ -436,6 +473,32 @@ pub fn export_script<K: Kernel>(
                 json!({"cmd": "set_policy", "component": component.to_string(),
                                "policy": policy}),
             );
+        }
+    }
+    // The colors chosen for components (mitcad#3134).
+    for c in &assembly.components {
+        if let Some(color) = c.color
+            && placing.made.contains(&c.uid)
+        {
+            script.push(json!({"cmd": "set_component_color",
+                               "component": c.uid.to_string(), "color": color}));
+        }
+    }
+    // Names given by text formulas (mitcad#3861), once every parameter they
+    // may read is there.
+    let formulas = doc.name_formulas();
+    for (uid, formula) in &formulas.components {
+        if uid.is_root() || placing.made.contains(uid) {
+            script.push(
+                json!({"cmd": "rename_component", "component": uid.to_string(),
+                               "formula": formula}),
+            );
+        }
+    }
+    for (uid, formula) in &formulas.bodies {
+        if kept.contains(&uid.feature) {
+            script.push(json!({"cmd": "rename_body", "uid": uid.to_string(),
+                               "formula": formula}));
         }
     }
     if assembly.active != active {
@@ -520,7 +583,132 @@ fn add_parameter_step<K: Kernel>(doc: &Document<K>, p: &Parameter) -> Value {
         step["group"] = json!(group);
     }
     add_limits(&mut step, p);
+    // Published and the form properties that use no other parameter
+    // (mitcad#2691); its condition and formula come after every parameter
+    // ([`form_steps`]).
+    if let Some(form) = doc.parameter_form(p.name()) {
+        if let Some(published) = form.published {
+            step["published"] = json!(published);
+        }
+        for (key, text) in [("label", &form.label), ("help", &form.help)] {
+            if !text.is_empty() {
+                step[key] = json!(text);
+            }
+        }
+        if let Some(widget) = form.widget {
+            step["widget"] = json!(widget.as_str());
+        }
+        if !form.value_labels.is_empty() {
+            step["value_labels"] = json!(form.value_labels);
+        }
+        if !form.value_pictures.is_empty() {
+            step["value_pictures"] = json!(form.value_pictures);
+        }
+        if form.per_occurrence {
+            step["per_occurrence"] = json!(true);
+        }
+    }
     step
+}
+
+/// The form's conditions and formulas of the user parameters, and the
+/// groups' form properties and orders (mitcad#2691), once every parameter
+/// is there: `set_parameter` (with its expression when it overrides its
+/// formula), `set_parameter_group_properties` and
+/// `order_parameter_group`. `added` are the parameters the script added.
+fn form_steps<K: Kernel>(doc: &Document<K>, added: &HashSet<ParamId>, script: &mut Vec<Value>) {
+    use mitcad_model::parameter_forms::is_by_formula;
+    use mitcad_model::parameter_groups::{ParameterGroups, group_name};
+    let params = doc.parameters();
+    for p in params.iter().filter(|p| added.contains(&p.id())) {
+        let Some(form) = doc.parameter_form(p.name()) else {
+            continue;
+        };
+        if form.visible_when.is_empty() && form.formula.is_empty() {
+            continue;
+        }
+        let mut step = json!({"cmd": "set_parameter", "name": p.name()});
+        if !form.visible_when.is_empty() {
+            step["visible_when"] = json!(form.visible_when);
+        }
+        if !form.formula.is_empty() {
+            step["formula"] = json!(form.formula);
+            if !is_by_formula(p.expression(), &form.formula) {
+                step["expression"] = json!(p.expression());
+            }
+        }
+        script.push(step);
+    }
+    let groups = doc.parameter_groups();
+    // The groups as the script's add_parameter steps make them.
+    let made: Vec<&str> = script
+        .iter()
+        .filter(|step| step["cmd"] == "add_parameter")
+        .filter_map(|step| step["group"].as_str())
+        .collect();
+    let replayed = ParameterGroups::from_paths(made).unwrap_or_default();
+    let parents = std::iter::once("").chain(groups.paths().iter().map(String::as_str));
+    let mut steps = Vec::new();
+    for parent in parents {
+        if !parent.is_empty() && !replayed.contains(parent) {
+            continue;
+        }
+        let wanted: Vec<&str> = groups
+            .subgroups(parent)
+            .into_iter()
+            .filter(|path| replayed.contains(path))
+            .collect();
+        let made: Vec<&str> = replayed
+            .subgroups(parent)
+            .into_iter()
+            .filter(|path| wanted.contains(path))
+            .collect();
+        if wanted.len() > 1 && wanted != made {
+            let names: Vec<&str> = wanted.iter().map(|path| group_name(path)).collect();
+            steps.push(json!({"cmd": "order_parameter_group", "group": parent,
+                              "subgroups": names}));
+        }
+    }
+    for (path, g) in groups.all_properties() {
+        if !path.is_empty() && !replayed.contains(path) {
+            continue;
+        }
+        let order: Vec<String> = g
+            .order
+            .iter()
+            .filter(|id| added.contains(id))
+            .map(|id| params.name(*id))
+            .collect();
+        if path.is_empty() {
+            if !order.is_empty() {
+                steps.push(json!({"cmd": "order_parameter_group", "group": "",
+                                  "parameters": order}));
+            }
+            continue;
+        }
+        let mut step = json!({"cmd": "set_parameter_group_properties", "group": path});
+        for (key, text) in [
+            ("label", &g.label),
+            ("help", &g.help),
+            ("icon", &g.icon),
+            ("visible_when", &g.visible_when),
+        ] {
+            if !text.is_empty() {
+                step[key] = json!(text);
+            }
+        }
+        if g.collapsed {
+            step["collapsed"] = json!(true);
+        }
+        if let Some(published) = g.published {
+            step["published"] = json!(published);
+        }
+        if !order.is_empty() {
+            step["order"] = json!(order);
+        }
+        steps.push(step);
+    }
+    script.extend(steps);
 }
 
 /// A parameter's limits on an `add_parameter` or `set_parameter` step.
@@ -543,6 +731,10 @@ fn add_limits(step: &mut Value, p: &Parameter) {
     }
     if let Some(values) = &limits.values {
         step["values"] = json!(values);
+    }
+    // Its type, when set (mitcad#2691).
+    if let Some(value_type) = limits.value_type {
+        step["type"] = json!(value_type.as_str());
     }
 }
 
@@ -643,10 +835,8 @@ fn export_feature<K: Kernel>(
         let p = params.get(id).expect("listed");
         let mut step = json!({"cmd": "set_parameter", "name": p.name()});
         let mut any = false;
-        if doc.is_favorite_parameter(p.name()) {
-            step["favorite"] = json!(true);
-            any = true;
-        }
+        // A feature's own parameter is not published (mitcad#2691): only a
+        // star of an older file, which a command cannot set again.
         if !p.limits().is_none() && p.kind() != ParamKind::Reference {
             add_limits(&mut step, p);
             any = true;

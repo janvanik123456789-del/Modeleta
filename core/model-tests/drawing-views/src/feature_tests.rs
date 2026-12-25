@@ -963,6 +963,21 @@ fn files_without_the_new_fields_read_as_before() {
 
 /// The sheet's pen a drawn line of this width and pattern is drawn with
 /// (mitcad#1447): the five pens of before by their names.
+/// The entity of a sheet's item `id` in its paper space, as a saved design
+/// file of one file keeps it (mitcad#4734): an item's id is its entity's
+/// handle.
+fn paper_entity(file: &Value, sheet: usize, id: u64) -> Value {
+    let drawing = &file["drawings"][0];
+    let key = drawing["sheets"][sheet]["paper"].as_str().unwrap();
+    let chunks = drawing["drafting"]["papers"][key].as_array().unwrap();
+    chunks
+        .iter()
+        .flat_map(|chunk| chunk["entities"].as_array().unwrap().iter())
+        .find(|e| u64::from_str_radix(e["handle"].as_str().unwrap(), 16).unwrap() == id)
+        .unwrap_or_else(|| panic!("no entity {id} in {key}"))
+        .clone()
+}
+
 fn sheet_pen(width: &str, pattern: &str) -> String {
     match (width, pattern) {
         (w, "continuous") => w.to_owned(),
@@ -1147,7 +1162,7 @@ fn a_drawn_lines_width_and_pattern_combine_and_old_pens_read_as_before() {
         .iter()
         .filter_map(|item| match item {
             SketchItem::Line { pen, .. } | SketchItem::Arc { pen, .. } => Some(*pen),
-            SketchItem::Text { .. } | SketchItem::Image { .. } => None,
+            SketchItem::Text { .. } | SketchItem::Image { .. } | SketchItem::Hatch { .. } => None,
         })
         .collect();
     assert_eq!(
@@ -1190,7 +1205,7 @@ fn a_thick_dashed_line_is_drawn_wide_and_dashed_in_the_pdf_svg_and_dxf_files() {
     for path in [&svg, &pdf, &dxf] {
         command(
             &mut doc,
-            json!({"cmd": "export_drawing", "drawing": "D1", "path": path.to_string_lossy()}),
+            json!({"cmd": "export_drawing", "text_as_lines": false, "drawing": "D1", "path": path.to_string_lossy()}),
         );
     }
     let text = std::fs::read_to_string(&svg).unwrap();

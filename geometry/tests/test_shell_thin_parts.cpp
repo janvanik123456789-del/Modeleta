@@ -184,7 +184,8 @@ ShapePtr cap() {
 
 // The cap shelled from its open bottom at 2 and 3 mm: a hexagonal cup with
 // walls and a top of the wall's thickness, open through the flange, which
-// stays solid with its own faces.
+// stays solid with its own faces (at 2 mm exactly the flange top's wall, so
+// not noted, mitcad#3891).
 void test_cap() {
   const ShapePtr body = cap();
   for (const double t : {2.0, 3.0}) {
@@ -221,9 +222,18 @@ void test_cap() {
     CHECK(faces_named(*hollow, kFlangeBottom) == 0);
     CHECK(faces_named(*hollow, "F6:offset_cap(" + std::string(kFlangeBottom) + ")") == 1);
     CHECK(faces_named(*hollow, "F6:offset(" + std::string(kFlangeTop) + ")") == 0);
-    CHECK(has_note(*hollow, "the wall does not fit under faces " + std::string(kFlangeTop)));
-    // The roundings and the chamfers round them: run past.
-    CHECK(has_note(*hollow, "the inside of the wall runs past faces F4:fillet("));
+    // At 3 mm the flange (2 mm) is thinner than the wall: noted. At 2 mm it
+    // is the flange top's wall, exactly, down to the open bottom, and its
+    // side lies within that wall: neither is noted (mitcad#3891).
+    CHECK(has_note(*hollow, "the wall does not fit under faces " + std::string(kFlangeTop)) == (t == 3.0));
+    if (t == 2.0) {
+      CHECK(!has_note(*hollow, "the wall does not fit under faces " + std::string(kFlangeSide)));
+    }
+    // The corners' roundings (2 mm, no larger than the wall) close up
+    // (mitcad#3984: said so, not that the inside runs past them).
+    CHECK(has_note(*hollow, "a rounding over faces F4:fillet("));
+    CHECK(has_note(*hollow, "closes up at this wall thickness, which is not less than its radius"));
+    CHECK(!has_note(*hollow, "the inside of the wall runs past faces F4:fillet("));
   }
   // A wall to both sides: the outside wall joins the inside one, which
   // keeps its notes.
@@ -433,7 +443,7 @@ double thinnest_wall(const Shape& hollow, const std::string& feature) {
 
 // The cap's wall at 2 and 3 mm is nowhere thinner than given, also beside
 // the chamfers and roundings the inside of the wall runs past; or the note
-// says by how much it is.
+// says by how much it is (when by at least a hundredth of the wall).
 void test_cap_wall_thickness() {
   const ShapePtr body = cap();
   for (const double t : {2.0, 3.0}) {
@@ -444,7 +454,9 @@ void test_cap_wall_thickness() {
     const double thinnest = thinnest_wall(*hollow, "F6");
     std::fprintf(stderr, "cap at %g mm: the wall at least %.9g mm\n%s", t, thinnest,
                  all_notes(*hollow).c_str());
-    if (thinnest < t - 1e-6) {
+    // (A wall less than a hundredth thinner than given is not noted,
+    // mitcad#3070.)
+    if (thinnest < 0.99 * t) {
       char text[64];
       std::snprintf(text, sizeof text, "down to %.2f mm", thinnest);
       CHECK(has_note(*hollow, text));

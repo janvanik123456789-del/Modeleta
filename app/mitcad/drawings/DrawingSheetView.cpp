@@ -244,6 +244,16 @@ QFont textFace(const QJsonObject& format, double* capHeight = nullptr) {
   return face;
 }
 
+// The group's letters with a text's own bold and italic (a table's cell).
+QJsonObject styled(QJsonObject format, const QJsonObject& item) {
+  for (const char* key : {"bold", "italic"}) {
+    if (item.value(QLatin1String(key)).toBool()) {
+      format.insert(QLatin1String(key), true);
+    }
+  }
+  return format;
+}
+
 // A text item's area on the sheet: from its baseline up to its height,
 // as wide as its face writes it at that height (as it is painted).
 QPolygonF textArea(const QJsonObject& item, const QJsonObject& format = {}) {
@@ -309,8 +319,8 @@ void DrawingSheetView::setSheet(const QJsonObject& given) {
     entry.parent = v.value(QStringLiteral("parent")).toInt();
     entry.label = v.value(QStringLiteral("label")).toString();
     entry.error = mitcad::modelMessage(mitcad::userText(v.value(QStringLiteral("error")).toString()));
-    // The frame holds the label (`frame`), else the view's own box.
-    const QJsonArray box = v.contains(QStringLiteral("frame")) ? v.value(QStringLiteral("frame")).toArray() : v.value(QStringLiteral("box")).toArray();
+    // The frame holds the label (`frame_box`), else the view's own box.
+    const QJsonArray box = v.contains(QStringLiteral("frame_box")) ? v.value(QStringLiteral("frame_box")).toArray() : v.value(QStringLiteral("box")).toArray();
     if (box.size() == 2) {
       entry.box = QRectF(pointOf(box.at(0)), pointOf(box.at(1))).normalized();
     }
@@ -2093,7 +2103,7 @@ void DrawingSheetView::paintItems(QPainter& painter, const QJsonArray& groups, c
         labels.append({place + (at - place) * factor, item.value(QStringLiteral("height")).toDouble() * factor,
                        item.value(QStringLiteral("angle")).toDouble(), item.value(QStringLiteral("anchor")).toString(),
                        item.value(QStringLiteral("text")).toString(), dim ? kUpdatingInk : own.isValid() ? own : QColor(Qt::black),
-                       groupValue.toObject().value(QStringLiteral("text_format")).toObject()});
+                       styled(groupValue.toObject().value(QStringLiteral("text_format")).toObject(), item)});
       }
     }
     if (dim) {
@@ -2460,8 +2470,13 @@ void DrawingSheetView::mouseReleaseEvent(QMouseEvent* event) {
     if (m_rightPressTool && m_pick != SheetPick::None) {
       const QPointF moved = event->position() - m_rightPressAt;
       if (std::hypot(moved.x(), moved.y()) <= kRightClickPixels) {
-        qDebug().noquote() << QStringLiteral("Drawing right-click: Esc of the tool");
-        emit toolCancelled();
+        if (m_placing) {
+          // The workspace shows the placed dimension's menu, or takes it as Esc.
+          emit placingMenuRequested(event->globalPosition().toPoint());
+        } else {
+          qDebug().noquote() << QStringLiteral("Drawing right-click: Esc of the tool");
+          emit toolCancelled();
+        }
       } else {
         qDebug().noquote() << QStringLiteral("Drawing right drag: not a click");
       }
@@ -2778,11 +2793,21 @@ void DrawingSheetView::wheelEvent(QWheelEvent* event) {
     return;
   }
   // About the point under the pointer.
-  const QPointF under = toSheet(event->position());
-  m_zoom = std::clamp(m_zoom * std::pow(1.15, steps), 0.05, 200.0);
-  m_origin = QPointF(event->position().x() - under.x() * m_zoom, event->position().y() + under.y() * m_zoom);
+  zoomBy(std::pow(1.15, steps), event->position());
+}
+
+void DrawingSheetView::zoomBy(double factor, const QPointF& about) {
+  const QPointF under = toSheet(about);
+  m_zoom = std::clamp(m_zoom * factor, 0.05, 200.0);
+  m_origin = QPointF(about.x() - under.x() * m_zoom, about.y() + under.y() * m_zoom);
   m_fitted = false;
   logPlaces();
+  sheetMoved();
+}
+
+void DrawingSheetView::panBy(const QPointF& pixels) {
+  m_origin += pixels;
+  m_fitted = false;
   sheetMoved();
 }
 

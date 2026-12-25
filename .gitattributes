@@ -1,0 +1,6 @@
+# Test data compared byte for byte stays with LF endings on every system.
+core/cam/src/post/golden/* text eol=lf
+core/pcb/testdata/* text eol=lf
+core/mcp/guide/** text eol=lf
+core/model-api/src/reference/** text eol=lf
+tools/reference-move/** text eol=lf

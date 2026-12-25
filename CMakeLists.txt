@@ -14,7 +14,7 @@ if(POLICY CMP0141)
 endif()
 
 project(CADCAT
-  VERSION 0.1.0
+  VERSION 0.2.0
   DESCRIPTION "classic-style CAD on the Mitcad kernel"
   LANGUAGES CXX)
 
@@ -75,6 +75,7 @@ target_compile_options(mitcad_warnings INTERFACE
 
 # Windows executables with the UTF-8 code page (mitcad_utf8_code_page).
 include(cmake/Utf8CodePage.cmake)
+include(cmake/TestBundles.cmake)
 
 # The kernel, then CADCAT's own GUI. The order is Mitcad's (geometry first:
 # the Rust bridge links mitcad_geometry's library).

@@ -123,6 +123,8 @@ impl LinkResolver for Library {
             build: None,
             rows: Default::default(),
             non_printable: false,
+            not_sectioned: false,
+            parts: Vec::new(),
         })
     }
 }
@@ -575,8 +577,190 @@ fn a_linked_design_with_options_outside_the_project_is_not_read() {
     let messages = reopened.update_links(Some(&dir)).unwrap();
     let refused = "board: the file is outside the project, so the link is not followed and \
                    it keeps the design saved with the project; to follow it, move the file into \
-                   the project, or make the folder that holds both a project (File › Project › \
-                   New Project…), then Update Link";
+                   the project, or make the folder that holds both a project (File › New \
+                   Project…), then Update Link";
     assert_eq!(messages, [refused]);
     mitcad_model::testing::remove_temp(&dir);
+}
+
+/// A design of one plate and no parameters: nothing to configure.
+fn plate() -> Document<MockKernel> {
+    let mut doc = Document::new(MockKernel::default());
+    let sketch = doc.add_sketch(SketchPlane::Xy).unwrap().uid;
+    let region = doc
+        .add_rectangle(
+            sketch,
+            [0.0, 0.0],
+            &ValueInput::Number(100.0),
+            &ValueInput::Number(50.0),
+        )
+        .unwrap()
+        .region;
+    doc.add_feature(
+        &def(
+            json!({"type": "extrude", "profiles": [{"sketch": sketch, "region": region}],
+                    "extent": {"type": "distance", "distance": "5 mm"}, "operation": "new_body"}),
+        ),
+        None,
+    )
+    .unwrap();
+    doc
+}
+
+/// The `components` query's entry of a component.
+fn component_entry(doc: &Document<MockKernel>, component: ComponentUid) -> Value {
+    let answer = query(doc, json!({"query": "components"}));
+    answer["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["uid"] == json!(component))
+        .cloned()
+        .unwrap()
+}
+
+#[test]
+fn the_components_query_says_which_components_have_options() {
+    // mitcad#2865: the Browser's gear shows on the rows of components with
+    // options to change, those whose Edit Options card shows fields.
+    let dir = mitcad_model::testing::unique_temp_dir("2865-has-options");
+    std::fs::write(dir.join("board.mitcad"), board().to_json()).unwrap();
+    std::fs::write(dir.join("plate.mitcad"), plate().to_json()).unwrap();
+    let mut doc = shelf();
+    // A library part with options.
+    let library = uid(&insert(&mut doc, json!({"Length": "900 mm"})));
+    assert!(doc.component_has_options(library));
+    assert_eq!(component_entry(&doc, library)["has_options"], true);
+    // Its card has fields: the source's form, or its options' choosers.
+    let form = query(&doc, json!({"query": "form", "component": library}));
+    let options = query(&doc, json!({"query": "configure", "component": library}));
+    assert!(
+        form["fields"].as_array().is_some_and(|f| !f.is_empty())
+            || options["options"].as_array().is_some_and(|o| !o.is_empty()),
+        "{form} {options}"
+    );
+    // A design linked with options.
+    let linked_board = uid(&command(
+        &mut doc,
+        json!({"cmd": "insert_component", "path": "board.mitcad",
+                   "base": dir.to_string_lossy(), "parameters": {"Length": "Shelf_W / 2"}}),
+    )
+    .unwrap());
+    assert!(doc.component_has_options(linked_board));
+    assert_eq!(component_entry(&doc, linked_board)["has_options"], true);
+    // A linked design without options: no gear; its card says it has none.
+    let linked_plate = uid(&command(
+        &mut doc,
+        json!({"cmd": "insert_component", "path": "plate.mitcad",
+                   "base": dir.to_string_lossy()}),
+    )
+    .unwrap());
+    assert!(!doc.component_has_options(linked_plate));
+    assert_eq!(
+        component_entry(&doc, linked_plate)["has_options"],
+        Value::Null
+    );
+    let refused = doc
+        .query(&json!({"query": "configure", "component": linked_plate}).to_string())
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("has no options"), "{refused}");
+    // A component of the design's own and the design itself have none.
+    let own = command(&mut doc, json!({"cmd": "create_component", "name": "Own"})).unwrap();
+    assert!(!doc.component_has_options(uid(&own)));
+    assert!(!doc.component_has_options(ComponentUid::ROOT));
+    mitcad_model::testing::remove_temp(&dir);
+}
+
+/// The board's library part as `insert_component` names it.
+fn board_part() -> Value {
+    json!({"id": "test-shelves", "url": "https://example.org/shelves.git",
+           "rev": V1, "component": "board"})
+}
+
+#[test]
+fn a_library_part_inserted_unchanged_keeps_its_options_5555() {
+    // mitcad#5555: a library part whose design has options, inserted in its
+    // row with no values of its own (Place Component's card left as it
+    // opened: no `parameters`), has options to change as one inserted with
+    // values: the Browser's gear and Edit Options.
+    let mut doc = shelf();
+    let answer = command(
+        &mut doc,
+        json!({"cmd": "insert_component", "library": board_part()}),
+    )
+    .unwrap();
+    let board = uid(&answer);
+    assert!(doc.component_has_options(board));
+    assert_eq!(component_entry(&doc, board)["has_options"], true);
+    // Linked as its bodies in its row, as before: no derived part, the
+    // library reference marks its options.
+    assert!(doc.component_options(board).is_none());
+    let library = doc.assembly().component(board).unwrap().library.clone();
+    let library = library.expect("a library part");
+    assert!(library.options);
+    assert_eq!(library.config.as_deref(), Some("Standard"));
+    // Edit Options' card: the library design's options in the row's values
+    // and its rows, not "has no options"; no values of its own.
+    let configure = query(&doc, json!({"query": "configure", "component": board}));
+    assert_eq!(configure["component"], json!(board));
+    assert_eq!(configure["parameters"], json!({}), "{configure}");
+    assert_eq!(configure["error"], Value::Null, "{configure}");
+    assert_eq!(configure["config"], "Standard", "{configure}");
+    let names: Vec<&str> = configure["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Color", "Length"], "{configure}");
+    assert!(
+        (configure["options"][1]["value"].as_f64().unwrap() - 1200.0).abs() < 1e-6,
+        "{configure}"
+    );
+    assert_eq!(configure["rows"], json!(["Standard"]));
+    assert_eq!(configure["default_row"], "Standard");
+    // A value tried is shown, nothing changes.
+    let tried = query(
+        &doc,
+        json!({"query": "configure", "component": board,
+               "parameters": {"Length": "1000 mm"}}),
+    );
+    assert!(
+        (tried["options"][1]["value"].as_f64().unwrap() - 1000.0).abs() < 1e-6,
+        "{tried}"
+    );
+    assert!(doc.component_options(board).is_none());
+    // Edit Options changes it as one inserted with values, in its place
+    // and under its name, one undo step.
+    let occurrence = doc.assembly().occurrences_of(board).next().unwrap().uid;
+    let depth = doc.undo_depth();
+    let changed = command(
+        &mut doc,
+        json!({"cmd": "set_component_parameters", "component": board,
+               "parameters": {"Length": "900 mm"}}),
+    )
+    .unwrap();
+    let board = uid(&changed);
+    assert_eq!(doc.undo_depth(), depth + 1);
+    let label = doc.undo_label().unwrap_or_default().to_owned();
+    assert!(label.starts_with("Change Options of "), "{label}");
+    assert_eq!(
+        doc.assembly().occurrence(occurrence).unwrap().component,
+        board
+    );
+    assert!((length(&doc, board) - 900.0).abs() < 1e-6);
+    let options = doc.component_options(board).expect("a part with options");
+    assert_eq!(options.parameters["Length"], "900 mm");
+    assert_eq!(options.config.as_deref(), Some("Standard"));
+    assert!(doc.component_has_options(board));
+
+    // A copy has the design's own parameters: no options.
+    let copy = uid(&command(
+        &mut doc,
+        json!({"cmd": "insert_component", "library": board_part(), "link": false}),
+    )
+    .unwrap());
+    assert!(!doc.component_has_options(copy));
+    assert!(doc.component_options(copy).is_none());
 }

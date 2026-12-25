@@ -26,6 +26,12 @@ enum class PressFit { None, Polygon, CrushRibs };
 // a sacrificial layer over the bore, or two stepped bridge layers.
 enum class Bridging { None, Sacrificial, Stepped };
 
+struct HoleSlotEnd {
+  double angle;
+  double roof;
+  double floor;
+};
+
 // Lengths in millimetres, angles in radians (full included angles).
 // Measured along the hole's direction from its start point:
 // - `depth` (Distance) ends the cylindrical part; the drill point is
@@ -39,7 +45,11 @@ enum class Bridging { None, Sacrificial, Stepped };
 //   starts from the wall's end;
 // - ThroughAll runs past every body in `bodies` and has a flat end;
 // - Target ends the cylindrical part where the axis first meets the target
-//   (moved by its offset), with the drill point beyond.
+//   (moved by its offset), with the drill point beyond; with
+//   `follow_target` (mitcad#2834) the hole ends on the target instead, a
+//   plane or a planar face: it runs past it with a flat end and is cut off
+//   by it, its end face (`tip`) on the target even where the target is not
+//   square to the hole.
 struct HoleSpec {
   std::string feature;
   // The start points, pointing into the material.
@@ -56,6 +66,7 @@ struct HoleSpec {
   HoleExtent extent = HoleExtent::Distance;
   double depth = 0.0;
   std::optional<Target> target;
+  bool follow_target = false;
   std::vector<ShapePtr> bodies;
   double taper = 0.0;
   // A press fit (mitcad#1517): the section swept from the start along the
@@ -99,6 +110,10 @@ struct HoleSpec {
   double pocket_angle = 0.0;
   double pocket_offset = 0.0;
   std::optional<double> pocket_slot;
+  // A planar slot end gives an angle and a reach at the roof and floor
+  // for every hole. Without them the numeric slot is used (mitcad#3668).
+  std::vector<HoleSlotEnd> pocket_slot_ends;
+  bool pocket_only = false; // keep the existing bore
   // Print bridging (mitcad#1516) of a counterbore, or of a nut pocket at the
   // start without a slot, that opens toward the print bed: per position
   // (none, or one per position) whether its recess is bridged. The layers

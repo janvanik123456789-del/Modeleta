@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "DrawingWorkspace.hpp"
+#include "PartsTable.hpp"
 #include "framework/ModelMessages.hpp"
 
 #include <algorithm>
@@ -32,7 +33,9 @@
 #include <QJsonDocument>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QInputDialog>
 #include <QLineEdit>
+#include <QLocale>
 #include <QListWidget>
 #include <QMenu>
 #include <QPainter>
@@ -65,7 +68,6 @@
 #include "../view/VersionWatermark.hpp"
 #include "DrawingPreferences.hpp"
 #include "DrawingSheetView.hpp"
-#include "SheetSizeRows.hpp"
 #include "../framework/UiSizes.hpp"
 #include "../framework/UserText.hpp"
 
@@ -74,7 +76,7 @@ namespace {
 
 // The width of the panel beside the sheet, pixels: dragged by its edge
 // between these, remembered in the settings (mitcad#1692).
-constexpr int kPanelMinWidth = 170;
+constexpr int kPanelMinWidth = 260;
 constexpr int kPanelMaxWidth = 640;
 const char* const kPanelWidthKey = "drawings/panelWidth2";
 
@@ -768,7 +770,7 @@ DrawingWorkspace::DrawingWorkspace(OcctViewer* viewer, DocumentHost& host, std::
   bar->addStretch(1);
   m_sheetButton = button(QStringLiteral("settings"), tr("Sheet…"),
                          tr("The sheet's size, projection, units, template and title block"));
-  connect(m_sheetButton, &QToolButton::clicked, this, [this] { editSheet(); });
+  connect(m_sheetButton, &QToolButton::clicked, this, [this] { editCutSheet(); });
   bar->addWidget(m_sheetButton);
   m_addRevision = button(QStringLiteral("version-history"), tr("Add Revision…"),
                          tr("Adds a row to the drawing's revision table"));
@@ -903,8 +905,24 @@ DrawingWorkspace::DrawingWorkspace(OcctViewer* viewer, DocumentHost& host, std::
   m_form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
   panel->addLayout(m_form);
   panel->addStretch(1);
-  body->addWidget(m_panel);
+  // CADCAT: the panel takes no room of the sheet's: it lies over it, hidden until asked for.
+  m_panelOk = new QPushButton(tr("OK"));
+  m_panelOk->setObjectName(QStringLiteral("drawingPanelOk"));
+  connect(m_panelOk, &QPushButton::clicked, this, [this] {
+    m_sheetView->setFocus(Qt::OtherFocusReason);   // a field being typed in sends its text
+    m_propertiesOpen = false;
+    placePanel();
+  });
+  panel->addWidget(m_panelOk, 0, Qt::AlignRight);
+  m_panel->setAutoFillBackground(true);
+  m_panel->setAttribute(Qt::WA_NoMousePropagation);
+  m_panel->setStyleSheet(QStringLiteral("#drawingPanel { background: palette(window); border: 1px solid #8a8a8a; }"));
+  m_panel->setAttribute(Qt::WA_StyledBackground);
   column->addLayout(body, 1);
+  m_panel->setParent(this);
+  m_panel->hide();
+  m_sheetView->installEventFilter(this);
+  m_panel->installEventFilter(this);
 
   connect(m_sheetView, &DrawingSheetView::viewSelected, this, [this] { fillPanel(); });
   connect(m_sheetView, &DrawingSheetView::viewMoved, this, &DrawingWorkspace::viewMoved);
@@ -1019,6 +1037,7 @@ DrawingWorkspace::DrawingWorkspace(OcctViewer* viewer, DocumentHost& host, std::
   connect(m_sheetView, &DrawingSheetView::placingMoved, this,
           [this](QPointF at, bool freely) { snapRequested(0, at, freely); });
   connect(m_sheetView, &DrawingSheetView::annotationDragged, this, &DrawingWorkspace::snapRequested);
+  connect(m_sheetView, &DrawingSheetView::placingMenuRequested, this, &DrawingWorkspace::placingMenu);
 
   hide();
   viewer->installEventFilter(this);
@@ -1242,7 +1261,7 @@ void DrawingWorkspace::showSheet(const QJsonObject& answer) {
     // Sheet… and Add Revision… on the ribbon's DRAWING tab (mitcad#1990);
     // a cut sheet's Material… stays here.
     m_addRevision->setVisible(!cut && !m_ribbonPlace);
-    m_sheetButton->setVisible(cut || !m_ribbonPlace);
+    m_sheetButton->setVisible(cut);
     m_tabs->setVisible(!cut);
     m_sheetButton->setText(cut ? tr("Material…") : tr("Sheet…"));
     m_sheetButton->setToolTip(cut ? tr("The cut sheet's material: its width and height")
@@ -1407,6 +1426,34 @@ void DrawingWorkspace::startTool(const QString& id) {
     setStatus(tr("Flat Pattern View: the design has no sheet-metal body."), true);
     return;
   }
+  // CADCAT: the parts list is a plain table put on the title block at once
+  // and filled in in its window.
+  if (id == QStringLiteral("drawing.parts_list")) {
+    setTool(nullptr);
+    const QJsonObject sheet = m_answer.value(QStringLiteral("sheets")).toArray().at(m_sheet).toObject();
+    QString error;
+    if (const int there = partsTableOn(sheet); there != 0) {
+      QTimer::singleShot(0, this, [this, there] { editNoteText(there); });
+      return;
+    }
+    const int note = insertPartsTable(m_host, m_drawing, m_sheet, sheet, &error);
+    if (note == 0) {
+      setStatus(mitcad::modelMessage(error), true);
+      return;
+    }
+    QTimer::singleShot(0, this, [this, note] { editNoteText(note); });
+    return;
+  }
+  // CADCAT: a free table's size is asked before it is placed.
+  if (id == QStringLiteral("drawing.free_table") && m_tool != tool) {
+    int across = 0;
+    int down = 0;
+    if (!askTableSize(this->window(), &across, &down)) {
+      return;
+    }
+    m_options[id].insert(QStringLiteral("columns"), QString::number(across));
+    m_options[id].insert(QStringLiteral("rows"), QString::number(down));
+  }
   setTool(m_tool == tool ? nullptr : tool);
 }
 
@@ -1561,7 +1608,32 @@ void DrawingWorkspace::escape() {
   }
 }
 
+void DrawingWorkspace::showProperties() {
+  m_propertiesOpen = true;
+  fillPanel();
+}
+
+void DrawingWorkspace::placePanel() {
+  const bool written = m_tool != nullptr && (m_tool->id == QStringLiteral("drawing.text") ||
+                                              m_tool->id == QStringLiteral("drawing.note"));
+  const bool command = m_tool != nullptr && !written && (!m_tool->options.isEmpty() ||
+                                             (m_tool->pick == SheetPick::None && m_tool->command != nullptr));
+  const bool asked = m_propertiesOpen && m_tool == nullptr && !m_blockEditor && !m_cutSheet;
+  m_panelOk->setVisible(asked);
+  if (!asked && !command && !m_blockEditor && !m_cutSheet) {
+    m_panel->hide();
+    return;
+  }
+  const QRect sheet(m_sheetView->mapTo(this, QPoint(0, 0)), m_sheetView->size());
+  m_panel->layout()->activate();
+  const int height = std::min(std::max(m_panel->sizeHint().height(), 200), sheet.height());
+  m_panel->setGeometry(sheet.right() - m_panel->width() + 1, sheet.top(), m_panel->width(), height);
+  m_panel->show();
+  m_panel->raise();
+}
+
 void DrawingWorkspace::fillPanel() {
+  QTimer::singleShot(0, this, [this] { placePanel(); });   // once the form is built
   // The panel is built again: a field of it with the keyboard goes, so the
   // field of the same name gets it back, else the sheet, and Esc and
   // Delete still reach the drawing.
@@ -1616,20 +1688,181 @@ void DrawingWorkspace::fillPanel() {
     const QJsonObject sheet = m_answer.value(QStringLiteral("sheets")).toArray().at(m_sheet).toObject();
     // A size of its own as its width and height (mitcad#1625).
     const QString size = sheet.value(QStringLiteral("size")).toString();
-    m_form->addRow(tr("Size"), new QLabel(size == QStringLiteral("custom")
-                                              ? tr("%1 × %2 mm")
-                                                    .arg(QString::number(sheet.value(QStringLiteral("width")).toDouble(), 'g', 6),
-                                                         QString::number(sheet.value(QStringLiteral("height")).toDouble(), 'g', 6))
-                                              : QString(size).replace(QLatin1Char('_'), QLatin1Char(' '))));
-    m_form->addRow(tr("Scale"), new QLabel(sheet.value(QStringLiteral("scale")).toString()));
+    // The sheet's own settings are chosen right here; each choice is one
+    // edit of the sheet, as from Sheet….
+    const auto editThis = [this](QJsonObject command) {
+      command.insert(QStringLiteral("cmd"), QStringLiteral("edit_drawing_sheet"));
+      command.insert(QStringLiteral("drawing"), m_drawing);
+      command.insert(QStringLiteral("sheet"), m_sheet);
+      QTimer::singleShot(0, this, [this, command] { run(command); });
+    };
+    QList<QPair<QString, QString>> sizeChoices;
+    for (const char* name : {"A4", "A3", "A2", "A1", "A0", "ANSI_A", "ANSI_B", "ANSI_C", "ANSI_D", "ANSI_E"}) {
+      const QString value = QString::fromLatin1(name);
+      sizeChoices.append({value, QString(value).replace(QLatin1Char('_'), QLatin1Char(' '))});
+    }
+    // A width and height of its own are typed in the rows below.
+    sizeChoices.append({QStringLiteral("custom"),
+                        size == QStringLiteral("custom")
+                            ? tr("%1 × %2 mm")
+                                  .arg(QString::number(sheet.value(QStringLiteral("width")).toDouble(), 'g', 6),
+                                       QString::number(sheet.value(QStringLiteral("height")).toDouble(), 'g', 6))
+                            : tr("Custom…")});
+    QComboBox* sizes = comboOf(sizeChoices, size);
+    sizes->setObjectName(QStringLiteral("drawingPanelSize"));
+    const double width = sheet.value(QStringLiteral("width")).toDouble();
+    const double height = sheet.value(QStringLiteral("height")).toDouble();
+    const auto customSize = [](double w, double h) {
+      return QJsonObject{{QStringLiteral("width"), w}, {QStringLiteral("height"), h}};
+    };
+    connect(sizes, &QComboBox::activated, this, [sizes, size, width, height, customSize, editThis] {
+      const QString chosen = sizes->currentData().toString();
+      if (chosen == size) {
+        return;
+      }
+      if (chosen == QStringLiteral("custom")) {
+        editThis({{QStringLiteral("size"), customSize(width, height)}});
+      } else {
+        editThis({{QStringLiteral("size"), chosen},
+                  {QStringLiteral("orientation"), chosen == QStringLiteral("A4") ? QStringLiteral("portrait") : QStringLiteral("landscape")}});
+      }
+    });
+    m_form->addRow(tr("Size"), sizes);
+    if (size == QStringLiteral("custom")) {
+      for (const bool wide : {true, false}) {
+        const double now = wide ? width : height;
+        auto* edit = new QLineEdit(QString::number(now, 'g', 10));
+        edit->setObjectName(wide ? QStringLiteral("drawingPanelWidth") : QStringLiteral("drawingPanelHeight"));
+        connect(edit, &QLineEdit::editingFinished, this, [edit, wide, now, width, height, customSize, editThis] {
+          bool ok = false;
+          const double typed = QLocale().toDouble(edit->text(), &ok);
+          const double value = ok ? typed : edit->text().toDouble(&ok);
+          if (ok && value > 0.0 && value != now) {
+            editThis({{QStringLiteral("size"), customSize(wide ? value : width, wide ? height : value)}});
+          }
+        });
+        m_form->addRow(wide ? tr("Sheet Width") : tr("Sheet Height"), edit);
+      }
+    }
+    for (const bool first : {true, false}) {
+      const QString key = first ? QStringLiteral("orientation") : QStringLiteral("projection");
+      const QString current = sheet.value(key).toString();
+      QComboBox* combo =
+          first ? comboOf({{QStringLiteral("landscape"), tr("Landscape")}, {QStringLiteral("portrait"), tr("Portrait")}}, current)
+                : comboOf({{QStringLiteral("third_angle"), tr("Third Angle")}, {QStringLiteral("first_angle"), tr("First Angle")}},
+                          current);
+      combo->setObjectName(first ? QStringLiteral("drawingPanelOrientation") : QStringLiteral("drawingPanelProjection"));
+      connect(combo, &QComboBox::activated, this, [combo, key, current, editThis] {
+        const QString chosen = combo->currentData().toString();
+        if (chosen != current) {
+          editThis({{key, chosen}});
+        }
+      });
+      m_form->addRow(first ? tr("Orientation") : tr("Projection"), combo);
+    }
+    // The sheet's scale is its first base view's (the title block's); the
+    // views from that one follow.
+    int titleView = 0;
+    for (const SheetView& v : m_sheetView->views()) {
+      const bool base = v.json.value(QStringLiteral("type")).toString() == QStringLiteral("base");
+      if (titleView == 0 || base) {
+        titleView = v.id;
+      }
+      if (base) {
+        break;
+      }
+    }
+    const QString shownScale = sheet.value(QStringLiteral("scale")).toString();
+    if (titleView != 0) {
+      QComboBox* scales = comboOf(scaleChoices(true), shownScale);
+      watchScale(scales, [this, titleView](const QString& chosen) {
+        editView(titleView, QStringLiteral("scale"), chosen);
+      });
+      scales->setObjectName(QStringLiteral("drawingPanelScale"));
+      m_form->addRow(tr("Scale"), scales);
+    } else {
+      m_form->addRow(tr("Scale"), new QLabel(shownScale));
+    }
     const QString sheetUnits = sheet.value(QStringLiteral("units")).toString();
-    m_form->addRow(tr("Units"), new QLabel(sheetUnits.isEmpty() ? tr("The Design's") : sheetUnits));
+    QComboBox* units = comboOf({{QString(), tr("The Design's")},
+                                {QStringLiteral("mm"), tr("Millimeters (mm)")},
+                                {QStringLiteral("cm"), tr("Centimeters (cm)")},
+                                {QStringLiteral("m"), tr("Meters (m)")},
+                                {QStringLiteral("in"), tr("Inches (in)")},
+                                {QStringLiteral("ft"), tr("Feet (ft)")},
+                                {QStringLiteral("um"), tr("Micrometres (um)")},
+                                {QStringLiteral("mil"), tr("Mils (mil)")}},
+                               sheetUnits);
+    units->setObjectName(QStringLiteral("drawingPanelUnits"));
+    connect(units, &QComboBox::activated, this, [units, sheetUnits, editThis] {
+      const QString chosen = units->currentData().toString();
+      if (chosen != sheetUnits) {
+        editThis({{QStringLiteral("units"), chosen}});
+      }
+    });
+    m_form->addRow(tr("Units"), units);
     m_form->addRow(tr("Views"),
                    new QLabel(QString::number(sheet.value(QStringLiteral("views")).toArray().size())));
+    const QList<TemplateChoice> choices = availableTemplates(m_host);
     const QJsonObject sheetTemplate = sheet.value(QStringLiteral("template")).toObject();
-    m_form->addRow(tr("Template"), new QLabel(sheetTemplate.isEmpty()
-                                                  ? tr("Simple Title Block")
-                                                  : sheetTemplate.value(QStringLiteral("name")).toString()));
+    const QString currentTemplate = sheetTemplate.value(QStringLiteral("choice")).toString();
+    auto* templates = new QComboBox;
+    templates->setObjectName(QStringLiteral("drawingPanelTemplate"));
+    for (const TemplateChoice& choice : choices) {
+      templates->addItem(choice.label, choice.choice);
+    }
+    int templateAt = templates->findData(currentTemplate);
+    if (templateAt < 0) {
+      templates->insertItem(0, sheetTemplate.value(QStringLiteral("name")).toString(), currentTemplate);
+      templateAt = 0;
+    }
+    templates->setCurrentIndex(templateAt);
+    connect(templates, &QComboBox::activated, this, [templates, choices, currentTemplate, editThis] {
+      const QString chosen = templates->currentData().toString();
+      const int at = templateIndex(choices, chosen);
+      if (chosen == currentTemplate || at < 0) {
+        return;
+      }
+      // Its size and projection method come with it, as in Sheet….
+      QJsonObject command{{QStringLiteral("template"), choices.at(at).value}};
+      if (!choices.at(at).size.isEmpty()) {
+        command.insert(QStringLiteral("size"), sheetSizeValue(choices.at(at).size));
+        if (sheetSizeValue(choices.at(at).size).isString()) {
+          command.insert(QStringLiteral("orientation"),
+                         choices.at(at).size == QStringLiteral("A4") ? QStringLiteral("portrait") : QStringLiteral("landscape"));
+        }
+      }
+      if (!choices.at(at).projection.isEmpty()) {
+        command.insert(QStringLiteral("projection"), choices.at(at).projection);
+      }
+      editThis(command);
+    });
+    m_form->addRow(tr("Template"), templates);
+    // The title block's words; a template without a block has none.
+    if (sheetTemplate.value(QStringLiteral("show_title_block")).toBool(true)) {
+      const QJsonObject block = sheet.value(QStringLiteral("title_block")).toObject();
+      const auto field = [this, block, editThis](const QString& key, const QString& label, const QString& placeholder) {
+        auto* edit = new QLineEdit(block.value(key).toString());
+        edit->setObjectName(QStringLiteral("drawingPanelBlock_") + key);
+        edit->setPlaceholderText(placeholder);
+        connect(edit, &QLineEdit::editingFinished, this, [edit, key, block, editThis] {
+          if (edit->text() == block.value(key).toString()) {
+            return;
+          }
+          QJsonObject words;
+          for (const char* name : {"title", "number", "author", "date"}) {
+            words.insert(QLatin1String(name), block.value(QLatin1String(name)).toString());
+          }
+          words.insert(key, edit->text());
+          editThis({{QStringLiteral("title_block"), words}});
+        });
+        m_form->addRow(label, edit);
+      };
+      field(QStringLiteral("title"), tr("Title"), tr("The design's name"));
+      field(QStringLiteral("number"), tr("Drawing Number"), QString());
+      field(QStringLiteral("author"), tr("Drawn By"), QString());
+      field(QStringLiteral("date"), tr("Date"), tr("Today"));
+    }
     // The drawing's decimals and letters' height (mitcad#729): every
     // dimension's and annotation's of its sheets without their own.
     const QJsonValue ownDecimals = m_answer.value(QStringLiteral("decimals"));
@@ -2757,6 +2990,7 @@ void DrawingWorkspace::picked(ToolPicks picks) {
     return;
   }
   QJsonObject command = m_tool->command(m_drawing, m_sheet, picks, options);
+  withDimensionAlong(command);
   // A dimension goes where it snaps to the spacing of the one before, or
   // with Shift or Alt where it is clicked (mitcad#1173, mitcad#1362).
   if (m_tool->pick == SheetPick::Picks && command.contains(QStringLiteral("at")) &&
@@ -2809,6 +3043,8 @@ void DrawingWorkspace::picked(ToolPicks picks) {
 }
 
 bool DrawingWorkspace::clearToolPicks() {
+  m_dimensionAlong.clear();
+  m_previewType.clear();
   const bool had = !m_toolPicks.isEmpty();
   m_toolPicks = QJsonArray();
   m_pickItems = QJsonArray();
@@ -2845,6 +3081,7 @@ void DrawingWorkspace::previewMade(const QJsonObject& answer) {
   if (type.isEmpty() || !m_sheetView->isPlacing()) {
     return;
   }
+  m_previewType = type;
   // What the click there writes (mitcad#1691): the value the placed
   // dimension gets, in its words and precision.
   m_sheetView->setPlacingLabel(answer.value(QStringLiteral("label")).toString());
@@ -2879,7 +3116,51 @@ QJsonObject DrawingWorkspace::placingCommand(QPointF at) const {
   picks.view = m_pickView;
   picks.picks = m_toolPicks;
   picks.points = {at};
-  return m_tool->command(m_drawing, m_sheet, picks, options);
+  QJsonObject command = m_tool->command(m_drawing, m_sheet, picks, options);
+  withDimensionAlong(command);
+  return command;
+}
+
+void DrawingWorkspace::withDimensionAlong(QJsonObject& command) const {
+  const QString type = command.value(QStringLiteral("type")).toString();
+  if (!m_dimensionAlong.isEmpty() &&
+      (type == QStringLiteral("dimension") || type == QStringLiteral("linear"))) {
+    command.insert(QStringLiteral("along"), m_dimensionAlong);
+  }
+}
+
+void DrawingWorkspace::placingMenu(const QPoint& at) {
+  // Only a linear dimension has a direction to choose: else the right click
+  // is the tool's Esc, as before.
+  if (m_tool == nullptr || m_tool->id != QStringLiteral("drawing.dimension") ||
+      (!m_previewType.isEmpty() && m_previewType != QStringLiteral("linear"))) {
+    emit m_sheetView->toolCancelled();
+    return;
+  }
+  QMenu menu(this);
+  bool chosen = false;
+  const auto add = [this, &menu, &chosen](const QString& label, const QString& along) {
+    QAction* action = menu.addAction(label);
+    action->setCheckable(true);
+    action->setChecked(m_dimensionAlong == along);
+    connect(action, &QAction::triggered, this, [this, along, &chosen] {
+      m_dimensionAlong = along;
+      chosen = true;
+    });
+  };
+  add(tr("Automatic by the Pointer"), QString());
+  add(tr("Horizontal Dimension"), QStringLiteral("horizontal"));
+  add(tr("Vertical Dimension"), QStringLiteral("vertical"));
+  add(tr("Shortest Distance"), QStringLiteral("aligned"));
+  menu.addSeparator();
+  QAction* cancel = menu.addAction(tr("Cancel Dimension"));
+  connect(cancel, &QAction::triggered, this, [this] { emit m_sheetView->toolCancelled(); });
+  execMenu(&menu, at);
+  if (chosen) {
+    qDebug().noquote() << QStringLiteral("Drawing dimension direction: %1")
+                              .arg(m_dimensionAlong.isEmpty() ? QStringLiteral("automatic") : m_dimensionAlong);
+    snapRequested(0, m_snapPoint, m_snapFree);
+  }
 }
 
 bool DrawingWorkspace::askSnap(const QJsonObject& command, bool freely, QJsonObject* answer) {
@@ -3555,6 +3836,11 @@ void DrawingWorkspace::fillAnnotationPanel(int id) {
                                    replaceValue.isString() ? replaced : QStringLiteral("none"),
                                    QString(measured).replace(QLatin1Char('\n'), QStringLiteral(" / ")));
   }
+  if (type == QStringLiteral("balloon")) {
+    auto* change = new QPushButton(tr("Position number…"));
+    connect(change, &QPushButton::clicked, this, [this, id] { editNoteText(id); });
+    m_form->addRow(tr("Balloon"), named(change, "drawingAnnotationBalloon"));
+  }
   if (type == QStringLiteral("note") || type == QStringLiteral("text")) {
     auto* change = new QPushButton(tr("Text…"));
     connect(change, &QPushButton::clicked, this, [this, id] { editNoteText(id); });
@@ -3922,6 +4208,24 @@ void DrawingWorkspace::deleteView(int view) {
 
 void DrawingWorkspace::editNoteText(int id) {
   const SheetAnnotation* shown = m_sheetView->annotation(id);
+  if (shown != nullptr && shown->type == QStringLiteral("custom_table")) {
+    const QJsonObject note = shown->json;
+    QString error;
+    if (!editTableCells(this->window(), m_host, m_drawing, note, textUsualHeight(), &error)) {
+      setStatus(mitcad::modelMessage(error), true);
+    }
+    return;
+  }
+  // CADCAT: a balloon's number is written by hand.
+  if (shown != nullptr && shown->type == QStringLiteral("balloon")) {
+    bool chosen = false;
+    const QString was = shown->json.value(QStringLiteral("text")).toString(shown->json.value(QStringLiteral("value")).toString());
+    const QString number = QInputDialog::getText(this->window(), tr("Balloon"), tr("Position number"), QLineEdit::Normal, was, &chosen).trimmed();
+    if (chosen && !number.isEmpty() && number != was) {
+      editAnnotation(annotationEdit(m_drawing, id, QStringLiteral("text"), number));
+    }
+    return;
+  }
   if (shown == nullptr || (shown->type != QStringLiteral("note") && shown->type != QStringLiteral("text"))) {
     return;
   }
@@ -4168,6 +4472,9 @@ void DrawingWorkspace::contextMenu(QPointF at, const QPoint& global) {
     if (type == QStringLiteral("note") || type == QStringLiteral("text")) {
       add(tr("Edit Text…"), later([this, note] { editNoteText(note); }));
     }
+    if (type == QStringLiteral("balloon")) {
+      add(tr("Position number…"), later([this, note] { editNoteText(note); }));
+    }
     const bool dimension = type == QStringLiteral("linear") || type == QStringLiteral("angle") ||
                            type == QStringLiteral("radius") || type == QStringLiteral("diameter") ||
                            type == QStringLiteral("ordinate");
@@ -4256,10 +4563,13 @@ void DrawingWorkspace::contextMenu(QPointF at, const QPoint& global) {
     menu.addSeparator();
     add(tr("Delete View"), later([this, viewId] { deleteView(viewId); }));
   } else {
-    add(tr("Sheet…"), later([this] { editSheet(); }));
     add(tr("Edit Title Block"), later([this] { editTitleBlock(m_sheet); }));
     add(tr("Add Revision…"), later([this] { addRevision(); }));
     add(tr("Add Sheet"), later([this] { addSheet(); }));
+  }
+  if (count <= 1) {
+    menu.addSeparator();
+    add(tr("Properties"), later([this] { showProperties(); }));
   }
   qDebug().noquote() << QStringLiteral("Context menu: %1").arg(entries.join(QStringLiteral(" | ")));
   execMenu(&menu, global);
@@ -4461,143 +4771,6 @@ bool DrawingWorkspace::run(const QJsonObject& command, QJsonObject* result) {
   return true;
 }
 
-void DrawingWorkspace::editSheet() {
-  if (m_cutSheet) {
-    editCutSheet();
-    return;
-  }
-  const QJsonObject sheet = m_answer.value(QStringLiteral("sheets")).toArray().at(m_sheet).toObject();
-  const QJsonObject block = sheet.value(QStringLiteral("title_block")).toObject();
-  QDialog dialog(this);
-  dialog.setWindowTitle(tr("Sheet"));
-  auto* form = new QFormLayout(&dialog);
-  // Its template (mitcad#707 phase 4): one of the libraries', or the one it
-  // has when they no longer have it, or the simple title block.
-  const QList<TemplateChoice> choices = availableTemplates(m_host);
-  const QJsonObject ownTemplate = sheet.value(QStringLiteral("template")).toObject();
-  const QString currentTemplate = ownTemplate.value(QStringLiteral("choice")).toString();
-  auto* templateBox = new QComboBox;
-  templateBox->setObjectName(QStringLiteral("drawingSheetTemplate"));
-  for (const TemplateChoice& choice : choices) {
-    templateBox->addItem(choice.label, choice.choice);
-  }
-  int templateAt = templateIndex(choices, currentTemplate);
-  if (templateAt < 0) {
-    templateBox->insertItem(0, ownTemplate.value(QStringLiteral("name")).toString(), currentTemplate);
-    templateAt = 0;
-  }
-  templateBox->setCurrentIndex(templateAt);
-  form->addRow(tr("&Template"), templateBox);
-  // A named size or Custom: its width and height as the sheet lies
-  // (mitcad#1625).
-  SheetSizeRows sizes(form, QStringLiteral("drawingSheetSize"));
-  const QString size = sheet.value(QStringLiteral("size")).toString();
-  sizes.set(size == QStringLiteral("custom")
-                ? sheetSizeText(QJsonObject{{QStringLiteral("width"), sheet.value(QStringLiteral("width"))},
-                                            {QStringLiteral("height"), sheet.value(QStringLiteral("height"))}})
-                : size);
-  QComboBox* orientation = comboOf({{QStringLiteral("landscape"), tr("Landscape")}, {QStringLiteral("portrait"), tr("Portrait")}},
-                                   sheet.value(QStringLiteral("orientation")).toString());
-  form->addRow(tr("Orientation"), orientation);
-  sizes.linkOrientation(orientation);
-  QComboBox* projection =
-      comboOf({{QStringLiteral("third_angle"), tr("Third Angle")}, {QStringLiteral("first_angle"), tr("First Angle")}},
-              sheet.value(QStringLiteral("projection")).toString());
-  projection->setObjectName(QStringLiteral("drawingSheetProjection"));
-  form->addRow(tr("Projection"), projection);
-  // Another template brings its size and projection method, as in Create
-  // Drawing (mitcad#725); the projected views turn with the method, the
-  // sections and details drawn on them following (mitcad#729).
-  connect(templateBox, &QComboBox::currentIndexChanged, &dialog, [templateBox, &sizes, projection, &choices] {
-    const int at = templateIndex(choices, templateBox->currentData().toString());
-    if (at < 0) {
-      return;
-    }
-    sizes.set(choices.at(at).size);
-    const int method = projection->findData(choices.at(at).projection);
-    if (method >= 0) {
-      projection->setCurrentIndex(method);
-    }
-  });
-  // The units of its dimensions and tables (mitcad#725): the design's, or
-  // a length unit of its own.
-  const QString sheetUnits = sheet.value(QStringLiteral("units")).toString();
-  QComboBox* units = comboOf({{QString(), tr("The Design's")},
-                              {QStringLiteral("mm"), tr("Millimeters (mm)")},
-                              {QStringLiteral("cm"), tr("Centimeters (cm)")},
-                              {QStringLiteral("m"), tr("Meters (m)")},
-                              {QStringLiteral("in"), tr("Inches (in)")},
-                              {QStringLiteral("ft"), tr("Feet (ft)")},
-                              {QStringLiteral("um"), tr("Micrometres (um)")},
-                              {QStringLiteral("mil"), tr("Mils (mil)")}},
-                             sheetUnits);
-  units->setObjectName(QStringLiteral("drawingSheetUnits"));
-  form->addRow(tr("&Units"), units);
-  const auto field = [&form, &block](const QString& key, const QString& label, const QString& placeholder) {
-    auto* edit = new QLineEdit(block.value(key).toString());
-    edit->setPlaceholderText(placeholder);
-    form->addRow(label, edit);
-    return edit;
-  };
-  QLineEdit* title = field(QStringLiteral("title"), tr("Title"), tr("The design's name"));
-  QLineEdit* number = field(QStringLiteral("number"), tr("Drawing Number"), QString());
-  QLineEdit* author = field(QStringLiteral("author"), tr("Drawn By"), QString());
-  QLineEdit* date = field(QStringLiteral("date"), tr("Date"), tr("Today"));
-  // A template without a title block (mitcad#2325: Blank) hides the
-  // block's fields; their values stay in the design. The sheet's own
-  // template at first (its copy may have the block turned off in the
-  // title block editor), another one chosen as the libraries give it.
-  const QList<QLineEdit*> blockFields{title, number, author, date};
-  bool blockShown = ownTemplate.value(QStringLiteral("show_title_block")).toBool(true);
-  const auto showBlockFields = [form, blockFields, &blockShown](bool shown, bool initial) {
-    if (!initial && shown == blockShown) {
-      return;
-    }
-    blockShown = shown;
-    for (QLineEdit* edit : blockFields) {
-      form->setRowVisible(edit, shown);
-    }
-    qDebug().noquote() << QStringLiteral("Drawing sheet dialog title block fields: %1")
-                              .arg(shown ? QStringLiteral("shown") : QStringLiteral("hidden"));
-  };
-  showBlockFields(blockShown, true);
-  connect(templateBox, &QComboBox::currentIndexChanged, &dialog, [templateBox, &choices, showBlockFields] {
-    const int at = templateIndex(choices, templateBox->currentData().toString());
-    if (at >= 0) {
-      showBlockFields(choices.at(at).titleBlock, false);
-    }
-  });
-  auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-  connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
-  connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-  form->addRow(buttons);
-  qDebug().noquote() << QStringLiteral("Drawing sheet dialog opened: %1").arg(sheet.value(QStringLiteral("size")).toString());
-  if (execDialog(&dialog) != QDialog::Accepted) {
-    return;
-  }
-  QJsonObject command{{QStringLiteral("cmd"), QStringLiteral("edit_drawing_sheet")},
-                      {QStringLiteral("drawing"), m_drawing},
-                      {QStringLiteral("sheet"), m_sheet},
-                      {QStringLiteral("size"), sizes.value()},
-                      {QStringLiteral("orientation"), orientation->currentData().toString()},
-                      {QStringLiteral("projection"), projection->currentData().toString()},
-                      {QStringLiteral("units"), units->currentData().toString()}};
-  // The block's fields hidden: their values are left as they are.
-  if (blockShown) {
-    command.insert(QStringLiteral("title_block"), QJsonObject{{QStringLiteral("title"), title->text()},
-                                                               {QStringLiteral("number"), number->text()},
-                                                               {QStringLiteral("author"), author->text()},
-                                                               {QStringLiteral("date"), date->text()}});
-  }
-  // A template another than its own: as the libraries give it now.
-  const QString chosen = templateBox->currentData().toString();
-  const int chosenAt = templateIndex(choices, chosen);
-  if (chosen != currentTemplate && chosenAt >= 0) {
-    command.insert(QStringLiteral("template"), choices.at(chosenAt).value);
-  }
-  run(command);
-}
-
 void DrawingWorkspace::addSheet() {
   QJsonObject result;
   if (run({{QStringLiteral("cmd"), QStringLiteral("add_drawing_sheet")}, {QStringLiteral("drawing"), m_drawing}},
@@ -4688,6 +4861,14 @@ void DrawingWorkspace::sheetMenu(int index, const QPoint& at) {
                        .toObject()
                        .value(QStringLiteral("template"))
                        .isObject());
+  menu.addAction(tr("Properties"), this, [this, index] {
+    QTimer::singleShot(0, this, [this, index] {
+      chooseSheet(index);
+      m_sheetView->selectView(0);
+      m_sheetView->selectAnnotation(0);
+      showProperties();
+    });
+  });
   qDebug().noquote() << QStringLiteral("Drawing sheet menu: sheet %1").arg(index + 1);
   execMenu(&menu, at);
 }
@@ -5314,7 +5495,7 @@ void DrawingWorkspace::setRibbonTools(std::function<QWidget*(const QString&)> bu
   m_cutRow->setVisible(own && m_cutSheet);
   // Sheet… and Add Revision… are the ribbon's Sheet group's (mitcad#1990);
   // a cut sheet's Material… stays on the bar.
-  m_sheetButton->setVisible(own || m_cutSheet);
+  m_sheetButton->setVisible(m_cutSheet);
   m_addRevision->setVisible(own && !m_cutSheet);
   m_toolsWidth = -1;
   if (isVisible()) {
@@ -5451,6 +5632,9 @@ void DrawingWorkspace::keyPressEvent(QKeyEvent* event) {
 QWidget* DrawingWorkspace::sheetView() const { return m_sheetView; }
 
 bool DrawingWorkspace::eventFilter(QObject* watched, QEvent* event) {
+  if ((watched == m_sheetView || watched == m_panel) && event->type() == QEvent::Resize && m_panel->isVisible()) {
+    QTimer::singleShot(0, this, [this] { placePanel(); });
+  }
   if (watched == m_bar && event->type() == QEvent::Resize) {
     fitBarRow();
   }

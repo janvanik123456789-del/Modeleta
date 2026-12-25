@@ -1,7 +1,15 @@
 // SPDX-License-Identifier: MIT
 //! Analyses kept in the document (mitcad#41): section analyses, print
-//! analyses (mitcad#620), draft analyses (mitcad#2166) and point cloud
-//! deviations (mitcad#2240), listed in the
+//! analyses (mitcad#620), draft analyses (mitcad#2166), point cloud
+//! deviations (mitcad#2240), minimum radius analyses (mitcad#2518),
+//! minimum distances (mitcad#2519), the
+//! surface quality analyses Zebra, Curvature Map, Isocurve Analysis and
+//! Environment Map (mitcad#2517, `surface_analyses.rs`), accessibility
+//! analyses (mitcad#2638, `accessibility_analyses.rs`), interference
+//! checks (mitcad#2664), thickness analyses (mitcad#2639,
+//! `thickness_analysis.rs`), curvature combs (mitcad#3636,
+//! `curvature_comb_analysis.rs`) and symmetry checks (mitcad#3867,
+//! `symmetry_analysis.rs`), listed in the
 //! browser's Analysis folder and saved in the design file. They change no
 //! geometry: adding, editing, renaming, showing, hiding and deleting one is
 //! an undo step that recomputes nothing.
@@ -13,7 +21,9 @@
 //! reference is gone says why instead.
 //!
 //! At most one analysis is shown: showing one (adding it, or editing it
-//! shown) hides the others, so the bodies are cut by one plane.
+//! shown) hides the others, so the bodies are cut by one plane. An
+//! interference check is not drawn in the view ([`AnalysisDef::is_drawn`]):
+//! it is never shown, and adding or editing it leaves the shown one shown.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -61,9 +71,46 @@ pub enum AnalysisDef {
     /// A point cloud's points by their distance from a body's faces
     /// (mitcad#2240).
     PointCloudDeviation(super::PointCloudDeviation),
+    /// The smallest radius of curvature of faces, and the faces under a
+    /// limit (mitcad#2518).
+    MinRadius(MinRadiusAnalysis),
+    /// The smallest distance between two selections, with a clearance
+    /// (mitcad#2519).
+    MinimumDistance(MinimumDistanceAnalysis),
+    /// Surface quality analyses (mitcad#2517, `surface_analyses.rs`):
+    /// stripes from a direction, the faces colored by their curvature,
+    /// their iso curves, and an environment reflected in them.
+    Zebra(super::ZebraAnalysis),
+    Curvature(super::CurvatureAnalysis),
+    Isocurve(super::IsocurveAnalysis),
+    Environment(super::EnvironmentAnalysis),
+    /// The faces of bodies by whether a tool reaches them from a direction
+    /// or a plane, the rest of the design in the way (mitcad#2638,
+    /// `accessibility_analyses.rs`).
+    Accessibility(super::AccessibilityAnalysis),
+    /// The pairs of bodies that overlap, and by how much, run again on its
+    /// bodies whenever it is opened (mitcad#2664).
+    Interference(InterferenceAnalysis),
+    /// The faces coloured by the wall thickness behind them, with a minimum
+    /// and a maximum (mitcad#2639, `thickness_analysis.rs`).
+    Thickness(super::ThicknessAnalysis),
+    /// The curvature combs of sketch curves and edges, their tightest
+    /// bends and the portions under a radius limit (mitcad#3636,
+    /// `curvature_comb_analysis.rs`).
+    CurvatureComb(super::CurvatureCombAnalysis),
+    /// Solid bodies' faces by how their mirror images in a plane lie on
+    /// the same body's faces (mitcad#3867, `symmetry_analysis.rs`).
+    Symmetry(super::SymmetryAnalysis),
 }
 
 impl AnalysisDef {
+    /// Whether the analysis is drawn in the view while it is shown: every
+    /// kind but an interference check (mitcad#2664), which is run when it
+    /// is opened and is never shown.
+    pub fn is_drawn(&self) -> bool {
+        !matches!(self, Self::Interference(_))
+    }
+
     /// The first part of default names (`Section1`, `Print1`, `Draft1`).
     fn name_stem(&self) -> &'static str {
         match self {
@@ -71,7 +118,201 @@ impl AnalysisDef {
             Self::Print(_) => "Print",
             Self::Draft(_) => "Draft",
             Self::PointCloudDeviation(_) => "Deviation",
+            Self::MinRadius(_) => "MinRadius",
+            Self::MinimumDistance(_) => "MinDistance",
+            Self::Zebra(_) => "Zebra",
+            Self::Curvature(_) => "Curvature",
+            Self::Isocurve(_) => "Isocurves",
+            Self::Environment(_) => "Environment",
+            Self::Accessibility(_) => "Accessibility",
+            Self::Interference(_) => "Interference",
+            Self::Thickness(_) => "Thickness",
+            Self::CurvatureComb(_) => "CurvatureComb",
+            Self::Symmetry(_) => "Symmetry",
         }
+    }
+}
+
+/// An Interference check (mitcad#2664): the pairs of `bodies` that overlap
+/// and the volume of each overlap, as the `interference` query finds them,
+/// kept so that the same check runs again whenever it is opened. Without
+/// bodies it checks every body at the timeline marker when it runs, so the
+/// bodies added since it was kept are checked too. A body that is gone is
+/// said in words ([`Document::interference_check`]) until the check is
+/// edited or an undo brings the body back. Each body is checked where the
+/// design places it (mitcad#2685): every placement of a body listed by its
+/// uid, the one placement of a body listed with its occurrence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InterferenceAnalysis {
+    /// The bodies checked against each other; none: every body.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bodies: Vec<InterferenceBody>,
+}
+
+/// A body of an interference check (mitcad#2685): `"F2.b0"` in files and
+/// commands, every placement of the body, or `{"body": "F2.b0",
+/// "occurrence": "O1/O4"}`, the body as that occurrence path from the root
+/// places it (a body picked in the view).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterferenceBody {
+    pub body: BodyUid,
+    /// None: every placement of the body.
+    pub occurrence: Option<OccurrencePath>,
+}
+
+impl From<BodyUid> for InterferenceBody {
+    fn from(body: BodyUid) -> Self {
+        Self {
+            body,
+            occurrence: None,
+        }
+    }
+}
+
+impl Serialize for InterferenceBody {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match &self.occurrence {
+            None => self.body.serialize(s),
+            Some(occurrence) => {
+                #[derive(Serialize)]
+                struct Placed<'a> {
+                    body: BodyUid,
+                    occurrence: &'a OccurrencePath,
+                }
+                Placed {
+                    body: self.body,
+                    occurrence,
+                }
+                .serialize(s)
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for InterferenceBody {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Given {
+            Uid(BodyUid),
+            Placed(Placed),
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Placed {
+            body: BodyUid,
+            #[serde(default)]
+            occurrence: Option<OccurrencePath>,
+        }
+        match Given::deserialize(d).map_err(|_| {
+            serde::de::Error::custom(
+                "expected a body id like \"F3.b0\" or {\"body\": \"F3.b0\", \
+                 \"occurrence\": \"O1/O4\"}",
+            )
+        })? {
+            Given::Uid(body) => Ok(body.into()),
+            Given::Placed(Placed { body, occurrence }) => Ok(Self { body, occurrence }),
+        }
+    }
+}
+
+impl InterferenceBody {
+    /// Whether both take in a placement of the same body: the same body
+    /// at the same occurrence, or every placement of it.
+    fn meets(&self, other: &Self) -> bool {
+        self.body == other.body
+            && (self.occurrence.is_none()
+                || other.occurrence.is_none()
+                || self.occurrence == other.occurrence)
+    }
+}
+
+impl InterferenceAnalysis {
+    /// Why the settings cannot be kept, if they cannot (not the geometry):
+    /// a body listed twice (also once by its uid and once at an
+    /// occurrence), which would overlap itself.
+    fn check(&self) -> Result<(), String> {
+        let twice = self
+            .bodies
+            .iter()
+            .enumerate()
+            .any(|(i, body)| self.bodies[..i].iter().any(|b| b.meets(body)));
+        if twice {
+            return Err("the interference check lists a body more than once".to_owned());
+        }
+        Ok(())
+    }
+}
+
+/// What an interference check that is not drawn says when it is asked to
+/// be shown (mitcad#2664).
+const NOT_DRAWN: &str = "an interference check is not shown in the view: open it to run it";
+
+/// A Minimum Distance analysis (mitcad#2519): the smallest distance between
+/// two selections, each one or more picks of bodies, faces, edges,
+/// vertices and components, measured as the `measure` query measures two
+/// picks (the kernel's exact distance, in the design's coordinates) and
+/// kept, so that it is measured again whenever the model changes. A pick
+/// is a [`MeasurePick`] with a `body` (and a `face`, `edge` or `vertex` of
+/// it), or with only an `occurrence`: a component as placed there, every
+/// body in it and in the components inside it. With a `clearance` the
+/// analysis says whether the selections come closer than it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MinimumDistanceAnalysis {
+    pub first: Vec<super::MeasurePick>,
+    pub second: Vec<super::MeasurePick>,
+    /// mm, greater than zero; none: no clearance checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clearance: Option<f64>,
+}
+
+impl MinimumDistanceAnalysis {
+    /// Why the settings cannot be kept, if they cannot (not the geometry).
+    fn check(&self) -> Result<(), String> {
+        if self.first.is_empty() {
+            return Err("the minimum distance needs a first selection".to_owned());
+        }
+        if self.second.is_empty() {
+            return Err("the minimum distance needs a second selection".to_owned());
+        }
+        for pick in self.first.iter().chain(&self.second) {
+            check_distance_pick(pick)?;
+        }
+        if let Some(clearance) = self.clearance {
+            check_clearance(clearance)?;
+        }
+        Ok(())
+    }
+}
+
+/// Why a pick cannot be one side of a minimum distance (mitcad#2519): a
+/// datum, a face, edge or vertex without its body, or nothing at all.
+pub fn check_distance_pick(pick: &super::MeasurePick) -> Result<(), String> {
+    if pick.datum.is_some() {
+        return Err(
+            "a minimum distance is measured between bodies, faces, edges, vertices and \
+             components, not datums"
+                .to_owned(),
+        );
+    }
+    let named = pick.face.is_some() || pick.edge.is_some() || pick.vertex.is_some();
+    match (pick.body, &pick.occurrence) {
+        (None, _) if named => Err("a face, edge or vertex needs its body".to_owned()),
+        (None, None) => Err("a pick needs a body, or a component's occurrence".to_owned()),
+        _ => Ok(()),
+    }
+}
+
+/// Why a clearance (mm) is not one: finite and greater than zero.
+pub fn check_clearance(clearance: f64) -> Result<(), String> {
+    if clearance > 0.0 && clearance.is_finite() {
+        Ok(())
+    } else {
+        Err(format!(
+            "the clearance must be greater than zero, got {clearance}"
+        ))
     }
 }
 
@@ -131,6 +372,90 @@ pub fn check_draft_angle(angle: f64) -> Result<(), String> {
     } else {
         Err(format!(
             "the draft angle must be from 0 to less than 90 degrees, got {angle}"
+        ))
+    }
+}
+
+/// A Minimum Radius analysis (mitcad#2518): the smallest radius of
+/// curvature (one over the largest principal curvature,
+/// [`Kernel::face_curvatures`]) of every face of `bodies` and of the faces
+/// `faces`, and where it is; with a `limit`, the faces whose smallest
+/// radius is under it (a milling tool's radius). A face that does not bend
+/// has none. The faces are named by their topological names, as a Point
+/// Cloud Deviation's; the bodies are analysed where Print Analysis analyses
+/// them ([`Document::print_placements`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MinRadiusAnalysis {
+    /// Bodies whose every face is analysed.
+    #[serde(default)]
+    pub bodies: Vec<BodyUid>,
+    /// Faces analysed besides those of `bodies`: face references of any
+    /// body (`{"body": "F2.b0", "face": "F2:side0"}`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub faces: Vec<GeomRef>,
+    /// The faces whose smallest radius is under this (mm) are marked;
+    /// none: no face is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<f64>,
+}
+
+impl MinRadiusAnalysis {
+    /// Why the settings cannot be kept, if they cannot (not the geometry).
+    fn check(&self) -> Result<(), String> {
+        if self.bodies.is_empty() && self.faces.is_empty() {
+            return Err("the minimum radius analysis needs a body or a face".to_owned());
+        }
+        if let Some(face) = self
+            .faces
+            .iter()
+            .find(|face| !matches!(face, GeomRef::Face { .. }))
+        {
+            return Err(face.error(|what| format!("{what} is not a face of a body")));
+        }
+        match self.limit {
+            Some(limit) => check_min_radius_limit(limit),
+            None => Ok(()),
+        }
+    }
+
+    /// The bodies analysed, each once: those of `bodies`, then those of
+    /// `faces` not among them, in order; with each the faces named of it
+    /// (empty: every face).
+    pub fn targets(&self) -> Vec<(BodyUid, Vec<crate::topo::FaceName>)> {
+        let mut targets: Vec<(BodyUid, Vec<crate::topo::FaceName>)> = Vec::new();
+        for body in &self.bodies {
+            if !targets.iter().any(|(b, _)| b == body) {
+                targets.push((*body, Vec::new()));
+            }
+        }
+        for reference in &self.faces {
+            let GeomRef::Face { body, face } = reference else {
+                continue;
+            };
+            if self.bodies.contains(body) {
+                continue; // every face of it already
+            }
+            match targets.iter_mut().find(|(b, _)| b == body) {
+                Some((_, faces)) => {
+                    if !faces.contains(face) {
+                        faces.push(face.clone());
+                    }
+                }
+                None => targets.push((*body, vec![face.clone()])),
+            }
+        }
+        targets
+    }
+}
+
+/// Why a minimum radius analysis' limit (mm) is not one: greater than zero.
+pub fn check_min_radius_limit(limit: f64) -> Result<(), String> {
+    if limit > 0.0 && limit.is_finite() {
+        Ok(())
+    } else {
+        Err(format!(
+            "the radius limit must be greater than zero, got {limit}"
         ))
     }
 }
@@ -485,6 +810,59 @@ impl Analysis {
                     .check()
                     .map_err(|e| format!("{}: {e}", self.name))?;
             }
+            AnalysisDef::MinRadius(radius) => {
+                radius.check().map_err(|e| format!("{}: {e}", self.name))?;
+            }
+            AnalysisDef::MinimumDistance(distance) => {
+                distance
+                    .check()
+                    .map_err(|e| format!("{}: {e}", self.name))?;
+            }
+            // mitcad#2517
+            AnalysisDef::Zebra(zebra) => {
+                zebra.check().map_err(|e| format!("{}: {e}", self.name))?;
+            }
+            AnalysisDef::Curvature(curvature) => {
+                curvature
+                    .check()
+                    .map_err(|e| format!("{}: {e}", self.name))?;
+            }
+            AnalysisDef::Isocurve(isocurve) => {
+                isocurve
+                    .check()
+                    .map_err(|e| format!("{}: {e}", self.name))?;
+            }
+            AnalysisDef::Environment(environment) => {
+                environment
+                    .check()
+                    .map_err(|e| format!("{}: {e}", self.name))?;
+            }
+            // mitcad#2638
+            AnalysisDef::Accessibility(access) => {
+                access.check().map_err(|e| format!("{}: {e}", self.name))?;
+            }
+            // mitcad#2664
+            AnalysisDef::Interference(interference) => {
+                interference
+                    .check()
+                    .map_err(|e| format!("{}: {e}", self.name))?;
+            }
+            // mitcad#2639
+            AnalysisDef::Thickness(thickness) => {
+                thickness
+                    .check()
+                    .map_err(|e| format!("{}: {e}", self.name))?;
+            }
+            // mitcad#3636
+            AnalysisDef::CurvatureComb(comb) => {
+                comb.check().map_err(|e| format!("{}: {e}", self.name))?;
+            }
+            // mitcad#3867
+            AnalysisDef::Symmetry(symmetry) => {
+                symmetry
+                    .check()
+                    .map_err(|e| format!("{}: {e}", self.name))?;
+            }
         }
         Ok(())
     }
@@ -743,6 +1121,87 @@ impl<K: Kernel> Document<K> {
                                 value["error"] = json!(error);
                             }
                         }
+                        // Why a body or a face is not there (mitcad#2518).
+                        AnalysisDef::MinRadius(radius) => {
+                            if let Err(error) = self.min_radius_check(radius) {
+                                value["error"] = json!(error);
+                            }
+                        }
+                        // Why a body or a component is not there
+                        // (mitcad#2519); its distance is the
+                        // `minimum_distance` query's.
+                        AnalysisDef::MinimumDistance(distance) => {
+                            if let Err(error) = self.minimum_distance_check(distance) {
+                                value["error"] = json!(error);
+                            }
+                        }
+                        // The stripes' direction at the marker, or why a
+                        // body or the direction is not there (mitcad#2517).
+                        AnalysisDef::Zebra(zebra) => match self.zebra_direction(zebra) {
+                            Ok(direction) => value["stripe_direction"] = json!(direction),
+                            Err(error) => value["error"] = json!(error),
+                        },
+                        // Why a body is not there (mitcad#2517).
+                        AnalysisDef::Curvature(_)
+                        | AnalysisDef::Isocurve(_)
+                        | AnalysisDef::Environment(_) => {
+                            if let Some((bodies, faces)) = analysis.def.surface_inputs()
+                                && let Err(error) = self.surface_targets(bodies, faces)
+                            {
+                                value["error"] = json!(error);
+                            }
+                        }
+                        // Where the tool comes from at the marker, or why a
+                        // body, the reference or an obstacle is not there
+                        // (mitcad#2638).
+                        AnalysisDef::Accessibility(access) => {
+                            match self.accessibility_check(access) {
+                                Ok(approach) => value["approach"] = approach_json(approach),
+                                Err(error) => value["error"] = json!(error),
+                            }
+                        }
+                        // Why a body it checks is not there (mitcad#2664);
+                        // its pairs are the `interference` query's.
+                        AnalysisDef::Interference(interference) => {
+                            if let Err(error) = self.interference_check(interference) {
+                                value["error"] = json!(error);
+                            }
+                        }
+                        // The limits it uses (given, the Plastic Rules' or
+                        // the defaults), or why a body is not there
+                        // (mitcad#2639).
+                        AnalysisDef::Thickness(thickness) => {
+                            let limits = self.thickness_limits(thickness);
+                            value["limits"] = json!({
+                                "minimum": limits.minimum,
+                                "minimum_from": limits.minimum_from.name(),
+                                "maximum": limits.maximum,
+                                "maximum_from": limits.maximum_from.name(),
+                            });
+                            if let Err(error) = self.thickness_check(thickness) {
+                                value["error"] = json!(error);
+                            }
+                        }
+                        // Why a curve it combs is not there (mitcad#3636);
+                        // its combs are the `curvature_comb` query's.
+                        AnalysisDef::CurvatureComb(comb) => {
+                            if let Err(error) = self.curvature_comb_check(comb) {
+                                value["error"] = json!(error);
+                            }
+                        }
+                        // The plane of symmetry at the marker, or why a
+                        // body or a reference is not there, or why the
+                        // classes could not be computed (mitcad#3867); the
+                        // classes are the `symmetry_check` query's.
+                        AnalysisDef::Symmetry(symmetry) => match self.symmetry_plane(symmetry) {
+                            Ok(plane) => {
+                                value["plane"] = plane.json();
+                                if let Some(error) = self.symmetry_failure(symmetry, &plane) {
+                                    value["error"] = json!(error);
+                                }
+                            }
+                            Err(error) => value["error"] = json!(error),
+                        },
                     }
                     value
                 })
@@ -770,6 +1229,135 @@ impl<K: Kernel> Document<K> {
                 self.point_cloud_deviation_check(deviation)
                     .map_err(|e| invalid(format!("the deviation: {e}")))?;
             }
+            AnalysisDef::MinRadius(radius) => {
+                self.min_radius_check(radius)
+                    .map_err(|e| invalid(format!("the minimum radius analysis: {e}")))?;
+            }
+            AnalysisDef::MinimumDistance(distance) => {
+                self.minimum_distance_check(distance)
+                    .map_err(|e| invalid(format!("the minimum distance: {e}")))?;
+            }
+            // mitcad#2517
+            AnalysisDef::Zebra(zebra) => {
+                self.zebra_direction(zebra)
+                    .map_err(|e| invalid(format!("the zebra analysis: {e}")))?;
+            }
+            AnalysisDef::Curvature(_) | AnalysisDef::Isocurve(_) | AnalysisDef::Environment(_) => {
+                if let Some((bodies, faces)) = def.surface_inputs() {
+                    self.surface_targets(bodies, faces)
+                        .map_err(|e| invalid(format!("the surface analysis: {e}")))?;
+                }
+            }
+            // mitcad#2638
+            AnalysisDef::Accessibility(access) => {
+                self.accessibility_check(access)
+                    .map_err(|e| invalid(format!("the accessibility analysis: {e}")))?;
+            }
+            // mitcad#2664
+            AnalysisDef::Interference(interference) => {
+                self.interference_check(interference)
+                    .map_err(|e| invalid(format!("the interference check: {e}")))?;
+            }
+            // mitcad#2639
+            AnalysisDef::Thickness(thickness) => {
+                self.thickness_check(thickness)
+                    .map_err(|e| invalid(format!("the thickness analysis: {e}")))?;
+            }
+            // mitcad#3636
+            AnalysisDef::CurvatureComb(comb) => {
+                self.curvature_comb_check(comb)
+                    .map_err(|e| invalid(format!("the curvature comb: {e}")))?;
+            }
+            // mitcad#3867
+            AnalysisDef::Symmetry(symmetry) => {
+                self.symmetry_plane(symmetry)
+                    .map_err(|e| invalid(format!("the symmetry check: {e}")))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Why an interference check's bodies are not there at the marker, if
+    /// they are not (mitcad#2664): in words, how many of them are gone,
+    /// with what to do; an empty list (every body) always is. A body kept
+    /// with its occurrence (mitcad#2685) is gone too when that occurrence
+    /// no longer places the body's component.
+    pub fn interference_check(&self, def: &InterferenceAnalysis) -> Result<(), String> {
+        let gone = def
+            .bodies
+            .iter()
+            .filter(|checked| {
+                self.body_shape(checked.body).is_none()
+                    || checked.occurrence.as_ref().is_some_and(|path| {
+                        path_component(self.assembly(), ComponentUid::ROOT, &path.0).ok()
+                            != self.body_component(checked.body)
+                    })
+            })
+            .count();
+        match gone {
+            0 => Ok(()),
+            1 => Err(
+                "one of its bodies is not in the design at the timeline marker: \
+                 edit the check to choose its bodies again"
+                    .to_owned(),
+            ),
+            n => Err(format!(
+                "{n} of its bodies are not in the design at the timeline marker: \
+                 edit the check to choose its bodies again"
+            )),
+        }
+    }
+
+    /// Why a minimum radius analysis' bodies or faces are not there at the
+    /// marker, if they are not (mitcad#2518).
+    pub fn min_radius_check(&self, def: &MinRadiusAnalysis) -> Result<(), String> {
+        for (body, faces) in def.targets() {
+            let Some(shape) = self.body_shape(body) else {
+                return Err(format!("body {body} does not exist at the timeline marker"));
+            };
+            for face in &faces {
+                // A kernel that cannot count faces leaves it to the query.
+                if self.kernel().count_faces(shape, face).is_ok_and(|n| n == 0) {
+                    return Err(format!(
+                        "body {body} has no face {face} at the timeline marker"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Why a minimum distance's picks are not there at the marker
+    /// (mitcad#2519): a body that does not exist, a component's occurrence
+    /// that does not, or a pick's occurrence that does not place its body.
+    /// Its faces, edges and vertices are looked for when it is measured.
+    pub fn minimum_distance_check(&self, distance: &MinimumDistanceAnalysis) -> Result<(), String> {
+        for pick in distance.first.iter().chain(&distance.second) {
+            check_distance_pick(pick)?;
+            match (pick.body, &pick.occurrence) {
+                (Some(body), occurrence) => {
+                    if self.body_shape(body).is_none() {
+                        return Err(format!("body {body} does not exist at the timeline marker"));
+                    }
+                    if let Some(path) = occurrence {
+                        let component =
+                            path_component(self.assembly(), ComponentUid::ROOT, &path.0)?;
+                        if self
+                            .body_component(body)
+                            .is_some_and(|owner| owner != component)
+                        {
+                            return Err(format!("occurrence {path} does not place body {body}"));
+                        }
+                    }
+                }
+                (None, Some(path)) => {
+                    path_component(self.assembly(), ComponentUid::ROOT, &path.0)?;
+                }
+                (None, None) => {}
+            }
+        }
+        if let Some(clearance) = distance.clearance {
+            check_clearance(clearance)?;
         }
         Ok(())
     }
@@ -911,7 +1499,11 @@ impl<K: Kernel> Document<K> {
             }
         }
         match &print.bed_face {
-            None => Ok([0.0, 0.0, -1.0]),
+            // Without a bed face: the one body's print orientation when it
+            // is a direction (mitcad#2910), else the design's −Z.
+            None => Ok(self
+                .print_analysis_down(&print.bodies)
+                .unwrap_or([0.0, 0.0, -1.0])),
             Some(face) => {
                 if let GeomRef::Face { body, .. } = face
                     && !print.bodies.contains(body)
@@ -925,8 +1517,10 @@ impl<K: Kernel> Document<K> {
         }
     }
 
-    /// Adds an analysis, shown, and hides the others. Without a name it is
-    /// `Section1`, `Section2`, ... (the next free number). Returns the name.
+    /// Adds an analysis, shown, and hides the others; an interference check
+    /// (mitcad#2664), which is not drawn, is added not shown and leaves the
+    /// others as they are. Without a name it is `Section1`, `Section2`, ...
+    /// (the next free number). Returns the name.
     pub fn add_analysis(
         &mut self,
         def: AnalysisDef,
@@ -945,17 +1539,20 @@ impl<K: Kernel> Document<K> {
         if self.analysis_index(&name).is_ok() {
             return Err(invalid(format!("an analysis {name} exists")));
         }
+        let drawn = def.is_drawn();
         let analysis = Analysis {
             name: name.clone(),
-            visible: true,
+            visible: drawn,
             def,
         };
         analysis.check().map_err(invalid)?;
         self.check_analysis_def(&analysis.def)?;
         let label = format!("Add {name}");
         self.apply_with(|state| {
-            for other in &mut state.analyses {
-                other.visible = false;
+            if drawn {
+                for other in &mut state.analyses {
+                    other.visible = false;
+                }
             }
             state.analyses.push(analysis);
             Ok((label, (), false))
@@ -964,7 +1561,9 @@ impl<K: Kernel> Document<K> {
     }
 
     /// Changes an analysis' definition; `visible` shows (hiding the others)
-    /// or hides it too. A change that changes nothing is no undo step.
+    /// or hides it too. An interference check (mitcad#2664) stays not
+    /// shown: showing it is refused in words. A change that changes nothing
+    /// is no undo step.
     pub fn edit_analysis(
         &mut self,
         name: &str,
@@ -973,7 +1572,13 @@ impl<K: Kernel> Document<K> {
     ) -> Result<(), ModelError> {
         let i = self.analysis_index(name)?;
         let old = &self.state.analyses[i];
-        let visible = visible.unwrap_or(old.visible);
+        let visible = if def.is_drawn() {
+            visible.unwrap_or(old.visible)
+        } else if visible == Some(true) {
+            return Err(invalid(NOT_DRAWN));
+        } else {
+            false
+        };
         let unchanged = old.def == def
             && old.visible == visible
             && (!visible || self.state.analyses.iter().filter(|a| a.visible).count() <= 1);
@@ -996,9 +1601,14 @@ impl<K: Kernel> Document<K> {
     }
 
     /// Shows (hiding the others) or hides an analysis; an undo step
-    /// `Show Section1` / `Hide Section1` unless nothing changes.
+    /// `Show Section1` / `Hide Section1` unless nothing changes. An
+    /// interference check (mitcad#2664) is never shown: showing it is
+    /// refused in words, hiding it changes nothing.
     pub fn set_analysis_visible(&mut self, name: &str, visible: bool) -> Result<(), ModelError> {
         let i = self.analysis_index(name)?;
+        if visible && !self.state.analyses[i].def.is_drawn() {
+            return Err(invalid(NOT_DRAWN));
+        }
         let others_shown = self
             .state
             .analyses
@@ -1051,6 +1661,18 @@ impl<K: Kernel> Document<K> {
             .iter()
             .position(|a| a.name == name)
             .ok_or_else(|| invalid(format!("there is no analysis {name}")))
+    }
+}
+
+/// Where an Accessibility Analysis' tool comes from (mitcad#2638), as the
+/// `analyses` query and the `accessibility_analysis` query give it:
+/// `{"direction": [x, y, z]}` or `{"plane": {"origin", "normal"}}`.
+pub fn approach_json(approach: crate::accessibility::Approach) -> Value {
+    match approach {
+        crate::accessibility::Approach::Direction(direction) => json!({"direction": direction}),
+        crate::accessibility::Approach::Plane { origin, normal } => {
+            json!({"plane": {"origin": origin, "normal": normal}})
+        }
     }
 }
 

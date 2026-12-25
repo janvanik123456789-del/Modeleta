@@ -20,6 +20,9 @@ fn frame(map: &ViewMap, standard: Standard) -> Frame<'_> {
         view_box: Bounds::empty(),
         text: DIMENSION_TEXT,
         standard,
+        separator: crate::DecimalSeparator::Point,
+        extension_gap: crate::compose::EXTENSION_GAP,
+        marks: &[],
     }
 }
 
@@ -263,7 +266,7 @@ fn placing_and_dragging_keep_an_asme_value_horizontal() {
     assert_eq!(angle, 0.0);
     assert!((middle_of(at, "40")[0] - 130.0).abs() < 1e-9);
     // Dragged 5 up along the line: the text and the break follow it.
-    moved(&mut d, &seen, &f, [0.0, 5.0]);
+    moved(&mut d, &seen, &f, None, [0.0, 5.0]);
     let laid = lay_out(&d, &seen, &f, Some(&words("40")), &[]).unwrap();
     let [(angle, at)] = texts(&laid.group)[..] else {
         panic!("{:?}", laid.group.items)
@@ -274,7 +277,7 @@ fn placing_and_dragging_keep_an_asme_value_horizontal() {
     let (low, high) = gap(&along_lines(&laid.group, [0.0, 1.0]), [0.0, 1.0]);
     assert!(((low + high) / 2.0 - 125.0).abs() < 1e-9);
     // Dragged past the upper end: still horizontal, the line run on to it.
-    moved(&mut d, &seen, &f, [0.0, 30.0]);
+    moved(&mut d, &seen, &f, None, [0.0, 30.0]);
     let laid = lay_out(&d, &seen, &f, Some(&words("40")), &[]).unwrap();
     let [(angle, at)] = texts(&laid.group)[..] else {
         panic!("{:?}", laid.group.items)
@@ -290,16 +293,18 @@ fn placing_and_dragging_keep_an_asme_value_horizontal() {
 
 #[test]
 fn an_asme_value_that_does_not_fit_goes_beyond_the_line_horizontal() {
+    // A horizontal line too short for its value between its feet: beyond
+    // its end, along it (an upright one takes an elbow, mitcad#2621).
     let map = map();
     let mut d = ViewAnnotation::new(1, AnnotationType::Linear, Vec::new());
-    d.along = Some(Along::Vertical);
-    d.line_offset = Some(15.0);
-    let seen = [Seen::Point([0.0, 0.0]), Seen::Point([0.0, 6.0])];
+    d.along = Some(Along::Horizontal);
+    d.line_offset = Some(-15.0);
+    let seen = [Seen::Point([0.0, 0.0]), Seen::Point([6.0, 0.0])];
     let laid = lay_out(
         &d,
         &seen,
         &frame(&map, Standard::Asme),
-        Some(&words("6")),
+        Some(&words("6.25")),
         &[],
     )
     .unwrap();
@@ -307,7 +312,7 @@ fn an_asme_value_that_does_not_fit_goes_beyond_the_line_horizontal() {
         panic!("{:?}", laid.group.items)
     };
     assert_eq!(angle, 0.0);
-    assert!(middle_of(at, "6")[1] > 106.0 + arrow_length());
+    assert!(middle_of(at, "6.25")[0] > 106.0 + arrow_length());
 }
 
 #[test]
@@ -341,6 +346,8 @@ fn a_retrieved_vertical_sketch_dimension_is_horizontal_under_asme() {
     let plane = CutPlane {
         origin: [0.0; 3],
         normal: [0.0, 0.0, 1.0],
+        bound: None,
+        cross_section: false,
     };
     let spec = section_spec(&plane, false, false, true);
     let map = map();
@@ -352,10 +359,26 @@ fn a_retrieved_vertical_sketch_dimension_is_horizontal_under_asme() {
         value: 40.0,
         normal: [0.0, 0.0, 1.0],
     };
-    let iso = sketch_dimension(&dim, &spec, &map, "40", Standard::Iso).unwrap();
+    let iso = sketch_dimension(
+        &dim,
+        &spec,
+        &map,
+        "40",
+        Standard::Iso,
+        crate::compose::EXTENSION_GAP,
+    )
+    .unwrap();
     assert!((texts(&iso)[0].0 - FRAC_PI_2).abs() < 1e-9);
     assert_eq!(along_lines(&iso, [0.0, 1.0]).len(), 1);
-    let asme = sketch_dimension(&dim, &spec, &map, "40", Standard::Asme).unwrap();
+    let asme = sketch_dimension(
+        &dim,
+        &spec,
+        &map,
+        "40",
+        Standard::Asme,
+        crate::compose::EXTENSION_GAP,
+    )
+    .unwrap();
     assert_eq!(texts(&asme)[0].0, 0.0);
     let (low, high) = gap(&along_lines(&asme, [0.0, 1.0]), [0.0, 1.0]);
     assert!(low < 120.0 && 120.0 < high);

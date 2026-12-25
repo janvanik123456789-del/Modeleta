@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::prepare::Prepared;
 use crate::scalar::{V2, wrap_angle};
-use crate::spline::{SplineBasis, clamped_uniform_knots, interpolate};
+use crate::spline::{SplineBasis, clamped_uniform_knots, interpolate_with};
 use crate::types::*;
 
 /// Kind of a scalar unknown; decides its weight and how it is kept in range.
@@ -69,6 +69,17 @@ pub(crate) enum EntityData {
         ctrl: Vec<usize>,
         params: Vec<f64>,
         ends: [SplineEnd; 2],
+        /// The derivative `C'(t)` a fit point's own tangent holds, by the
+        /// index of its parameter in `params` (mitcad#2627); empty or none
+        /// for automatic tangents.
+        targets: Vec<Option<[f64; 2]>>,
+        // Tangent handles (mitcad#3619).
+        /// The unknowns `C'(t)` (x, y) of the fit points whose tangent is
+        /// free, by fit point index; empty or none for a tangent that is
+        /// a fixed input or automatic.
+        free: Vec<Option<[usize; 2]>>,
+        /// The chord length the parameters are normalised by.
+        chord: f64,
     },
 }
 
@@ -194,6 +205,13 @@ pub struct System {
 }
 
 const HIDDEN_WEIGHT: f64 = 1e-2;
+
+/// How reluctantly the solve slides a Perpendicular's contact seated at a
+/// picked place along the spline, against a point moving as far
+/// (mitcad#3946): the mirror of [`HIDDEN_WEIGHT`]. The user chose the
+/// place, so the line turns about it, and the contact leaves it only where
+/// the right angle cannot be had there.
+const PICKED_CONTACT_WEIGHT: f64 = 1e2;
 
 impl System {
     pub fn new() -> Self {
@@ -429,6 +447,25 @@ impl System {
         fit_points: &[PointId],
         ends: [SplineEnd; 2],
     ) -> Result<EntityId, Error> {
+        self.add_fitted_spline_with_tangents(fit_points, ends, &[])
+    }
+
+    /// [`System::add_fitted_spline`] with fit points of their own tangent
+    /// (mitcad#2627): `tangents[j]` is fit point `j`'s tangent `dC/ds` in
+    /// the chord length `s` (a length of one keeps about the speed of an
+    /// automatic tangent), none or left out for an automatic one. The curve
+    /// keeps that tangent at the point, also as the fit points move (the
+    /// chord length is taken when the spline is added); an inner one makes
+    /// the curve C1 there, its two sides aligned. At an end that a tangent
+    /// or smooth constraint takes, the constraint keeps the direction: a
+    /// tangency keeps the tangent's length, a smooth join (which holds the
+    /// curvature too) nothing of it.
+    pub fn add_fitted_spline_with_tangents(
+        &mut self,
+        fit_points: &[PointId],
+        ends: [SplineEnd; 2],
+        tangents: &[Option<[f64; 2]>],
+    ) -> Result<EntityId, Error> {
         let closed = match ends {
             [SplineEnd::Periodic, SplineEnd::Periodic] => true,
             [SplineEnd::Periodic, _] | [_, SplineEnd::Periodic] => {
@@ -454,7 +491,14 @@ impl System {
         } else {
             "fit points: at least two, consecutive points distinct"
         };
-        let Some(it) = interpolate(&coords, closed) else {
+        if tangents
+            .iter()
+            .flatten()
+            .any(|d| d.iter().any(|v| !v.is_finite()))
+        {
+            return Err(Error::InvalidValue("a fit point's tangent must be finite"));
+        }
+        let Some(it) = interpolate_with(&coords, closed, tangents) else {
             return Err(Error::InvalidValue(what));
         };
         let mut ctrl = vec![fit[0]];
@@ -468,7 +512,149 @@ impl System {
             ctrl,
             params: it.params,
             ends,
+            targets: it.targets,
+            free: Vec::new(),
+            chord: it.total,
         }))
+    }
+
+    // Tangent handles (mitcad#3619).
+    /// [`System::add_fitted_spline_with_tangents`] with fit points whose
+    /// tangent is free (`free[j]`, left out for false): two unknowns, the
+    /// derivative `C'(t)` there, which the curve keeps as it keeps a fixed
+    /// tangent, and which handle constraints
+    /// ([`Constraint::HandleLength`] and the others) hold. It starts at the
+    /// point's own tangent, or where it has none, at the tangent the
+    /// automatic curve has there (the curve keeps its shape). Each free
+    /// tangent adds two degrees of freedom; an end that a tangency takes
+    /// keeps one (the tangent's length), an end a smooth join takes none.
+    pub fn add_fitted_spline_with_handles(
+        &mut self,
+        fit_points: &[PointId],
+        ends: [SplineEnd; 2],
+        tangents: &[Option<[f64; 2]>],
+        free: &[bool],
+    ) -> Result<EntityId, Error> {
+        if !free.iter().any(|f| *f) {
+            return self.add_fitted_spline_with_tangents(fit_points, ends, tangents);
+        }
+        let closed = ends == [SplineEnd::Periodic, SplineEnd::Periodic];
+        let coords: Vec<[f64; 2]> = fit_points
+            .iter()
+            .map(|&p| {
+                let v = self.xy(self.pidx(p)?);
+                Ok([v.x, v.y])
+            })
+            .collect::<Result<_, Error>>()?;
+        // The automatic tangents of the freed points without one: where
+        // the curve without them has its tangent.
+        let mut own: Vec<Option<[f64; 2]>> = (0..fit_points.len())
+            .map(|j| tangents.get(j).copied().flatten())
+            .collect();
+        if (0..own.len()).any(|j| own[j].is_none() && free.get(j).copied().unwrap_or(false)) {
+            let Some(it) = interpolate_with(&coords, closed, tangents) else {
+                return Err(Error::InvalidValue(
+                    "fit points: at least two, consecutive points distinct",
+                ));
+            };
+            for (j, o) in own.iter_mut().enumerate() {
+                if o.is_none() && free.get(j).copied().unwrap_or(false) {
+                    let row = it.basis.basis_row(it.params[j], 1);
+                    let mut d = [0.0; 2];
+                    for (w, c) in row.iter().zip(&it.ctrl) {
+                        d[0] += w * c[0];
+                        d[1] += w * c[1];
+                    }
+                    if d[0].hypot(d[1]) <= 1e-12 {
+                        return Err(Error::InvalidValue(
+                            "the spline has no tangent direction at a fit point",
+                        ));
+                    }
+                    *o = Some([d[0] / it.total, d[1] / it.total]);
+                }
+            }
+        }
+        let e = self.add_fitted_spline_with_tangents(fit_points, ends, &own)?;
+        let Some(Some(EntityRec {
+            data: EntityData::Fitted { targets, .. },
+            ..
+        })) = self.entities.get(e.index())
+        else {
+            unreachable!("a fitted spline was added");
+        };
+        let targets = targets.clone();
+        let mut unknowns = vec![None; fit_points.len()];
+        // A handle's tip is the derivative times about a third of a
+        // stretch's parameter span (1 / (n - 1) of the range): weighted so
+        // that a millimetre's step of a tip counts about as a point's.
+        let stretches = fit_points.len().max(2) as f64 - 1.0;
+        let w = 1.0 / (3.0 * stretches).powi(2);
+        for (j, u) in unknowns.iter_mut().enumerate() {
+            if !free.get(j).copied().unwrap_or(false) {
+                continue;
+            }
+            let Some(d) = targets.get(j).copied().flatten() else {
+                continue;
+            };
+            let x = self.new_param(d[0], ParamKind::Length, w);
+            let y = self.new_param(d[1], ParamKind::Length, w);
+            *u = Some([x, y]);
+        }
+        if let Some(Some(EntityRec {
+            data: EntityData::Fitted { free, .. },
+            ..
+        })) = self.entities.get_mut(e.index())
+        {
+            *free = unknowns;
+        }
+        self.invalidate();
+        Ok(e)
+    }
+
+    /// The free tangent `dC/ds` of fit point `fit` of the fitted spline `e`
+    /// as solved (mitcad#3619): its derivative unknown over the chord
+    /// length; none for a tangent that is not free.
+    pub fn free_tangent(&self, e: EntityId, fit: usize) -> Option<[f64; 2]> {
+        let EntityData::Fitted { free, chord, .. } = self.ent(e).ok()? else {
+            return None;
+        };
+        let [x, y] = free.get(fit).copied().flatten()?;
+        (*chord > 0.0).then(|| [self.params[x] / chord, self.params[y] / chord])
+    }
+
+    /// A tangent handle's vector from its fit point to its tip
+    /// (mitcad#3619): `C'(t)` times a third of the stretch's parameter
+    /// span on its side, reversed before the point. None for a handle the
+    /// spline does not have or a tangent that is not free.
+    pub(crate) fn handle_arrow(&self, h: Handle) -> Option<([usize; 2], f64)> {
+        let EntityData::Fitted {
+            params, free, fit, ..
+        } = self.ent(h.spline).ok()?
+        else {
+            return None;
+        };
+        let n = fit.len();
+        // A closed spline's parameters end with its closing point's.
+        let closed = params.len() == n + 1;
+        let j = h.fit;
+        if j >= n {
+            return None;
+        }
+        let d = free.get(j).copied().flatten()?;
+        let span = if h.after {
+            if !closed && j + 1 >= n {
+                return None;
+            }
+            params[j + 1] - params[j]
+        } else if j > 0 {
+            params[j] - params[j - 1]
+        } else if closed {
+            params[n] - params[n - 1]
+        } else {
+            return None;
+        };
+        let k = span / 3.0;
+        Some((d, if h.after { k } else { -k }))
     }
 
     /// A fitted spline with a given basis, fit parameters and hidden
@@ -502,6 +688,9 @@ impl System {
             ctrl,
             params,
             ends,
+            targets: Vec::new(),
+            free: Vec::new(),
+            chord: 0.0,
         }))
     }
 
@@ -740,6 +929,131 @@ impl System {
         Ok(())
     }
 
+    // Perpendicular to a spline at a picked place (mitcad#3946).
+    /// Starts the contact of its own of a Perpendicular of a line and a
+    /// spline (`id`) by the place the spline parameter `near` names (where
+    /// the spline was picked): where the line, extended both ways, crosses
+    /// the spline nearest the spline's point at `near`, as the geometry is
+    /// now; where the line crosses it nowhere, at `near` itself. That
+    /// crossing, not the one nearest to a right angle, is the branch the
+    /// solve then keeps. Where the line meets the spline at a place the two
+    /// share already (an end, a fit point, a point held on both), the
+    /// relation holds there and leaves this contact unused, as it does for
+    /// every other constraint: nothing changes for them.
+    pub fn seat_perpendicular_contact(&mut self, id: ConstraintId, near: f64) -> Result<(), Error> {
+        let Some(Some(rec)) = self.constraints.get(id.index()) else {
+            return Err(Error::UnknownConstraint(id));
+        };
+        let Constraint::Perpendicular(a, b) = rec.def else {
+            return Ok(());
+        };
+        let Some(&param) = rec.params.first() else {
+            return Ok(());
+        };
+        let is_line = |e: EntityId| matches!(self.ent(e), Ok(EntityData::Line { .. }));
+        let is_spline = |e: EntityId| self.ent(e).is_ok_and(|d| d.spline().is_some());
+        let (line, spline) = if is_line(a) && is_spline(b) {
+            (a, b)
+        } else if is_line(b) && is_spline(a) {
+            (b, a)
+        } else {
+            return Ok(());
+        };
+        let (p1, p2) = self.line(line)?;
+        let (basis, ctrl) = self
+            .ent(spline)?
+            .spline()
+            .map(|(b, c)| (b.clone(), c.to_vec()))
+            .ok_or(Error::WrongEntityKind {
+                entity: spline,
+                expected: "a spline",
+            })?;
+        let t = self.spline_crossing_near(&basis, &ctrl, self.xy(p1), self.xy(p2), near);
+        self.params[param] = t;
+        // The picked place is the user's choice: the solve slides the
+        // contact along the spline far more reluctantly than it moves a
+        // point (`PICKED_CONTACT_WEIGHT`), not at a hundredth of a point's
+        // cost as a contact it chose itself (`spline_t_param`, a tenth of
+        // the spline's length per unit of the parameter). With the cheaper
+        // contact, a line turned far to reach its right angle took the
+        // contact 3 to 4 mm along the spline to where the spline runs
+        // steeper.
+        let (lo, hi) = basis.domain();
+        let len: f64 = ctrl
+            .windows(2)
+            .map(|w| self.xy(w[1]).sub(self.xy(w[0])).norm())
+            .sum();
+        if hi > lo && len.is_finite() {
+            self.weights[param] = PICKED_CONTACT_WEIGHT * (len / (hi - lo)).powi(2).max(1e-6);
+            self.invalidate();
+        }
+        Ok(())
+    }
+
+    /// The parameter where the infinite line through `a` and `b` crosses
+    /// the spline (`basis`, `ctrl`) nearest the spline's point at `near`
+    /// (mitcad#3946): every sign change of the side of the line along a
+    /// dense sampling, refined by bisection; `near` (kept in the parameter
+    /// range) when the line crosses the spline nowhere or has no length.
+    fn spline_crossing_near(
+        &self,
+        basis: &SplineBasis,
+        ctrl: &[usize],
+        a: V2<f64>,
+        b: V2<f64>,
+        near: f64,
+    ) -> f64 {
+        let c: Vec<V2<f64>> = ctrl.iter().map(|&p| self.xy(p)).collect();
+        let (lo, hi) = basis.domain();
+        let near = near.max(lo.min(hi)).min(hi.max(lo));
+        let at = |t: f64| basis.eval(&c, t, 0).p;
+        let target = at(near);
+        let along = b.sub(a);
+        let len = along.norm();
+        if !(len.is_finite() && len > 0.0) {
+            return near;
+        }
+        let u = along.mulf(1.0 / len);
+        let side = |t: f64| u.cross(at(t).sub(a));
+        let mut best: Option<(f64, f64)> = None;
+        let mut keep = |t: f64| {
+            let d = at(t).sub(target).norm();
+            if best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, t));
+            }
+        };
+        let n = 32 * ctrl.len().max(2);
+        let mut prev = (lo, side(lo));
+        if prev.1 == 0.0 {
+            keep(lo);
+        }
+        for i in 1..=n {
+            let t = lo + (hi - lo) * i as f64 / n as f64;
+            let s = side(t);
+            if s == 0.0 {
+                keep(t);
+            } else if prev.1 != 0.0 && (prev.1 < 0.0) != (s < 0.0) {
+                let (mut l, mut h, mut sl) = (prev.0, t, prev.1);
+                for _ in 0..100 {
+                    let m = 0.5 * (l + h);
+                    let sm = side(m);
+                    if sm == 0.0 {
+                        (l, h) = (m, m);
+                        break;
+                    }
+                    if (sm < 0.0) == (sl < 0.0) {
+                        (l, sl) = (m, sm);
+                    } else {
+                        h = m;
+                    }
+                }
+                keep(0.5 * (l + h));
+            }
+            prev = (t, s);
+        }
+        best.map_or(near, |(_, t)| t)
+    }
+
     pub fn entity_kind(&self, e: EntityId) -> Option<EntityKind> {
         self.ent(e).ok().map(|d| d.kind())
     }
@@ -854,7 +1168,8 @@ fn check_value(c: &Constraint) -> Result<(), Error> {
         | Diameter { value, .. }
         | ArcLength { value, .. }
         | MajorRadius { value, .. }
-        | MinorRadius { value, .. } => positive(value),
+        | MinorRadius { value, .. }
+        | HandleLength { value, .. } => positive(value),
         PointLineDistance { value, .. }
         | LineDistance { value, .. }
         | TangentDistance { value, .. }
@@ -863,7 +1178,8 @@ fn check_value(c: &Constraint) -> Result<(), Error> {
         | TangentPointDistance { value, .. }
         | HorizontalDistance { value, .. }
         | VerticalDistance { value, .. } => value == 0.0 || positive(value),
-        Angle { value, .. } => (0.0..=PI).contains(&value),
+        Angle { value, .. } | HandleAngle { value, .. } => (0.0..=PI).contains(&value),
+        ArcSweep { value, .. } => value > 0.0 && value < 2.0 * PI,
         Spacing { value, .. } => positive(value),
         _ => true,
     };
@@ -871,7 +1187,8 @@ fn check_value(c: &Constraint) -> Result<(), Error> {
         Ok(())
     } else {
         Err(Error::InvalidValue(match c {
-            Angle { .. } => "the angle must be between 0 and pi",
+            Angle { .. } | HandleAngle { .. } => "the angle must be between 0 and pi",
+            ArcSweep { .. } => "the sweep must be more than 0 and less than 2 pi",
             HorizontalDistance { signed: true, .. } | VerticalDistance { signed: true, .. } => {
                 "the signed distance must be a finite number"
             }
@@ -902,6 +1219,7 @@ pub(crate) fn constraint_entities(c: &Constraint) -> Vec<EntityId> {
         | Radius { entity: e, .. }
         | Diameter { entity: e, .. }
         | ArcLength { arc: e, .. }
+        | ArcSweep { arc: e, .. }
         | MajorRadius { ellipse: e, .. }
         | MinorRadius { ellipse: e, .. }
         | SymmetricPoints { axis: e, .. }
@@ -922,11 +1240,21 @@ pub(crate) fn constraint_entities(c: &Constraint) -> Vec<EntityId> {
         | Angle { a, b, .. }
         | EqualSize(a, b)
         | TangentAt { a, b, .. }
-        | SmoothAt { a, b, .. } => vec![a, b],
-        SymmetricEntities { a, b, axis } | SymmetricCentres { a, b, axis } => vec![a, b, axis],
+        | SmoothAt { a, b, .. }
+        // Size increments of sketch patterns (mitcad#3525).
+        | RadiusStep { a, b, .. } => vec![a, b],
+        SymmetricEntities { a, b, axis }
+        | SymmetricCentres { a, b, axis }
+        | SymmetricEnds { a, b, axis } => vec![a, b, axis],
+        // Symmetry about a point (mitcad#3394).
+        SymmetricAbout { a, b, .. } => vec![a, b],
         // Points on offsets of curves (mitcad#2278).
         PointOnOffset { curve, .. } => vec![curve],
         PointOnOffsetCorner { a, b, .. } => vec![a, b],
+        // Circles tangent to offsets of curves (mitcad#3847).
+        TangentToOffset { circle, curve, .. } => vec![circle, curve],
+        // Perpendicular to the offset of a curve (mitcad#3902).
+        OffsetPerpendicular { line, curve, .. } => vec![line, curve],
         EqualSpacing {
             mode: SpacingMode::Along(e),
             ..
@@ -935,6 +1263,20 @@ pub(crate) fn constraint_entities(c: &Constraint) -> Vec<EntityId> {
             mode: SpacingMode::Along(e),
             ..
         } => vec![e],
+        // Tangent handles of fitted splines (mitcad#3619).
+        HandleHorizontal(h) | HandleVertical(h) | HandleLength { handle: h, .. } => {
+            vec![h.spline]
+        }
+        HandleParallel(h, to) | HandlePerpendicular(h, to) | HandleAngle { handle: h, to, .. } => {
+            vec![
+                h.spline,
+                match to {
+                    HandleDir::Line(e) => e,
+                    HandleDir::Handle(o) => o.spline,
+                },
+            ]
+        }
+        HandleEqual(a, b) => vec![a.spline, b.spline],
         _ => Vec::new(),
     }
 }
@@ -971,8 +1313,52 @@ pub(crate) fn constraint_points(c: &Constraint) -> Vec<PointId> {
         // Points on offsets of curves (mitcad#2278).
         PointOnOffset { point, .. } => vec![point],
         PointOnOffsetCorner { point, corner, .. } => vec![point, corner],
+        // Radial rows of sketch circular patterns (mitcad#2693).
+        MovedOut {
+            center,
+            a,
+            b,
+            ref middle,
+            ..
+        } => [center, a, b]
+            .into_iter()
+            .chain(middle.iter().copied())
+            .collect(),
+        TurnedVector { a0, a, b0, b, .. } => vec![a0, a, b0, b],
+        // Symmetry about a point (mitcad#3394).
+        SymmetricAbout { center, .. } => vec![center],
+        // Guided copies of sketch patterns (mitcad#3525).
+        Slid { a, b, .. } => vec![a, b],
         _ => Vec::new(),
     }
+}
+
+/// Golden-section search for the least `f` in `(a, b)` around the sample
+/// `best` (value, parameter), down to an interval of `tol`: the parameter
+/// found, or the sample's when that is lower.
+fn golden_min(f: &impl Fn(f64) -> f64, best: (f64, f64), (a, b): (f64, f64), tol: f64) -> f64 {
+    const G: f64 = 0.618_033_988_749_894_9;
+    let (mut a, mut b) = (a, b);
+    let (mut x1, mut x2) = (b - G * (b - a), a + G * (b - a));
+    let (mut f1, mut f2) = (f(x1), f(x2));
+    for _ in 0..100 {
+        if b - a <= tol {
+            break;
+        }
+        if f1 < f2 {
+            b = x2;
+            (x2, f2) = (x1, f1);
+            x1 = b - G * (b - a);
+            f1 = f(x1);
+        } else {
+            a = x1;
+            (x1, f1) = (x2, f2);
+            x2 = a + G * (b - a);
+            f2 = f(x2);
+        }
+    }
+    let t = 0.5 * (a + b);
+    if f(t) < best.0 { t } else { best.1 }
 }
 
 fn sign(v: f64) -> f64 {
@@ -1015,6 +1401,20 @@ impl System {
         }
     }
 
+    /// The point in the middle of an arc's sweep, counter-clockwise from its
+    /// start; none for another entity (mitcad#3901).
+    fn arc_middle(&self, arc: EntityId) -> Option<V2<f64>> {
+        let EntityData::Arc { c, s, e } = *self.ent(arc).ok()? else {
+            return None;
+        };
+        let (c, s, e) = (self.xy(c), self.xy(s), self.xy(e));
+        let (u, w) = (s.sub(c), e.sub(c));
+        let from = u.y.atan2(u.x);
+        let sweep = (w.y.atan2(w.x) - from).rem_euclid(std::f64::consts::TAU);
+        let at = from + sweep / 2.0;
+        Some(c.add(V2::new(at.cos(), at.sin()).mulf(u.norm())))
+    }
+
     fn signed_dist(&self, p: V2<f64>, a: usize, b: usize) -> f64 {
         let (a, b) = (self.xy(a), self.xy(b));
         b.sub(a).unit().cross(p.sub(a))
@@ -1032,6 +1432,31 @@ impl System {
             self.ent(e)?;
         }
         match rec.def.clone() {
+            // Tangent handles of fitted splines (mitcad#3619).
+            HandleHorizontal(h) | HandleVertical(h) | HandleLength { handle: h, .. } => {
+                self.check_handle(h)?;
+            }
+            HandleEqual(a, b) => {
+                self.check_handle(a)?;
+                self.check_handle(b)?;
+            }
+            HandleParallel(h, to) | HandlePerpendicular(h, to) => {
+                self.check_handle(h)?;
+                self.direction_of(to)?;
+            }
+            HandleAngle {
+                handle,
+                to,
+                reverse,
+                ..
+            } => {
+                let a = self.handle_vector(handle)?;
+                let flip = if reverse { -1.0 } else { 1.0 };
+                let b = self.direction_of(to)?.mulf(flip);
+                let theta = a.cross(b).atan2(a.dot(b));
+                rec.flip = flip;
+                rec.side = sign(theta);
+            }
             Coincident(..)
             | FixPoint(_)
             | FixEntity(_)
@@ -1043,9 +1468,56 @@ impl System {
                     return Err(Error::InvalidValue("the move must be finite"));
                 }
             }
-            Rotated { angle, .. } | TurnedDirection { angle, .. } => {
+            Rotated { angle, .. } | TurnedDirection { angle, .. } | TurnedVector { angle, .. } => {
                 if !angle.is_finite() {
                     return Err(Error::InvalidValue("the angle must be finite"));
+                }
+            }
+            // Guided copies and size increments of sketch patterns
+            // (mitcad#3525).
+            Slid { by, direction, .. } => {
+                if !by.iter().chain(&direction).all(|v| v.is_finite()) {
+                    return Err(Error::InvalidValue("the move must be finite"));
+                }
+                if (direction[0].hypot(direction[1]) - 1.0).abs() > 1e-9 {
+                    return Err(Error::InvalidValue("the direction must be a unit vector"));
+                }
+            }
+            RadiusStep { a, b, by } => {
+                if !by.is_finite() {
+                    return Err(Error::InvalidValue("the radius step must be finite"));
+                }
+                if !matches!(self.ent(a)?, EntityData::Circle { .. })
+                    || !matches!(self.ent(b)?, EntityData::Circle { .. })
+                {
+                    return Err(Error::Unsupported("a radius step needs two circles"));
+                }
+            }
+            // Radial rows of sketch circular patterns (mitcad#2693).
+            MovedOut {
+                center,
+                angle,
+                distance,
+                middle,
+                ..
+            } => {
+                if !(angle.is_finite() && distance.is_finite()) {
+                    return Err(Error::InvalidValue(
+                        "the angle and the distance must be finite",
+                    ));
+                }
+                if middle.is_empty() {
+                    return Err(Error::InvalidValue("a move outward needs points"));
+                }
+                let mut sum = V2::new(0.0, 0.0);
+                for p in &middle {
+                    sum = sum.add(self.xy(p.index()));
+                }
+                let mean = sum.mulf(1.0 / middle.len() as f64);
+                if mean.sub(self.xy(center.index())).norm() <= 1e-9 {
+                    return Err(Error::InvalidValue(
+                        "the middle of the points is at the centre: no direction outward",
+                    ));
                 }
             }
             EqualSize(a, b) => {
@@ -1089,6 +1561,21 @@ impl System {
             }
             // Two lines, a line and a circle or arc in either order, or two
             // circles or arcs (mitcad#2114).
+            // A line and a spline in either order, at right angles where
+            // they meet (mitcad#3902).
+            Perpendicular(a, b)
+                if [(a, b), (b, a)].iter().any(|&(l, s)| {
+                    matches!(self.ent(l), Ok(EntityData::Line { .. }))
+                        && self.ent(s).is_ok_and(|d| d.spline().is_some())
+                }) =>
+            {
+                let (line, spline) = if matches!(self.ent(a)?, EntityData::Line { .. }) {
+                    (a, b)
+                } else {
+                    (b, a)
+                };
+                self.setup_spline_perpendicular(rec, line, spline)?;
+            }
             Perpendicular(a, b) => {
                 for e in [a, b] {
                     if !(self.is_round(e)? || matches!(self.ent(e)?, EntityData::Line { .. })) {
@@ -1158,12 +1645,42 @@ impl System {
             SymmetricPoints { axis, .. } => {
                 self.line(axis)?;
             }
+            // Two arcs' ends, their centres held elsewhere (mitcad#3491).
+            SymmetricEnds { a, b, axis } => {
+                self.line(axis)?;
+                match (self.ent(a)?, self.ent(b)?) {
+                    (EntityData::Arc { .. }, EntityData::Arc { .. }) => {}
+                    _ => {
+                        return Err(Error::Unsupported(
+                            "a symmetry without its centres needs two arcs",
+                        ));
+                    }
+                }
+            }
             SymmetricEntities { a, b, axis } | SymmetricCentres { a, b, axis } => {
                 let (x1, x2) = self.line(axis)?;
                 match (self.ent(a)?.clone(), self.ent(b)?.clone()) {
                     (EntityData::Line { p1, .. }, EntityData::Line { p1: q1, p2: q2 }) => {
                         let m = self.mirror(self.xy(p1), x1, x2);
                         rec.swap = m.sub(self.xy(q2)).norm() < m.sub(self.xy(q1)).norm();
+                    }
+                    (EntityData::Circle { .. }, EntityData::Circle { .. })
+                    | (EntityData::Arc { .. }, EntityData::Arc { .. }) => {}
+                    _ => {
+                        return Err(Error::Unsupported(
+                            "symmetry needs two lines, two circles or two arcs",
+                        ));
+                    }
+                }
+            }
+            // Symmetry about a point (mitcad#3394): a line's ends pair as
+            // they are nearest after the half turn.
+            SymmetricAbout { a, b, center, .. } => {
+                let o = self.xy(self.pidx(center)?);
+                match (self.ent(a)?.clone(), self.ent(b)?.clone()) {
+                    (EntityData::Line { p1, .. }, EntityData::Line { p1: q1, p2: q2 }) => {
+                        let turned = o.mulf(2.0).sub(self.xy(p1));
+                        rec.swap = turned.sub(self.xy(q2)).norm() < turned.sub(self.xy(q1)).norm();
                     }
                     (EntityData::Circle { .. }, EntityData::Circle { .. })
                     | (EntityData::Arc { .. }, EntityData::Arc { .. }) => {}
@@ -1185,10 +1702,29 @@ impl System {
                 let mid = self.xy(b1).add(self.xy(b2)).mulf(0.5);
                 rec.side = sign(self.signed_dist(mid, a1, a2));
             }
-            TangentDistance { circle, line, .. } => {
+            TangentDistance {
+                circle,
+                line,
+                inside,
+                left,
+                ..
+            } => {
                 let (a1, a2) = self.line(line)?;
                 let (c, _) = self.round(circle)?;
                 rec.side = sign(self.signed_dist(self.xy(c), a1, a2));
+                // Inside (mitcad#3901): the cap across the line is the one
+                // the middle of an arc is in, also once a depth past the
+                // radius has taken the centre across the line; a circle's
+                // is the one away from its centre. The side given with the
+                // constraint wins (mitcad#3971): a full circle's centre
+                // across the line does not turn its cap over.
+                if inside {
+                    if let Some(left) = left {
+                        rec.side = if left { -1.0 } else { 1.0 };
+                    } else if let Some(middle) = self.arc_middle(circle) {
+                        rec.side = -sign(self.signed_dist(middle, a1, a2));
+                    }
+                }
             }
             RadiusGap { a, b, .. } => {
                 let (_, ra) = self.round(a)?;
@@ -1216,7 +1752,7 @@ impl System {
             Radius { entity, .. } | Diameter { entity, .. } => {
                 self.round(entity)?;
             }
-            ArcLength { arc, .. } => {
+            ArcLength { arc, .. } | ArcSweep { arc, .. } => {
                 if !matches!(self.ent(arc)?, EntityData::Arc { .. }) {
                     return Err(Error::WrongEntityKind {
                         entity: arc,
@@ -1298,7 +1834,86 @@ impl System {
                 rec.params
                     .push(self.new_param(s, ParamKind::SplineT { lo: 0.0, hi: 1.0 }, w));
             }
+            // Circles tangent to offsets of curves (mitcad#3847).
+            TangentToOffset {
+                circle,
+                curve,
+                left,
+                side,
+                at,
+            } => {
+                if !left.is_finite() {
+                    return Err(Error::InvalidValue("the offset must be finite"));
+                }
+                if side != 1.0 && side != -1.0 {
+                    return Err(Error::InvalidValue(
+                        "a circle is on one side of an offset or the other",
+                    ));
+                }
+                if circle == curve {
+                    return Err(Error::InvalidValue(
+                        "a circle cannot touch an offset of itself",
+                    ));
+                }
+                self.round(circle)?;
+                self.offset_end(curve, at)?;
+                if let OffsetAt::Along { t, range } = at {
+                    let p = self.offset_param(curve, t, range)?;
+                    rec.params.push(p);
+                }
+            }
+            // Perpendicular to the offset of a curve (mitcad#3902): a
+            // contact of its own when no point of the line is held on the
+            // offset (unused parameters are not unknowns).
+            OffsetPerpendicular {
+                line,
+                curve,
+                left,
+                at,
+            } => {
+                self.line(line)?;
+                if !left.is_finite() {
+                    return Err(Error::InvalidValue("the offset must be finite"));
+                }
+                self.offset_end(curve, at)?;
+                if let OffsetAt::Along { t, range } = at {
+                    let p = self.offset_param(curve, t, range)?;
+                    rec.params.push(p);
+                }
+            }
         }
+        Ok(())
+    }
+
+    // Perpendicular to a spline (mitcad#3902).
+    /// A line at right angles to a spline: the parameter of a contact of
+    /// its own (used where the line meets the spline at no point the two
+    /// share, prepare's `perpendicular_plan`), where the spline is nearest
+    /// to crossing the line at right angles.
+    fn setup_spline_perpendicular(
+        &mut self,
+        rec: &mut ConstraintRec,
+        line: EntityId,
+        spline: EntityId,
+    ) -> Result<(), Error> {
+        let (p1, p2) = self.line(line)?;
+        let (basis, ctrl) = self
+            .ent(spline)?
+            .spline()
+            .map(|(b, c)| (b.clone(), c.to_vec()))
+            .ok_or(Error::WrongEntityKind {
+                entity: spline,
+                expected: "a spline",
+            })?;
+        let (a, b) = (self.xy(p1), self.xy(p2));
+        let u = b.sub(a).unit();
+        let len = b.sub(a).norm();
+        let t = self.spline_param(&basis, &ctrl, |pt, d1| {
+            let dist = u.cross(pt.sub(a));
+            let s = u.dot(d1.unit()) * len;
+            dist * dist + s * s
+        });
+        rec.params.push(self.spline_t_param(&basis, &ctrl, t));
         Ok(())
     }
 
@@ -1418,15 +2033,47 @@ impl System {
             return self.setup_self_join(a);
         }
         let (da, db) = (self.ent(a)?.clone(), self.ent(b)?.clone());
-        // An elliptical arc and a spline joined at their ends (mitcad#2107).
+        // An ellipse or elliptical arc and a circle or arc (mitcad#3235),
+        // in either order; a circular arc sharing an end with an elliptical
+        // arc is then held there as a Sketch Fillet's join (mitcad#3233,
+        // tangent_plan).
+        let oval = |d: &EntityData| {
+            matches!(
+                d,
+                EntityData::Ellipse { .. } | EntityData::EllipticalArc { .. }
+            )
+        };
+        let round =
+            |d: &EntityData| matches!(d, EntityData::Circle { .. } | EntityData::Arc { .. });
+        if oval(&da) && round(&db) {
+            return self.setup_ellipse_round(rec, &da, b);
+        }
+        if round(&da) && oval(&db) {
+            return self.setup_ellipse_round(rec, &db, a);
+        }
+        // A line and a full ellipse (mitcad#4623), in either order.
+        let full = |d: &EntityData| matches!(d, EntityData::Ellipse { .. });
+        let line = |d: &EntityData| matches!(d, EntityData::Line { .. });
+        if full(&da) && line(&db) {
+            return self.setup_ellipse_line(rec, &da, &db);
+        }
+        if line(&da) && full(&db) {
+            return self.setup_ellipse_line(rec, &db, &da);
+        }
+        // An elliptical arc and a spline joined at their ends (mitcad#2107),
+        // or a line or circular arc at an end of the elliptical arc
+        // (mitcad#3233, Sketch Fillet).
         let elliptical = |d: &EntityData| matches!(d, EntityData::EllipticalArc { .. });
         if elliptical(&da) || elliptical(&db) {
-            let (arc, spline) = if elliptical(&da) {
+            let (arc, other) = if elliptical(&da) {
                 (&da, &db)
             } else {
                 (&db, &da)
             };
-            return self.setup_ellipse_join(arc, spline);
+            if matches!(other, EntityData::Line { .. } | EntityData::Arc { .. }) {
+                return self.setup_ellipse_end_join(arc, other);
+            }
+            return self.setup_ellipse_join(arc, other);
         }
         let kind = |d: &EntityData| match d {
             EntityData::Line { .. } => 0,
@@ -1435,9 +2082,14 @@ impl System {
             _ => 3,
         };
         let (ka, kb) = (kind(&da), kind(&db));
-        if ka == 3 || kb == 3 || (ka == 0 && kb == 0) {
+        if ka == 3 || kb == 3 {
             return Err(Error::Unsupported(
-                "tangency between lines, circles, arcs and splines only (not ellipses)",
+                "an ellipse is tangent only to a line, a circle or an arc",
+            ));
+        }
+        if ka == 0 && kb == 0 {
+            return Err(Error::Unsupported(
+                "two lines are not tangent to each other: collinear puts them on one line",
             ));
         }
         // Order: line < round < spline.
@@ -1520,7 +2172,7 @@ impl System {
     fn setup_ellipse_join(&self, arc: &EntityData, spline: &EntityData) -> Result<(), Error> {
         let Some((basis, _)) = spline.spline() else {
             return Err(Error::Unsupported(
-                "an elliptical arc is tangent only to a spline that ends at one of its ends",
+                "an elliptical arc is tangent only to a circle, an arc, or a line or spline that ends at one of its ends",
             ));
         };
         let classes = self.point_classes();
@@ -1533,12 +2185,33 @@ impl System {
             .any(|x| es.iter().any(|y| classes[*x] == classes[*y]))
         {
             return Err(Error::Unsupported(
-                "an elliptical arc is tangent only to a spline that ends at one of its ends",
+                "an elliptical arc is tangent only to a circle, an arc, or a line or spline that ends at one of its ends",
             ));
         }
         if !basis.is_clamped() {
             return Err(Error::Unsupported(
                 "spline end tangency needs clamped knots",
+            ));
+        }
+        Ok(())
+    }
+
+    /// A tangent between an elliptical arc and a line or a circular arc
+    /// (mitcad#3233): only where an end of the line or arc is an end of the
+    /// elliptical arc, the other curve then along the elliptical arc's
+    /// tangent there (a Sketch Fillet's join).
+    fn setup_ellipse_end_join(&self, arc: &EntityData, other: &EntityData) -> Result<(), Error> {
+        let classes = self.point_classes();
+        let (ea, eo) = (
+            arc.ends().expect("arc ends"),
+            other.ends().expect("open curve ends"),
+        );
+        if !ea
+            .iter()
+            .any(|x| eo.iter().any(|y| classes[*x] == classes[*y]))
+        {
+            return Err(Error::Unsupported(
+                "an elliptical arc is tangent only to a circle, an arc, or a line or spline that ends at one of its ends",
             ));
         }
         Ok(())
@@ -1651,29 +2324,118 @@ impl System {
         // point, and a point already on the curve slides along it (1.3 µm
         // on a spline of 105 control points, mitcad#396). A golden-section
         // search between the neighbouring samples finds the minimum.
-        const G: f64 = 0.618_033_988_749_894_9;
         let step = (hi - lo) / n as f64;
-        let (mut a, mut b) = ((best.1 - step).max(lo), (best.1 + step).min(hi));
-        let (mut x1, mut x2) = (b - G * (b - a), a + G * (b - a));
-        let (mut f1, mut f2) = (f(x1), f(x2));
-        for _ in 0..100 {
-            if b - a <= 4.0 * f64::EPSILON * (hi - lo).abs().max(1.0) {
-                break;
-            }
-            if f1 < f2 {
-                b = x2;
-                (x2, f2) = (x1, f1);
-                x1 = b - G * (b - a);
-                f1 = f(x1);
-            } else {
-                a = x1;
-                (x1, f1) = (x2, f2);
-                x2 = a + G * (b - a);
-                f2 = f(x2);
+        golden_min(
+            &f,
+            best,
+            ((best.1 - step).max(lo), (best.1 + step).min(hi)),
+            4.0 * f64::EPSILON * (hi - lo).abs().max(1.0),
+        )
+    }
+
+    /// A tangent between an ellipse (or elliptical arc) and a circle or arc
+    /// (mitcad#3235): the contact parameter on the ellipse, started where
+    /// the two curves come nearest to touching. Where a point on both curves
+    /// gives the contact (a shared end, a point on curve), the tangent holds
+    /// there instead and leaves the parameter unused (prepare.rs).
+    fn setup_ellipse_round(
+        &mut self,
+        rec: &mut ConstraintRec,
+        oval: &EntityData,
+        round: EntityId,
+    ) -> Result<(), Error> {
+        let (EntityData::Ellipse { c, a, b } | EntityData::EllipticalArc { c, a, b, .. }) = *oval
+        else {
+            unreachable!("an ellipse or an elliptical arc");
+        };
+        let (centre, r) = self.round(round)?;
+        let t = self.ellipse_contact(c, a, b, self.xy(centre), r);
+        let w = self.ellipse_param_weight(c, a);
+        rec.params.push(self.new_param(t, ParamKind::Angle, w));
+        Ok(())
+    }
+
+    /// The parameter where the ellipse (centre `c`, major axis end `a`,
+    /// minor radius `b`) comes nearest to touching the circle about
+    /// `centre` with radius `r`: least `(|E - centre| - r)^2 + (r cos)^2`,
+    /// `cos` that of the angle between the radius to `E` and the ellipse's
+    /// tangent there; sampled, then refined between the neighbouring
+    /// samples.
+    fn ellipse_contact(&self, c: usize, a: usize, b: usize, centre: V2<f64>, r: f64) -> f64 {
+        let cv = self.xy(c);
+        let av = self.xy(a).sub(cv);
+        let bv = av.perp().mulf(self.params[b] / av.norm());
+        let f = |t: f64| {
+            let p = cv.add(av.mulf(t.cos())).add(bv.mulf(t.sin()));
+            let d1 = av.mulf(-t.sin()).add(bv.mulf(t.cos()));
+            let radial = p.sub(centre);
+            let dist = radial.norm() - r;
+            let s = radial.unit().dot(d1.unit()) * r;
+            dist * dist + s * s
+        };
+        const N: usize = 720;
+        let step = 2.0 * PI / N as f64;
+        let mut best = (f64::INFINITY, 0.0);
+        for i in 0..N {
+            let t = -PI + step * i as f64;
+            let v = f(t);
+            if v < best.0 {
+                best = (v, t);
             }
         }
-        let t = 0.5 * (a + b);
-        if f(t) < best.0 { t } else { best.1 }
+        let t = golden_min(&f, best, (best.1 - step, best.1 + step), 1e-12);
+        wrap_angle(t)
+    }
+
+    // A line touching a full ellipse (mitcad#4623).
+    /// A tangent between a line and a full ellipse: the contact parameter
+    /// on the ellipse, started at the nearer of the two points where the
+    /// ellipse runs along the line (`ellipse_line_contact`), so
+    /// that the line keeps the side it is on and the solve then holds that
+    /// contact as the sketch changes. Where a point on both curves gives the
+    /// contact (an end of the line held on the ellipse by a coincident), the
+    /// tangent holds there instead and leaves the parameter unused
+    /// (prepare.rs).
+    fn setup_ellipse_line(
+        &mut self,
+        rec: &mut ConstraintRec,
+        oval: &EntityData,
+        line: &EntityData,
+    ) -> Result<(), Error> {
+        let (EntityData::Ellipse { c, a, b }, EntityData::Line { p1, p2 }) = (oval, line) else {
+            unreachable!("a full ellipse and a line");
+        };
+        let (c, a, b) = (*c, *a, *b);
+        let t = self.ellipse_line_contact(c, a, b, self.xy(*p1), self.xy(*p2));
+        let w = self.ellipse_param_weight(c, a);
+        rec.params.push(self.new_param(t, ParamKind::Angle, w));
+        Ok(())
+    }
+
+    /// The parameter where the ellipse (centre `c`, major axis end `a`,
+    /// minor radius `b`) runs along the line `p q` and is nearer to it:
+    /// `E'(t) = -A sin t + B cos t` is along `u = q - p` where
+    /// `tan t = (B x u) / (A x u)`, at `t` and `t + pi`, the two sides of
+    /// the ellipse; of those the one nearer to the segment `p q`.
+    fn ellipse_line_contact(&self, c: usize, a: usize, b: usize, p: V2<f64>, q: V2<f64>) -> f64 {
+        let cv = self.xy(c);
+        let av = self.xy(a).sub(cv);
+        let bv = av.perp().mulf(self.params[b] / av.norm());
+        let u = q.sub(p);
+        let t0 = bv.cross(u).atan2(av.cross(u));
+        let at = |t: f64| cv.add(av.mulf(t.cos())).add(bv.mulf(t.sin()));
+        let len2 = u.dot(u);
+        let gap = |t: f64| {
+            let e = at(t);
+            let s = if len2 > 0.0 {
+                (e.sub(p).dot(u) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            e.sub(p.add(u.mulf(s))).norm()
+        };
+        let t1 = wrap_angle(t0 + PI);
+        if gap(t1) < gap(t0) { t1 } else { t0 }
     }
 
     pub(crate) fn measure_rec(&self, rec: &ConstraintRec) -> Option<f64> {
@@ -1700,13 +2462,17 @@ impl System {
                 circle,
                 line: l,
                 far,
+                inside,
                 ..
             } => {
                 let (a, b) = line(l)?;
                 let (c, radius) = self.round(circle).ok()?;
                 let centre = rec.side * self.signed_dist(self.xy(c), a, b);
-                // To the far side (mitcad#2451).
-                if far {
+                // To the far side (mitcad#2451); inside, the depth of the
+                // cap across the line (mitcad#3901).
+                if inside {
+                    radius - centre
+                } else if far {
                     centre + radius
                 } else {
                     centre - radius
@@ -1770,6 +2536,18 @@ impl System {
                 }
                 _ => return None,
             },
+            ArcSweep { arc, .. } => match *self.ent(arc).ok()? {
+                EntityData::Arc { c, s, e } => {
+                    let (vs, ve) = (self.xy(s).sub(self.xy(c)), self.xy(e).sub(self.xy(c)));
+                    let sweep = vs.cross(ve).atan2(vs.dot(ve));
+                    if sweep <= 0.0 {
+                        sweep + 2.0 * PI
+                    } else {
+                        sweep
+                    }
+                }
+                _ => return None,
+            },
             MajorRadius { ellipse, .. } => match *self.ent(ellipse).ok()? {
                 EntityData::Ellipse { c, a, .. } | EntityData::EllipticalArc { c, a, .. } => {
                     self.xy(a).sub(self.xy(c)).norm()
@@ -1783,7 +2561,50 @@ impl System {
                 _ => return None,
             },
             Spacing { a, b, mode, .. } => rec.side * self.interval(a, b, mode)?,
+            // Tangent handles of fitted splines (mitcad#3619).
+            HandleLength { handle, .. } => self.handle_vector(handle).ok()?.norm(),
+            HandleAngle { handle, to, .. } => {
+                let a = self.handle_vector(handle).ok()?;
+                let b = self.direction_of(to).ok()?.mulf(rec.flip);
+                rec.side * a.cross(b).atan2(a.dot(b))
+            }
             _ => return None,
         })
+    }
+
+    // Tangent handles of fitted splines (mitcad#3619).
+    /// Checks that a handle is one the spline has, with a free tangent.
+    fn check_handle(&self, h: Handle) -> Result<(), Error> {
+        match self.ent(h.spline)? {
+            EntityData::Fitted { .. } => {}
+            _ => {
+                return Err(Error::WrongEntityKind {
+                    entity: h.spline,
+                    expected: "a fitted spline",
+                });
+            }
+        }
+        self.handle_arrow(h).map(|_| ()).ok_or(Error::InvalidValue(
+            "a handle of a fit point whose tangent is free, on a side the spline has",
+        ))
+    }
+
+    /// A handle's vector from its fit point to its tip, where it is now.
+    fn handle_vector(&self, h: Handle) -> Result<V2<f64>, Error> {
+        self.check_handle(h)?;
+        let (d, k) = self.handle_arrow(h).expect("checked");
+        Ok(V2::new(self.params[d[0]], self.params[d[1]]).mulf(k))
+    }
+
+    /// The direction a handle relation refers to, where it is now: a
+    /// line's (start to end) or a handle's.
+    fn direction_of(&self, to: HandleDir) -> Result<V2<f64>, Error> {
+        match to {
+            HandleDir::Line(e) => {
+                let (a, b) = self.line(e)?;
+                Ok(self.xy(b).sub(self.xy(a)))
+            }
+            HandleDir::Handle(h) => self.handle_vector(h),
+        }
     }
 }

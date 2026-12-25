@@ -296,10 +296,43 @@ pub fn p90(values: &[f64]) -> Option<f64> {
     Some(sorted[low] + (sorted[high] - sorted[low]) * fraction)
 }
 
+/// A run at or below this load (its host's mean CPU load, 0 to 1) always
+/// counts for a test's predicted wall time and cores (`calm_runs`,
+/// mitcad#4946).
+pub const CALM_LOAD: f64 = 0.5;
+/// A run above `CALM_LOAD` counts for them only while its load is within
+/// this of the calmest kept run's.
+pub const LOAD_BAND: f64 = 0.15;
+
+/// The runs whose wall time and cores tell a test's own length
+/// (mitcad#4946): those at or below `CALM_LOAD`, and those within
+/// `LOAD_BAND` of the calmest run's load; all of them when none has a
+/// usable load. A run on a full host is not the test's length: on a node
+/// of a hybrid processor with its threads full a test runs at half speed
+/// (`cli.f3d_edit_reported` 352 s at a load of 0.94, 116 to 137 s alone),
+/// and one such run in the p90 made the test a long entry
+/// (`schedule::LONG_WALL`), which starts first at the compile gate, when
+/// the nodes fill up, ran slowly again and so kept its prediction. A test
+/// whose runs all had about the same load keeps all of them.
+pub fn calm_runs<'r>(runs: &[&'r Run]) -> Vec<&'r Run> {
+    let calmest = runs
+        .iter()
+        .map(|r| r.load)
+        .filter(|load| load.is_finite())
+        .fold(f64::INFINITY, f64::min);
+    if !calmest.is_finite() {
+        return runs.to_vec();
+    }
+    let limit = (calmest + LOAD_BAND).max(CALM_LOAD) + 1e-9;
+    let calm: Vec<&Run> = runs.iter().copied().filter(|r| r.load <= limit).collect();
+    if calm.is_empty() { runs.to_vec() } else { calm }
+}
+
 /// The prediction from a test's runs: the p90 of the last runs' wall
-/// time, cores and peak memory (times the margin), or the defaults when
-/// there are none. `processors` is ctest's PROCESSORS property, a floor
-/// for the cores.
+/// time and cores (of those that tell its own length, `calm_runs`) and of
+/// their peak memory (of all of them, times the margin), or the defaults
+/// when there are none. `processors` is ctest's PROCESSORS property, a
+/// floor for the cores.
 pub fn predict(runs: &[Run], processors: f64, defaults: &Defaults) -> Prediction {
     let measured: Vec<&Run> = runs.iter().filter(|r| r.result.measured()).collect();
     let floor = processors.max(0.0);
@@ -313,8 +346,9 @@ pub fn predict(runs: &[Run], processors: f64, defaults: &Defaults) -> Prediction
             known: false,
         };
     }
-    let walls: Vec<f64> = measured.iter().map(|r| r.wall).collect();
-    let cores: Vec<f64> = measured.iter().map(|r| r.cpu / r.wall.max(0.01)).collect();
+    let calm = calm_runs(&measured);
+    let walls: Vec<f64> = calm.iter().map(|r| r.wall).collect();
+    let cores: Vec<f64> = calm.iter().map(|r| r.cpu / r.wall.max(0.01)).collect();
     let peaks: Vec<f64> = measured.iter().map(|r| r.peak as f64).collect();
     let wall = p90(&walls).unwrap_or(defaults.wall).max(0.01);
     let busy = p90(&cores).unwrap_or(defaults.cores).max(0.05).max(floor);
@@ -326,6 +360,28 @@ pub fn predict(runs: &[Run], processors: f64, defaults: &Defaults) -> Prediction
         memory,
         memory_raw: raw as u64,
         known: true,
+    }
+}
+
+/// The memory a test built beside the run is predicted to take: its own
+/// process waiting for the build that runs beside it (cargo's lock on the
+/// target folder), then finding it done.
+pub const BUILT_BESIDE_MEMORY: u64 = 256 << 20;
+
+/// The prediction of a test whose work runs beside the run
+/// (`--built-beside`, mitcad#2886: check-all's crates' test build started
+/// with the build step): light in memory and cores, so that it starts at
+/// once and waits for that work without holding the budget the work itself
+/// takes (the free budget sees that as used memory already); its wall time
+/// stays, so that it keeps its rank at the head of the chain of the tests
+/// that wait for it.
+pub fn built_beside(prediction: Prediction) -> Prediction {
+    Prediction {
+        wall: prediction.wall,
+        cores: prediction.cores.min(0.1),
+        memory: prediction.memory.min(BUILT_BESIDE_MEMORY),
+        memory_raw: prediction.memory_raw.min(BUILT_BESIDE_MEMORY),
+        known: prediction.known,
     }
 }
 
@@ -409,6 +465,35 @@ pub fn record(profile: &mut TestProfile, run: Run, sensitive_load: f64) {
     if profile.runs.len() > KEPT_RUNS {
         let extra = profile.runs.len() - KEPT_RUNS;
         profile.runs.drain(..extra);
+    }
+}
+
+/// A test's histories of two profile files as one, the newer of each
+/// (mitcad#4759, the runner's `--profiles-also`): each of its files' newest
+/// run of the two (`TestProfile::files`), and its runs of both in the order
+/// they started, the newest `KEPT_RUNS` (a run both have once). Its other
+/// fields stay `own`'s. The corpus run on a cluster node predicts by the
+/// nodes' profiles, which learn only while the corpus runs on a node: in
+/// bundle-dev-866, the first run there in twelve days, their largest
+/// design peak was 1.6 GiB where this machine's profiles had 3.6 GiB, so
+/// that design's children got a 4 GiB data limit (their test's floor)
+/// instead of 7.3 GiB, two failed allocating at 2.7 and 3.2 GiB, and the
+/// step claimed 4.4 GiB of its node.
+pub fn fresher(own: &mut TestProfile, other: &TestProfile) {
+    for (key, run) in &other.files {
+        if own.files.get(key).is_none_or(|mine| mine.when < run.when) {
+            own.files.insert(key.clone(), *run);
+        }
+    }
+    for run in &other.runs {
+        if !own.runs.contains(run) {
+            own.runs.push(run.clone());
+        }
+    }
+    own.runs.sort_by_key(|run| run.when);
+    if own.runs.len() > KEPT_RUNS {
+        let extra = own.runs.len() - KEPT_RUNS;
+        own.runs.drain(..extra);
     }
 }
 
@@ -508,20 +593,50 @@ impl Drop for FileLock {
 }
 
 /// Adds the runs to the file under its lock (`update`), recording each
-/// run.
+/// run. The tests named in `untimed` (`keeps_timing_mark`, mitcad#5631)
+/// keep no timing-sensitive mark: their record clears it.
 pub fn save_runs(
     path: &Path,
     runs: &[(String, Run)],
     machine: &Machine,
     sensitive_load: f64,
+    untimed: &[String],
 ) -> Result<(), String> {
     update(path, |profiles| {
         profiles.machine = machine.clone();
         for (name, run) in runs {
             let profile = profiles.tests.entry(name.clone()).or_default();
             record(profile, run.clone(), sensitive_load);
+            if untimed.contains(name) {
+                clear_timing_mark(profile);
+            }
         }
     })
+}
+
+/// Whether a test of the kind is held to a calm host by its history's
+/// timing-sensitive mark (`TestProfile::sensitive`, mitcad#5631): every
+/// kind but a corpus test. A corpus test fails by a design's import (a
+/// child that exits with an error) or by its run's deadline, not by a
+/// time limit of its own; its runs load their host by themselves (two to
+/// three children of several cores each); so any failure of one in a
+/// bundle with an import change marked it, and the passes under load that
+/// clear a mark (`SENSITIVE_CLEAR_PASSES`) never came on the nodes, which
+/// it loads to 0.3 to 0.4. Marked, it waited for a node without UI
+/// entries below the sensitive load, at most `queue::SENSITIVE_NODES` of
+/// them at once, and no node was held for it (`World::hold_for_long`):
+/// `f3d.corpus_designs` parts 3, 5 and 8 so started only once a check's UI
+/// step had no entries left to place, 290 to 630 s after the step's other
+/// tests had ended (bundle-dev-1078 to -1082), and the third waited for
+/// another part's node.
+pub fn keeps_timing_mark(kind: Kind) -> bool {
+    kind != Kind::Corpus
+}
+
+/// Drops a test's timing-sensitive mark (`keeps_timing_mark`).
+pub fn clear_timing_mark(profile: &mut TestProfile) {
+    profile.sensitive = false;
+    profile.loaded_passes = 0;
 }
 
 /// Adds the corpus tests' file runs to the file under its lock (`update`):
@@ -687,6 +802,34 @@ mod tests {
     }
 
     #[test]
+    fn a_test_built_beside_is_predicted_light_with_its_wall_time() {
+        // The crates' test build at 20 GiB and 8 cores for 1800 s, built
+        // beside the run (mitcad#2886): light, its rank's wall time kept.
+        let build = Prediction {
+            wall: 1800.0,
+            cores: 8.0,
+            memory: 20 << 30,
+            memory_raw: 16 << 30,
+            known: true,
+        };
+        let light = built_beside(build);
+        assert!((light.wall - 1800.0).abs() < 1e-9);
+        assert!((light.cores - 0.1).abs() < 1e-9);
+        assert_eq!(light.memory, BUILT_BESIDE_MEMORY);
+        assert_eq!(light.memory_raw, BUILT_BESIDE_MEMORY);
+        assert!(light.known);
+        // A test already lighter than that keeps its own.
+        let small = Prediction {
+            wall: 2.0,
+            cores: 0.05,
+            memory: 64 << 20,
+            memory_raw: 50 << 20,
+            known: false,
+        };
+        assert_eq!(built_beside(small), small);
+    }
+
+    #[test]
     fn small_tests_get_a_memory_floor() {
         let p = predict(&[run(ResultKind::Passed, 1.0, 0.1, 1.0)], 0.0, &DEFAULTS);
         assert_eq!(p.memory, (64.0 * MIB) as u64);
@@ -729,6 +872,69 @@ mod tests {
         assert_eq!(state, (false, 0));
         // Calm passes do not.
         assert_eq!(passed((true, 2), 0.2), (true, 2));
+    }
+
+    #[test]
+    fn a_corpus_test_keeps_no_timing_mark() {
+        // mitcad#5631: a corpus part's failure under load (a design's
+        // import) marked it timing-sensitive, and its calm passes on the
+        // nodes never cleared the mark.
+        assert!(!keeps_timing_mark(kind_of("f3d.corpus_designs.5", &[])));
+        assert!(!keeps_timing_mark(kind_of(
+            "f3d.models_loft",
+            &["corpus".to_owned()]
+        )));
+        assert!(keeps_timing_mark(kind_of("cli.dense_dxf_timing", &[])));
+        assert!(keeps_timing_mark(kind_of("app.ui-sketch", &[])));
+        // Its record clears an old mark, and a failure under load sets none.
+        let dir = std::env::temp_dir().join(format!("mitcad-5631-profiles-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("profiles.json");
+        let part = "f3d.corpus_designs.5".to_owned();
+        let other = "cli.fillet_timing".to_owned();
+        let mut profiles = Profiles::default();
+        for name in [&part, &other] {
+            profiles.tests.insert(
+                name.clone(),
+                TestProfile {
+                    runs: vec![run(ResultKind::Passed, 1.0, 1.0, 1.0)],
+                    ..TestProfile::default()
+                },
+            );
+        }
+        profiles.tests.get_mut(&part).unwrap().sensitive = true;
+        profiles.tests.get_mut(&part).unwrap().loaded_passes = 3;
+        fs::write(&path, serde_json::to_string(&profiles).unwrap()).unwrap();
+        let passed = run(ResultKind::Passed, 2.0, 1.0, 1.0);
+        save_runs(
+            &path,
+            &[(part.clone(), passed)],
+            &Machine::default(),
+            0.7,
+            std::slice::from_ref(&part),
+        )
+        .unwrap();
+        let read = load(&path).unwrap();
+        assert!(!read.tests[&part].sensitive);
+        assert_eq!(read.tests[&part].loaded_passes, 0);
+        let failed = Run {
+            load: 0.9,
+            ..run(ResultKind::Failed, 2.0, 1.0, 1.0)
+        };
+        let runs = [(part.clone(), failed.clone()), (other.clone(), failed)];
+        save_runs(
+            &path,
+            &runs,
+            &Machine::default(),
+            0.7,
+            std::slice::from_ref(&part),
+        )
+        .unwrap();
+        let read = load(&path).unwrap();
+        assert!(!read.tests[&part].sensitive);
+        // Another test failing under load is marked as before.
+        assert!(read.tests[&other].sensitive);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -844,5 +1050,121 @@ mod tests {
         assert!(text.contains("\"files\":{\"db73863f\""), "{text}");
         let back: Profiles = serde_json::from_str(&text).unwrap();
         assert_eq!(back, profiles);
+    }
+
+    #[test]
+    fn the_newer_history_of_two_profile_files_counts() {
+        // mitcad#4759: the nodes' profiles had a corpus test's runs and files
+        // of twelve days before; this machine's had the newest.
+        let file = |when: u64, peak_gib: f64| FileRun {
+            wall: 100.0,
+            peak: (peak_gib * 1024.0 * MIB) as u64,
+            when,
+            ..FileRun::default()
+        };
+        let at = |when: u64, peak_mib: f64| Run {
+            when,
+            ..run(ResultKind::Passed, 400.0, 800.0, peak_mib)
+        };
+        let mut node = TestProfile {
+            runs: vec![at(10, 1600.0), at(20, 1650.0), at(30, 1500.0)],
+            failure_score: 26.0,
+            sensitive: true,
+            ..TestProfile::default()
+        };
+        node.files.insert("grown".to_owned(), file(10, 1.6));
+        node.files.insert("only here".to_owned(), file(10, 0.2));
+        node.files
+            .insert("newer on the node".to_owned(), file(90, 0.5));
+        let mut here = TestProfile {
+            runs: vec![
+                at(20, 1650.0),
+                at(60, 4300.0),
+                at(70, 4250.0),
+                at(80, 4200.0),
+            ],
+            failure_score: 900.0,
+            ..TestProfile::default()
+        };
+        here.files.insert("grown".to_owned(), file(80, 3.6));
+        here.files
+            .insert("newer on the node".to_owned(), file(50, 0.4));
+        here.files.insert("new".to_owned(), file(80, 1.0));
+        fresher(&mut node, &here);
+        // Each file's newest run of the two.
+        assert_eq!(node.files["grown"], file(80, 3.6));
+        assert_eq!(node.files["only here"], file(10, 0.2));
+        assert_eq!(node.files["newer on the node"], file(90, 0.5));
+        assert_eq!(node.files["new"], file(80, 1.0));
+        // The newest runs of both in order, the one they share once.
+        let whens: Vec<u64> = node.runs.iter().map(|r| r.when).collect();
+        assert_eq!(whens, vec![20, 30, 60, 70, 80]);
+        // Its own score and sensitivity.
+        assert_eq!(node.failure_score, 26.0);
+        assert!(node.sensitive);
+        // Nothing of the other: as it was.
+        let before = node.clone();
+        fresher(&mut node, &TestProfile::default());
+        assert_eq!(node, before);
+    }
+
+    /// A passed run of `wall` s and `cpu` s of CPU time at its host's
+    /// `load`, with a peak of `peak_mib`.
+    fn at_load(wall: f64, cpu: f64, peak_mib: f64, load: f64) -> Run {
+        Run {
+            load,
+            ..run(ResultKind::Passed, wall, cpu, peak_mib)
+        }
+    }
+
+    #[test]
+    fn runs_on_a_full_host_do_not_set_the_wall_time() {
+        // mitcad#4946: cli.f3d_mirrored_assembly's runs on nodes at their
+        // recorded loads. The runs within 0.15 of the calmest one (0.56)
+        // count for the wall time and the cores: 153 and 172 s.
+        let runs = [
+            at_load(153.0, 245.0, 500.0, 0.56),
+            at_load(172.0, 280.0, 500.0, 0.68),
+            at_load(211.0, 330.0, 500.0, 0.80),
+            at_load(245.0, 350.0, 500.0, 0.84),
+            at_load(296.0, 370.0, 900.0, 0.92),
+        ];
+        let p = predict(&runs, 0.0, &DEFAULTS);
+        assert!((p.wall - 170.1).abs() < 1e-9, "{}", p.wall);
+        let busy = 245.0 / 153.0 + (280.0 / 172.0 - 245.0 / 153.0) * 0.9;
+        assert!((p.cores - busy).abs() < 1e-9, "{}", p.cores);
+        // The memory still of every run: the p90 of 500, 500, 500, 500 and
+        // 900 MiB.
+        assert_eq!(p.memory_raw, (740.0 * MIB) as u64);
+
+        // cli.f3d_edit_reported: 223 and 229 s at 0.68 and 0.75, 301, 352
+        // and 356 s on full hosts: 228.4 s, no longer a long entry.
+        let runs = [
+            at_load(223.0, 340.0, 500.0, 0.68),
+            at_load(229.0, 350.0, 500.0, 0.75),
+            at_load(301.0, 400.0, 500.0, 0.90),
+            at_load(352.0, 430.0, 500.0, 0.94),
+            at_load(356.0, 440.0, 500.0, 0.95),
+        ];
+        let p = predict(&runs, 0.0, &DEFAULTS);
+        assert!((p.wall - 228.4).abs() < 1e-9, "{}", p.wall);
+
+        // Runs all at about the same load, high or low, all count.
+        let runs = [
+            at_load(300.0, 300.0, 500.0, 0.90),
+            at_load(320.0, 320.0, 500.0, 0.92),
+        ];
+        assert!((predict(&runs, 0.0, &DEFAULTS).wall - 318.0).abs() < 1e-9);
+        let runs = [
+            at_load(100.0, 100.0, 500.0, 0.10),
+            at_load(140.0, 140.0, 500.0, 0.45),
+        ];
+        assert!((predict(&runs, 0.0, &DEFAULTS).wall - 136.0).abs() < 1e-9);
+        // Runs of an older profile without a load (0) count as calm.
+        let runs = [
+            at_load(100.0, 100.0, 500.0, 0.0),
+            at_load(400.0, 400.0, 500.0, 0.95),
+        ];
+        assert!((predict(&runs, 0.0, &DEFAULTS).wall - 100.0).abs() < 1e-9);
     }
 }

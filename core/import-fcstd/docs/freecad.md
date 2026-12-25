@@ -130,7 +130,7 @@ checks.
   features of its Body changed that element before the sketch (a face a
   pocket split, mitcad#998), the projection reads the body as the
   object's last MitCad feature left it (`"after"` in its record, see
-  [commands.md](../../model-api/src/commands.md), `sketch` definition's
+  [reference/sketch-geometry.md](../../model-api/src/reference/sketch-geometry.md), `sketch` definition's
   `projections`), not as the body is at the sketch.
 - A body's element of a result of several solids is looked for in each of
   their bodies. Geometry of another component (a Body with a component of
@@ -162,6 +162,12 @@ checks.
   neither gap gives is left out with both readings. A right angle between
   a line and external geometry's circle holds the line on the circle's
   projected centre.
+- Symmetric about a line is MitCad's Symmetry about that line; about a
+  point (mitcad#3455) it is MitCad's Symmetry about a center, with no
+  helper geometry (before: a construction line between the two points
+  and a Midpoint of it). Only where the center is joined to one of the
+  two points, which a Symmetry about a center refuses, the construction
+  line and its Midpoint are kept.
 
 ## Stage 3: history
 
@@ -233,7 +239,11 @@ feature of their own, `elements.rs` references.
   scale counted over all the copies (`scale_copies`), and the model
   scales each copy relative to the inner copy it is made of. Several
   Scaled transformations: their scales on the patterns before each
-  (`scales` where one scales already), the factors multiplying.
+  (`scales` where one scales already), the factors multiplying. The
+  import writes no `scale_about` (mitcad#5630): the model's default, the
+  first original's centre of mass, is the centre FreeCAD scales about;
+  `scale_about` contact (the start of a hole or cut on its face) is for
+  scaled patterns made in MitCad.
 - What FreeCAD 1.0 and 1.1 store (mitcad#542, measured on
   `pd_scaled_general`, `pd_scaled_inner` and `pd_scaled_several`): once a
   Scaled transformation follows others, every copy but the original whose
@@ -265,12 +275,21 @@ feature of their own, `elements.rs` references.
   (mitcad#83; helices made in MitCad use MitCad's own construction),
   built as FreeCAD 1.0 and 1.1 build them (the profile follows the Frenet
   frame of a spiral a hundred times as far from the axis): they match
-  those versions' stored shapes to 1e-11. FreeCAD 0.21 built them along an auxiliary spine; its conical
-  ones still match (1.8e-7), its growing ones are 1e-6 off and its
-  reversed narrowing and left-handed growing ones are other shapes
-  (5.9e-3, and 0.21's left-handed growing helix holds 518 mm³ where 1.0
-  and 1.1 hold 429), so those fall back. A subtractive helix cutting
-  outside the profile (Outside) is a helix that intersects.
+  those versions' stored shapes to 1e-11. Files FreeCAD 0.21 saved get
+  `"construction": "freecad_0_21"` (mitcad#2818): 0.21 sweeps the
+  profile along the same far spiral built in one piece per turn, raised
+  along the axis by ten thousand times the profile's height above the
+  axis' origin (1.0 only for a narrowing helix, and by the origin's
+  height otherwise), with the frame turned towards that spiral lowered
+  along the axis (an auxiliary spine at the same fraction of its length)
+  instead of the Frenet frame. Rebuilt so (found by rebuilding them in
+  FreeCAD 0.21.2's own Python against its stored shapes), the conical,
+  growing, reversed narrowing and left-handed growing helices and the
+  narrowing cut outside the profile match 0.21's stored shapes to 1e-11
+  of the volume, their end caps to 1e-8 mm; 1.0's construction left the
+  reversed narrowing one 5.9e-3 off and the left-handed growing one a
+  fifth too small (429 mm³ where 0.21 holds 518). A subtractive helix
+  cutting outside the profile (Outside) is a helix that intersects.
 - A threaded hole is a hole plus a cosmetic thread (ISO metric, Unified,
   Whitworth incl. BSP `G 1/4`, NPT, tyre valve threads of ISO 4570). A
   modelled ISO metric or Unified thread is first rebuilt as FreeCAD cuts
@@ -337,21 +356,80 @@ feature of their own, `elements.rs` references.
     direction, a conic or a planar spline in its own), each group a fixed
     sketch and a surface `extrude` of its curves along the `direction`;
     together FreeCAD's prism of the wire, as several surface bodies.
-  - A helix (mitcad#547; a Part::Helix from its Pitch, Height, Radius and
-    LocalCoord, or one helix edge; Solid off, along `Dir`): a surface
-    `sweep` of a fixed line from the helix's start along the direction
-    (back and forward by the lengths) along a fixed `helix` path,
-    `parallel`: the line moved along the helix without turning sweeps the
-    helix's prism (`partial`: fixed sizes).
-  - A conical Part::Helix, a helix among other edges, a spline in no
-    plane (mitcad#548; Solid off, along `Dir`): with the walls of the
-    edges in planes as above, each curve in no plane swept the same way
-    by a line along a fixed path of its own: a helix edge's `helix`, a
-    spline's (the curve the file stores) a `fixed_curves` path; a conical
-    Part::Helix is its stored curves as a `fixed_curves` path (the one
-    Part helix reader, `fixed_paths.rs`, shared with Part sweeps). A
-    spline that does not start at its first pole (not clamped) falls
-    back.
+  - A helix (mitcad#547, mitcad#2856; a Part::Helix from its Pitch,
+    Height, Radius, LocalCoord and placement, or a helix edge alone or
+    among other edges; Solid off, along `Dir`): a `helix_curve` about a
+    fixed axis that is the helix exactly (the axis through where it
+    starts, the way it rises, right- or left-handed, its radius, pitch,
+    turns and start angle), a 3D sketch on the component's XY plane that
+    takes its curve in as a reference curve (where it lies, not
+    projected), and a surface `extrude` of that curve along the
+    `direction` by the lengths: FreeCAD's prism of the helix itself, as
+    for a spline in no plane below (with its splines, one sketch and one
+    extrusion). Before, a line was swept along a fixed `helix` path
+    without turning, and the lengths were a fixed line; now the lengths
+    are the extrusion's. A Part::Helix's Helix Curve takes its sizes
+    (mitcad#2896): the radius is its Radius, the pitch its Pitch and the
+    turns Height / Pitch, each the translated expression where one drives
+    the property in FreeCAD (else FreeCAD's number), so the Helix Curve
+    follows the parameters the helix follows, and the extrusion is
+    parametric (no longer `partial`). The parameters made of the helix's
+    own properties (`<label>_Pitch`, when another expression names them)
+    are adopted by the Helix Curve; when the extrusion falls back, the
+    sizes' expressions keep FreeCAD's values in the report. A helix edge
+    of another object stays `partial` (its object keeps no sizes); with
+    the OCCT kernel such an edge is read as its B-spline (the edge reader
+    returns lines, conics and B-splines only), so it takes the spline
+    route below. Checked in the import lab (mitcad#2896) on the
+    reference models with a helix in a Part extrusion (`part_extrusion_last`
+    and `part_extrusion_rare` with their variants, FreeCAD 0.21.2, 1.0.2
+    and 1.1.4): none falls back, every measure agrees with FreeCAD's
+    dump, and the variants' changed parameters too. The Part helix's
+    extrusion is parametric, its walls within 2.6e-10 of FreeCAD's
+    stored shape (area and centre over size; 1.0.2 1.4e-15); the plain
+    shape's helix edge comes in as one spline in no plane (4.6e-17) and
+    the conical helix's stored splines are clamped and take the spline
+    route (8e-17 to 1.1e-16). `freecad.corpus` holds the Part helix's
+    extrusion to `parametric` (`# Mitcad expects: parametric Ribbon`).
+    Not settled by these files: none has a left-handed helix (an edge
+    is read as its B-spline whatever its hand; a Part helix's hand is
+    its LocalCoord). The walls' face orientation is compared since
+    mitcad#3448 (the sheet's signed volume, Tests below): the surface
+    extrusion of these curves runs them as drawn (`curves_as_drawn`),
+    as FreeCAD's prism follows its edges; before, its chains ran as thin
+    walls do, bending to the left about the sketch normal, and the
+    spline bending to the right (`Arch`) came in with its faces turned
+    over (signed volume -1.4517 against FreeCAD's 1.4517). In the import
+    lab all five surfaces of the 12 models (and the 6 changed runs)
+    agree with FreeCAD's signed volumes (Ribbon, Kinked, Cone, Mixed,
+    Arch; within 1e-6 relative).
+  - A spline in no plane (mitcad#2829; Solid off, along `Dir`, alone or
+    among other edges): a 3D sketch on the component's XY plane holding
+    the spline through control points fixed at the stored curve's poles,
+    with its degree, weights and full knot vector (so the stored curve
+    exactly), and a surface `extrude` of its curves along the
+    `direction` by the lengths, each where it lies: FreeCAD's prism of
+    the curve itself (the model's surface extrusion of a 3D sketch's
+    curves out of its sketch plane, which only an extrusion along a
+    direction of its own takes). The six reference files with such an
+    extrusion match FreeCAD's stored shapes to 6e-16 (a line swept
+    along the spline, as before, was off by 1.8e-3: the sweep
+    approximates the surface). A spline whose ends are not its end poles
+    (not clamped) falls back.
+  - A conical Part::Helix, a helix among other edges (mitcad#548,
+    mitcad#2856; Solid off, along `Dir`): with the walls of the edges in
+    planes as above; a conical Part::Helix is its stored curves (the one
+    Part helix reader, `fixed_paths.rs`, shared with Part sweeps; the
+    B-splines FreeCAD approximates a conical helix by are clamped, and
+    the edge reader keeps them so: a periodic spline is made non-periodic
+    and one longer than its edge is cut to the edge's range, both of which
+    leave the ends at the end poles, so the spline route takes them;
+    `partial`: its sizes are not carried over), splines
+    in no plane extruded where they lie as above, and a helix edge a
+    `helix_curve` as above. The report's note counts the walls in words
+    (`walls of edges in one plane, …, and of 2 splines in no plane and one
+    helix, a surface extrusion of a 3D sketch's curves along the
+    direction`), leaving out what there is none of.
   - FreeCAD fails these itself, and so they fall back with that reason
     (no parametric counterpart when FreeCAD marks them invalid): a curved
     face, a helix or edges in no one plane along the base's normal
@@ -584,7 +662,7 @@ cells.
   OCCT's exact union got wrong on MitCad's body (its faces merged by the
   earlier booleans, where FreeCAD's history keeps them split): such a
   join loses volume and is tried again with a fuzzy value
-  (commands.md, "Joins that lose volume").
+  (reference/solid-features.md, "Joins that lose volume").
 
 ## Clones, a hole at a face, binders of features, joints (mitcad#1557)
 
@@ -696,8 +774,8 @@ A reported assembly's last fallbacks and partial sketches.
 Part sweeps (mitcad#548) through several sections of which one is an
 open wire or a wire in no plane (MitCad's loft of curve sections takes no
 centre line), and of a section of several wires; Part extrusions
-(mitcad#548) of a spline in no plane that does not start at its first
-pole (a swept line needs the path's start); binders (no separate binder
+(mitcad#2829) of a spline in no plane whose ends are not its end poles
+(a 3D sketch's spline starts and ends at its end control points); binders (no separate binder
 feature: sketches project their geometry, see stage 2; features take the
 sketch one binds, see above; reported as information when their use is
 carried, as described below); Draft and Python objects (`Part::Part2DObjectPython`). The Part extrusions FreeCAD
@@ -722,7 +800,8 @@ mitcad#539), so that the corpus test shows which kind grows:
 The readable report adds the group to each fallback's line and the counts
 (`fallbacks by group: 1 missing in MitCad, 4 without a parametric
 counterpart, 0 other`); `freecad.corpus` prints them per file and in
-total.
+total. A file with any of them fails the corpus test unless it is in the
+corpus folder's lab queue (mitcad#2739, below).
 
 Translated, but measured off FreeCAD's stored shapes (mitcad#59; the
 check's limit is 1e-6, the reference models `pd_helix_more`,
@@ -730,10 +809,10 @@ check's limit is 1e-6, the reference models `pd_helix_more`,
 
 | Case | 0.21.2 | 1.0.2 | 1.1.4 | Why |
 |---|---|---|---|---|
-| Conical helix | 1.8e-7 ✓ | 2e-14 ✓ | 2e-14 ✓ | |
-| Growing helix | 1.4e-6 | 5e-14 ✓ | 5e-14 ✓ | 0.21 builds it along an auxiliary spine; its centre is 1.5e-6 of the size from 1.0's |
-| Reversed narrowing, left-handed growing helices | 5.9e-3, 1.9 | ✓ | ✓ | 0.21's are other shapes (its left-handed growing helix holds a fifth more) |
-| Helix cut outside the profile | 3.4e-6, 2.9e-4 | 1.4e-4, 1.2e-4 | 1.4e-4, 1.2e-4 | FreeCAD refines the intersection (Refine): its stored shape lies 1e-5 of the volume and 1e-4 of the size in the centre from the plain intersection of its own helix and support (measured in FreeCAD 1.1); without Refine the conical one matches (9.9e-7) |
+| Conical helix | 1.8e-7 ✓ | 2e-14 ✓ | 2e-14 ✓ | 0.21.2: by 1.0's construction; by 0.21's (`freecad_0_21`, mitcad#2818) 1e-11 in FreeCAD 0.21.2 |
+| Growing helix | 1.4e-6 | 5e-14 ✓ | 5e-14 ✓ | 0.21.2: as above |
+| Reversed narrowing, left-handed growing helices | 5.9e-3, 1.9 | ✓ | ✓ | 0.21.2: by 1.0's construction (0.21's left-handed growing helix holds a fifth more); by 0.21's 1e-11 in FreeCAD 0.21.2 |
+| Helix cut outside the profile | 3.4e-6, 2.9e-4 | 1.4e-4, 1.2e-4 | 1.4e-4, 1.2e-4 | FreeCAD refines the intersection (Refine): its stored shape lies 1e-5 of the volume and 1e-4 of the size in the centre from the plain intersection of its own helix and support (measured in FreeCAD 1.1); without Refine the conical one matches (9.9e-7). The 0.21.2 file has Refine off: its conical one was off by 1.0's construction; by 0.21's its helix matches 1e-11 in FreeCAD 0.21.2 (mitcad#2818) |
 | Modelled ISO metric thread (M6, blind) | 1.3e-6 | FreeCAD fails it | 1.3e-6 | The groove's flanks: FreeCAD sweeps the section by the Frenet frame along a helix approximated turn by turn, MitCad's helix keeps the axis as its binormal (the area differs by 1.3e-6; volumes agree to 3e-7) |
 | Modelled Unified thread (1/4 UNC, through) | 2.0e-6 | 1.9e-6 | 2.0e-6 | As above |
 | Modelled tyre valve, Whitworth, NPT threads | | | | FreeCAD rounds the tyre valve crests and cuts Whitworth's 55° profile; MitCad's modelled thread is the 60° one, tapered 1:16 for NPT (mitcad#733) |
@@ -949,17 +1028,25 @@ Documents are kept outside the repository (`MITCAD_FCSTD_CORPUS`).
 The ctest `freecad.corpus` (`tools/cli/CMakeLists.txt`) imports every
 document and compares those with a dump; for models with a variant it
 changes a parameter in MitCad (`import-fcstd --set`) and compares with the
-variant FreeCAD recomputed after the same change. A file whose history
-fell back gets its fallbacks by group on its line (`fallbacks: 1 missing,
-4 no counterpart, 0 other`), and the last line has the totals. Each document is checked
+variant FreeCAD recomputed after the same change. Every document must
+come in fully parametric (mitcad#2739): no object and no feature of its
+history may fall back to FreeCAD's stored shape, nor in the changed
+import. A file whose history fell back fails, with its fallbacks by group
+on its line (`fallbacks: 1 missing, 4 no counterpart, 0 other`); the last
+line has the totals. The documents known to fall back are listed in the
+corpus folder's `lab-queue.txt` and skipped, with one line on them; a
+document leaves the queue when the import lab gets it fully parametric,
+with its narrow test
+([development.md](../../../docs/development.md#the-lab-queue-files-that-fall-back)). Each document is checked
 in a child process of its own, several at once (`mitcad_run_parallel`;
 `MITCAD_CORPUS_JOBS`, `MITCAD_CORPUS_MEMORY`, `MITCAD_CORPUS_TIMEOUT` as
 for the `.f3d` corpus; `MITCAD_CORPUS_JOBS=1` checks them one after
 another), and the lines come in the documents' order. The ctest
 `freecad.corpus_designs` (`tools/cli/fcstd-designs.cmake`, mitcad#997)
 checks single documents found by their content ids under those folders
-and the folders beside them (reported documents): no fallback (or as many
-as a document's entry allows, each with its reason, mitcad#1557), and the
+and the folders beside them (reported documents): no fallback (a document
+that falls back is in the lab queue by its content id; the count an entry
+could allow, mitcad#1557, went with mitcad#2739), and the
 Body's volume within the bounds it gives (FreeCAD's within 1e-6
 relative). A full run for
 numbers before and after a change:
@@ -975,4 +1062,28 @@ stored them where FreeCAD's are those of OCCT's plain fixed Gauss points
 (`Kernel::fixed_point_properties`, `placed[].fixed`): MitCad integrates
 faces bounded by B-splines of many spans more exactly (mitcad#139; 2e-6 of
 the volume on the hydraulic cylinders of the assembly example).
+
+A surface without solids is also compared by which way its faces face
+(mitcad#3448): its area and centre do not depend on that, but FreeCAD's
+volume of a sheet (the dump's `volume`) is its faces' signed volume, a
+third of the integral of `(p - r) · n`, which changes sign when the faces
+are turned over. The point `r` is not the origin: the kernel's volume
+integration (`BRepGProp::VolumeProperties`) takes the faces about the mean
+of the shape's vertices as its edges use them (each vertex as often as an
+edge has it), which for a closed shell changes nothing and for an open
+sheet decides the number. With `--reference` the import measures each such
+place's faces (`placed[].sheet`: the signed volume about the place's
+centre and the vector area, in world coordinates, from
+`Kernel::signed_volume_about` at four points of each body; a replayed
+body's stored shape too, `placed[].stored_sheet`), takes `r` from the shape
+FreeCAD stored for the object (`Kernel::vertex_mean`,
+`placed[].sheet_reference`), moves the signed volume there and compares it
+with FreeCAD's within the place's tolerance of the faces' area times their
+reach from that point. A part's or a link array's compound of FreeCAD's
+shapes is not read, so its places are not compared so. Faces turned over
+are reported as such (`its faces face the other way from FreeCAD's`) and
+are a difference whatever the integration; only an invalid shape, or one
+FreeCAD's mesh disagrees with, is no reference for them. A plane face
+through `r` has a signed volume of zero either way: the check says nothing
+there.
 

@@ -21,10 +21,13 @@
 // Appearances and materials of bodies and faces (mitcad#1367).
 pub mod appearance;
 pub mod assembly;
+// Boundary patches (mitcad#2790).
+pub mod boundary_patch;
 // The container, a crate of its own shared with the `.rvt` reader (mitcad#274).
 pub use mitcad_cfb as cfb;
 pub mod dc;
 pub mod design;
+pub mod draft;
 pub mod features;
 pub mod groups;
 pub mod mesh;
@@ -34,6 +37,8 @@ pub mod params;
 pub mod profile;
 pub mod props;
 pub mod result;
+// Ribs (mitcad#2790).
+pub mod rib;
 pub mod rse;
 // Sheet-metal features (mitcad#211).
 pub mod sheet;

@@ -50,8 +50,11 @@ std::vector<SweepFace> region_faces(const std::string& feature, const Frame& fra
                                     const std::vector<Region>& regions);
 
 // Touching faces merged into one, as when several profiles of a sketch
-// are swept together; the edges they shared disappear.
-std::vector<SweepFace> merged(const std::vector<SweepFace>& faces);
+// are swept together; the edges they shared disappear. With `join_edges`
+// the edges that then continue each other in their tangents are joined
+// too; without it (mitcad#5615) every edge left stays as it was, for the
+// caller to join what it should.
+std::vector<SweepFace> merged(const std::vector<SweepFace>& faces, bool join_edges = true);
 
 // The walls of a thin extrusion along the regions' loops: one face per loop,
 // edges sweeping <feature>:outer(<segment>) on side 1 and
@@ -88,22 +91,38 @@ ShapePtr with_swept_names(const Shape& solid,
 ShapePtr tapered(const Shape& solid, const gp_Pln& neutral, const gp_Dir& pull, double angle,
                  const NameList& caps);
 
+// Leans only the walls `walls` names, each by its own angle (Taper Edges,
+// mitcad#3910; wall_taper.cpp), as `tapered` leans all of them; every
+// other face but the caps stays straight. Walls that all lean by one angle
+// are `tapered`'s with the others left straight. A leaned wall that is no
+// plane, cylinder or cone, a draft that fails or one whose walls cross
+// into an invalid solid is refused in words.
+ShapePtr tapered_walls(const Shape& solid, const gp_Pln& neutral, const gp_Dir& pull, const WallTapers& walls,
+                       const NameList& caps);
+
+// Whether a side leans any wall: by `taper`, or by the angles of `walls`
+// when given (Taper Edges, mitcad#3910).
+bool leans(double taper, const WallTapers* walls);
+
 // One side of an extrusion by a distance (extrude.cpp): the planar face's
 // prism along `along`, tapered by `taper` (see ExtrudeSide::taper; along
 // a direction off the face's normal the face grows in its plane by
 // t tan(taper) at distance t, mitcad#539), the cap at the face `near` and
-// the far one `far`.
+// the far one `far`. With `walls` only those walls lean, each by its own
+// angle, and `taper` leans none (mitcad#3910).
 ShapePtr distance_side(const SweepFace& face, double distance, double taper, const gp_Dir& along,
-                       const NameList& near, const NameList& far);
+                       const NameList& near, const NameList& far, const WallTapers* walls = nullptr);
 
 // One side of an extrusion up to its target (extrude.cpp): the face's prism
 // along `along` past the target, tapered by `taper` (a planar face along its
 // normal only; an untapered face may be curved, mitcad#2033), then trimmed
 // where it reaches the target (see `trimmed`, `straight`); the cap at the
 // face `near`, the target's faces in the result `far`. Throws when the
-// target lies behind the face.
+// target lies behind the face. With `walls` only those walls lean, each by
+// its own angle (mitcad#3910).
 ShapePtr target_side(const std::string& feature, const SweepFace& face, const Target& target, double taper,
-                     const gp_Dir& along, const NameList& near, const NameList& far);
+                     const gp_Dir& along, const NameList& near, const NameList& far,
+                     const WallTapers* walls = nullptr);
 
 // A side's solid past `distance` along `along` from the plane `start` it
 // starts on (extrude.cpp, mitcad#765: the other side of two ends there, on
@@ -209,5 +228,62 @@ bool is_curved_face(const Target& target);
 ShapePtr curved_start_side(const std::string& feature, const SweepFace& face, const Target& start,
                            const gp_Dir& normal, const gp_Dir& scan, const ExtrudeSide& side,
                            const gp_Dir& along, double from, const NameList& near, const NameList& far);
+
+// The planar face's edges whose 3D curve is an offset curve in its plane
+// (OCCT's wire offset gives a B-spline's or an ellipse's offset edge an
+// exact Geom_OffsetCurve) given the exact 2D offset curve that matches it
+// on the face's surface (mitcad#2594). A face without stored 2D curves (a
+// band made on a new plane, or a copy of one moved by
+// BRepBuilderAPI_Transform, which keeps no 2D curves on a plane) has them
+// projected from the 3D offset curves, only approximately, beyond the
+// edges' tolerance: the band, or the prism of it, was refused
+// (InvalidCurveOnSurface, a face that cannot be oriented) or its volume
+// wrong. Edges in another location, or whose curve is no offset curve,
+// keep theirs. Returns how many edges it set.
+int exact_offset_pcurves(const TopoDS_Face& face);
+
+// The outlines of the planar face's loops offset in its plane by
+// `distance` (positive: away from the material, so the face grows and its
+// holes shrink), as a thin wall's along a profile offsets them: sharp
+// corners where the moved curves meet, a corner next to a curve other than
+// a line or a circle made sharp again after a round join (mitcad#2730).
+// Each outline with the index in `loops` (the face's wires, the outer one
+// first) of the loop its first offset edge comes from; a loop the offset
+// closes up has none, one it splits several. `offset_edges` and `origin`
+// map each offset edge to the loop edge it comes from. Throws when the
+// offset cannot be made.
+std::vector<std::pair<int, TopoDS_Wire>> offset_outlines(const TopoDS_Face& face,
+                                                         const std::vector<TopoDS_Wire>& loops, double distance,
+                                                         ShapeMap& offset_edges, std::vector<TopoDS_Shape>& origin);
+
+// A profile offset of one planar area (mitcad#3211, profile_offset.cpp):
+// the outline its outer loop's offset makes and the holes, each offset
+// edge mapped to the edge of the face it comes from (`offset_edges` and
+// `origin`, as offset_outlines maps them). A hole the outward offset
+// closes is left out; one the inward offset grows into the outline is
+// refused (mitcad#4079).
+struct OffsetArea {
+  TopoDS_Wire outer;
+  std::vector<TopoDS_Wire> holes;
+  ShapeMap offset_edges;
+  std::vector<TopoDS_Shape> origin;
+};
+
+// The planar face's area offset in its plane by `distance` (positive:
+// the area grows, its holes shrink), as a profile offset makes it. Throws
+// std::invalid_argument saying in words what is wrong: nothing left of an
+// inward offset, the offset not made, `split` when the offset splits the
+// area into pieces, or that a hole would reach the outline of the `area`
+// (the word for it: "profile" or "face") when the inward offset grows a
+// hole into the outline, from the size where that starts when it can be
+// told (mitcad#4079).
+OffsetArea offset_area(const TopoDS_Face& face, double distance, const char* split, const char* area);
+
+// The planar sweep face offset in its plane by `distance` as offset_area
+// makes it (mitcad#3903: a body face's profile offset): a face on the same
+// plane facing the same way, each of its edges sweeping the names of the
+// edge it comes from (an edge the offset made of none, the names of the
+// edge before it), its regions as they were. Throws as offset_area does.
+SweepFace offset_sweep_face(const SweepFace& face, double distance);
 
 } // namespace mitcad::geometry::detail

@@ -27,9 +27,29 @@ pub struct OpeningEdgesRef {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub faces: Vec<FaceName>,
     /// Of those, only the edge nearest each point (mm, the component's
-    /// coordinates); none: all.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// coordinates); none: all. One point may be written bare, `[x, y,
+    /// z]`, as the application names a picked free edge (mitcad#4138); it
+    /// is written back as a list.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "points"
+    )]
     pub at: Vec<[f64; 3]>,
+}
+
+/// `[[x, y, z], ...]`, or one point `[x, y, z]` (mitcad#4138).
+fn points<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<[f64; 3]>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Points {
+        List(Vec<[f64; 3]>),
+        One([f64; 3]),
+    }
+    Ok(match Points::deserialize(d)? {
+        Points::List(list) => list,
+        Points::One(point) => vec![point],
+    })
 }
 
 /// An opening resolved: its index among the body's open boundaries, the
@@ -197,4 +217,56 @@ pub(crate) fn resolve<K: Kernel>(
         }
     }
     Ok(resolved)
+}
+
+/// Why [`free_edge_pieces`] found no pieces; each caller says it in its
+/// own words.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum FreeEdgePieces {
+    /// The openings pick no free edges of the body.
+    NoEdges,
+    /// A free edge bounds a face without a name.
+    Unnamed,
+    /// The openings could not be resolved, or the kernel failed.
+    Failed(String),
+}
+
+/// The free edges of some openings (mitcad#2395) as path pieces: each
+/// opening's edges as the kernel gives them, each once, named after the
+/// face it bounds (free edges have no names of their own), so that the
+/// faces made from them are `side(<face>)`, `#k` where several. A loft's
+/// section of edges and a path of edges (mitcad#2820) take them so.
+pub(crate) fn free_edge_pieces<K: Kernel>(
+    ctx: &mut EvalContext<'_, K>,
+    body: BodyUid,
+    shape: &K::Shape,
+    openings: &[OpeningEdgesRef],
+) -> Result<Vec<crate::sweeps::PathCurve>, FreeEdgePieces> {
+    if openings.is_empty() {
+        return Ok(Vec::new());
+    }
+    let resolved = resolve(ctx, body, shape, openings).map_err(FreeEdgePieces::Failed)?;
+    let mut pieces: Vec<crate::sweeps::PathCurve> = Vec::new();
+    for opening in kernel_openings(&resolved) {
+        let found = ctx
+            .kernel
+            .opening_curves(shape, &opening)
+            .map_err(|e| FreeEdgePieces::Failed(e.to_string()))?;
+        if found.is_empty() {
+            return Err(FreeEdgePieces::NoEdges);
+        }
+        for edge in found {
+            let Some(face) = edge.face else {
+                return Err(FreeEdgePieces::Unnamed);
+            };
+            let piece = crate::sweeps::PathCurve {
+                name: face.to_string(),
+                curve: edge.curve,
+            };
+            if !pieces.contains(&piece) {
+                pieces.push(piece);
+            }
+        }
+    }
+    Ok(pieces)
 }

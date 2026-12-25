@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 //! Copies of components with their history (F6): Paste New, and inserting
 //! a copy of another design file. The copied features get new uids and
-//! default names; references among them follow (feature and body ids,
+//! keep their source's names, generated ones too (mitcad#3831: a feature's
+//! name carries no mark of being chosen; names may be shared, and lookups
+//! by name refuse a shared one, see `feature_names`); references among
+//! them follow (feature and body ids,
 //! topological names, occurrences), their own parameters are copied with
 //! their expressions, and other parameters are shared (the same document)
 //! or brought along by name (another file).
@@ -32,14 +35,14 @@ use crate::transform::Transform;
 /// Marks a parameter in the JSON form of a copied definition.
 pub(super) const PARAM: char = '\u{1}';
 
-struct CopiedParameters {
-    ids: HashMap<ParamId, ParamId>,
+pub(super) struct CopiedParameters {
+    pub(super) ids: HashMap<ParamId, ParamId>,
     names: HashMap<String, String>,
     tables: HashMap<String, String>,
 }
 
 impl CopiedParameters {
-    fn expression(&self, text: &str) -> String {
+    pub(super) fn expression(&self, text: &str) -> String {
         let Ok(expr) = crate::expr::Expr::parse(text) else {
             return text.to_owned();
         };
@@ -125,7 +128,11 @@ impl DocState {
     /// other documents) showed every sketch that document hides and no
     /// feature uses. The display sizes of copied planes and axes come
     /// along too (mitcad#1748).
-    fn copy_light_bulbs(&mut self, source: &DocState, uids: &HashMap<FeatureUid, FeatureUid>) {
+    pub(super) fn copy_light_bulbs(
+        &mut self,
+        source: &DocState,
+        uids: &HashMap<FeatureUid, FeatureUid>,
+    ) {
         let mut sizes: Vec<(FeatureUid, f64)> = source
             .datum_display_sizes
             .iter()
@@ -133,6 +140,13 @@ impl DocState {
             .collect();
         sizes.sort_by_key(|(uid, _)| *uid);
         self.datum_display_sizes.extend(sizes);
+        // Keep Screen Size comes along with them (mitcad#4634).
+        let screen: Vec<FeatureUid> = source
+            .datum_screen_sizes
+            .iter()
+            .filter_map(|uid| uids.get(uid).copied())
+            .collect();
+        self.datum_screen_sizes.extend(screen);
         let mut bulbs: Vec<(FeatureUid, bool)> = source
             .feature_visibility
             .iter()
@@ -151,6 +165,75 @@ impl DocState {
                 self.feature_visibility.insert(uid, on);
             }
         }
+    }
+
+    /// The eyes of the copied components' Bodies, Sketches and
+    /// Construction folders (mitcad#2966): a copy's folder is hidden where
+    /// its source's is, as its light bulbs follow the source's
+    /// ([`DocState::copy_light_bulbs`]); what the destination component
+    /// hides already stays hidden. The Annotations folder stays the root's.
+    /// Before, the `.f3d` import's components of other documents showed
+    /// the sketches of a component whose Sketches folder that document
+    /// hides.
+    pub(super) fn copy_folder_eyes(
+        &mut self,
+        source: &DocState,
+        copied: &BTreeMap<ComponentUid, ComponentUid>,
+    ) {
+        for (component, copy) in copied {
+            let Some(hidden) = source.display.folders.get(component) else {
+                continue;
+            };
+            let mut eyes = self.display.folders.get(copy).copied().unwrap_or_default();
+            eyes.bodies |= hidden.bodies;
+            eyes.sketches |= hidden.sketches;
+            eyes.construction |= hidden.construction;
+            if !eyes.is_default() {
+                self.display.folders.insert(*copy, eyes);
+            }
+        }
+    }
+
+    /// The library source of another document's derived part (mitcad#2676),
+    /// brought into this one: a source this design already has with the
+    /// same library record, design and `build` is used, else the source is
+    /// added under the next free id. Its id here; a source the other
+    /// document lacks keeps its id (the part fails here as it does there).
+    /// Before, Insert Component as a copy of a design whose components are
+    /// derived parts (a frame's profiles) left their sources behind: the
+    /// parts failed and the design could not be opened again once saved.
+    fn bring_library_source(
+        &mut self,
+        source: &DocState,
+        id: crate::build::SourceId,
+    ) -> crate::build::SourceId {
+        let Some(wanted) = source.library_sources.get(id) else {
+            return id;
+        };
+        // A section of a sketch of the other design (mitcad#5762) comes as
+        // the shape it has there: its sketch is not in this design, and a
+        // sketch here that has the same uid is another one.
+        let mut wanted = wanted.clone();
+        wanted.section = None;
+        let same = self.library_sources.iter().find(|s| {
+            s.section.is_none()
+                && s.library == wanted.library
+                && s.name == wanted.name
+                && s.standard == wanted.standard
+                && s.design == wanted.design
+                && s.build == wanted.build
+                && s.supplier == wanted.supplier
+                && s.part_number == wanted.part_number
+                && s.supplier_url == wanted.supplier_url
+        });
+        if let Some(same) = same {
+            return same.id;
+        }
+        let mut added = wanted;
+        added.id = self.library_sources.next_id();
+        let new = added.id;
+        self.library_sources.0.push(added);
+        new
     }
 
     /// Adds a feature with resolved values at the marker: checked, and a
@@ -185,20 +268,8 @@ impl DocState {
     /// destination assembly. With `maker` (the same document only), the
     /// feature that made the source component is copied too and owns
     /// `into`. An empty source path copies another file's root component.
-    pub(crate) fn copy_component(
-        &mut self,
-        source: &DocState,
-        source_path: &[OccurrenceUid],
-        into: ComponentUid,
-        maker: Option<FeatureUid>,
-        origin: CopySource<'_>,
-    ) -> Result<ComponentUid, ModelError> {
-        self.copy_component_mapped(source, source_path, into, maker, origin)
-            .map(|(into, _)| into)
-    }
-
-    /// [`DocState::copy_component`], also returning the copied occurrences and features
-    /// (the source's, each with its copy).
+    /// Returns `into` and the copied occurrences and features (the
+    /// source's, each with its copy).
     pub(crate) fn copy_component_mapped(
         &mut self,
         source: &DocState,
@@ -223,10 +294,64 @@ impl DocState {
         origin: CopySource<'_>,
         overrides: &HashMap<ParamId, ParamId>,
     ) -> Result<(ComponentUid, ComponentCopy), ModelError> {
+        self.copy_component_sharing(
+            source,
+            source_path,
+            into,
+            maker,
+            origin,
+            overrides,
+            &BTreeSet::new(),
+        )
+    }
+
+    /// [`DocState::copy_component_overriding`] that leaves the components
+    /// of `shared` (placed somewhere below the copied component, in this
+    /// same document) and everything placed in them uncopied
+    /// (mitcad#4905): the copied occurrences that place one of them place
+    /// it itself, and references into them keep their occurrences, bodies
+    /// and names. The caller makes sure nothing in them depends on where
+    /// they are placed ([`Document::make_unique_sharing`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn copy_component_sharing(
+        &mut self,
+        source: &DocState,
+        source_path: &[OccurrenceUid],
+        into: ComponentUid,
+        maker: Option<FeatureUid>,
+        origin: CopySource<'_>,
+        overrides: &HashMap<ParamId, ParamId>,
+        shared: &BTreeSet<ComponentUid>,
+    ) -> Result<(ComponentUid, ComponentCopy), ModelError> {
         let same_document = matches!(origin, CopySource::SameDocument);
+        if !shared.is_empty() && !same_document {
+            return Err(invalid(
+                "only a copy within the same design can share the components below it",
+            ));
+        }
         let a = &source.assembly;
         let from =
             crate::joints::path_component(a, ComponentUid::ROOT, source_path).map_err(invalid)?;
+        // The shared components with everything placed in them: what the
+        // copy places as it is.
+        let mut kept: BTreeSet<ComponentUid> = BTreeSet::new();
+        let mut todo: Vec<ComponentUid> = shared.iter().copied().filter(|c| *c != from).collect();
+        while let Some(c) = todo.pop() {
+            if kept.insert(c) {
+                todo.extend(a.children(c).map(|o| o.component));
+            }
+        }
+        let kept_occurrence = |o: OccurrenceUid| {
+            a.occurrence(o)
+                .is_some_and(|o| kept.contains(&o.parent))
+                .then_some(o)
+        };
+        let kept_feature = |uid: FeatureUid| {
+            source
+                .entry(uid)
+                .is_some_and(|f| kept.contains(&f.component))
+                .then_some(uid)
+        };
         let before_marker: BTreeSet<_> = source.features[..source.marker]
             .iter()
             .map(|f| f.uid)
@@ -241,7 +366,7 @@ impl DocState {
         let mut todo = vec![from];
         while let Some(c) = todo.pop() {
             for o in a.children(c) {
-                if !copy_occurrence(o) {
+                if !copy_occurrence(o) || kept.contains(&o.component) {
                     continue;
                 }
                 if inside.insert(o.component) {
@@ -256,6 +381,8 @@ impl DocState {
                 FeatureDef::SheetFace(d) => Some(d.rules),
                 FeatureDef::SheetContour(d) => Some(d.rules),
                 FeatureDef::SheetConvert(d) => Some(d.rules),
+                FeatureDef::SheetLoftedFlange(d) => Some(d.rules),
+                FeatureDef::SheetContourRoll(d) => Some(d.rules),
                 _ => None,
             })
             .collect();
@@ -272,7 +399,21 @@ impl DocState {
         for f in &features {
             uids.insert(f.uid, self.new_uid());
         }
-        let params = self.copy_parameters(source, &features, &uids, same_document, overrides)?;
+        // The occurrences copied: those placed in a copied component.
+        let copied_occurrences: BTreeSet<OccurrenceUid> = a
+            .occurrences
+            .iter()
+            .filter(|o| inside.contains(&o.parent) && copy_occurrence(o))
+            .map(|o| o.uid)
+            .collect();
+        let params = self.copy_parameters(
+            source,
+            &features,
+            &uids,
+            &copied_occurrences,
+            same_document,
+            overrides,
+        )?;
 
         let mut components: BTreeMap<ComponentUid, ComponentUid> = BTreeMap::new();
         components.insert(from, into);
@@ -296,6 +437,19 @@ impl DocState {
                 copy.policy = a.policy(*c);
                 // A part converted to features keeps its listing (mitcad#1815).
                 copy.listed = a.component(*c).and_then(|d| d.listed.clone());
+                // The empty component of a missing file stays one
+                // (mitcad#2658).
+                copy.missing_file = a.component(*c).and_then(|d| d.missing_file.clone());
+                // Its chosen color (mitcad#3134).
+                copy.color = a.component(*c).and_then(|d| d.color);
+                // The purchased items its design gave it, or those its
+                // options give (mitcad#2941); another design's root's are
+                // given by the insert that copies it.
+                copy.purchased = if *c == from && (c.is_root() || !same_document) {
+                    Vec::new()
+                } else {
+                    source.purchased_rows_of(*c)
+                };
             }
         }
         let mut occurrences: HashMap<OccurrenceUid, OccurrenceUid> = HashMap::new();
@@ -304,9 +458,11 @@ impl DocState {
             .iter()
             .filter(|o| inside.contains(&o.parent) && copy_occurrence(o))
         {
-            let target =
-                self.assembly
-                    .place(components[&o.component], components[&o.parent], o.transform);
+            // A shared component is placed itself (mitcad#4905).
+            let placed = components.get(&o.component).copied().unwrap_or(o.component);
+            let target = self
+                .assembly
+                .place(placed, components[&o.parent], o.transform);
             let placed = self.assembly.occurrence_mut(target).expect("placed");
             set_flags(placed, o);
             occurrences.insert(o.uid, target);
@@ -316,9 +472,11 @@ impl DocState {
         // copied parts (mitcad#2016).
         for (o, target) in &occurrences {
             if let Some(flex) = a.occurrence(*o).and_then(|o| o.flexible.as_ref()) {
-                let flex = flex.remapped(&|uid| uids.get(&uid).copied(), &|o| {
-                    occurrences.get(&o).copied()
-                });
+                // (What is inside a shared component stays as it is.)
+                let flex = flex.remapped(
+                    &|uid| uids.get(&uid).copied().or_else(|| kept_feature(uid)),
+                    &|o| occurrences.get(&o).copied().or_else(|| kept_occurrence(o)),
+                );
                 self.assembly
                     .occurrence_mut(*target)
                     .expect("placed")
@@ -344,6 +502,10 @@ impl DocState {
             // Their independent copies precede consumers in this component.
             let component = components.get(&f.component).copied().unwrap_or(into);
             let mut def = copy_def(&f.def, &params.ids, &uids)?;
+            // Another document's derived part brings its source (mitcad#2676).
+            if !same_document && let FeatureDef::DerivedPart(part) = &mut def {
+                part.source = self.bring_library_source(source, part.source);
+            }
             let references = CopyReferences {
                 source: a,
                 destination: &self.assembly,
@@ -353,6 +515,7 @@ impl DocState {
                 uids: &uids,
                 same_document,
                 before: &self.features[..self.marker],
+                kept: &kept,
             };
             references.links(&mut def, &f.def, component)?;
             match &mut def {
@@ -380,7 +543,8 @@ impl DocState {
             }
             let entry = FeatureEntry {
                 uid: uids[&f.uid],
-                name: self.default_name(def.base_name()),
+                // The source's name, as it is (mitcad#3831).
+                name: f.name.clone(),
                 suppressed: f.suppressed,
                 component,
                 def,
@@ -415,7 +579,7 @@ impl DocState {
                     let target_index = original
                         .targets
                         .iter()
-                        .position(|p| *p == instance.target)
+                        .position(|p| instance.target.as_ref() == Some(p))
                         .ok_or_else(|| invalid("pattern target ownership is inconsistent"))?;
                     self.assembly
                         .occurrence_mut(*target)
@@ -423,7 +587,8 @@ impl DocState {
                         .pattern = Some(crate::features::point_pattern::PatternInstance {
                         feature: entry.uid,
                         source: mapped[source_index].clone(),
-                        target: copy.targets[target_index].clone(),
+                        target: Some(copy.targets[target_index].clone()),
+                        step: None,
                     });
                 }
             }
@@ -437,7 +602,17 @@ impl DocState {
                     .insert(*copied, params.expression(expression));
             }
         }
+        // An occurrence shown by a condition keeps it (mitcad#2695).
+        for (uid, expression) in &source.bindings.occurrence_visible_when {
+            if let Some(copied) = occurrences.get(uid) {
+                self.bindings
+                    .occurrence_visible_when
+                    .insert(*copied, params.expression(expression));
+            }
+        }
         self.copy_light_bulbs(source, &uids);
+        // The copied components' folder eyes (mitcad#2966).
+        self.copy_folder_eyes(source, &copied);
         // Import only appearances used by copied bodies/faces. Existing
         // target definitions stay unchanged even when ids or names collide.
         let appearances = if same_document {
@@ -548,6 +723,13 @@ impl DocState {
                 if let Some(panel) = uids.get(&def.stationary.feature) {
                     def.stationary.feature = *panel;
                 }
+                // Its bend order with the bends' features mapped likewise
+                // (mitcad#3124).
+                for bend in &mut def.bend_order {
+                    if let Some(copied) = uids.get(&bend.feature) {
+                        bend.feature = *copied;
+                    }
+                }
                 Some((BodyUid::new(*feature, body.index), def))
             })
             .collect();
@@ -649,11 +831,12 @@ impl DocState {
     /// The parameters the copied features use: their own ones copied with
     /// their expressions (the names they refer to follow), others shared
     /// in the same document or brought from another by name.
-    fn copy_parameters(
+    pub(super) fn copy_parameters(
         &mut self,
         source: &DocState,
         features: &[&FeatureEntry],
         uids: &HashMap<FeatureUid, FeatureUid>,
+        occurrences: &BTreeSet<OccurrenceUid>,
         same_document: bool,
         overrides: &HashMap<ParamId, ParamId>,
     ) -> Result<CopiedParameters, ModelError> {
@@ -677,6 +860,28 @@ impl DocState {
                     .iter()
                     .filter(|(uid, _)| uids.contains_key(uid))
                     .map(|(_, expression)| expression),
+            )
+            // The copied occurrences' visibility conditions (mitcad#2695).
+            .chain(
+                source
+                    .bindings
+                    .occurrence_visible_when
+                    .iter()
+                    .filter(|(uid, _)| occurrences.contains(uid))
+                    .map(|(_, expression)| expression),
+            )
+            // The options of a design linked with its components that a
+            // copied occurrence places, which may be bound to parameters
+            // of this design (mitcad#2695): those parameters come along, so
+            // that a component saved as a design reads its link in the
+            // same values (mitcad#2781).
+            .chain(
+                occurrences
+                    .iter()
+                    .filter_map(|uid| source.assembly.occurrence(*uid))
+                    .filter_map(|o| source.assembly.component(o.component))
+                    .filter_map(|c| c.link.as_ref()?.tree.as_ref()?.options.as_ref())
+                    .flat_map(|options| options.parameters.values()),
             )
             .filter_map(|text| crate::expr::Expr::parse(text).ok())
             .collect();
@@ -855,6 +1060,10 @@ struct CopyReferences<'a> {
     same_document: bool,
     /// The destination's features before the one being copied.
     before: &'a [Arc<FeatureEntry>],
+    /// The components the copy shares rather than copies, with everything
+    /// placed in them (mitcad#4905): the occurrences placed in them stay
+    /// on the copy's paths as they are.
+    kept: &'a BTreeSet<ComponentUid>,
 }
 
 impl CopyReferences<'_> {
@@ -908,6 +1117,134 @@ impl CopyReferences<'_> {
         std::iter::once(context.clone()).chain(targets).collect()
     }
 
+    /// A cut scope of an Extrude, a Revolve or a Hole (mitcad#200;
+    /// mitcad#2131, mitcad#2160) as the copy in `component` keeps it: its
+    /// context the copy's component, its targets and excluded bodies in
+    /// the copied subtree following the copy, the others as they were
+    /// (refused when copied into another design).
+    fn cut_scope(
+        &self,
+        original: &crate::features::extrude_scope::CutScope,
+        component: ComponentUid,
+    ) -> Result<crate::features::extrude_scope::CutScope, ModelError> {
+        use crate::features::extrude_scope::{
+            BodyTarget, ComponentTarget, MachinedFrame, TargetScope,
+        };
+        let target = |t: &ComponentTarget| -> Result<ComponentTarget, ModelError> {
+            match self.path(&t.occurrence) {
+                Some(path) => Ok(ComponentTarget {
+                    component: crate::joints::path_component(
+                        self.destination,
+                        ComponentUid::ROOT,
+                        &path.0,
+                    )
+                    .map_err(invalid)?,
+                    occurrence: path,
+                }),
+                None if self.same_document => Ok(t.clone()),
+                None => Err(invalid(
+                    "cannot copy an assembly cut target outside the inserted component",
+                )),
+            }
+        };
+        let mut scope = original.clone();
+        let source_component = crate::joints::path_component(
+            self.source,
+            ComponentUid::ROOT,
+            &original.context.occurrence.0,
+        )
+        .map_err(invalid)?;
+        if source_component != original.context.component {
+            return Err(invalid(
+                "cannot copy an assembly cut whose source context no longer resolves",
+            ));
+        }
+        let preferred = self.path(&original.context.occurrence);
+        scope.context = ComponentTarget {
+            component,
+            occurrence: OccurrencePath(
+                crate::links::first_path(
+                    self.destination,
+                    component,
+                    preferred.as_ref().map(|p| p.0.as_slice()),
+                )
+                .map_err(invalid)?,
+            ),
+        };
+        let body_target = |b: &BodyTarget| -> Result<BodyTarget, ModelError> {
+            let mapped = target(&ComponentTarget {
+                component: b.component,
+                occurrence: b.occurrence.clone(),
+            })?;
+            let body = if self.path(&b.occurrence).is_some() {
+                self.body(b.body)
+            } else {
+                b.body
+            };
+            Ok(BodyTarget {
+                component: mapped.component,
+                occurrence: mapped.occurrence,
+                body,
+            })
+        };
+        // The bodies an explicit scope cuts by name (mitcad#3230), mapped as
+        // the excluded ones are.
+        let picked = original
+            .picked_bodies()
+            .iter()
+            .map(body_target)
+            .collect::<Result<Vec<_>, ModelError>>()?;
+        let bodies = original
+            .excluded_bodies()
+            .iter()
+            .map(body_target)
+            .collect::<Result<Vec<_>, ModelError>>()?;
+        let targets = original
+            .stored_targets()
+            .iter()
+            .map(target)
+            .collect::<Result<Vec<_>, _>>()?;
+        // Where the cut lies against each occurrence it machines
+        // (mitcad#2131) goes with the occurrence: its copy keeps the
+        // material removed where it was on the part.
+        scope.frames = original
+            .frames
+            .iter()
+            .map(|f| {
+                let mapped = target(&ComponentTarget {
+                    component: f.component,
+                    occurrence: f.occurrence.clone(),
+                })?;
+                Ok(MachinedFrame {
+                    component: mapped.component,
+                    occurrence: mapped.occurrence,
+                    transform: f.transform,
+                })
+            })
+            .collect::<Result<Vec<_>, ModelError>>()?;
+        scope.targets = match &original.targets {
+            // An automatic scope found its targets in the design it was
+            // made in (mitcad#1667): copied from another design, it cuts
+            // the copied components it could find there, by name, and none
+            // of this design's, which it never saw.
+            TargetScope::Automatic { .. } if !self.same_document => TargetScope::Explicit {
+                included: self.copied_targets(&scope.context, &targets),
+                excluded_bodies: bodies,
+                bodies: Vec::new(),
+            },
+            TargetScope::Automatic { .. } => TargetScope::Automatic {
+                excluded: targets,
+                excluded_bodies: bodies,
+            },
+            TargetScope::Explicit { .. } => TargetScope::Explicit {
+                included: targets,
+                excluded_bodies: bodies,
+                bodies: picked,
+            },
+        };
+        Ok(scope)
+    }
+
     fn body(&self, body: BodyUid) -> BodyUid {
         BodyUid::new(
             self.uids
@@ -936,7 +1273,14 @@ impl CopyReferences<'_> {
         }
         let suffix: Option<Vec<_>> = path.0[self.source_path.len()..]
             .iter()
-            .map(|o| self.occurrences.get(o).copied())
+            .map(|o| {
+                self.occurrences.get(o).copied().or_else(|| {
+                    self.source
+                        .occurrence(*o)
+                        .is_some_and(|x| self.kept.contains(&x.parent))
+                        .then_some(*o)
+                })
+            })
             .collect();
         Some(OccurrencePath(
             self.prefix.iter().copied().chain(suffix?).collect(),
@@ -961,6 +1305,8 @@ impl CopyReferences<'_> {
             OccurrenceLink {
                 source: source.unwrap_or_else(|| link.source.clone()),
                 target: OccurrencePath(target),
+                // A Position (mitcad#3395) is the design's: kept by id.
+                position: link.position,
             },
             internal,
         ))
@@ -984,6 +1330,41 @@ impl CopyReferences<'_> {
                 *datum
             };
             copy.insert(mapped, link);
+        }
+        Ok(())
+    }
+
+    /// The links of sketch profiles of other components (mitcad#3553,
+    /// mitcad#3585), in every feature that takes profiles: as a
+    /// construction feature's `datum_links`, a sketch picked inside the
+    /// copied subtree is its copy's, seen at the copy's occurrence; one
+    /// outside it stays the original sketch, with its region, where it was
+    /// picked. Either way the link's target is where the copy's component
+    /// is seen.
+    fn profile_links(
+        &self,
+        copy: &mut FeatureDef,
+        original: &FeatureDef,
+        component: ComponentUid,
+    ) -> Result<(), ModelError> {
+        if original.profile_links().is_empty() {
+            return Ok(());
+        }
+        let mut from = original.clone();
+        for (to, from) in copy
+            .profile_slots_mut()
+            .into_iter()
+            .zip(from.profile_slots_mut())
+        {
+            let Some(link) = from.link.as_ref() else {
+                continue;
+            };
+            let (link, internal) = self.link(link, component)?;
+            *to.link = Some(link);
+            if !internal {
+                *to.sketch = *from.sketch;
+                *to.region = from.region.clone();
+            }
         }
         Ok(())
     }
@@ -1043,6 +1424,18 @@ impl CopyReferences<'_> {
             }
             return Ok(());
         }
+        // An Extrude's, a Revolve's or a Hole's cut scope (mitcad#200;
+        // Revolve and Hole since mitcad#2131, mitcad#2160): its places
+        // follow the copy.
+        if let (Some(to), Some(from)) = (copy.cut_scope_mut(), original.stored_cut_scope()) {
+            *to = Some(self.cut_scope(from, component)?);
+        }
+        self.profile_links(copy, original, component)?;
+        // The curves of other components a path runs along (mitcad#5438),
+        // as a construction feature's datums.
+        if let (Some(to), Some(from)) = (copy.path_links_mut(), original.path_links()) {
+            self.datum_links(to, from, component)?;
+        }
         match (copy, original) {
             (FeatureDef::PatternAtPoints(copy), FeatureDef::PatternAtPoints(original)) => {
                 for (to, from) in copy
@@ -1072,101 +1465,21 @@ impl CopyReferences<'_> {
                         .map(|p| self.path(p).unwrap_or_else(|| p.clone()))
                         .collect();
                 }
+                // The copies it released stay released in the copy
+                // (mitcad#3657), their keys following.
+                for released in &mut copy.released {
+                    if let Some(mapped) = self.path(&released.source) {
+                        released.source = mapped;
+                    }
+                    if let Some(target) = &mut released.target
+                        && let Some(path) = &target.occurrence
+                        && let Some(mapped) = self.path(path)
+                    {
+                        target.occurrence = Some(mapped);
+                    }
+                }
             }
             (FeatureDef::Extrude(copy), FeatureDef::Extrude(original)) => {
-                if let Some(original) = &original.cut_scope {
-                    use crate::features::extrude_scope::{
-                        BodyTarget, ComponentTarget, TargetScope,
-                    };
-                    let target = |t: &ComponentTarget| -> Result<ComponentTarget, ModelError> {
-                        match self.path(&t.occurrence) {
-                            Some(path) => Ok(ComponentTarget {
-                                component: crate::joints::path_component(
-                                    self.destination,
-                                    ComponentUid::ROOT,
-                                    &path.0,
-                                )
-                                .map_err(invalid)?,
-                                occurrence: path,
-                            }),
-                            None if self.same_document => Ok(t.clone()),
-                            None => Err(invalid(
-                                "cannot copy an assembly cut target outside the inserted component",
-                            )),
-                        }
-                    };
-                    let mut scope = original.clone();
-                    let source_component = crate::joints::path_component(
-                        self.source,
-                        ComponentUid::ROOT,
-                        &original.context.occurrence.0,
-                    )
-                    .map_err(invalid)?;
-                    if source_component != original.context.component {
-                        return Err(invalid(
-                            "cannot copy an assembly cut whose source context no longer resolves",
-                        ));
-                    }
-                    let preferred = self.path(&original.context.occurrence);
-                    scope.context = ComponentTarget {
-                        component,
-                        occurrence: OccurrencePath(
-                            crate::links::first_path(
-                                self.destination,
-                                component,
-                                preferred.as_ref().map(|p| p.0.as_slice()),
-                            )
-                            .map_err(invalid)?,
-                        ),
-                    };
-                    let bodies = original
-                        .excluded_bodies()
-                        .iter()
-                        .map(|b| {
-                            let mapped = target(&ComponentTarget {
-                                component: b.component,
-                                occurrence: b.occurrence.clone(),
-                            })?;
-                            let body = if self.path(&b.occurrence).is_some() {
-                                self.body(b.body)
-                            } else {
-                                b.body
-                            };
-                            Ok(BodyTarget {
-                                component: mapped.component,
-                                occurrence: mapped.occurrence,
-                                body,
-                            })
-                        })
-                        .collect::<Result<Vec<_>, ModelError>>()?;
-                    let targets = original
-                        .stored_targets()
-                        .iter()
-                        .map(target)
-                        .collect::<Result<Vec<_>, _>>()?;
-                    scope.targets = match &original.targets {
-                        // An automatic scope found its targets in the
-                        // design it was made in (mitcad#1667): copied from
-                        // another design, it cuts the copied components it
-                        // could find there, by name, and none of this
-                        // design's, which it never saw.
-                        TargetScope::Automatic { .. } if !self.same_document => {
-                            TargetScope::Explicit {
-                                included: self.copied_targets(&scope.context, &targets),
-                                excluded_bodies: bodies,
-                            }
-                        }
-                        TargetScope::Automatic { .. } => TargetScope::Automatic {
-                            excluded: targets,
-                            excluded_bodies: bodies,
-                        },
-                        TargetScope::Explicit { .. } => TargetScope::Explicit {
-                            included: targets,
-                            excluded_bodies: bodies,
-                        },
-                    };
-                    copy.cut_scope = Some(scope);
-                }
                 // The objects on other components' bodies (mitcad#104):
                 // as a sweep's.
                 copy.object_links.clear();
@@ -1229,6 +1542,39 @@ impl CopyReferences<'_> {
                     copy.body_links.insert(mapped, link);
                 }
             }
+            // An Isoparametric Curve's face on another component's body
+            // (mitcad#2554): as a sweep's.
+            (FeatureDef::IsoparametricCurve(copy), FeatureDef::IsoparametricCurve(original)) => {
+                copy.links.clear();
+                for (body, link) in &original.links {
+                    let (link, internal) = self.link(link, component)?;
+                    let mapped = if internal { self.body(*body) } else { *body };
+                    copy.links.insert(mapped, link);
+                }
+            }
+            // A Blend Curve's edges on another component's bodies
+            // (mitcad#3118): as an Isoparametric Curve's.
+            (FeatureDef::BlendCurve(copy), FeatureDef::BlendCurve(original)) => {
+                copy.links.clear();
+                for (body, link) in &original.links {
+                    let (link, internal) = self.link(link, component)?;
+                    let mapped = if internal { self.body(*body) } else { *body };
+                    copy.links.insert(mapped, link);
+                }
+            }
+            // A Curve on Face's face on another component's body
+            // (mitcad#3532): as an Isoparametric Curve's.
+            (FeatureDef::CurveOnFace(copy), FeatureDef::CurveOnFace(original)) => {
+                copy.links.clear();
+                for (body, link) in &original.links {
+                    let (link, internal) = self.link(link, component)?;
+                    let mapped = if internal { self.body(*body) } else { *body };
+                    copy.links.insert(mapped, link);
+                }
+                // What its ends meet in other components (mitcad#4183), as
+                // a construction point's datums.
+                self.datum_links(&mut copy.datum_links, &original.datum_links, component)?;
+            }
             // A construction plane's faces on other components' bodies
             // (mitcad#196): as a sweep's.
             (FeatureDef::ConstructionPlane(copy), FeatureDef::ConstructionPlane(original)) => {
@@ -1239,6 +1585,13 @@ impl CopyReferences<'_> {
                     copy.links.insert(mapped, link);
                 }
                 self.datum_links(&mut copy.datum_links, &original.datum_links, component)?;
+                // Other components' origin datums (mitcad#5112): seen
+                // where the copy's component is.
+                copy.origin_links.clear();
+                for (origin, link) in &original.origin_links {
+                    let (link, _) = self.link(link, component)?;
+                    copy.origin_links.insert(*origin, link);
+                }
             }
             // Axes' and points' faces, edges and vertices on other
             // components' bodies (mitcad#1029): as a plane's.
@@ -1327,15 +1680,25 @@ impl CopyReferences<'_> {
                     } else {
                         true
                     };
-                    copy.source = if internal {
+                    copy.source = if let (true, crate::sketch::ProjectionSource::FreeEdge(free)) =
+                        (internal, &original.source)
+                    {
+                        // An open edge of a surface (mitcad#4138): the faces
+                        // of its opening the copy's.
+                        crate::sketch::ProjectionSource::FreeEdge(Box::new(remap_free_edge(
+                            free, &text,
+                        )?))
+                    } else if internal {
                         // Another sketch's entity (mitcad#904): its sketch's
                         // copy when that is copied too.
                         let remapped = match &original.source {
                             crate::sketch::ProjectionSource::Sketch(_)
-                            | crate::sketch::ProjectionSource::Curve(_) => {
+                            | crate::sketch::ProjectionSource::Curve(_)
+                            | crate::sketch::ProjectionSource::Datum(_) => {
                                 remap_text(&original.source.to_string(), &text)
                             }
-                            crate::sketch::ProjectionSource::Topo(_) => {
+                            crate::sketch::ProjectionSource::Topo(_)
+                            | crate::sketch::ProjectionSource::FreeEdge(_) => {
                                 remap_reference(&original.source.to_string(), &text)
                             }
                         };
@@ -1358,6 +1721,10 @@ impl CopyReferences<'_> {
                         }
                     });
                 }
+                // The copy's projections with Projection Link off remember
+                // no source (mitcad#3836): their geometry stays where it
+                // is, as an unlinked projection's.
+                copy.unlinked_projections.clear();
             }
             // A Flex item's nodes on other components' geometry
             // (mitcad#1713): as a construction plane's.
@@ -1370,7 +1737,64 @@ impl CopyReferences<'_> {
                 }
                 self.datum_links(&mut copy.datum_links, &original.datum_links, component)?;
             }
-            _ => {}
+            // A 3D sketch's points attached to construction points, sketch
+            // entities, curves and body geometry (mitcad#5436): the
+            // references name the copies when the copy has them, and a
+            // source seen through an occurrence keeps its link, mapped as
+            // other links are. The source is a definition field named like
+            // the text fields the copy leaves alone, so it is mapped here.
+            (FeatureDef::SpatialSketch(copy), FeatureDef::SpatialSketch(original)) => {
+                let text: HashMap<String, String> = self
+                    .uids
+                    .iter()
+                    .map(|(a, b)| (a.to_string(), b.to_string()))
+                    .collect();
+                for (copy, original) in copy.constraints.iter_mut().zip(&original.constraints) {
+                    let (
+                        crate::sketch::spatial::SpatialConstraintKind::Attach { source, .. },
+                        crate::sketch::spatial::SpatialConstraintKind::Attach {
+                            source: from, ..
+                        },
+                    ) = (&mut copy.kind, &original.kind)
+                    else {
+                        continue;
+                    };
+                    let (link, internal) = match from.link() {
+                        Some(link) => {
+                            let (link, internal) = self.link(link, component)?;
+                            (Some(link), internal)
+                        }
+                        None => (None, true),
+                    };
+                    let mut value =
+                        serde_json::to_value(from).map_err(|e| invalid(e.to_string()))?;
+                    if internal {
+                        remap_value(&mut value, &text);
+                    }
+                    if let (Some(link), Value::Object(fields)) = (link, &mut value) {
+                        fields.insert(
+                            "link".to_owned(),
+                            serde_json::to_value(link).map_err(|e| invalid(e.to_string()))?,
+                        );
+                    }
+                    *source =
+                        serde_json::from_value(value).map_err(|e| invalid(format!("copy: {e}")))?;
+                }
+            }
+            // A primitive on another component's face (mitcad#4306): as a
+            // Blend Curve's.
+            (copy, original) => {
+                if let (Some(to), Some(from)) =
+                    (copy.primitive_links_mut(), original.primitive_links())
+                {
+                    to.clear();
+                    for (body, link) in from {
+                        let (link, internal) = self.link(link, component)?;
+                        let mapped = if internal { self.body(*body) } else { *body };
+                        to.insert(mapped, link);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1399,7 +1823,7 @@ fn rename_references(
 /// references are rewritten in the definition's JSON form, accepting only
 /// feature ids, body ids and parsed topological names or region keys. Body-keyed links
 /// and projection sources are handled in their typed context above.
-fn copy_def(
+pub(super) fn copy_def(
     def: &FeatureDef,
     params: &HashMap<ParamId, ParamId>,
     uids: &HashMap<FeatureUid, FeatureUid>,
@@ -1558,6 +1982,36 @@ pub(super) fn copy_geometry(
     serde_json::from_value(value).unwrap_or_else(|_| geometry.clone())
 }
 
+impl DocState {
+    /// The features outside the copy that Make Unique made for the
+    /// occurrence `through` follow it (mitcad#2705): the joints and the
+    /// other features with occurrence paths that lead through the
+    /// occurrence name the copy's occurrences and geometry after it
+    /// ([`crate::joints::follow_copy`]), as the occurrence places the copy
+    /// now. The copy's own features were mapped as they were copied.
+    pub(super) fn follow_unique_copy(&mut self, through: OccurrenceUid, copy: &ComponentCopy) {
+        let made: BTreeSet<FeatureUid> = copy.features.values().copied().collect();
+        let geometry = |g: &crate::features::GeomRef| copy_geometry(g, &copy.features);
+        for i in 0..self.features.len() {
+            if made.contains(&self.features[i].uid)
+                || !crate::joints::leads_through(&self.features[i].def, through)
+            {
+                continue;
+            }
+            let mut def = self.features[i].def.clone();
+            if crate::joints::follow_copy(
+                &mut def,
+                through,
+                &copy.occurrences,
+                &copy.features,
+                &geometry,
+            ) {
+                Arc::make_mut(&mut self.features[i]).def = def;
+            }
+        }
+    }
+}
+
 pub(super) fn remap_reference(text: &str, uids: &HashMap<String, String>) -> String {
     if text.parse::<FeatureUid>().is_ok() || text.parse::<BodyUid>().is_ok() {
         return remap_text(text, uids);
@@ -1603,6 +2057,12 @@ impl TopologyCopy<'_> {
                     segment: Box::new(self.segment(segment)),
                 },
             })),
+            // Another sketch's curve in a profile of several sketches'
+            // (mitcad#3212): that sketch's copy.
+            CurveId::SketchCurve { sketch, curve } => CurveId::SketchCurve {
+                sketch: self.uid(*sketch),
+                curve: *curve,
+            },
             // Curve and glyph ids are local to their copied sketch.
             _ => curve.clone(),
         }
@@ -1623,6 +2083,11 @@ impl TopologyCopy<'_> {
     }
 
     fn region(&self, region: &RegionKey) -> RegionKey {
+        // A whole text (mitcad#4339): text ids are local to the copied
+        // sketch, as glyph contours are.
+        if region.text().is_some() {
+            return region.clone();
+        }
         RegionKey::new(region.segments().map(|s| self.segment(s))).expect("a region has segments")
     }
 
@@ -1662,6 +2127,27 @@ impl TopologyCopy<'_> {
             TopoName::Vertex(vertex) => TopoName::Vertex(self.vertex(vertex)),
         }
     }
+}
+
+/// A projected open edge of a surface (mitcad#4138) with the faces of its
+/// opening named as the copied features' faces.
+fn remap_free_edge(
+    free: &crate::sketch::free_edge_source::FreeEdgeSource,
+    uids: &HashMap<String, String>,
+) -> Result<crate::sketch::free_edge_source::FreeEdgeSource, ModelError> {
+    let mut copied = free.clone();
+    for face in &mut copied.opening.faces {
+        let renamed = remap_reference(&face.to_string(), uids);
+        *face = match renamed.parse::<TopoName>() {
+            Ok(TopoName::Face(renamed)) => renamed,
+            _ => {
+                return Err(invalid(format!(
+                    "copy projection: {renamed} is not the name of a face"
+                )));
+            }
+        };
+    }
+    Ok(copied)
 }
 
 /// Replaces the feature ids `F<n>` in a reference text: an `F` that does
@@ -1861,6 +2347,7 @@ mod tests {
             uids: &HashMap::new(),
             same_document: false,
             before: &[],
+            kept: &BTreeSet::new(),
         };
         let (link, internal) = references.link(&OccurrenceLink::default(), copy).unwrap();
         assert!(internal);
@@ -1889,6 +2376,8 @@ mod tests {
                 tangent_chain: true,
             }],
             corner: ChamferCorner::Chamfer,
+            vertices: Vec::new(),
+            setbacks: Vec::new(),
         });
         let uids = HashMap::from([
             (FeatureUid(2), FeatureUid(9)),
@@ -1966,5 +2455,67 @@ mod tests {
             rename_references(p.expression(), p.expr(), &names),
             "d2 + d7 * 2"
         );
+    }
+
+    /// A 3D sketch's Mirror and pattern keep their planes, directions and
+    /// axes as JSON (mitcad#5038): copied with the features they name,
+    /// they name the copies; the sketch's own ids and frame axes stay.
+    #[test]
+    fn copied_3d_sketch_patterns_name_the_copied_references() {
+        use crate::sketch::spatial_pattern::{SpatialPatternKind, SpatialPatternRef};
+        let old: FeatureDef<String> = serde_json::from_value(serde_json::json!({
+            "type": "spatial_sketch",
+            "patterns": [
+                {"id": "k3", "type": "mirror",
+                 "plane": {"reference": {"body": "F2.b0", "face": "F2:a"}},
+                 "originals": ["c1"]},
+                {"id": "k4", "type": "rectangular",
+                 "directions": [
+                     {"along": {"reference": "F3"}, "count": 2, "distance": "d1"},
+                     {"along": {"frame": "z"}, "count": 2, "distance": "d1"}],
+                 "originals": ["p1"]},
+                {"id": "k5", "type": "circular",
+                 "axes": [{"axis": {"reference": {"body": "F2.b0", "edge": "E{F2:a|F3:b}"}},
+                           "count": 3, "angle": "d1"}],
+                 "originals": ["c1"]}
+            ]
+        }))
+        .unwrap();
+        let old = old
+            .map_params(&mut |_, _| Ok::<_, ()>(ParamId::from_raw(1)))
+            .unwrap();
+        let uids = HashMap::from([
+            (FeatureUid(2), FeatureUid(9)),
+            (FeatureUid(3), FeatureUid(10)),
+        ]);
+        let FeatureDef::SpatialSketch(copy) = copy_def(&old, &HashMap::new(), &uids).unwrap()
+        else {
+            panic!("copied a 3D sketch");
+        };
+        let reference = |r: &SpatialPatternRef| match r {
+            SpatialPatternRef::Reference(value) => value.clone(),
+            SpatialPatternRef::Frame(axis) => serde_json::json!({"frame": format!("{axis:?}")}),
+        };
+        let SpatialPatternKind::Mirror { plane } = &copy.patterns[0].kind else {
+            panic!("a mirror");
+        };
+        assert_eq!(
+            reference(plane),
+            serde_json::json!({"body": "F9.b0", "face": "F9:a"})
+        );
+        let SpatialPatternKind::Rectangular { directions } = &copy.patterns[1].kind else {
+            panic!("a rectangular pattern");
+        };
+        assert_eq!(reference(&directions[0].along), serde_json::json!("F10"));
+        assert!(matches!(directions[1].along, SpatialPatternRef::Frame(_)));
+        let SpatialPatternKind::Circular { axes } = &copy.patterns[2].kind else {
+            panic!("a circular pattern");
+        };
+        assert_eq!(
+            reference(&axes[0].axis),
+            serde_json::json!({"body": "F9.b0", "edge": "E{F10:b|F9:a}"})
+        );
+        assert_eq!(copy.patterns[0].id.to_string(), "k3");
+        assert_eq!(copy.patterns[1].originals[0].to_string(), "p1");
     }
 }

@@ -144,13 +144,31 @@
 //! first-sketch settings, mitcad#293, read as on).
 //!
 //! Named views (U5), when there are any: `views` (`name`, `eye`, `target`,
-//! `up`, `height`, `"perspective": true`).
+//! `up`, `height`, `"perspective": true`, `"orthographic_faces": true` for
+//! Perspective with Orthographic Faces, mitcad#2473).
 //!
 //! Analyses (mitcad#41), when there are any: `analyses` (`name`,
 //! `"visible": false`, `type`: `section` with `plane`, `offset`, `flip`;
 //! `print` with `bodies`, `bed_face`, `overhang`, `thin_wall`, `estimate`,
 //! mitcad#620, and `min_gap`, mitcad#1519; `draft` with `bodies`, `pull`,
-//! `occurrence`, `flip`, `angle`, mitcad#2166).
+//! `occurrence`, `flip`, `angle`, mitcad#2166; `min_radius` with `bodies`,
+//! `faces`, `limit`, mitcad#2518; `minimum_distance` with `first`,
+//! `second` (picks: `body`, `face`, `edge`, `vertex`, `occurrence`) and
+//! `clearance`, mitcad#2519; `zebra` with `bodies`, `faces`,
+//! `direction`, `occurrence`, `stripes`, `width`; `curvature` with
+//! `bodies`, `faces`, `kind`, `limit`; `isocurve` with `bodies`, `faces`,
+//! `count`, `curvature`, `limit`; `environment` with `bodies`, `faces`,
+//! `image`, mitcad#2517; `accessibility` with `bodies`, `method`,
+//! `direction`, `plane`, `occurrence`, `flip`, `tool_radius`, `obstacles`
+//! (picks: `body`, `occurrence`), mitcad#2638; `interference` with
+//! `bodies`, none for every body, always `"visible": false`, mitcad#2664;
+//! a body as its uid or as `{"body", "occurrence"}`, mitcad#2685;
+//! `thickness` with `bodies`, `minimum`, `maximum`, `rules`, `scale`,
+//! mitcad#2639; `curvature_comb` with `curves` (each `{"sketch",
+//! "curve"}` or `{"body", "edge"}`, with `occurrence`), `teeth`, `size`,
+//! `limit`, mitcad#3636; `symmetry` with `bodies`, `mode` (`reference`,
+//! `faces`, `points`), `references`, `occurrences` (left out when none
+//! has one), `tolerance`, mitcad#3867).
 //!
 //! Motion studies and contact sets (mitcad#454), when there are any:
 //! `motion_studies` (`name`, `steps`, `keys`: `joint`, `motion`, `points`
@@ -179,6 +197,64 @@
 //! [`crate::DrawingBook`]. A drawing that is gone loads; the book's entries
 //! say so.
 //!
+//! Construction sets (mitcad#2514), when there are any:
+//! `construction_sets` (`name`, `component` unless the root, `"active":
+//! true` on the active one, `members`: each `{"feature": "F5"}` or
+//! `{"body": "F7.b0"}`), see [`crate::ConstructionSet`]. Sets of components
+//! that are gone and members whose items are gone are left out when the
+//! design is read.
+//!
+//! Purchased items (mitcad#2913), when there are any: `purchased_items`
+//! (`designation`, `quantity` and `length` expressions of the design's
+//! parameters as written, `length` left out when the item has none,
+//! `supplier`, `part_number`, `supplier_url` when set), see
+//! [`crate::PurchasedItem`]. They are worked out when they are listed, so an
+//! item whose expressions the parameters do not work out loads. A component
+//! inserted from a design without options, or standing for a component of
+//! one, has the design's items as its design gave them (mitcad#2941):
+//! `purchased` of the component, each `designation`, `quantity` (per
+//! placement), `length` (mm) when it has one, `supplier`, `part_number`,
+//! `supplier_url` when set ([`crate::PurchasedRow`]).
+//!
+//! The decimals masses, areas and volumes are shown with in Physical
+//! Properties and drawings' title blocks (mitcad#3189), 0 to 6, are
+//! `physical_decimals`, left out for the automatic texts (designs saved
+//! before read so).
+//!
+//! Property forms (mitcad#3247), when there are any: `property_forms`
+//! (`name`, `fields`: `set`, `key`, `label` unless the key is shown,
+//! `editor` (`text`, `number`, `yes_no`, `choice`), `choices` of a choice
+//! field, `default` (text, a number, true or false, a choice), `"required":
+//! true`), in the order they were saved, see [`crate::PropertyForm`].
+//!
+//! How the design shows lengths (mitcad#3252) is `length_display`,
+//! `fractional_inches` or `feet_inches`, left out for decimals (designs
+//! saved before read so; a name this version does not know reads as
+//! decimals with a warning).
+//!
+//! The decimal places sketch lengths are shown with (mitcad#3401), for
+//! the length units with a choice of their own, are
+//! `sketch_length_decimals`, an object of units by their symbols and
+//! their places, 0 to 12 (`{"mm": 5, "in": 6}`); left out when no unit has
+//! one, and a unit left out shows 4 places (designs saved before read so).
+//! Beside it (mitcad#3618): `sketch_length_trim` (true: decimal sketch
+//! lengths without trailing zeros), `sketch_angle_decimals` (the places of
+//! sketch angles, 0 to 12) and `sketch_angle_trim`, each left out when as
+//! before (false, 4, false), which is how designs saved before read.
+//!
+//! Saved assembly Positions (mitcad#3395), when there are any:
+//! `assembly_positions` (`id`, `name`, `joints`: each `{"joint", "motion",
+//! "value"}` in mm or radians, with `"occurrence"` for a flexible
+//! occurrence's own value (mitcad#3705), `parameters`: each `{"name", "value"}` or
+//! `{"name", "text"}`), see [`crate::assembly_positions`]. A projection's
+//! `link` names one by its `position` id.
+//!
+//! Names given by text formulas (mitcad#3861), when there are any:
+//! `name_formulas`, with `components` (formulas by component uid, `C0` the
+//! root's) and `bodies` (formulas by body uid), each left out when empty.
+//! The components' and bodies' names are saved as they are too; a formula
+//! gives its name again only at the next change of what it reads.
+//!
 //! Point clouds (mitcad#2240), when there are any: `point_clouds` (`name`,
 //! `"visible": false`, `occurrence`, `placement` (`linear`, `translation`)
 //! unless it is the identity, `origin`, `file_name`, `file_points`,
@@ -186,7 +262,14 @@
 //! the origin, `colors`: base64 of r, g, b bytes per point), see
 //! [`crate::PointCloud`]. Point Cloud Deviation is an analysis (`type`
 //! `point_cloud_deviation` with `cloud`, `body`, `faces`, `tolerance`,
-//! `max_samples`, `signed`, `limit`).
+//! `max_samples`, `signed`, `limit`). A full import (mitcad#3363) has no
+//! `points` and `colors` but `data`: its point data file (`id`, `count`,
+//! `"colored": true`, `bytes`, `low`, `high`), which saving puts into the
+//! folder `<design name>.points` beside the design file before the design
+//! file is written and opening finds there (a file missing there opens the
+//! cloud without its points, with a warning), see
+//! [`crate::point_cloud_store`]; a build before this field refuses such a
+//! design.
 //!
 //! The direction of gravity (mitcad#1713), when the design has one:
 //! `gravity` (`direction`, a unit vector, and `source`: `geometry`, a
@@ -310,12 +393,29 @@
 //! and its `class` (mitcad#1102), written only when set, which older
 //! versions refuse, as they refuse the `projection` `uv` and a map's
 //! `channel` (`red`, `green`, `blue`; mitcad#1862) and `factor`
-//! (mitcad#1874);
+//! (mitcad#1874), and a texture's `tint` (sRGB `[r, g, b]`, mitcad#3712),
+//! its `displacement` map with the map's `amount` (mm) and a texture
+//! without a base colour `path` (other maps only; both mitcad#4093);
 //! parameters left out are the default's), see [`crate::appearance`].
 //! Embedded images are in their texture's `data` (base64) unless a map's
 //! image is embedded or one image is embedded twice: then the file has
 //! `images` (`[{"sha256", "data"}]`, each image once) and the textures and
 //! maps refer to them by `"image": "<sha256>"` (mitcad#313).
+//!
+//! Texture sets fetched for library appearances (mitcad#4092), when there
+//! are any: `library_textures` (`[{"appearance", "texture"}]`: a library
+//! appearance's id and its texture as an appearance's, every image by
+//! `"image": "<sha256>"` in `images`). The look's other parameters are the
+//! library's of the version that reads the file; an id that version's
+//! library does not have is left out on reading. Older versions open the
+//! design with a warning that names the field (an unknown one,
+//! mitcad#1132) and show the library's own look. Only the sets of looks
+//! the design uses are written (mitcad#5142,
+//! `DocState::library_looks_in_use`): a set whose look nothing names any
+//! more stays in the open design and is left out of the file, its images
+//! with it unless an appearance refers to them. The default material's
+//! look counts as used while a body shows it (mitcad#5654,
+//! `Document::default_look_shown`).
 //!
 //! Render settings (mitcad#47), when they are not the defaults: `render`
 //! with the sections `environment`, `background`, `ground`, `film` and
@@ -328,8 +428,23 @@
 //! mitcad#1287) and `folders` (the components' folders hidden by their
 //! eyes, mitcad#1771: `{"C0": {"sketches": true}}`, the root's
 //! Annotations folder as `"annotations": true`, mitcad#2041; a design
-//! without it has every folder shown); a favourite parameter has
-//! `"favorite": true`; timeline groups are `groups` (`name`, `features`).
+//! without it has every folder shown); timeline groups are `groups`
+//! (`name`, `features`, and `folded: true` for one shown folded at first,
+//! mitcad#5579).
+//!
+//! Typed and published parameters and the design's form (mitcad#2691,
+//! `docs/parameter-forms.md`): a parameter has `type` when one was set
+//! explicitly, `published` when its own flag is set (`true` or `false`;
+//! left out, it follows its group), and its form properties when set
+//! (`label`, `help`, `widget`, `value_labels`, `value_pictures`,
+//! `visible_when`, `formula`, `per_occurrence`). A file written before
+//! has `"favorite": true` for a starred parameter: it opens as
+//! `"published": true`, and is
+//! written with `published` from then on. `parameter_group_properties`
+//! keeps the groups' form properties by path (`label`, `help`, `icon`,
+//! `collapsed`, `visible_when`, `published`, `order`: the names of the
+//! group's own parameters; `""` holds the order of the parameters of no
+//! group).
 //!
 //! The user parameters' groups (mitcad#2180): a grouped user parameter has
 //! its group's path, `"group": "Cabinet/Doors"`, and `parameter_groups`
@@ -343,11 +458,13 @@
 //! that what refers to them keeps working; commands give a new or edited
 //! thread `run_out` ([`crate::features::ThreadDef::settle_ends`]). So
 //! does a hole's modelled thread (`thread.ends`, mitcad#1307,
-//! [`crate::features::HoleDef::settle_thread_ends`]).
+//! [`crate::features::HoleDef::settle_thread_ends`]). The same goes for
+//! a modelled thread's undercut's `grooves` (mitcad#5242): read as `flat`
+//! without it, `run_in` from a command.
 //!
 //! A sketch stores its entities with their last solved positions (the
 //! start of the next solve), constraints, dimensions, linked projections
-//! and texts (`core/model-api/src/commands.md`). Sketches of earlier files
+//! and texts (`core/model-api/src/reference/README.md`). Sketches of earlier files
 //! (`shapes`: rectangles and circles, in version 1 and early version 2) are
 //! converted to entities, constraints and dimensions with the same curve
 //! ids and parameters, so region keys and face names keep resolving.
@@ -386,8 +503,13 @@
 //! design (see `mitcad_model_base::design_preview`). Kept beside the
 //! definition like the statistics, and changed with them: a save that
 //! changes nothing else keeps the preview the file has
-//! ([`Document::save_file_previewed`]); other saves (autosave, the command
-//! line tool) write the one the design was read with. A preview that
+//! ([`Document::save_file_previewed`]); autosave and other plain saves
+//! write the one the design was read with. The command line tool's saves
+//! (mitcad#5009, [`Document::save_file_drawing_preview`], `drawn_preview.rs`)
+//! keep a preview the design has and draw one where it has none: the bodies
+//! it shows from the isometric view, by the model's software renderer, 256
+//! x 192 pixels; a design with no body to draw is saved without one, with a
+//! warning. A preview that
 //! cannot be read is left out with a warning. Builds before it treat the
 //! field as unknown.
 //!
@@ -405,6 +527,37 @@
 //! feature's, a parameter's) are still errors that say where, and so is a
 //! newer `version`. Builds before this rule refuse a design with an
 //! unknown top-level field.
+//!
+//! A `cam` section this build cannot read (mitcad#2581: a value of another
+//! build or of a newer one, two operations with one id) does not keep the
+//! design from opening either: the design opens without its CAM (no
+//! machines, setups or operations), the rest read and checked as always,
+//! and a second warning says what is wrong with it ("the design's CAM
+//! could not be read, so it opened without its machines, setups and
+//! operations: …"). It is kept like the unknown fields
+//! ([`UnknownFields::unreadable_cam`]): saving over the file it was read
+//! from drops it, so the application asks first, and the warnings say
+//! that this MitCad could not read the CAM, not that a newer one wrote it.
+//! A section that reads opens as before, and a file broken anywhere else
+//! is still refused.
+//!
+//! The conversation saved with a single-file design (mitcad#3289, the chat
+//! panel's Save Conversation to Model): `conversation` (`format`
+//! `mitcad-conversation`, `version`, `saved`, `entries`: the chat history's
+//! entries of the conversation, see `core/mcp/src/chat/history.rs`), last
+//! of all. Kept beside the definition like the statistics and the preview:
+//! later saves of the single file keep it, while a save in a project's
+//! form leaves it out and the document lets it go, so that no project
+//! version holds it; [`conversation`] finds and takes it out of a file's
+//! text for the version history and MitCad Cloud. One that cannot be read
+//! is left out with a warning. Builds before it treat the field as
+//! unknown.
+//!
+//! Work recovered from an autosave (mitcad#2587) is read from text that
+//! no longer has the unknown fields nor the CAM that could not be read:
+//! the application has the document keep what its file has
+//! ([`Document::keep_fields_not_read`]), so that a save over that file
+//! asks first as it does for the design read from it.
 
 mod project;
 // A project's settings, shared and of this computer (mitcad#89).
@@ -420,6 +573,28 @@ pub(crate) use self::statistics::KeptStatistics;
 pub use self::statistics::{DesignStatistics, SaveStamp, utc_text};
 // The preview the file carries for file managers (mitcad#1539).
 pub use mitcad_model_base::design_preview::DesignPreview;
+// The conversation saved with a single-file design (mitcad#3289).
+pub mod conversation;
+// A project's part numbering and the part numbers its designs store
+// (mitcad#3538).
+pub mod part_numbering;
+// Sketch splines saved in a form the geometry kernel cannot build, made in
+// the form it builds when the design loads (mitcad#4817).
+mod kernel_splines;
+// The preview a program without a 3D view draws when it saves a design
+// that has none (mitcad#5009, the command line tool's saves).
+mod drawn_preview;
+pub use self::drawn_preview::PreviewedSave;
+// The check right before a design file is replaced: mitcad-cli refuses a
+// destination open in a running MitCad (mitcad#5703).
+mod write_guard;
+pub use self::write_guard::{
+    DesignWriteGuard, check_design_write, check_design_write_by, set_design_write_guard,
+};
+// A project's new B-rep and drafting files held back until the guard lets
+// the save through: a refused save leaves none (mitcad#5718).
+mod held_store;
+use self::held_store::HeldStore;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -428,13 +603,17 @@ use std::sync::Arc;
 
 pub use self::project::{
     BREP_DIR, BlobStore, FsStore, GITATTRIBUTES, GITIGNORE, LOCAL_DIR, MemoryStore, PROJECT_MARKER,
-    Project, brep_path, rename_retrying, write_atomically,
+    Project, brep_path, check_writable, rename_retrying, shown_path, write_atomically,
 };
+// The drawings' 2D drafting chunk files of a project (mitcad#4734).
+pub use self::project::DRAFTING_DIR;
 use crate::document::{DisplayState, DocState, Document};
+use crate::drawing::shared::SharedDrawing;
 use crate::expr::is_reserved_name;
 use crate::features::{Brep, FeatureDef, FeatureEntry};
 use crate::kernel::Kernel;
 pub use crate::sha256::Sha256;
+pub use mitcad_drafting::save::chunk_path;
 
 /// Value of the `"format"` field.
 pub(crate) const FORMAT: &str = "mitcad";
@@ -525,13 +704,69 @@ impl std::error::Error for FileError {}
 
 /// The top-level fields of a design file that this build did not read
 /// (mitcad#1132), and the file they were read from (None for text read
-/// without a path: a version's, recovered work). See the module's
-/// documentation.
+/// without a path: a version's; recovered work takes them from its file,
+/// [`Document::keep_fields_not_read`]). See the module's documentation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UnknownFields {
     pub file: Option<PathBuf>,
-    /// Their names, sorted.
+    /// Their names, sorted: the fields a newer MitCad wrote.
     pub fields: Vec<String>,
+    /// What is wrong with the design's CAM section when this build could
+    /// not read it (mitcad#2581): the design opened without its machines,
+    /// setups and operations, and saving over the file drops them. A
+    /// newer build, the same one or another build may have written it.
+    pub unreadable_cam: Option<String>,
+}
+
+impl UnknownFields {
+    /// Every top-level field of the file that was not read, sorted: the
+    /// unknown ones and `cam` when it could not be read.
+    pub fn not_read(&self) -> Vec<String> {
+        let mut all = self.fields.clone();
+        if self.unreadable_cam.is_some() {
+            all.push("cam".to_owned());
+            all.sort();
+        }
+        all
+    }
+
+    /// The warnings on opening the design: the unknown fields
+    /// ([`unknown_fields_warning`]), then the CAM that could not be read
+    /// ([`unreadable_cam_warning`]).
+    pub fn warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if !self.fields.is_empty() {
+            warnings.push(unknown_fields_warning(&self.fields));
+        }
+        if let Some(reason) = &self.unreadable_cam {
+            warnings.push(unreadable_cam_warning(reason));
+        }
+        warnings
+    }
+
+    /// The warning before saving over the file they were read from: what
+    /// the save drops, worded for what was not read (mitcad#1132,
+    /// mitcad#2581). None when nothing was left unread.
+    pub fn dropping_warning(&self) -> Option<String> {
+        match (self.fields.as_slice(), &self.unreadable_cam) {
+            ([], None) => None,
+            (fields, None) => Some(dropped_fields_warning(fields)),
+            ([], Some(_)) => Some(
+                "saving over this design drops its CAM (machines, setups and operations), which \
+                 this MitCad could not read"
+                    .to_owned(),
+            ),
+            ([field], Some(_)) => Some(format!(
+                "saving over this design drops its CAM (machines, setups and operations), which \
+                 this MitCad could not read, and the field `{field}` that a newer MitCad wrote"
+            )),
+            (fields, Some(_)) => Some(format!(
+                "saving over this design drops its CAM (machines, setups and operations), which \
+                 this MitCad could not read, and the fields {} that a newer MitCad wrote",
+                quoted_list(fields)
+            )),
+        }
+    }
 }
 
 /// `` `a`, `b` `` for a message.
@@ -547,26 +782,40 @@ fn quoted_list(fields: &[String]) -> String {
 /// (mitcad#1132): "this design was written by a newer MitCad: the field
 /// `future_notes` was not read".
 pub fn unknown_fields_warning(fields: &[String]) -> String {
-    let (noun, verb) = if fields.len() == 1 {
-        ("field", "was")
+    // One whole message for one field and for several (mitcad#3005).
+    let listed = quoted_list(fields);
+    if fields.len() == 1 {
+        format!("this design was written by a newer MitCad: the field {listed} was not read")
     } else {
-        ("fields", "were")
-    };
+        format!("this design was written by a newer MitCad: the fields {listed} were not read")
+    }
+}
+
+/// The warning on opening a design whose CAM section this build could not
+/// read (mitcad#2581), with what is wrong with it.
+pub fn unreadable_cam_warning(reason: &str) -> String {
     format!(
-        "this design was written by a newer MitCad: the {noun} {} {verb} not read",
-        quoted_list(fields)
+        "the design's CAM could not be read, so it opened without its machines, setups and \
+         operations: {reason}"
     )
 }
 
 /// The warning before saving over the file the unknown top-level fields
 /// were read from (mitcad#1132).
 pub fn dropped_fields_warning(fields: &[String]) -> String {
-    let noun = if fields.len() == 1 { "field" } else { "fields" };
-    format!(
-        "saving over this design drops the {noun} {} that a newer MitCad wrote and this \
-         MitCad did not read",
-        quoted_list(fields)
-    )
+    // One whole message for one field and for several (mitcad#3005).
+    let listed = quoted_list(fields);
+    if fields.len() == 1 {
+        format!(
+            "saving over this design drops the field {listed} that a newer MitCad wrote and this \
+             MitCad did not read"
+        )
+    } else {
+        format!(
+            "saving over this design drops the fields {listed} that a newer MitCad wrote and this \
+             MitCad did not read"
+        )
+    }
 }
 
 /// Whether `a` and `b` name the same file: their real paths when both
@@ -584,11 +833,83 @@ impl<K: Kernel> Document<K> {
     pub fn to_json(&self) -> String {
         // Without the assembly shown while it is edited in place
         // (mitcad#2321).
-        v2::save_with(
-            &self.saved_state(),
+        self.json_from_state(&self.saved_state())
+    }
+
+    fn json_from_state(&self, state: &DocState) -> String {
+        // A single file: with the conversation saved with it (mitcad#3289).
+        v2::save_with_shown(
+            state,
             &self.design_statistics(),
             self.kept_design_preview().as_ref(),
+            self.kept_conversation().as_ref(),
+            self.default_look_shown(state),
         )
+    }
+
+    /// The conversation saved with this single-file design (mitcad#3289,
+    /// [`conversation`]), as its file gave it or as it was set since;
+    /// None without one.
+    pub fn design_conversation(&self) -> Option<serde_json::Value> {
+        self.kept_conversation()
+    }
+
+    /// Sets the conversation the design's single file saves with it from
+    /// now on (Save Conversation to Model, mitcad#3289); None: none. Not a
+    /// change of the design: undo leaves it, and a save in a project's
+    /// form leaves it out. A snapshot whose envelope is wrong is refused
+    /// ([`conversation::check`]).
+    pub fn set_design_conversation(
+        &self,
+        snapshot: Option<serde_json::Value>,
+    ) -> Result<(), DesignError> {
+        if let Some(snapshot) = &snapshot {
+            conversation::check(snapshot).map_err(|e| DesignError::File(FileError::Invalid(e)))?;
+        }
+        self.set_kept_conversation(snapshot);
+        Ok(())
+    }
+
+    /// Writes a single-file copy of the design with `snapshot` as its
+    /// saved conversation to `path` (mitcad#3289: a design in a project
+    /// saves its conversation so, outside the project, so that no project
+    /// version holds it), whole or not at all; the document stays as it
+    /// is. Relative links are rebased from the folder of `previous`, the
+    /// design's own file, as Save As does. `path` in a project is refused.
+    /// Returns the text written.
+    pub fn save_copy_with_conversation(
+        &self,
+        previous: &Path,
+        path: &Path,
+        snapshot: &serde_json::Value,
+    ) -> Result<String, DesignError> {
+        conversation::check(snapshot).map_err(|e| DesignError::File(FileError::Invalid(e)))?;
+        if Project::find(path).is_some() {
+            return Err(DesignError::File(FileError::Invalid(
+                "a copy with the conversation is saved outside projects, so that no project \
+                 version holds the conversation"
+                    .to_owned(),
+            )));
+        }
+        let absolute = |path: &Path| {
+            std::path::absolute(path)
+                .map_err(|e| DesignError::Io(format!("cannot resolve {}: {e}", path.display())))
+        };
+        let (previous, target) = (absolute(previous)?, absolute(path)?);
+        let mut state = self.saved_state().into_owned();
+        if let (Some(from), Some(to)) = (previous.parent(), target.parent()) {
+            DocState::link_rebaser(from, to)(&mut state);
+        }
+        let json = v2::save_with_shown(
+            &state,
+            &self.design_statistics(),
+            self.kept_design_preview().as_ref(),
+            Some(snapshot),
+            self.default_look_shown(&state),
+        );
+        write_atomically(path, json.as_bytes())
+            .map_err(|e| DesignError::Io(format!("cannot write {}: {e}", shown_path(path))))?;
+        Ok(json)
     }
 
     /// The design file of this document as a project versions it (version
@@ -600,18 +921,36 @@ impl<K: Kernel> Document<K> {
     pub fn to_project_json(&self, store: &dyn BlobStore) -> std::io::Result<String> {
         // Without the assembly shown while it is edited in place
         // (mitcad#2321).
-        let saved = self.saved_state();
-        let state: &DocState = &saved;
+        self.project_json_from_state(&self.saved_state(), store)
+    }
+
+    fn project_json_from_state(
+        &self,
+        state: &DocState,
+        store: &dyn BlobStore,
+    ) -> std::io::Result<String> {
         let statistics = self.design_statistics();
         let preview = self.kept_design_preview();
+        let default_look_shown = self.default_look_shown(state);
+        // Drawings' 2D drafting into the project's chunk files
+        // (mitcad#4734), where the store has them.
+        let chunks = store.drafting_chunks();
+        let drafted = chunks.is_some() && state.drawings.iter().any(|d| d.drafting.get().is_some());
         if state.display.is_default()
             && !state
                 .features
                 .iter()
                 .any(|f| matches!(f.def, FeatureDef::Base(_)))
             && state.library_sources.is_empty()
+            && !drafted
         {
-            return Ok(v2::save_with(state, &statistics, preview.as_ref()));
+            return Ok(v2::save_with_shown(
+                state,
+                &statistics,
+                preview.as_ref(),
+                None,
+                default_look_shown,
+            ));
         }
         let mut written = HashSet::new();
         let mut referring = state.clone();
@@ -638,22 +977,112 @@ impl<K: Kernel> Document<K> {
                 ..(**entry).clone()
             });
         }
-        Ok(v2::save_with(&referring, &statistics, preview.as_ref()))
+        // Only the chunks edited since the last save are written
+        // (`DrawingDrafting::with_chunks_in`).
+        if let Some(chunks) = chunks {
+            for drawing in &mut referring.drawings {
+                if drawing.drafting.get().is_none() {
+                    continue;
+                }
+                let saved = drawing
+                    .drafting
+                    .with_chunks_in(chunks)
+                    .map_err(std::io::Error::other)?;
+                SharedDrawing::make_mut(drawing).drafting = saved;
+            }
+        }
+        Ok(v2::save_with_shown(
+            &referring,
+            &statistics,
+            preview.as_ref(),
+            None,
+            default_look_shown,
+        ))
     }
 
     /// Writes the design file to `path`, whole or not at all (a temporary
     /// file renamed over it), in `format`; returns the text written. In a
-    /// project the B-rep files are written before the design file, so an
-    /// interruption leaves at most files nothing refers to, and the display
+    /// project the B-rep files are written once the process's guard lets
+    /// the save through (a refused save leaves none, mitcad#5718) and
+    /// before the design file, so an interruption leaves at most files
+    /// nothing refers to, and the display
     /// state goes to the project's per-user state
     /// ([`Project::local_state_path`]; as far as it can be written: it is
     /// no part of the design).
     pub fn save_file(&self, path: &Path, format: FileFormat) -> Result<String, DesignError> {
+        self.write_design_file(path, format, &self.saved_state(), None)
+    }
+
+    /// `held`: the files a [`Document::file_text`] of the same save holds
+    /// already (they are not compressed again).
+    fn write_design_file(
+        &self,
+        path: &Path,
+        format: FileFormat,
+        state: &DocState,
+        held: Option<HeldStore>,
+    ) -> Result<String, DesignError> {
         let absolute = std::path::absolute(path)
             .map_err(|e| DesignError::Io(format!("cannot resolve {}: {e}", path.display())))?;
-        let (json, project) = self.file_text(path, format)?;
+        // Replacing a directory entry can succeed even when the existing
+        // design itself is read-only. Check access to the actual target.
+        check_writable(path)
+            .map_err(|e| DesignError::Io(format!("cannot write {}: {e}", shown_path(path))))?;
+        let FileText {
+            json,
+            project,
+            held,
+        } = self.file_text(path, format, state, held)?;
+        // Immediately before anything beside the design or the design itself
+        // is written, after the B-rep data and the text took their time:
+        // the process's guard (mitcad-cli: a destination open in a running
+        // MitCad, mitcad#5703) may refuse it.
+        check_design_write(path).map_err(DesignError::Io)?;
+        // The project's new B-rep and drafting chunk files, held back until
+        // now (mitcad#5718), before the design file that refers to them.
+        if let Some(held) = &held {
+            held.write().map_err(|e| {
+                DesignError::Io(format!(
+                    "cannot write the B-rep data of {} to {}: {e}",
+                    path.display(),
+                    held.dir().display()
+                ))
+            })?;
+        }
+        // A project's file that holds a saved conversation (a single-file
+        // design in a folder made a project, not recorded yet) keeps it in
+        // a copy outside the project before it is written without it
+        // (mitcad#3472); the document holds one only when its file gave it.
+        let mut kept = None;
+        if project.is_some() && self.kept_conversation().is_some() {
+            let existing = std::fs::read(path)
+                .ok()
+                .and_then(|data| String::from_utf8(data).ok())
+                .filter(|text| conversation::has_conversation(text));
+            if let Some(existing) = existing {
+                kept = conversation::keep_outside_project(path, &existing).map_err(|e| {
+                    DesignError::Io(format!(
+                        "{} holds a chat conversation saved in it that could not be kept in a \
+                         copy outside the project, so the design was not saved: {e}",
+                        path.display()
+                    ))
+                })?;
+            }
+        }
+        // The points of full imports go beside the design before the design
+        // file that names them (mitcad#3363).
+        place_point_data(path, state)?;
         write_atomically(path, json.as_bytes())
-            .map_err(|e| DesignError::Io(format!("cannot write {}: {e}", path.display())))?;
+            .map_err(|e| DesignError::Io(format!("cannot write {}: {e}", shown_path(path))))?;
+        if project.is_some() {
+            // In a project the design holds no saved conversation
+            // (mitcad#3289): its file was written without it, and later
+            // copies leave it out too.
+            self.set_kept_conversation(None);
+            if kept.is_some() {
+                self.set_conversation_copy(kept);
+            }
+        }
         if let Some(local) = project.and_then(|p| p.local_state_path(path)) {
             let display = &self.state().display;
             let _ = if display.is_default() {
@@ -678,31 +1107,70 @@ impl<K: Kernel> Document<K> {
 
     /// The top-level fields of the design file this document was read
     /// from that this build did not read (mitcad#1132): a newer MitCad
-    /// wrote them. Empty for a design without them, and after a save over
-    /// that file.
+    /// wrote them; and its CAM section when it could not be read
+    /// (mitcad#2581). Empty for a design without them, and after a save
+    /// over that file.
     pub fn unknown_fields(&self) -> UnknownFields {
         self.kept_unknown_fields()
     }
 
-    /// The fields saving to `path` drops (mitcad#1132): the unknown
-    /// top-level fields when `path` is the file they were read from, none
-    /// for another file. The application asks before such a save.
+    /// The fields saving to `path` drops (mitcad#1132): the top-level
+    /// fields not read ([`UnknownFields::not_read`]: the unknown ones, and
+    /// `cam` when it could not be read, mitcad#2581) when `path` is the
+    /// file they were read from, none for another file. The application
+    /// asks before such a save.
     pub fn fields_dropped_by_saving(&self, path: &Path) -> Vec<String> {
         let unknown = self.kept_unknown_fields();
+        let not_read = unknown.not_read();
         match &unknown.file {
-            Some(file) if !unknown.fields.is_empty() && same_file(file, path) => unknown.fields,
+            Some(file) if !not_read.is_empty() && same_file(file, path) => not_read,
             _ => Vec::new(),
         }
+    }
+
+    /// Keeps with the document what the design file at `path` has that
+    /// this build does not read ([`fields_not_read`]), as if the document
+    /// had been read from that file (mitcad#2587), in place of what it
+    /// kept: work recovered from an autosave is read from text that no
+    /// longer has the fields a newer MitCad wrote nor the CAM section that
+    /// could not be read, so that a save over its file would drop them
+    /// unasked. A missing file has nothing to drop: nothing is kept. Text
+    /// at `path` that is no design file this build opens is an error, and
+    /// the document keeps what it had. Returns what it keeps now.
+    pub fn keep_fields_not_read(&self, path: &Path) -> Result<UnknownFields, DesignError> {
+        let absolute = std::path::absolute(path)
+            .map_err(|e| DesignError::Io(format!("cannot resolve {}: {e}", path.display())))?;
+        let unknown = match std::fs::read_to_string(path) {
+            Ok(json) => UnknownFields {
+                file: Some(absolute),
+                ..fields_not_read(&json)?
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => UnknownFields::default(),
+            Err(e) => {
+                return Err(DesignError::Io(format!(
+                    "cannot read {}: {e}",
+                    path.display()
+                )));
+            }
+        };
+        self.set_unknown_fields(unknown.clone());
+        Ok(unknown)
     }
 
     /// The text [`Document::save_file`] writes to `path` in `format`, and
     /// the project the file is in when it goes there (the B-rep data not
     /// yet in the project's store is written to it).
+    /// The design file's text for `path` in `format`. In a project the
+    /// B-rep and drafting chunk files it refers to are held in memory
+    /// ([`FileText::held`]), not written yet (mitcad#5718); `held`: those
+    /// of an earlier call for the same save.
     fn file_text(
         &self,
         path: &Path,
         format: FileFormat,
-    ) -> Result<(String, Option<Project>), DesignError> {
+        state: &DocState,
+        held: Option<HeldStore>,
+    ) -> Result<FileText, DesignError> {
         let project = match format {
             FileFormat::Single => None,
             FileFormat::Auto => Project::find(path),
@@ -711,17 +1179,28 @@ impl<K: Kernel> Document<K> {
                     .ok_or_else(|| DesignError::NotInProject(path.display().to_string()))?,
             ),
         };
-        let json = match &project {
-            Some(project) => self.to_project_json(&project.store()).map_err(|e| {
-                DesignError::Io(format!(
-                    "cannot write the B-rep data of {} to {}: {e}",
-                    path.display(),
-                    project.store().dir().display()
-                ))
-            })?,
-            None => self.to_json(),
+        let (json, held) = match &project {
+            Some(project) => {
+                let store = project.store();
+                let held = held
+                    .filter(|held| held.dir() == store.dir())
+                    .unwrap_or_else(|| HeldStore::new(store));
+                let json = self.project_json_from_state(state, &held).map_err(|e| {
+                    DesignError::Io(format!(
+                        "cannot write the B-rep data of {} to {}: {e}",
+                        path.display(),
+                        held.dir().display()
+                    ))
+                })?;
+                (json, Some(held))
+            }
+            None => (self.json_from_state(state), None),
         };
-        Ok((json, project))
+        Ok(FileText {
+            json,
+            project,
+            held,
+        })
     }
 
     /// [`Document::save_file`] as the application's Save does it
@@ -755,20 +1234,65 @@ impl<K: Kernel> Document<K> {
         stamp: &SaveStamp,
         preview: Option<DesignPreview>,
     ) -> Result<String, DesignError> {
+        self.save_previewed_state(path, format, stamp, preview, &self.saved_state())
+    }
+
+    /// Saves a previously named design as another file, preserving the
+    /// targets of its relative design links (mitcad#2754). A failed save
+    /// leaves the document and its edit history at the old location.
+    pub fn save_file_as_previewed(
+        &mut self,
+        previous: &Path,
+        path: &Path,
+        format: FileFormat,
+        stamp: &SaveStamp,
+        preview: Option<DesignPreview>,
+    ) -> Result<String, DesignError> {
+        let absolute = |path: &Path| {
+            std::path::absolute(path)
+                .map_err(|e| DesignError::Io(format!("cannot resolve {}: {e}", path.display())))
+        };
+        let previous = absolute(previous)?;
+        let target = absolute(path)?;
+        let (Some(from), Some(to)) = (previous.parent(), target.parent()) else {
+            return self.save_file_previewed(path, format, stamp, preview);
+        };
+        if from == to {
+            return self.save_file_previewed(path, format, stamp, preview);
+        }
+        let rebase = DocState::link_rebaser(from, to);
+        let json = {
+            let mut state = self.saved_state().into_owned();
+            rebase(&mut state);
+            self.save_previewed_state(path, format, stamp, preview, &state)?
+        };
+        self.rebase_link_paths(rebase);
+        Ok(json)
+    }
+
+    fn save_previewed_state(
+        &self,
+        path: &Path,
+        format: FileFormat,
+        stamp: &SaveStamp,
+        preview: Option<DesignPreview>,
+        state: &DocState,
+    ) -> Result<String, DesignError> {
         let before = self.kept_statistics();
         let preview_before = self.kept_design_preview();
-        let (unstamped, _) = self.file_text(path, format)?;
-        let unchanged = std::fs::read(path).is_ok_and(|bytes| bytes == unstamped.as_bytes());
+        let unstamped = self.file_text(path, format, state, None)?;
+        let unchanged = std::fs::read(path).is_ok_and(|bytes| bytes == unstamped.json.as_bytes());
         if !unchanged {
             self.set_kept_statistics(before.stamped(stamp));
             if let Some(preview) = preview {
                 self.set_kept_design_preview(Some(preview));
             }
         }
-        self.save_file(path, format).inspect_err(|_| {
-            self.set_kept_statistics(before);
-            self.set_kept_design_preview(preview_before);
-        })
+        self.write_design_file(path, format, state, unstamped.held)
+            .inspect_err(|_| {
+                self.set_kept_statistics(before);
+                self.set_kept_design_preview(preview_before);
+            })
     }
 
     /// The preview the design's file carries, or the one the last save
@@ -792,6 +1316,91 @@ impl<K: Kernel> Document<K> {
         Ok(Self::from_json_at(&json, path, kernel)?)
     }
 
+    /// Reads the model at `path` with `drawings` (a JSON array) in place of
+    /// its own: a drawing kept in a file of its own (Modeleta). The model is
+    /// not to be written back with them.
+    pub fn load_design_with_drawings(
+        path: &Path,
+        drawings: &str,
+        kernel: K,
+    ) -> Result<Self, DesignError> {
+        let json = std::fs::read_to_string(path)
+            .map_err(|e| DesignError::Io(format!("cannot read {}: {e}", path.display())))?;
+        Self::with_drawings(&json, Some(path), drawings, kernel)
+    }
+
+    /// A design's text with `drawings` in place of its own; `path` is the
+    /// file it was read from, none for a drawing without a model, whose
+    /// text is an empty design's (Modeleta).
+    pub fn with_drawings(
+        json: &str,
+        path: Option<&Path>,
+        drawings: &str,
+        kernel: K,
+    ) -> Result<Self, DesignError> {
+        let text =
+            |e: serde_json::Error| DesignError::Io(format!("the drawings cannot be read: {e}"));
+        let mut file: serde_json::Value = serde_json::from_str(json).map_err(text)?;
+        let drawings: serde_json::Value = serde_json::from_str(drawings).map_err(text)?;
+        if let Some(top) = file.as_object_mut() {
+            top.insert("drawings".to_owned(), drawings);
+        }
+        let file = file.to_string();
+        let mut document = match path {
+            Some(path) => Self::from_json_at(&file, path, kernel)?,
+            None => Self::from_json(&file, kernel)?,
+        };
+        document.external_baseline = Some(Box::new(document.model_state()));
+        Ok(document)
+    }
+
+    /// The definition state without its drawings (Modeleta).
+    fn model_state(&self) -> DocState {
+        let mut state = self.saved_state().into_owned();
+        state.drawings.clear();
+        state
+    }
+
+    /// Takes the model as it now is for unchanged: after what a program does
+    /// on opening it, such as reading its linked parts again (Modeleta).
+    pub fn rebase_model(&mut self) {
+        if self.external_baseline.is_some() {
+            self.external_baseline = Some(Box::new(self.model_state()));
+        }
+    }
+
+    /// Whether the model itself was changed since it was read with drawings
+    /// of their own (Modeleta); false for any other document.
+    pub fn model_changed(&self) -> bool {
+        self.external_baseline
+            .as_ref()
+            .is_some_and(|base| **base != self.model_state())
+    }
+
+    /// The drawings as a JSON array, as a design file holds them (Modeleta).
+    pub fn drawing_definitions_json(&self) -> String {
+        let drawings: Vec<&crate::drawing::def::Drawing> =
+            self.drawings().iter().map(|d| &**d).collect();
+        serde_json::to_string(&drawings).expect("drawings serialize")
+    }
+
+    /// Adds the drawings of a JSON array to this document's own, each an
+    /// undo step, a name already taken replaced by the next free one
+    /// (Modeleta). Returns how many.
+    pub fn merge_drawings(&mut self, drawings: &str) -> Result<usize, DesignError> {
+        let list: Vec<crate::drawing::def::Drawing> = serde_json::from_str(drawings)
+            .map_err(|e| DesignError::Io(format!("the drawings cannot be read: {e}")))?;
+        let count = list.len();
+        for mut drawing in list {
+            if self.drawings().iter().any(|d| d.name == drawing.name) {
+                drawing.name = String::new();
+            }
+            self.add_drawing(drawing)
+                .map_err(|e| DesignError::Io(e.to_string()))?;
+        }
+        Ok(count)
+    }
+
     /// Reads the text of the design file at `path` (read by the caller),
     /// its B-rep data from the store of the project the path is in.
     pub fn from_json_at(json: &str, path: &Path, kernel: K) -> Result<Self, FileError> {
@@ -802,20 +1411,25 @@ impl<K: Kernel> Document<K> {
         // (mitcad#1088): its creation is not known. An empty design's file
         // (a project's New Design writes one) is created when first saved.
         let new = loaded.state.features.is_empty();
-        // The fields a newer MitCad wrote, with the file saving over which
-        // drops them (mitcad#1132).
+        // The fields a newer MitCad wrote and the CAM that could not be
+        // read, with the file saving over which drops them (mitcad#1132,
+        // mitcad#2581).
         let unknown = UnknownFields {
             file: Some(absolute.clone()),
             fields: loaded.unknown_fields,
+            unreadable_cam: loaded.unreadable_cam,
         };
-        let document = Document::from_state(kernel, loaded.state)
+        let mut document = Document::from_state(kernel, loaded.state)
             .with_warnings(loaded.warnings)
             .with_statistics(KeptStatistics::read(loaded.statistics, new))
             .with_design_preview(loaded.preview)
+            .with_conversation(loaded.conversation)
             .with_unknown_fields(unknown);
         if let Some(directory) = absolute.parent() {
             document.set_source_directory(directory);
         }
+        // The design policy of the project the file is in (mitcad#4973).
+        document.set_project_policy(crate::project_policy::of_file(&absolute));
         Ok(document)
     }
 
@@ -828,15 +1442,19 @@ impl<K: Kernel> Document<K> {
             statistics,
             preview,
             unknown_fields,
+            unreadable_cam,
+            conversation,
         } = load_parts(json)?;
         resolve(&mut state, store, &mut warnings);
         Ok(Document::from_state(kernel, state)
             .with_warnings(warnings)
             .with_statistics(KeptStatistics::read(statistics, false))
             .with_design_preview(preview)
+            .with_conversation(conversation)
             .with_unknown_fields(UnknownFields {
                 file: None,
                 fields: unknown_fields,
+                unreadable_cam,
             }))
     }
 
@@ -845,16 +1463,12 @@ impl<K: Kernel> Document<K> {
     /// while it is open; the application's autosave writes the marker the
     /// edit restores (P8). The document does not change.
     pub fn to_json_with_marker(&self, marker: usize) -> String {
-        let saved = self.saved_state();
-        let state: &DocState = &saved;
-        let statistics = self.design_statistics();
-        let preview = self.kept_design_preview();
-        if marker == state.marker {
-            return v2::save_with(state, &statistics, preview.as_ref());
+        let mut saved = self.saved_state();
+        let marker = marker.min(saved.features.len());
+        if marker != saved.marker {
+            saved.to_mut().marker = marker;
         }
-        let mut moved = state.clone();
-        moved.marker = marker.min(moved.features.len());
-        v2::save_with(&moved, &statistics, preview.as_ref())
+        self.json_from_state(&saved)
     }
 
     /// Reads a design file of version 1, 2 or 3. Nothing is evaluated yet;
@@ -873,9 +1487,11 @@ impl<K: Kernel> Document<K> {
             .with_warnings(loaded.warnings)
             .with_statistics(KeptStatistics::read(loaded.statistics, true))
             .with_design_preview(loaded.preview)
+            .with_conversation(loaded.conversation)
             .with_unknown_fields(UnknownFields {
                 file: None,
                 fields: loaded.unknown_fields,
+                unreadable_cam: loaded.unreadable_cam,
             }))
     }
 }
@@ -887,16 +1503,80 @@ pub fn load_state(json: &str) -> Result<(DocState, Vec<String>), FileError> {
     load_parts(json).map(|loaded| (loaded.state, loaded.warnings))
 }
 
+/// A design file's text as a save computes it ([`Document::file_text`]):
+/// the project it is saved into, if any, and that project's new B-rep and
+/// drafting chunk files, held back until the save may write (mitcad#5718).
+struct FileText {
+    json: String,
+    project: Option<Project>,
+    held: Option<HeldStore>,
+}
+
 /// What a design file gives: its definition state, what loading changed,
 /// its statistics, if it has any (mitcad#1088), its preview, if it has one
-/// (mitcad#1539), and its top-level fields that this build does not know
-/// (mitcad#1132).
+/// (mitcad#1539), its top-level fields that this build does not know
+/// (mitcad#1132), and what is wrong with its CAM section when this build
+/// could not read it (mitcad#2581).
 struct Loaded {
     state: DocState,
     warnings: Vec<String>,
     statistics: Option<DesignStatistics>,
     preview: Option<DesignPreview>,
     unknown_fields: Vec<String>,
+    unreadable_cam: Option<String>,
+    /// The conversation saved with it (mitcad#3289), checked.
+    conversation: Option<serde_json::Value>,
+}
+
+/// Takes out of a design file's object (of `version`, its header
+/// checked, its statistics and preview taken out) what this build does not
+/// read as part of the definition: the top-level fields a newer MitCad
+/// wrote, and the CAM section, read (mitcad#1132, mitcad#2581).
+fn take_not_read(
+    value: &mut serde_json::Value,
+    version: u64,
+) -> (Vec<String>, Result<Option<crate::cam::CamState>, String>) {
+    // Top-level fields a newer MitCad wrote are ignored, with a warning
+    // (mitcad#1132). Version 1 files are older than every such field.
+    let unknown_fields = match version {
+        1 => Vec::new(),
+        _ => v2::take_unknown_fields(value),
+    };
+    // A CAM section this build cannot read (another build's value, two
+    // operations with one id) does not lock the model out (mitcad#2581):
+    // the design opens without its CAM, says why, and is kept from being
+    // saved over unasked like the unknown fields. Version 1 files have no
+    // CAM.
+    let cam = match version {
+        1 => Ok(None),
+        _ => v2::take_cam(value),
+    };
+    (unknown_fields, cam)
+}
+
+/// What the text of a design file has that this build does not read
+/// (mitcad#2587): the top-level fields a newer MitCad wrote (mitcad#1132)
+/// and what is wrong with its CAM section when it cannot be read
+/// (mitcad#2581), without a file (see [`Document::keep_fields_not_read`]).
+/// Nothing else of the design is read; text that is not a design file
+/// this build opens (invalid JSON, a newer version) is an error.
+pub fn fields_not_read(json: &str) -> Result<UnknownFields, FileError> {
+    let json = json.strip_prefix('\u{feff}').unwrap_or(json);
+    let mut value: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| FileError::Syntax(e.to_string()))?;
+    let version = check_header(&value)?;
+    // Read apart from the definition, as load_parts does: no unknown fields.
+    if let Some(top) = value.as_object_mut() {
+        top.remove("statistics");
+        top.remove(mitcad_model_base::design_preview::FIELD);
+        top.remove(conversation::FIELD);
+    }
+    let (fields, cam) = take_not_read(&mut value, version);
+    Ok(UnknownFields {
+        file: None,
+        fields,
+        unreadable_cam: cam.err(),
+    })
 }
 
 /// [`load_state`] with the file's statistics.
@@ -928,24 +1608,52 @@ fn load_parts(json: &str) -> Result<Loaded, FileError> {
         .and_then(|top| top.remove(mitcad_model_base::design_preview::FIELD))
         .filter(|preview| !preview.is_null())
         .map(DesignPreview::from_value);
-    // Top-level fields a newer MitCad wrote are ignored, with a warning
-    // (mitcad#1132). Version 1 files are older than every such field.
-    let unknown_fields = match version {
-        1 => Vec::new(),
-        _ => v2::take_unknown_fields(&mut value),
-    };
+    // Nor is the conversation saved with it (mitcad#3289): one that cannot
+    // be read is left out with a warning, as the preview is.
+    let conversation = value
+        .as_object_mut()
+        .and_then(|top| top.remove(conversation::FIELD))
+        .filter(|saved| !saved.is_null())
+        .map(|saved| conversation::check(&saved).map(|()| saved));
+    let (unknown_fields, cam) = take_not_read(&mut value, version);
     let (mut state, mut warnings) = match version {
         1 => v1::load(json),
         _ => v2::load(value),
     }?;
-    if !unknown_fields.is_empty() {
-        warnings.insert(0, unknown_fields_warning(&unknown_fields));
-    }
+    let unreadable_cam = match cam {
+        Ok(None) => None,
+        Ok(Some(cam)) => {
+            state.cam = cam;
+            None
+        }
+        Err(reason) => Some(reason),
+    };
+    let unknown = UnknownFields {
+        file: None,
+        fields: unknown_fields,
+        unreadable_cam,
+    };
+    warnings.splice(0..0, unknown.warnings());
+    let UnknownFields {
+        fields: unknown_fields,
+        unreadable_cam,
+        ..
+    } = unknown;
     let preview = match preview {
         None => None,
         Some(Ok(preview)) => Some(preview),
         Some(Err(e)) => {
             warnings.push(format!("the design's preview is left out: {e}"));
+            None
+        }
+    };
+    let conversation = match conversation {
+        None => None,
+        Some(Ok(conversation)) => Some(conversation),
+        Some(Err(e)) => {
+            warnings.push(format!(
+                "the conversation saved with the design is left out: {e}"
+            ));
             None
         }
     };
@@ -963,12 +1671,18 @@ fn load_parts(json: &str) -> Result<Loaded, FileError> {
     // A part placed from a library before its library gave its material
     // gets it now (mitcad#1817): never a silent default.
     state.settle_library_materials();
+    // Splines a sketch saved in a form the geometry kernel cannot build
+    // (Insert DXF before mitcad#4682) are made in the form it builds, the
+    // same curves, and the warnings say so (mitcad#4817).
+    warnings.extend(kernel_splines::settle(&mut state));
     Ok(Loaded {
         state,
         warnings,
         statistics,
         preview,
         unknown_fields,
+        unreadable_cam,
+        conversation,
     })
 }
 
@@ -980,8 +1694,63 @@ pub(crate) fn load_state_at(json: &str, path: &Path) -> Result<(DocState, Vec<St
 }
 
 /// [`load_state_at`] with the file's statistics and unknown fields.
+/// Puts the point data files of the design's full imports into the folder
+/// beside the design file at `path` (mitcad#3363,
+/// [`crate::point_cloud_store::place_beside`]). A file found nowhere (its
+/// cloud opened without its points, with a warning) is left out: the design
+/// keeps naming it.
+fn place_point_data(path: &Path, state: &DocState) -> Result<(), DesignError> {
+    for cloud in &state.point_clouds {
+        let Some(data) = &cloud.data else {
+            continue;
+        };
+        match crate::point_cloud_store::place_beside(path, data) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(DesignError::Io(format!(
+                    "cannot keep the points of point cloud {} beside {}: {e}",
+                    cloud.name,
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Finds the point data files of the design's full imports beside the
+/// design file at `path` (mitcad#3363); a warning for each found nowhere.
+fn find_point_data(path: &Path, state: &DocState, warnings: &mut Vec<String>) {
+    let records: Vec<&crate::point_cloud_store::StoredPoints> = state
+        .point_clouds
+        .iter()
+        .filter_map(|c| c.data.as_ref())
+        .collect();
+    if records.is_empty() {
+        return;
+    }
+    let folder = crate::point_cloud_store::design_folder(path)
+        .and_then(|f| f.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    for missing in crate::point_cloud_store::find_beside(path, &records) {
+        if let Some(cloud) = state
+            .point_clouds
+            .iter()
+            .find(|c| c.data.as_ref() == Some(missing))
+        {
+            warnings.push(format!(
+                "the points of point cloud {} are missing: the folder {folder} is not beside the \
+                 design file; the cloud is kept and shows its points again when the folder is back",
+                cloud.name
+            ));
+        }
+    }
+}
+
 fn load_parts_at(json: &str, path: &Path) -> Result<Loaded, FileError> {
     let mut loaded = load_parts(json)?;
+    find_point_data(path, &loaded.state, &mut loaded.warnings);
     let (state, warnings) = (&mut loaded.state, &mut loaded.warnings);
     match Project::find(path) {
         Some(project) => {
@@ -1114,13 +1883,99 @@ pub fn brep_references(json: &str) -> Result<BTreeSet<Sha256>, FileError> {
     Ok(out)
 }
 
+/// The 2D drafting chunk files that a design file's drawings refer to by
+/// SHA-256 (mitcad#4734), read without loading the file: what a project's
+/// `.mitcad/drafting` must keep for it, as [`brep_references`] for its
+/// `.mitcad/brep`. Entities kept in the file are no reference.
+pub fn drafting_references(json: &str) -> Result<BTreeSet<Sha256>, FileError> {
+    #[derive(serde::Deserialize)]
+    struct Head {
+        #[serde(default)]
+        drawings: Vec<serde_json::Value>,
+    }
+    let json = json.strip_prefix('\u{feff}').unwrap_or(json);
+    let head: Head = serde_json::from_str(json).map_err(|e| FileError::Syntax(e.to_string()))?;
+    let mut out: BTreeSet<Sha256> = BTreeSet::new();
+    let mut take = |at: String, chunks: Option<&serde_json::Value>| -> Result<(), FileError> {
+        for chunk in chunks
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(sha256) = chunk.get("sha256") else {
+                continue;
+            };
+            let sha256 = sha256
+                .as_str()
+                .and_then(|text| text.parse::<Sha256>().ok())
+                .ok_or_else(|| FileError::Invalid(format!("{at}: sha256 is not a SHA-256")))?;
+            out.insert(sha256);
+        }
+        Ok(())
+    };
+    for (i, drawing) in head.drawings.iter().enumerate() {
+        let Some(drafting) = drawing.get("drafting") else {
+            continue;
+        };
+        take(
+            format!("drawings[{i}]: drafting: model"),
+            drafting.get("model"),
+        )?;
+        if let Some(papers) = drafting
+            .get("papers")
+            .and_then(serde_json::Value::as_object)
+        {
+            for (key, chunks) in papers {
+                take(
+                    format!("drawings[{i}]: drafting: papers: {key}"),
+                    Some(chunks),
+                )?;
+            }
+        }
+        let blocks = drafting.get("blocks").and_then(serde_json::Value::as_array);
+        for (j, block) in blocks.into_iter().flatten().enumerate() {
+            take(
+                format!("drawings[{i}]: drafting: blocks[{j}]"),
+                block.get("chunks"),
+            )?;
+        }
+        take(
+            format!("drawings[{i}]: drafting: objects"),
+            drafting.get("objects"),
+        )?;
+    }
+    Ok(out)
+}
+
+/// Refuses to rewrite a design file's text when it has what this build did
+/// not read and would drop: fields a newer MitCad wrote (mitcad#1132), a
+/// CAM section that could not be read (mitcad#2581).
+fn refuse_not_read(
+    unknown_fields: &[String],
+    unreadable_cam: Option<&str>,
+) -> Result<(), FileError> {
+    if !unknown_fields.is_empty() {
+        return Err(FileError::Invalid(format!(
+            "it has fields a newer MitCad wrote ({}): open and save it in that MitCad first",
+            unknown_fields.join(", ")
+        )));
+    }
+    if let Some(reason) = unreadable_cam {
+        return Err(FileError::Invalid(format!(
+            "its CAM could not be read ({reason}): open it and save it, which drops the CAM, or save \
+             it in the MitCad that wrote it first"
+        )));
+    }
+    Ok(())
+}
+
 /// The text of a project's design file (version 3) as a single file, the
 /// B-rep data it refers to read from `store` and put inside, its
 /// statistics and preview kept: what Remove Project writes before the
 /// project's store goes (mitcad#1562). None when the file refers to no
 /// data (it stays as it is). An error, so that nothing is lost, when data
-/// it refers to cannot be read or the file has fields a newer MitCad
-/// wrote.
+/// it refers to cannot be read, the file has fields a newer MitCad wrote
+/// or its CAM cannot be read ([`refuse_not_read`]).
 pub fn single_file_text(json: &str, store: &dyn BlobStore) -> Result<Option<String>, FileError> {
     if brep_references(json)?.is_empty() {
         return Ok(None);
@@ -1131,13 +1986,11 @@ pub fn single_file_text(json: &str, store: &dyn BlobStore) -> Result<Option<Stri
         statistics,
         preview,
         unknown_fields,
+        unreadable_cam,
+        // A project's design holds no saved conversation (mitcad#3289).
+        ..
     } = load_parts(json)?;
-    if !unknown_fields.is_empty() {
-        return Err(FileError::Invalid(format!(
-            "it has fields a newer MitCad wrote ({}): open and save it in that MitCad first",
-            unknown_fields.join(", ")
-        )));
-    }
+    refuse_not_read(&unknown_fields, unreadable_cam.as_deref())?;
     warnings.clear();
     resolve(&mut state, store, &mut warnings);
     if has_references(&state) {
@@ -1186,8 +2039,8 @@ pub(crate) fn linked_paths(json: &str) -> Vec<String> {
 /// stays), and the B-rep data it refers to read from the store of the
 /// project it is in and put inside, so that the copy stands on its own as
 /// a single file. Its statistics and preview are kept. An error, so that
-/// nothing is lost, when data it refers to cannot be read or it has
-/// fields a newer MitCad wrote.
+/// nothing is lost, when data it refers to cannot be read, it has fields a
+/// newer MitCad wrote or its CAM cannot be read ([`refuse_not_read`]).
 pub(crate) fn relinked_text(
     json: &str,
     path: &Path,
@@ -1199,13 +2052,11 @@ pub(crate) fn relinked_text(
         statistics,
         preview,
         unknown_fields,
+        unreadable_cam,
+        // A copy leaves the saved conversation out (mitcad#3289).
+        ..
     } = load_parts(json)?;
-    if !unknown_fields.is_empty() {
-        return Err(FileError::Invalid(format!(
-            "it has fields a newer MitCad wrote ({}): open and save it in that MitCad first",
-            unknown_fields.join(", ")
-        )));
-    }
+    refuse_not_read(&unknown_fields, unreadable_cam.as_deref())?;
     if has_references(&state) {
         warnings.clear();
         if let Some(project) = Project::find(path) {
@@ -1269,6 +2120,118 @@ pub fn empty_design_in(length: crate::expr::LengthUnit) -> String {
     v2::save(&DocState::new_design_in(length))
 }
 
+/// The file of an empty design in `length` with the layout of `preset` and
+/// `display` as its sketch display (mitcad#3618: the application's
+/// preferences for new designs): the projects' `new_design` with
+/// `sketch_display`.
+pub fn empty_design_with(
+    length: crate::expr::LengthUnit,
+    preset: crate::policy::DesignPreset,
+    display: &crate::document::SketchDisplay,
+) -> String {
+    v2::save(&DocState::new_design_with(length, preset, display))
+}
+
+/// The file of an empty design with the chosen preset and length unit.
+pub fn empty_design_from_preset(
+    length: crate::expr::LengthUnit,
+    preset: crate::policy::DesignPreset,
+) -> String {
+    v2::save(&DocState::new_design_from_preset(length, preset))
+}
+
+/// The file of an empty design that starts with a built-in preset or an
+/// own preset's settings (mitcad#4973), with `display` as its sketch
+/// display when given: the projects' `new_design`.
+pub fn empty_design_for(
+    length: crate::expr::LengthUnit,
+    start: crate::project_policy::StartPreset,
+    display: Option<&crate::document::SketchDisplay>,
+) -> String {
+    v2::save(&DocState::new_design_for(length, start, display))
+}
+
+/// The preset a design file's design is ([`crate::policy::DesignPreset::of_layout`],
+/// mitcad#3547): what the design lists show for a closed design, read from
+/// the file's saved policies and structure only, without loading the design
+/// (no checks of its features, nothing computed). `Ok(None)` for a custom
+/// layout; an error when the text is not a design file. A version 1 file
+/// has the root alone with the general defaults: Hybrid.
+pub fn design_preset_of_text(json: &str) -> Result<Option<crate::policy::DesignPreset>, FileError> {
+    use crate::ids::ComponentUid;
+    use crate::policy::{DesignPreset, Policy};
+    use serde::Deserialize;
+
+    // Only the fields the preset needs; the others are skipped unread.
+    #[derive(Deserialize)]
+    struct Layout {
+        #[serde(default)]
+        format: Option<String>,
+        #[serde(default)]
+        root_policy: Policy,
+        #[serde(default)]
+        components: Vec<LayoutComponent>,
+        #[serde(default)]
+        occurrences: Vec<LayoutOccurrence>,
+        #[serde(default)]
+        features: Vec<LayoutFeature>,
+    }
+    #[derive(Deserialize)]
+    struct LayoutComponent {
+        uid: ComponentUid,
+        #[serde(default)]
+        policy: Policy,
+    }
+    #[derive(Deserialize)]
+    struct LayoutOccurrence {
+        component: ComponentUid,
+        parent: ComponentUid,
+    }
+    #[derive(Deserialize)]
+    struct LayoutFeature {
+        #[serde(default)]
+        component: Option<ComponentUid>,
+    }
+
+    let layout: Layout = serde_json::from_str(json).map_err(|e| {
+        if e.is_syntax() || e.is_eof() || e.is_io() {
+            FileError::Syntax(e.to_string())
+        } else {
+            FileError::Schema(e.to_string())
+        }
+    })?;
+    if layout.format.as_deref() != Some(FORMAT) {
+        return Err(FileError::NotADesign);
+    }
+    let components: Vec<(ComponentUid, Policy)> = layout
+        .components
+        .iter()
+        .map(|c| (c.uid, c.policy))
+        .collect();
+    let occurrences: Vec<(ComponentUid, ComponentUid)> = layout
+        .occurrences
+        .iter()
+        .map(|o| (o.component, o.parent))
+        .collect();
+    let root_features = layout
+        .features
+        .iter()
+        .any(|f| f.component.is_none_or(ComponentUid::is_root));
+    Ok(DesignPreset::of_layout(
+        &layout.root_policy,
+        &components,
+        &occurrences,
+        root_features,
+    ))
+}
+
+/// [`design_preset_of_text`] of the design file at `path`.
+pub fn design_preset_of_file(path: &Path) -> Result<Option<crate::policy::DesignPreset>, String> {
+    let json = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    design_preset_of_text(&json).map_err(|e| e.to_string())
+}
+
 /// A length unit by its name, as `set_units` reads it (`mm`, `cm`, `m`,
 /// `in`, `ft`, …): the new designs' units (mitcad#1036).
 pub fn parse_length_unit(text: &str) -> Result<crate::expr::LengthUnit, String> {
@@ -1288,6 +2251,26 @@ fn resolve(state: &mut DocState, store: &dyn BlobStore, warnings: &mut Vec<Strin
     // parts take from them (mitcad#1817).
     state.library_sources.resolve(store, warnings);
     state.settle_library_materials();
+    // Drawings' 2D drafting from the project's chunk files (mitcad#4734):
+    // one whose files are missing or damaged stays unread, not edited,
+    // with a warning.
+    for drawing in &mut state.drawings {
+        if !drawing.drafting.is_unread() {
+            continue;
+        }
+        let mut drafting = drawing.drafting.clone();
+        let read = match store.drafting_chunks() {
+            Some(chunks) => drafting.read_chunks(chunks).map_err(|e| e.to_string()),
+            None => Err(format!("its files are not in a project's {DRAFTING_DIR}")),
+        };
+        match read {
+            Ok(()) => SharedDrawing::make_mut(drawing).drafting = drafting,
+            Err(e) => warnings.push(format!(
+                "drawing {}: its 2D drafting is not read, so it cannot be edited: {e}",
+                drawing.name
+            )),
+        }
+    }
     let mut found: HashMap<Sha256, Option<Brep>> = HashMap::new();
     // The data read from the store counts against one budget, each piece
     // once however many bodies share it (mitcad#928).
@@ -1385,3 +2368,11 @@ fn check_header(value: &serde_json::Value) -> Result<u64, FileError> {
 
 #[cfg(test)]
 mod project_tests;
+// Korean folder, project, file and body names saved and reopened
+// (mitcad#4011).
+#[cfg(test)]
+mod hangul_names_tests;
+// Saves on a network share while another program reads the design, on the
+// real file system (mitcad#4218).
+#[cfg(test)]
+mod share_tests;

@@ -35,6 +35,10 @@ use crate::geom::{Contour, Region};
 use crate::tool::{Cutting, Tool};
 use crate::toolpath::{PathBuilder, Toolpath};
 
+/// The distance between passes when none is set, as a share of the tool's
+/// diameter (the operation panels show it, mitcad#2813).
+pub const DEFAULT_STEPOVER_SHARE: f64 = 0.1;
+
 /// A raster finishing operation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RasterOp {
@@ -68,7 +72,8 @@ pub struct RasterOp {
 
 impl RasterOp {
     pub fn stepover_for(&self, tool: &Tool) -> f64 {
-        self.stepover.unwrap_or(tool.diameter * 0.1)
+        self.stepover
+            .unwrap_or(tool.diameter * DEFAULT_STEPOVER_SHARE)
     }
 }
 
@@ -318,6 +323,7 @@ pub fn raster(op: &RasterOp, surface: &Surface, tool: &Tool) -> Result<Toolpath,
                         travel(&mut b, start.xy, op.heights.clearance);
                     }
                     travel(&mut b, start.xy, op.heights.retract);
+                    b.rapid([start.xy[0], start.xy[1], op.heights.approach()]);
                     b.line([start.xy[0], start.xy[1], start.z], op.cutting.plunge_feed);
                 }
                 for p in &run[1..] {
@@ -433,6 +439,7 @@ pub(crate) mod tests {
             heights: Heights {
                 clearance: 10.0,
                 retract: 5.0,
+                feed: None,
             },
             stock_to_leave: 0.0,
             cutting: cutting(),
@@ -490,6 +497,7 @@ pub(crate) mod tests {
             heights: Heights {
                 clearance: 10.0,
                 retract: 5.0,
+                feed: None,
             },
             stock_to_leave: 0.5,
             cutting: cutting(),
@@ -540,6 +548,7 @@ pub(crate) mod tests {
             heights: Heights {
                 clearance: 10.0,
                 retract: 5.0,
+                feed: None,
             },
             stock_to_leave: 0.0,
             cutting: cutting(),

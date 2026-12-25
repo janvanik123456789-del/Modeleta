@@ -2,7 +2,7 @@
 # rebuilding the ~40 GB of dependencies:
 #   * Qt:            C:\dev\Qt\6.12.0\msvc2022_64
 #   * vcpkg:         C:\dev\vcpkg (toolchain), but in CLASSIC mode against
-#                    Mitcad's already-installed tree (its build\dev\vcpkg_installed)
+#                    the already-installed tree OCCT-094\installed (OCCT, FreeType, zlib)
 #                    - no OCCT rebuild, no manifest install.
 #   * Rust:          rustup's default toolchain (crates compile fresh into
 #                    CADCAT\build\dev\cargo; the ~/.cargo registry cache is
@@ -23,9 +23,9 @@ $build = Join-Path $root "build\dev"
 # Other places: set MODELETA_QT, MODELETA_VCPKG, MODELETA_VCPKG_INSTALLED.
 $qt = if ($env:MODELETA_QT) { $env:MODELETA_QT } else { 'C:\dev\Qt\6.12.0\msvc2022_64' }
 $vcpkg = if ($env:MODELETA_VCPKG) { $env:MODELETA_VCPKG } else { 'C:\dev\vcpkg' }
-# Mitcad's installed vcpkg tree (30 GB): shared read-only with CADCAT.
+# The tree that holds OCCT, FreeType and zlib.
 $occt_tree = if ($env:MODELETA_VCPKG_INSTALLED) { $env:MODELETA_VCPKG_INSTALLED } else {
-    Join-Path $root '..\VZORY\Mitcad-main\build\dev\vcpkg_installed\x64-windows'
+    Join-Path $root '..\OCCT-094\installed\x64-windows'
 }
 
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"

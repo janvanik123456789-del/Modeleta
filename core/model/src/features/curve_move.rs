@@ -56,7 +56,7 @@ impl FeatureInfo for CurveMoveDef {
 
 impl<K: Kernel> Evaluate<K> for CurveMoveDef {
     fn evaluate(&self, ctx: &mut EvalContext<'_, K>) -> Result<FeatureOutput<K::Shape>, String> {
-        let transform = self.transform.resolve(ctx, None)?;
+        let transform = self.transform.resolve(ctx, None, super::moves::Moving::Faces)?;
         let source: Vec<PathCurve> = ctx.feature_curve(self.source)?.to_vec();
         let uid = ctx.uid;
         let mut pieces = Vec::with_capacity(source.len());
