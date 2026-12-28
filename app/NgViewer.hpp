@@ -77,7 +77,8 @@ struct NgSketchCurve {
 // The colours of a sketch in the view, as classic CAD draws them: geometry is white until it is fully constrained and then
 // green, the axes yellow, construction geometry a muted blue, the dimensions and constraint signs green.
 enum NgSketchColor { SketchWhite = 0, SketchGreen = 1, SketchYellow = 2, SketchConstruction = 3, SketchSelected = 4, SketchBlue = 5, SketchRed = 6,
-                      SketchHover = 7, SketchAxis = 8 };
+                      SketchHover = 7, SketchAxis = 8,
+                      SketchConstructionDone = 9, SketchAxisDone = 10 };   // fully constrained: green, the dashes stay
 
 // A text over the sketch: a constraint's sign (H, V ...) or a dimension's value, at a place of the sketch plane.
 struct NgSketchLabel {
@@ -484,6 +485,8 @@ public:
 
 public slots:
     void fit_all();
+    // Zooms so that this box of the open sketch fills the view.
+    void fit_sketch_box(double u0, double v0, double u1, double v1);
     // Moves the camera by a rigid motion (row-major 4 x 4): a picture drawn in other coordinates stays where it was on the screen.
     void carry_camera(const std::array<double, 16> &motion);
 

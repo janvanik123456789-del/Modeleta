@@ -8,6 +8,7 @@
 
 #include "bridge/shape.hpp"
 #include "mitcad/geometry/extrude.hpp"
+#include "mitcad/geometry/revolve.hpp"
 #include "mitcad/geometry/shape.hpp"
 #include "mitcad/geometry/target.hpp"
 #include "mitcad_bridge/kernel/profile.h"
@@ -24,6 +25,9 @@ struct ThreadInput;
 struct PlaneOutput;
 struct AxisOutput;
 struct CylinderOutput;
+
+geometry::RevolveSpec revolve_spec(rust::Str feature, const Frame& frame, rust::Slice<const Region> regions,
+                                   const RevolveInput& input, const ShapeList& bodies);
 
 std::shared_ptr<geometry::Shape> extrude_feature(rust::Str feature, const Frame& frame,
                                                  rust::Slice<const Region> regions,

@@ -698,11 +698,153 @@ QVector<FileCurve> step_curves_of(const QString &text) {
         if (!step.type(id).isEmpty()) {
             curve.name = unquoted(step.of(id).value(0));
         }
+        curve.id = id;
         if (step.pieces(id, curve.pieces, Step::Trim(), Step::Trim(), true, 0)) {
             curves.append(curve);
         }
     }
     return curves;
+}
+
+QByteArray step_without_wire_sets(const QByteArray &text) {
+    static const QRegularExpression product(QStringLiteral("=\\s*PRODUCT\\s*\\("));
+    if (!text.contains("GEOMETRIC_SET") && !text.contains("GEOMETRIC_CURVE_SET")) {
+        return text;
+    }
+    QString source = QString::fromLatin1(text);   // byte for byte: the file goes back as it came
+    auto products = product.globalMatch(source);
+    if (!products.hasNext() || (products.next(), !products.hasNext())) {
+        return text;
+    }
+    const Step step = read_step(source);
+    const auto wire_only = [&step](qulonglong representation) {
+        bool any = false;
+        for (const qulonglong item : references(step.of(representation).value(1))) {
+            const QString type = step.type(item);
+            if (type == QLatin1String("AXIS2_PLACEMENT_3D")) {
+                continue;
+            }
+            if (type != QLatin1String("GEOMETRIC_SET") && type != QLatin1String("GEOMETRIC_CURVE_SET")) {
+                return false;
+            }
+            for (const qulonglong member : references(step.of(item).value(1))) {
+                const QString kind = step.type(member);   // "" for a complex entity (a rational curve or surface)
+                const bool wire = kind == QLatin1String("CARTESIAN_POINT") || kind == QLatin1String("LINE") || kind == QLatin1String("CIRCLE")
+                                  || kind == QLatin1String("ELLIPSE") || kind == QLatin1String("POLYLINE") || kind == QLatin1String("TRIMMED_CURVE")
+                                  || kind == QLatin1String("COMPOSITE_CURVE") || kind == QLatin1String("B_SPLINE_CURVE_WITH_KNOTS");
+                if (!wire) {
+                    return false;
+                }
+                any = true;
+            }
+        }
+        return any;
+    };
+    QSet<qulonglong> ties;
+    for (auto at = step.entities.constBegin(); at != step.entities.constEnd(); ++at) {
+        if (at->type == QLatin1String("SHAPE_REPRESENTATION_RELATIONSHIP")
+            && (wire_only(references(step.of(at.key()).value(2)).value(0)) || wire_only(references(step.of(at.key()).value(3)).value(0)))) {
+            ties.insert(at.key());
+        }
+    }
+    if (ties.isEmpty()) {
+        return text;
+    }
+    static const QRegularExpression tie(QStringLiteral("#(\\d+)\\s*=\\s*SHAPE_REPRESENTATION_RELATIONSHIP\\s*\\((?:'(?:[^']|'')*'|[^;'])*;"));
+    QString out;
+    out.reserve(source.size());
+    qsizetype from = 0;
+    for (auto all = tie.globalMatch(source); all.hasNext();) {
+        const QRegularExpressionMatch match = all.next();
+        if (ties.contains(match.captured(1).toULongLong())) {
+            out += QStringView(source).mid(from, match.capturedStart(0) - from);
+            from = match.capturedEnd(0);
+        }
+    }
+    out += QStringView(source).mid(from);
+    return out.toLatin1();
+}
+
+QString kernel_input(const QString &path, const QString &folder) {
+    const QString suffix = QFileInfo(path).suffix().toLower();
+    QFile file(path);
+    if ((suffix != QLatin1String("stp") && suffix != QLatin1String("step")) || !file.open(QIODevice::ReadOnly)) {
+        return path;
+    }
+    const QByteArray text = file.readAll();
+    const QByteArray changed = step_without_wire_sets(text);
+    QFile copy(folder + QLatin1Char('/') + QFileInfo(path).fileName());
+    if (changed == text || !copy.open(QIODevice::WriteOnly) || copy.write(changed) != changed.size()) {
+        return path;
+    }
+    copy.close();
+    return copy.fileName();
+}
+
+QHash<qulonglong, QString> step_owners(const QString &text) {
+    const Step step = read_step(text);
+    const auto first = [&step](qulonglong id, int argument) { return references(step.of(id).value(argument)).value(0); };
+    QHash<qulonglong, QString> representations;   // representation to product
+    QList<qulonglong> ids = step.entities.keys();
+    std::sort(ids.begin(), ids.end());
+    for (const qulonglong id : ids) {
+        if (step.type(id) == QLatin1String("SHAPE_DEFINITION_REPRESENTATION")) {
+            // product definition shape > product definition > formation > product
+            const qulonglong product = first(first(first(first(id, 0), 2), 2), 2);
+            const QString name = unquoted(step.of(product).value(0));
+            if (!name.isEmpty()) {
+                representations.insert(first(id, 1), name);
+            }
+        }
+    }
+    // The other representations of the same shape (surfaces, wireframe, supplemental geometry) are tied to it by a
+    // relationship without a transformation.
+    for (const qulonglong id : ids) {
+        const QString type = step.type(id);
+        if (type != QLatin1String("SHAPE_REPRESENTATION_RELATIONSHIP")
+            && type != QLatin1String("CONSTRUCTIVE_GEOMETRY_REPRESENTATION_RELATIONSHIP")) {
+            continue;
+        }
+        const qulonglong a = first(id, 2), b = first(id, 3);
+        if (representations.contains(a) && !representations.contains(b)) {
+            representations.insert(b, representations.value(a));
+        } else if (representations.contains(b) && !representations.contains(a)) {
+            representations.insert(a, representations.value(b));
+        }
+    }
+    QHash<qulonglong, QString> owners;
+    for (auto at = representations.constBegin(); at != representations.constEnd(); ++at) {
+        for (const qulonglong item : references(step.of(at.key()).value(1))) {
+            const QString type = step.type(item);
+            if (type == QLatin1String("GEOMETRIC_SET") || type == QLatin1String("GEOMETRIC_CURVE_SET")) {
+                for (const qulonglong member : references(step.of(item).value(1))) {
+                    owners.insert(member, at.value());
+                }
+            } else {
+                owners.insert(item, at.value());
+            }
+        }
+    }
+    return owners;
+}
+
+void assign_parts(const QString &path, QVector<FilePoint> &points, QVector<FilePlane> &planes, QVector<FileCurve> &curves,
+                  QVector<FileFrame> &frames) {
+    const QString suffix = QFileInfo(path).suffix().toLower();
+    QFile file(path);
+    if ((suffix != QLatin1String("stp") && suffix != QLatin1String("step")) || !file.open(QIODevice::ReadOnly)) {
+        return;
+    }
+    const QHash<qulonglong, QString> owners = step_owners(QString::fromUtf8(file.readAll()));
+    const auto set = [&owners](auto &elements) {
+        for (auto &element : elements) {
+            element.part = owners.value(element.id);
+        }
+    };
+    set(points);
+    set(planes);
+    set(curves);
+    set(frames);
 }
 
 QVector<FileCurve> file_curves(const QString &path) {

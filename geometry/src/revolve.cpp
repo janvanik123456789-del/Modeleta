@@ -215,9 +215,16 @@ ShapePtr named_revolution(const detail::SweepFace& face, const gp_Ax1& axis, dou
 
 } // namespace
 
-ShapePtr revolve(const RevolveSpec& spec) {
-  if (spec.regions.empty()) {
+namespace {
+
+// The regions, or with `wall` their walls and those along the chains, turned.
+ShapePtr turned(const RevolveSpec& spec, const ThinWall* wall, const std::vector<Path>& chains,
+                const std::vector<std::string>& chain_keys) {
+  if (spec.regions.empty() && chains.empty()) {
     throw std::invalid_argument("no profiles to revolve");
+  }
+  if (chains.size() != chain_keys.size()) {
+    throw std::invalid_argument("each chain of curves needs its key");
   }
   if (spec.target) {
     if (spec.angle2 || spec.target->offset != 0.0) {
@@ -242,9 +249,17 @@ ShapePtr revolve(const RevolveSpec& spec) {
     // back into one face by the fuse's simplification, which built that
     // face wrong: the solid came out 2.6 % too big. One face revolves
     // exactly, and no shared face is left for the fuse to merge.
-    std::vector<detail::SweepFace> faces = detail::region_faces(spec.feature, spec.frame, spec.regions);
-    if (faces.size() > 1) {
-      faces = detail::merged(faces);
+    std::vector<detail::SweepFace> faces;
+    if (wall) {
+      faces = detail::wall_faces(spec.feature, spec.frame, spec.regions, *wall);
+      for (detail::SweepFace& face : detail::chain_wall_faces(spec.feature, spec.frame, chains, chain_keys, *wall)) {
+        faces.push_back(std::move(face));
+      }
+    } else {
+      faces = detail::region_faces(spec.feature, spec.frame, spec.regions);
+      if (faces.size() > 1) {
+        faces = detail::merged(faces);
+      }
     }
     faces = split_across_axis(faces, spec.frame, spec.axis, total);
     check_axis(faces, spec.frame, spec.axis);
@@ -280,6 +295,17 @@ ShapePtr revolve(const RevolveSpec& spec) {
     // face, mitcad#4831.)
     return detail::join_same_surfaces(detail::finished(*detail::fused(parts, "the revolution"), "the revolution"));
   });
+}
+
+} // namespace
+
+ShapePtr revolve(const RevolveSpec& spec) {
+  return turned(spec, nullptr, {}, {});
+}
+
+ShapePtr revolve_thin(const RevolveSpec& spec, const ThinWall& wall, const std::vector<Path>& chains,
+                      const std::vector<std::string>& chain_keys) {
+  return turned(spec, &wall, chains, chain_keys);
 }
 
 } // namespace mitcad::geometry

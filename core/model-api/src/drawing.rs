@@ -58,6 +58,8 @@ pub(super) struct ExportDrawingCommand {
     /// drawing keeps its own. Each sheet's unit (or the design's) when
     /// left out.
     file_units: Option<String>,
+    /// `dxf_version`: of a DXF file, `r12` or `r2000` (the default) to `r2018`.
+    dxf_version: Option<String>,
     /// `include_view_warnings` (Include View Warnings, mitcad#3649): a
     /// review copy, each out-of-date view marked beside it; off, the
     /// files never carry the marks.
@@ -110,6 +112,11 @@ impl<'de> Deserialize<'de> for ExportDrawingCommand {
                 ));
             }
         };
+        let dxf_version = match map.remove("dxf_version") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(version)) => Some(version),
+            Some(_) => return Err(D::Error::custom("\"dxf_version\" must be a string")),
+        };
         let file_units = match map.get("units") {
             None | Some(Value::Null) => None,
             Some(Value::String(units)) => Some(units.clone()),
@@ -154,6 +161,7 @@ impl<'de> Deserialize<'de> for ExportDrawingCommand {
             sheet,
             title,
             file_units,
+            dxf_version,
             include_view_warnings,
             options,
         })
@@ -1286,7 +1294,10 @@ impl<K: Kernel> DrawingLocal<K> for Document<K> {
                         mitcad_model_drawing::dwg::write(&c.line_work_sheet())
                             .map_err(|e| ApiError(format!("cannot write {path}: {e}")))?
                     } else {
-                        let options = mitcad_dxf::WriteOptions::default();
+                        let options = mitcad_dxf::WriteOptions {
+                            version: super::exchange::dxf_file_version(command.dxf_version.as_deref())?,
+                            ..Default::default()
+                        };
                         mitcad_dxf::write_string(
                             &mitcad_model::exchange::dxf_in_unit(
                                 mitcad_model_drawing::dxf::drawing_of(&c.line_work_sheet(), command.options.text_as_lines),

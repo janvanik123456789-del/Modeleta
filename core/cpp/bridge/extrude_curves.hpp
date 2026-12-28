@@ -26,4 +26,12 @@ std::shared_ptr<geometry::Shape> extrude_curves(rust::Str feature, const Frame& 
                                                 rust::Slice<const rust::String> keys,
                                                 const ShapeList& bodies);
 
+// geometry::revolve of the walls along the regions' loops and the chains.
+std::shared_ptr<geometry::Shape> revolve_thin(rust::Str feature, const Frame& frame,
+                                              rust::Slice<const Region> regions, const RevolveInput& input,
+                                              std::uint8_t wall_location, double wall_thickness,
+                                              double wall_thickness2, rust::Slice<const SweepCurve> curves,
+                                              rust::Slice<const std::size_t> chains,
+                                              rust::Slice<const rust::String> keys, const ShapeList& bodies);
+
 } // namespace mitcad::bridge

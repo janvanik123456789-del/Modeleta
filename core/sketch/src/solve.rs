@@ -630,13 +630,23 @@ impl Built {
         // A fit point spline with free tangents keeps its fix, which holds
         // them (mitcad#3619).
         let freed_curves: BTreeSet<EntityUid> = built.freed.iter().map(|k| k.0).collect();
+        // So does one a constraint names: a tangent at its end would turn
+        // it there with every fit point staying where it is.
+        let constrained_curves: BTreeSet<EntityUid> = constraints
+            .iter()
+            .filter(|c| c.active && !extra.left_out.contains(&c.id))
+            .flat_map(|c| c.kind.refs())
+            .map(|r| r.uid())
+            .collect();
         let held_by_points = |e: &Entity| {
             let all = |points: &[EntityUid]| points.iter().all(|p| fixed_points.contains(p));
             match &e.kind {
                 EntityKind::Line { start, end, .. } => all(&[*start, *end]),
                 EntityKind::Spline { control, .. } => all(control),
                 EntityKind::FittedSpline { points, .. } => {
-                    all(points) && !freed_curves.contains(&e.id)
+                    all(points)
+                        && !freed_curves.contains(&e.id)
+                        && !constrained_curves.contains(&e.id)
                 }
                 EntityKind::Conic {
                     start, end, apex, ..

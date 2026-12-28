@@ -90,6 +90,18 @@ pub(super) trait SketchClipboardOps<K: Kernel> {
 impl<K: Kernel> SketchClipboardOps<K> for Document<K> {
     fn sketch_fragment_json(&self, query: &FragmentQuery) -> Result<Value, ApiError> {
         let uid = query.sketch;
+        // While a drawing view's layer is set, its curves are what is
+        // copied, to be pasted into a sketch of a part.
+        if let Some((def, params)) = self.view_layer_sketch().transpose()? {
+            let items = query
+                .items
+                .iter()
+                .map(|i| i.parse::<Item>())
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(ApiError)?;
+            let fragment = copy(&def, &params, uid, &items).map_err(ApiError)?;
+            return Ok(json!({ "fragment": fragment }));
+        }
         let entry = self
             .feature(uid)
             .ok_or_else(|| ApiError(format!("feature {uid} does not exist")))?;

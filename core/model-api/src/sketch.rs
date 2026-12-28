@@ -3084,24 +3084,32 @@ pub trait SketchApi<K: Kernel> {
 
 impl<K: Kernel> SketchApi<K> for Document<K> {
     fn sketch_json(&self, uid: FeatureUid) -> Result<Value, ApiError> {
-        let entry = self
-            .feature(uid)
-            .ok_or_else(|| ApiError(format!("feature {uid} does not exist")))?;
-        let FeatureDef::Sketch(def) = &entry.def else {
-            // mitcad#1522: a 3D sketch has its own query.
-            if matches!(entry.def, FeatureDef::SpatialSketch(_)) {
-                // The name for a person, the uid for agents (mitcad#1644).
-                return Err(ApiError(notice::said(
-                    format!("{} is a 3D sketch, which this does not take", entry.name),
-                    format!(
-                        "{} ({uid}) is a 3D sketch: the sketch3d query reads it",
-                        entry.name
-                    ),
-                )));
+        // While a view's layer is set, it is read in place of the sketch
+        // named (as it is edited, `Document::set_view_layer`).
+        let layer = self.view_layer_sketch().transpose()?;
+        let found;
+        let (def, params, name) = match &layer {
+            Some((def, params)) => (def, params, "Sketch"),
+            None => {
+                found = self.feature(uid)
+                    .ok_or_else(|| ApiError(format!("feature {uid} does not exist")))?;
+                let FeatureDef::Sketch(def) = &found.def else {
+                    // mitcad#1522: a 3D sketch has its own query.
+                    if matches!(found.def, FeatureDef::SpatialSketch(_)) {
+                        // The name for a person, the uid for agents (mitcad#1644).
+                        return Err(ApiError(notice::said(
+                            format!("{} is a 3D sketch, which this does not take", found.name),
+                            format!(
+                                "{} ({uid}) is a 3D sketch: the sketch3d query reads it",
+                                found.name
+                            ),
+                        )));
+                    }
+                    return Err(ApiError(format!("{} ({uid}) is not a sketch", found.name)));
+                };
+                (def, self.parameters(), found.name.as_str())
             }
-            return Err(ApiError(format!("{} ({uid}) is not a sketch", entry.name)));
         };
-        let params = self.parameters();
         let output: Option<&SketchOutput> = self.sketch_output(uid);
         // Linked projections where their sources are now.
         let followed = self.followed_sketch(uid, def);
@@ -3687,7 +3695,7 @@ impl<K: Kernel> SketchApi<K> for Document<K> {
             .collect();
         let mut result = json!({
             "uid": uid,
-            "name": entry.name,
+            "name": name,
             "plane": def.plane,
             "plane_link": def.plane_link,
             "frame": frame,

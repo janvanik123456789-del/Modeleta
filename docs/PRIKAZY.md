@@ -98,6 +98,8 @@ Id příkazu se nikdy nemění. Druh říká, co spuštění udělá: pohled (m�
 | `surface.offset` | Odsazení | Vytvoří plochu v odstupu od jiné |  | formulář |
 | `surface.sweep` | Tažená plocha | Povede profil po vodicí křivce v plochu |  | formulář |
 | `surface.loft` | Plocha z průřezů | Vytvoří plochu přes křivky řezů podle vodicích křivek |  | formulář |
+| `solid.plane` | Rovina | Vytvoří novou rovinu pro náčrt |  | formulář |
+| `solid.axis` | Osa | Vytvoří osu díry, válce nebo kužele |  | formulář |
 
 ## Nástroje
 
@@ -148,9 +150,13 @@ Id příkazu se nikdy nemění. Druh říká, co spuštění udělá: pohled (m�
 | `sketch.select` | Výběr | Vybírá a posouvá prvky náčrtu |  | formulář |
 | `sketch.line` | Přímka | Kreslí úsečky od bodu k bodu |  | formulář |
 | `sketch.point` | Bod | Umístí bod |  | formulář |
+| `sketch.text` | Text v náčrtu | Napíše do náčrtu text jako obrysy |  | formulář |
 | `sketch.axis` | Osa (čára, kolem které otáčí rotace a rotační vybrání) | Nakreslí osu, kolem které se otáčí rotace |  | formulář |
 | `sketch.corner` | Zaoblení rohu (dvě čáry) | Zaoblí roh dvou úseček poloměrem |  | formulář |
 | `sketch.dimension` | Kóta (dvojklikem na hodnotu ji změníš) | Zadá prvku rozměr; dvojklikem na hodnotu ji změníte |  | formulář |
+| `sketch.project_view_edge` | Promítnout hranu pohledu | Převezme hranu pohledu do jeho náčrtu |  | formulář |
+| `sketch.auto_constrain` | Zavazbit automaticky | Najde vazby a kóty pro celý náčrt |  | změna |
+| `sketch.import_drawing` | Vložit kresbu DXF nebo SVG | Vloží do náčrtu kresbu DXF nebo SVG |  | dialog |
 | `sketch.construction` | Konstrukční prvek (nové křivky jsou pomocné, čárkované) | Nové křivky budou pomocné a čárkované |  | pohled |
 | `sketch.grid` | Mřížka (zobrazená, kliknutí se na ni přichytávají) | Ukáže mřížku a přichytává k ní kliknutí |  | pohled |
 | `sketch.view` | Pohled na náčrt | Podívá se kolmo na rovinu náčrtu |  | pohled |

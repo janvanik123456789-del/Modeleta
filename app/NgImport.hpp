@@ -8,6 +8,7 @@
 //     marked as having no history ("dead" in the part's state),
 // all as one step of the undo. Shared by Modeleta's new GUI; the inherited shell does the same in NgShell::openPath.
 
+#include "NgFilePoints.hpp"
 #include "NgDocument.hpp"
 
 #include <QJsonObject>
@@ -27,6 +28,11 @@ void add_dead_elements(NgDocument &document, const QStringList &uids);
 
 // The file imported as CADCAT imports it; throws KernelError when it cannot be read.
 std::unique_ptr<NgDocument> import_neutral(const QString &path);
+
+// Adds a file's free points, planes, curves and axis systems to a part (the elements into its Geometrical Set), as one
+// step of Undo.
+void add_file_elements(NgDocument &document, const QVector<FilePoint> &points, const QVector<FilePlane> &planes,
+                       const QVector<FileCurve> &curves, const QVector<FileFrame> &frames);
 
 // Whether the file is one import_neutral reads (by its extension).
 bool is_neutral_file(const QString &path);

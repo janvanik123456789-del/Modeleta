@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "NgSketcher.hpp"
 
+#include <QSet>
 #include <QCoreApplication>
 #include <QLocale>
 #include <QGuiApplication>
@@ -190,6 +191,10 @@ bool curve_from_entity(const QJsonObject &entity, NgSketchCurve &curve) {
 
 } // namespace
 
+bool ng_curve_from_entity(const QJsonObject &entity, NgSketchCurve &curve) {
+    return curve_from_entity(entity, curve);
+}
+
 bool arc_through(const double (&a)[2], const double (&b)[2], const double (&c)[2], NgSketchCurve &out) {
     // The circumcentre of the three points.
     const double d = 2.0 * (a[0] * (b[1] - c[1]) + b[0] * (c[1] - a[1]) + c[0] * (a[1] - b[1]));
@@ -259,6 +264,11 @@ bool read_sketch_display(NgDocument &document, const QString &uid, NgDisplayedSk
             out.points.push_back({value.toObject().value(QStringLiteral("id")).toString(), at.at(0).toDouble(), at.at(1).toDouble()});
         }
     }
+    // Texts have outlines but no entities: they are drawn, not picked (no id).
+    for (const auto &[id, curve] : ng_text_curves(sketch.value(QStringLiteral("texts")).toArray())) {
+        out.curves.push_back(curve);
+        out.curve_ids << QString();
+    }
     return true;
 }
 
@@ -316,16 +326,21 @@ std::vector<NgPlacementDimension> placement_dimensions(NgDocument &document, con
 }
 
 NgSketcher::NgSketcher(NgDocument &document, NgViewer &viewer, QObject *parent)
-    : QObject(parent), document_(document), viewer_(viewer) {
-    connect(&viewer_, &NgViewer::sketch_clicked, this, &NgSketcher::on_click);
-    connect(&viewer_, &NgViewer::sketch_moved, this, &NgSketcher::on_move);
-    connect(&viewer_, &NgViewer::sketch_escape, this, &NgSketcher::on_escape);
-    connect(&viewer_, &NgViewer::sketch_context, this, &NgSketcher::on_context);
-    connect(&viewer_, &NgViewer::sketch_double_clicked, this, &NgSketcher::on_double_click);
-    connect(&viewer_, &NgViewer::sketch_drag_begin, this, &NgSketcher::on_drag_begin);
-    connect(&viewer_, &NgViewer::sketch_drag_to, this, &NgSketcher::on_drag_to);
-    connect(&viewer_, &NgViewer::sketch_drag_end, this, &NgSketcher::on_drag_end);
-    connect(&viewer_, &NgViewer::sketch_view_changed, this, [this] {
+    : NgSketcher(document, *new NgViewerSurface(viewer), parent) {
+    surface_.setParent(this);
+}
+
+NgSketcher::NgSketcher(NgDocument &document, NgSketchSurface &surface, QObject *parent)
+    : QObject(parent), document_(document), surface_(surface) {
+    connect(&surface_, &NgSketchSurface::sketch_clicked, this, &NgSketcher::on_click);
+    connect(&surface_, &NgSketchSurface::sketch_moved, this, &NgSketcher::on_move);
+    connect(&surface_, &NgSketchSurface::sketch_escape, this, &NgSketcher::on_escape);
+    connect(&surface_, &NgSketchSurface::sketch_context, this, &NgSketcher::on_context);
+    connect(&surface_, &NgSketchSurface::sketch_double_clicked, this, &NgSketcher::on_double_click);
+    connect(&surface_, &NgSketchSurface::sketch_drag_begin, this, &NgSketcher::on_drag_begin);
+    connect(&surface_, &NgSketchSurface::sketch_drag_to, this, &NgSketcher::on_drag_to);
+    connect(&surface_, &NgSketchSurface::sketch_drag_end, this, &NgSketcher::on_drag_end);
+    connect(&surface_, &NgSketchSurface::sketch_view_changed, this, [this] {
         if (active_) {
             rebuild_overlay();
             draw_selection();
@@ -1079,7 +1094,7 @@ void NgSketcher::report_status(const QJsonObject &state) {
     // MitCad's status line: "Sketch1: fully constrained".
     QString text;
     if (!state.value(QStringLiteral("conflicts")).toArray().isEmpty()) {
-        text = QStringLiteral("over-constrained");
+        text = QCoreApplication::translate("cadcat", "over-constrained");
     } else if (state.value(QStringLiteral("dof")).toInt() == 0) {
         text = QCoreApplication::translate("cadcat", "fully constrained");
     } else {
@@ -1117,7 +1132,7 @@ double NgSketcher::grid_step() const {
         return options_.grid_step;
     }
     // A step of 1, 2 or 5 times a power of ten that is at least a dozen pixels wide.
-    const double wanted = 12.0 * viewer_.sketch_scale();
+    const double wanted = 12.0 * surface_.sketch_scale();
     double step = 1e-3;
     while (step < wanted) {
         for (const double factor : {1.0, 2.0, 5.0}) {
@@ -1153,6 +1168,13 @@ void NgSketcher::draw_selection() {
     std::vector<Pick> lit = selection_;
     lit.insert(lit.end(), related_.begin(), related_.end());
     lit.insert(lit.end(), window_hits_.begin(), window_hits_.end());
+    // The first of two elements a tool asks for stays lit until the second is taken.
+    for (const QString &first : {fillet_first_, more_first_}) {
+        if (!first.isEmpty()) {
+            lit.push_back({first, false});
+        }
+    }
+    lit_count_ = static_cast<int>(lit.size());
     for (const Pick &pick : lit) {
         NgSketchCurve drawn;
         if (pick.point) {
@@ -1160,7 +1182,7 @@ void NgSketcher::draw_selection() {
                 drawn.kind = NgSketchCurve::Kind::Circle;   // a point is marked by a small ring
                 drawn.a[0] = point->u;
                 drawn.a[1] = point->v;
-                drawn.radius = 4.0 * viewer_.sketch_scale();
+                drawn.radius = 4.0 * surface_.sketch_scale();
                 shown.push_back(drawn);
             }
         } else if (const Curve *curve = curve_by_id(pick.id)) {
@@ -1197,6 +1219,9 @@ bool NgSketcher::selection_fits(const QString &kind, std::size_t points, std::si
     }
     if (kind == QLatin1String("origin")) {
         return points >= 1;
+    }
+    if (kind == QLatin1String("symmetric")) {
+        return (points == 2 && curves == 1) || curves == 3;
     }
     return curves == 2 || (curves == 1 && points == 1);   // parallel, perpendicular, equal, collinear, tangent, concentric
 }
@@ -1239,6 +1264,9 @@ void NgSketcher::apply_constraint(const QString &kind) {
         return;
     }
     pending_constraint_.clear();
+    if (extra_constraint(kind, points, curves)) {
+        return;
+    }
     QStringList errors;
     const auto add = [&](const QJsonObject &constraint) {
         QJsonObject made;
@@ -1409,7 +1437,7 @@ void NgSketcher::show_grid() {
         step = grid_step();
         const double snapped = step;
         // A fixed step finer than a few pixels would paint the view over: every n-th line of it is drawn then.
-        const double least = 4.0 * viewer_.sketch_scale();
+        const double least = 4.0 * surface_.sketch_scale();
         if (step > 0.0 && step < least) {
             step *= std::ceil(least / step);
         }
@@ -1419,15 +1447,13 @@ void NgSketcher::show_grid() {
             key += QCoreApplication::translate("cadcat", "; clicks snap every %1 mm").arg(mm(snapped));
         }
     }
-    viewer_.set_sketch_grid(step, key);
+    surface_.set_sketch_grid(step, key);
 }
 
 bool NgSketcher::resume(const QString &uid) {
     reload_options();   // a sketch starts with what Tools > Options says
     uid_ = uid;
-    // Classic CAD shows the sketch it works on until it is hidden.
-    run(json({{QStringLiteral("cmd"), QStringLiteral("set_feature_visible")}, {QStringLiteral("uid"), uid_},
-              {QStringLiteral("visible"), true}}));
+    // The sketcher draws the sketch itself: its visibility is left as it is, so that opening it adds no Undo step.
     active_ = true;
     cancel_in_flight();
     saved_.clear();
@@ -1436,7 +1462,7 @@ bool NgSketcher::resume(const QString &uid) {
     read_vector(frame.value(QStringLiteral("x_axis")), frame_.x_axis);
     read_vector(frame.value(QStringLiteral("y_axis")), frame_.y_axis);
     read_vector(frame.value(QStringLiteral("normal")), frame_.normal);
-    viewer_.begin_sketch(frame_);
+    surface_.begin_sketch(frame_);
     reload();
     if (mark_helpers_construction()) {
         reload();   // helpers of an older file become construction too
@@ -1452,8 +1478,9 @@ void NgSketcher::end() {
     active_ = false;
     hover_.clear();
     hover_key_.clear();
+    forget_tracked();
     cancel_in_flight();
-    viewer_.end_sketch();
+    surface_.end_sketch();
     emit left();
 }
 
@@ -1462,6 +1489,7 @@ void NgSketcher::set_tool(Tool tool) {
     pending_constraint_.clear();
     hover_.clear();
     hover_key_.clear();
+    forget_tracked();
     cancel_in_flight();
     if (tool != Tool::Select && tool != Tool::Mirror && tool != Tool::Symmetry && tool != Tool::Translate && tool != Tool::Rotate && tool != Tool::Scale && tool != Tool::Offset) {   // Mirror takes what Select picked
         selection_.clear();
@@ -1504,6 +1532,9 @@ void NgSketcher::cancel_in_flight() {
     }
     spline_pts_.clear();
     spline_ids_.clear();
+    more_points_.clear();
+    more_values_.clear();
+    more_first_.clear();
     tan_lines_.clear();
     connect_curve_.clear();
     clicks_ = 0;
@@ -1539,6 +1570,23 @@ void NgSketcher::reload() {
     load_symmetries();
     load_helpers();
     const QJsonObject sketch = read_sketch();
+    draw_texts(sketch.value(QStringLiteral("texts")).toArray());
+    // The points inside a computed curve (an offset of an ellipse or a spline) cannot be edited: they are neither
+    // marked nor picked. The ends of such a curve stay.
+    QSet<QString> inner;
+    for (const QJsonValue &value : sketch.value(QStringLiteral("entities")).toArray()) {
+        const QJsonObject entity = value.toObject();
+        if (!entity.value(QStringLiteral("derived")).toBool(false)) {
+            continue;
+        }
+        for (const QString &key : {QStringLiteral("control"), QStringLiteral("points")}) {
+            const QJsonArray list = entity.value(key).toArray();
+            const bool closed = entity.value(QStringLiteral("closed")).toBool(false) || (!list.isEmpty() && list.first() == list.last());
+            for (qsizetype i = closed ? 0 : 1; i < list.size() - (closed ? 0 : 1); ++i) {
+                inner.insert(list.at(i).toString());
+            }
+        }
+    }
     for (const QJsonValue &value : sketch.value(QStringLiteral("entities")).toArray()) {
         const QJsonObject entity = value.toObject();
         const QString type = entity.value(QStringLiteral("type")).toString();
@@ -1546,7 +1594,7 @@ void NgSketcher::reload() {
         const bool constrained = entity.value(QStringLiteral("fully_constrained")).toBool(false);
         if (type == QLatin1String("point")) {
             const QJsonArray at = entity.value(QStringLiteral("at")).toArray();
-            if (at.size() >= 2) {
+            if (at.size() >= 2 && !inner.contains(entity.value(QStringLiteral("id")).toString())) {
                 Point point;
                 point.id = entity.value(QStringLiteral("id")).toString();
                 point.u = at.at(0).toDouble();
@@ -1572,8 +1620,8 @@ void NgSketcher::reload() {
                 entity.value(QStringLiteral("id")).toString();
         }
         const bool construction = entity.value(QStringLiteral("construction")).toBool(false);
-        drawn.color = entity.value(QStringLiteral("id")).toString() == own_axis_id_ && construction ? SketchAxis
-                      : construction ? SketchConstruction : constrained ? SketchGreen : SketchWhite;
+        drawn.color = entity.value(QStringLiteral("id")).toString() == own_axis_id_ && construction ? (constrained ? SketchAxisDone : SketchAxis)
+                      : construction ? (constrained ? SketchConstructionDone : SketchConstruction) : constrained ? SketchGreen : SketchWhite;
         const bool helper = helpers_.contains(entity.value(QStringLiteral("id")).toString());
         if (!axis && !helper) {
             saved_.push_back(drawn);   // the axes are drawn as the sketch's own, longer and yellow
@@ -1588,6 +1636,7 @@ void NgSketcher::reload() {
         curve.construction = construction;
         curve.id = entity.value(QStringLiteral("id")).toString();
         curve.kind = drawn.kind;
+        curve.arc = drawn.kind == NgSketchCurve::Kind::Arc;   // its radius dimension stays on it
         curve.a[0] = drawn.a[0];
         curve.a[1] = drawn.a[1];
         curve.b[0] = drawn.b[0];
@@ -1771,6 +1820,98 @@ void NgSketcher::reload() {
     show();
 }
 
+QStringList NgSketcher::selected_curves() const {
+    QStringList ids;
+    for (const Pick &pick : selection_) {
+        if (!pick.point && curve_by_id(pick.id) != nullptr) {
+            ids.append(pick.id);
+        }
+    }
+    return ids;
+}
+
+void NgSketcher::show_selection() {
+    double low[2] = {0, 0}, high[2] = {0, 0};
+    bool any = false;
+    const auto take = [&](double u, double v) {
+        low[0] = any ? std::min(low[0], u) : u;
+        low[1] = any ? std::min(low[1], v) : v;
+        high[0] = any ? std::max(high[0], u) : u;
+        high[1] = any ? std::max(high[1], v) : v;
+        any = true;
+    };
+    for (const Pick &pick : selection_) {
+        if (const Point *point = pick.point ? point_by_id(pick.id) : nullptr) {
+            take(point->u, point->v);
+        }
+        const Curve *curve = pick.point ? nullptr : curve_by_id(pick.id);
+        if (curve == nullptr) {
+            continue;
+        }
+        if (curve->kind == NgSketchCurve::Kind::Line) {
+            take(curve->a[0], curve->a[1]);
+            take(curve->b[0], curve->b[1]);
+        } else if (!curve->poly.empty()) {
+            for (const auto &at : curve->poly) {
+                take(at[0], at[1]);
+            }
+        } else {   // (an arc by its whole circle)
+            take(curve->a[0] - curve->radius, curve->a[1] - curve->radius);
+            take(curve->a[0] + curve->radius, curve->a[1] + curve->radius);
+        }
+    }
+    if (!any) {
+        emit status(QCoreApplication::translate("cadcat", "Show: pick the elements with Select first"));
+        return;
+    }
+    // A single point, or a line along an axis, still gets a box with a size.
+    const double least = std::max({high[0] - low[0], high[1] - low[1], 2.0}) / 4.0;
+    for (int i = 0; i < 2; ++i) {
+        if (high[i] - low[i] < least) {
+            const double middle = (low[i] + high[i]) / 2.0;
+            low[i] = middle - least / 2.0;
+            high[i] = middle + least / 2.0;
+        }
+    }
+    surface_.show_box(low[0], low[1], high[0], high[1]);
+}
+
+void NgSketcher::clipboard_menu(const QPoint &global) {
+    // Opened after the button is let go, or the release would take the first entry at once.
+    QTimer::singleShot(0, this, [this, global] {
+        QMenu menu(surface_.widget());
+        QAction *copy = menu.addAction(QCoreApplication::translate("cadcat", "Copy"));
+        QAction *paste = menu.addAction(QCoreApplication::translate("cadcat", "Paste"));
+        QAction *show_them = menu.addAction(QCoreApplication::translate("cadcat", "Show the selected"));
+        menu.addSeparator();
+        QAction *remove = menu.addAction(QCoreApplication::translate("cadcat", "Delete"));
+        copy->setEnabled(has_copyable());
+        show_them->setEnabled(has_selection());
+        remove->setEnabled(has_copyable() || !selected_constraints_.isEmpty());
+        paste->setEnabled(can_paste());
+        QAction *chosen = menu.exec(global);
+        if (chosen == copy) {
+            copy_selection();
+        } else if (chosen == paste) {
+            paste_selection();
+        } else if (chosen == show_them) {
+            show_selection();
+        } else if (chosen == remove) {
+            delete_selection();
+        }
+    });
+}
+
+QStringList NgSketcher::text_ids() const {
+    QStringList ids;
+    for (const auto &[id, poly] : text_shapes_) {
+        if (!ids.contains(id)) {
+            ids.append(id);
+        }
+    }
+    return ids;
+}
+
 int NgSketcher::state_color(bool constrained, bool internal) const {
     // Red: over-constrained. Green: fully constrained. Blue: its shape is defined, its place is not. White: free.
     return over_constrained_ ? SketchRed : constrained ? SketchGreen : internal ? SketchBlue : SketchWhite;
@@ -1783,7 +1924,8 @@ void NgSketcher::recolor() {
             continue;   // drawn apart (axes) or not drawn (hidden helpers): `saved_` holds neither, so the colours stay in step
         }
         if (index < saved_.size()) {
-            saved_[index].color = curve.construction ? (curve.id == own_axis_id_ ? SketchAxis : SketchConstruction)
+            saved_[index].color = curve.construction ? (curve.id == own_axis_id_ ? (curve.constrained ? SketchAxisDone : SketchAxis)
+                                                                                 : (curve.constrained ? SketchConstructionDone : SketchConstruction))
                                                      : state_color(curve.constrained, internal_.contains(curve.id));
         }
         ++index;
@@ -1800,6 +1942,8 @@ void NgSketcher::clear_picks() {
     selection_.clear();
     related_.clear();
     selected_constraints_.clear();
+    text_selected_.clear();
+    window_texts_.clear();
 }
 
 void NgSketcher::select_items(const QStringList &ids) {
@@ -1818,7 +1962,9 @@ void NgSketcher::select_items(const QStringList &ids) {
         }
     };
     for (const QString &id : ids) {
-        if (id.startsWith(QLatin1Char('k'))) {
+        if (id.startsWith(QLatin1Char('t'))) {
+            text_selected_ = id;
+        } else if (id.startsWith(QLatin1Char('k'))) {
             selected_constraints_.append(id);
             for (const Constraint &constraint : constraints_) {
                 if (constraint.id == id) {
@@ -1838,17 +1984,29 @@ void NgSketcher::select_items(const QStringList &ids) {
             resolve(id, selection_);
         }
     }
+    reload();   // a picked text is drawn lit
     draw_selection();
 }
 
 void NgSketcher::show(const std::vector<NgSketchCurve> &preview, const std::vector<NgSketchCurve> &selected) {
-    std::vector<NgSketchCurve> all = saved_;
+    std::vector<NgSketchCurve> all;
+    all.reserve(saved_.size() + decor_.size());
+    for (const NgSketchCurve &curve : saved_) {
+        // A plain curve over a drawing sheet stays as the sheet prints it, in the colour chosen for it.
+        if (surface_.draws_curves() && (curve.color == SketchWhite || curve.color == SketchGreen || curve.color == SketchBlue)) {
+            continue;
+        }
+        all.push_back(curve);
+    }
     all.insert(all.end(), decor_.begin(), decor_.end());
     std::vector<NgSketchCurve> lit = preview;
+    // What an open Translate, Rotate or Scale is going to make stays shown, whatever else redraws the sketch.
+    lit.insert(lit.end(), command_preview_.begin(), command_preview_.end());
+    preview_size_ = static_cast<int>(lit.size());
     lit.insert(lit.end(), hover_.begin(), hover_.end());
     lit.insert(lit.end(), window_.begin(), window_.end());
-    viewer_.set_sketch_curves(all, lit, selected);
-    viewer_.set_sketch_labels(labels_);
+    surface_.set_sketch_curves(all, lit, selected);
+    surface_.set_sketch_labels(labels_);
 }
 
 // Where the value of a radius or a diameter stands by default: just outside the arc along the middle of it (a circle: at 45 degrees), so that it
@@ -1877,7 +2035,7 @@ void NgSketcher::rebuild_overlay() {
     decor_.clear();
     labels_.clear();
     dim_hits_.clear();
-    const double px = viewer_.sketch_scale();
+    const double px = surface_.sketch_scale();
     const auto segment = [this](double ax, double ay, double bx, double by, int color) {
         NgSketchCurve curve;
         curve.kind = NgSketchCurve::Kind::Line;
@@ -2170,6 +2328,25 @@ void NgSketcher::rebuild_overlay() {
                     du = toward_u / toward;
                     dv = toward_v / toward;
                 }
+                if (curve->arc && toward > 1e-9) {
+                    // The arrow stays on the arc: a value dragged past an end stops in line with that end.
+                    constexpr double turn = 2.0 * 3.14159265358979323846;
+                    double sweep = std::fmod(curve->end_angle - curve->start_angle, turn);
+                    if (sweep <= 0) {
+                        sweep += turn;
+                    }
+                    double along = std::fmod(std::atan2(dv, du) - curve->start_angle, turn);
+                    if (along < 0) {
+                        along += turn;
+                    }
+                    if (along > sweep) {
+                        along = along - sweep < turn - along ? sweep : 0.0;
+                        du = std::cos(curve->start_angle + along);
+                        dv = std::sin(curve->start_angle + along);
+                        lu = curve->a[0] + du * toward;
+                        lv = curve->a[1] + dv * toward;
+                    }
+                }
                 const double cross = 4 * px;
                 segment(curve->a[0] - cross, curve->a[1], curve->a[0] + cross, curve->a[1], SketchGreen);   // the centre
                 segment(curve->a[0], curve->a[1] - cross, curve->a[0], curve->a[1] + cross, SketchGreen);
@@ -2386,10 +2563,10 @@ QString NgSketcher::anchor_near(double u, double v) {
     if (std::hypot(u, v) <= near) {
         return ensure_origin();
     }
-    if (std::abs(v) <= near && u > 0 && u <= 70 * viewer_.sketch_scale()) {
+    if (std::abs(v) <= near && u > 0 && u <= 70 * surface_.sketch_scale()) {
         return QStringLiteral("axis:x");
     }
-    if (std::abs(u) <= near && v > 0 && v <= 70 * viewer_.sketch_scale()) {
+    if (std::abs(u) <= near && v > 0 && v <= 70 * surface_.sketch_scale()) {
         return QStringLiteral("axis:y");
     }
     return QString();
@@ -2408,7 +2585,7 @@ QStringList NgSketcher::regions() {
 }
 
 double NgSketcher::reach() const {
-    return kSnapPixels * viewer_.sketch_scale();
+    return kSnapPixels * surface_.sketch_scale();
 }
 
 const NgSketcher::Point *NgSketcher::point_near(double u, double v) const {
@@ -2680,7 +2857,7 @@ void NgSketcher::collect_plane_edges() {
         };
         constexpr double far = 1.0e5;
         // The three base planes of the part (the xy, yz and zx planes of the tree) act as any other plane.
-        std::vector<NgViewer::ConstructionItem> items = viewer_.construction_items();
+        std::vector<NgViewer::ConstructionItem> items = surface_.construction_items();
         const struct {
             const char *uid;
             double x[3], y[3];
@@ -2814,7 +2991,7 @@ bool NgSketcher::pick_dimension(double u, double v, bool values_only) {
             continue;
         }
         const double distance = std::hypot(hit.u - u, hit.v - v);
-        if (distance <= (hit.sign ? 12 : 20) * viewer_.sketch_scale() && distance < best_distance) {
+        if (distance <= (hit.sign ? 12 : 20) * surface_.sketch_scale() && distance < best_distance) {
             best_distance = distance;
             best = &hit;
         }
@@ -2884,7 +3061,7 @@ bool NgSketcher::project_vertex_near(double u, double v) {
         return false;
     }
     if (vertex->body.isEmpty()) {
-        return project_wire(vertex->name, viewer_.construction_kind(vertex->name), false, true);   // a wireframe point
+        return project_wire(vertex->name, surface_.construction_kind(vertex->name), false, true);   // a wireframe point
     }
     const std::pair<QString, QString> source{vertex->body, vertex->name};
     return project_3d({source}, false, true);
@@ -2952,7 +3129,7 @@ bool NgSketcher::project_edge_near(double u, double v) {
         return project_base_plane(edge->name, edge->a[0], edge->a[1], edge->b[0], edge->b[1]);
     }
     if (edge->body.isEmpty()) {
-        return project_wire(edge->name, viewer_.construction_kind(edge->name), false, true);   // a wireframe element
+        return project_wire(edge->name, surface_.construction_kind(edge->name), false, true);   // a wireframe element
     }
     const std::pair<QString, QString> source{edge->body, edge->name};
     return project_3d({source}, false, true);
@@ -2982,6 +3159,8 @@ void NgSketcher::on_click(double u, double v) {
                 reload();
                 emit changed();
             }
+        } else {
+            erase_text(u, v);
         }
         return;
     }
@@ -3349,9 +3528,11 @@ void NgSketcher::on_click(double u, double v) {
             if (dim_reference_) {
                 dimension_command.insert(QStringLiteral("driven"), true);
             }
+            const bool reference = dim_reference_;
             dim_reference_ = false;
             dim_distance_ = false;
             dim_point_mode_ = 0;
+            const int depth = undo_depth();
             const bool done = prepared && run(json(dimension_command));
             dim_shift_.remove(QStringLiteral("pending"));
             if (done) {
@@ -3363,6 +3544,15 @@ void NgSketcher::on_click(double u, double v) {
                 rebuild_overlay();
                 show();
                 emit changed();
+                // A new dimension asks for its value at once; Cancel keeps the size as drawn. One Undo takes both.
+                if (!reference && !dims_.empty()) {
+                    const QString id = dims_.back().id;
+                    const auto hit = std::find_if(dim_hits_.begin(), dim_hits_.end(), [&id](const DimHit &h) { return !h.sign && h.id == id; });
+                    if (hit != dim_hits_.end() && !dims_.back().follower) {
+                        change_dimension_value(id, hit->value, hit->is_signed);
+                        merge_undo_since(depth, QStringLiteral("Dimension"));
+                    }
+                }
             } else {
                 rebuild_overlay();
                 show();
@@ -3482,9 +3672,24 @@ void NgSketcher::on_click(double u, double v) {
         Pick pick;
         QString anchor;
         const double near = reach();
+        const QString text = point_near(u, v) == nullptr && curve_near(u, v) == nullptr ? text_at(u, v) : QString();
+        if (!text.isEmpty()) {
+            const bool was = text == text_selected_;
+            clear_picks();
+            text_selected_ = was ? QString() : text;
+            reload();
+            draw_selection();
+            emit items_picked(text_selected_.isEmpty() ? QStringList() : QStringList{text_selected_});
+            return;
+        }
+        if (!text_selected_.isEmpty() || !window_texts_.isEmpty()) {
+            text_selected_.clear();
+            window_texts_.clear();
+            reload();
+        }
         if (const Point *point = point_near(u, v)) {
             pick = {point->id, true};
-        } else if (std::hypot(u, v) <= near || (std::abs(v) <= near && u > 0 && u <= 70 * viewer_.sketch_scale()) || (std::abs(u) <= near && v > 0 && v <= 70 * viewer_.sketch_scale())) {
+        } else if (std::hypot(u, v) <= near || (std::abs(v) <= near && u > 0 && u <= 70 * surface_.sketch_scale()) || (std::abs(u) <= near && v > 0 && v <= 70 * surface_.sketch_scale())) {
             // The origin and the axes belong to the sketch from its first moment, though the kernel makes them
             // only when something holds to them: picking one makes it, as the Dimension tool does.
             if (std::hypot(u, v) <= near) {
@@ -3574,17 +3779,21 @@ void NgSketcher::on_click(double u, double v) {
         return;
     }
     if (tool_ == Tool::Break) {
-        // The curve is split in two at the click (the pieces stay, joined by a new point).
+        // The curve is split where other curves cross it, around the click: all the pieces stay.
         if (const Curve *curve = curve_near(u, v)) {
             if (run(json({{QStringLiteral("cmd"), QStringLiteral("sketch.break")},
                           {QStringLiteral("sketch"), uid_},
                           {QStringLiteral("curve"), curve->id},
                           {QStringLiteral("at"), pair(u, v)},
-                          {QStringLiteral("mode"), QStringLiteral("point")}}))) {
+                          {QStringLiteral("mode"), QStringLiteral("crossings")}}))) {
                 reload();
                 emit changed();
             }
         }
+        return;
+    }
+    if (more_pick_tool()) {
+        more_pick(u, v);
         return;
     }
     if (tool_ == Tool::Fillet) {
@@ -3594,6 +3803,7 @@ void NgSketcher::on_click(double u, double v) {
         }
         if (fillet_first_.isEmpty()) {
             fillet_first_ = curve->id;
+            draw_selection();
             return;
         }
         if (curve->id == fillet_first_) {
@@ -3635,9 +3845,9 @@ void NgSketcher::on_click(double u, double v) {
         }
         QJsonValue axis;
         const double near = reach();
-        if (std::abs(v) <= near && u > 0 && u <= 70 * viewer_.sketch_scale()) {
+        if (std::abs(v) <= near && u > 0 && u <= 70 * surface_.sketch_scale()) {
             axis = QStringLiteral("x");
-        } else if (std::abs(u) <= near && v > 0 && v <= 70 * viewer_.sketch_scale()) {
+        } else if (std::abs(u) <= near && v > 0 && v <= 70 * surface_.sketch_scale()) {
             axis = QStringLiteral("y");
         } else if (const Curve *line = curve_near(u, v); line != nullptr && line->kind == NgSketchCurve::Kind::Line) {
             axis = line->id;   // any line, an auxiliary one too
@@ -3704,12 +3914,21 @@ void NgSketcher::on_click(double u, double v) {
         connect_pick_click(u, v);   // the dialog takes the curves and their ends
         return;
     }
+    if (tool_ == Tool::ProjectEdge) {
+        project_edge(u, v);
+        return;
+    }
 
     // A click near a point of the sketch takes that point, near the origin the origin (that anchors the sketch); else,
     // with the grid on, it snaps to the grid.
     const Point *snap = point_near(u, v);
     QString snap_id = snap != nullptr ? snap->id : QString();
-    if (snap != nullptr) {
+    double outside_u = 0, outside_v = 0;
+    const bool outside = snap == nullptr && draws_points() && surface_.outside_point(u, v, reach(), outside_u, outside_v);
+    if (outside) {
+        u = outside_u;
+        v = outside_v;
+    } else if (snap != nullptr) {
         u = snap->u;
         v = snap->v;
         if (snap->id == origin_id_) {
@@ -3720,10 +3939,32 @@ void NgSketcher::on_click(double u, double v) {
             u = 0;
             v = 0;
         }
-    } else if (snap_grid_) {
-        const double step = grid_step();
-        u = std::round(u / step) * step;
-        v = std::round(v / step) * step;
+    } else {
+        if (snap_grid_) {
+            const double step = grid_step();
+            u = std::round(u / step) * step;
+            v = std::round(v / step) * step;
+        }
+    }
+    if (clicks_ == 0 && more_points_.empty()) {
+        axis_clicks_.clear();   // a new shape
+        aligned_clicks_.clear();
+        outside_clicks_.clear();
+    }
+    if (outside) {
+        outside_clicks_.push_back(QPointF(u, v));
+    }
+    if (snap == nullptr && !outside && draws_points() && snap_to_axes(u, v)) {
+        axis_clicks_.push_back(QPointF(u, v));
+    }
+    if (snap == nullptr && !outside && draws_points()) {
+        const Aligned aligned = align_points(u, v);
+        if (!aligned.u.isEmpty()) {
+            aligned_clicks_.push_back({QPointF(u, v), aligned.u, true});
+        }
+        if (!aligned.v.isEmpty()) {
+            aligned_clicks_.push_back({QPointF(u, v), aligned.v, false});
+        }
     }
 
     if (tool_ == Tool::Point) {
@@ -3731,8 +3972,14 @@ void NgSketcher::on_click(double u, double v) {
                       {QStringLiteral("sketch"), uid_},
                       {QStringLiteral("at"), pair(u, v)}}))) {
             reload();
+            anchor_at_origin();
             emit changed();
         }
+        return;
+    }
+
+    if (more_draw_tool()) {
+        more_draw(u, v, snap_id);
         return;
     }
 
@@ -3741,7 +3988,7 @@ void NgSketcher::on_click(double u, double v) {
         first_[0] = u;
         first_[1] = v;
         first_id_ = snap_id;
-        if (tool_ == Tool::Spline) {
+        if (spline_tool(tool_)) {
             spline_pts_.clear();
             spline_ids_.clear();
             spline_pts_.push_back(QPointF(u, v));
@@ -3750,10 +3997,10 @@ void NgSketcher::on_click(double u, double v) {
         return;
     }
     if (tool_ == Tool::RectOriented || tool_ == Tool::RectCentered || tool_ == Tool::Circle3 || tool_ == Tool::ArcCenter
-        || tool_ == Tool::Hexagon || tool_ == Tool::Slot || tool_ == Tool::Ellipse || tool_ == Tool::Spline) {
+        || tool_ == Tool::Hexagon || tool_ == Tool::Slot || tool_ == Tool::Ellipse || spline_tool(tool_)) {
         const QJsonValue first_value = first_id_.isEmpty() ? QJsonValue(pair(first_[0], first_[1])) : QJsonValue(first_id_);
         const QJsonValue here = snap_id.isEmpty() ? QJsonValue(pair(u, v)) : QJsonValue(snap_id);
-        if (tool_ == Tool::Spline && std::hypot(u - spline_pts_.back().x(), v - spline_pts_.back().y()) >= kTiny) {
+        if (spline_tool(tool_) && std::hypot(u - spline_pts_.back().x(), v - spline_pts_.back().y()) >= kTiny) {
             spline_ids_.push_back(snap_id);   // the point this click took, if it took one
         }
         if (draw_multi(u, v, first_value, here) == 1) {
@@ -3832,10 +4079,15 @@ void NgSketcher::on_click(double u, double v) {
         QJsonObject result;
         drawn = run(json(command), &result);
         if (drawn && tool_ == Tool::Axis) {
-            const QJsonArray made_ids = result.value(QStringLiteral("made")).toArray();
-            if (!made_ids.isEmpty()) {
-                set_sketch_axis(document_, uid_, made_ids.first().toString());
+            const QString made = result.value(QStringLiteral("made")).toArray().isEmpty()
+                                     ? QString()
+                                     : result.value(QStringLiteral("made")).toArray().first().toString();
+            if (!made.isEmpty()) {
+                set_sketch_axis(document_, uid_, made);
             }
+            reload();
+            anchor_at_origin();   // as a line: held on the origin or an axis it was clicked on, upright or level
+            auto_constrain(made, first_[0], first_[1], u, v);
             cancel_in_flight();   // one segment: no chain
             reload();
             emit changed();
@@ -3846,6 +4098,8 @@ void NgSketcher::on_click(double u, double v) {
             const QString made = result.value(QStringLiteral("made")).toArray().isEmpty()
                                      ? QString()
                                      : result.value(QStringLiteral("made")).toArray().first().toString();
+            reload();
+            anchor_at_origin();   // first: the line's own horizontal or vertical may move the points
             auto_constrain(made, first_[0], first_[1], u, v);
             if (chain_start_id_.isEmpty()) {
                 chain_start_id_ = inputs.value(QStringLiteral("start")).toString();
@@ -3908,9 +4162,307 @@ void NgSketcher::on_click(double u, double v) {
     }
 }
 
+bool NgSketcher::draws_points() const {
+    switch (tool_) {
+    case Tool::Line:
+    case Tool::Rectangle:
+    case Tool::Circle:
+    case Tool::Arc:
+    case Tool::Point:
+    case Tool::Axis:
+    case Tool::RectOriented:
+    case Tool::RectCentered:
+    case Tool::Circle3:
+    case Tool::ArcCenter:
+    case Tool::Hexagon:
+    case Tool::Slot:
+    case Tool::Ellipse:
+        return true;
+    default:
+        return spline_tool(tool_) || (tool_ != Tool::Text && more_draw_tool());
+    }
+}
+
+NgSketcher::Aligned NgSketcher::align_points(double &u, double &v) const {
+    Aligned aligned;
+    const double near = reach();
+    const bool chain = tool_ == Tool::Line && chain_arc_ == ChainArc::None && clicks_ == 1;
+    QStringList references = tracked_;
+    if (chain && !chain_start_id_.isEmpty()) {
+        references.prepend(chain_start_id_);   // an outline is closed square without waiting at its first point
+    }
+    // A coordinate already taken by an axis stays on the axis.
+    const bool held_u = u == 0.0;
+    const bool held_v = v == 0.0;
+    double best_u = near;
+    double best_v = near;
+    const double at_u = u;
+    const double at_v = v;
+    for (const QString &id : references) {
+        const Point *point = point_by_id(id);
+        if (point == nullptr || (chain && std::hypot(point->u - first_[0], point->v - first_[1]) < kTiny)) {
+            continue;
+        }
+        if (std::abs(at_u - point->u) <= best_u && (!held_u || std::abs(point->u) <= 1e-9)) {
+            best_u = std::abs(at_u - point->u);
+            aligned.u = id;
+            u = point->u;
+        }
+        if (std::abs(at_v - point->v) <= best_v && (!held_v || std::abs(point->v) <= 1e-9)) {
+            best_v = std::abs(at_v - point->v);
+            aligned.v = id;
+            v = point->v;
+        }
+    }
+    // Level with the last point of the outline too, so that the corner is square.
+    if (chain && !aligned.u.isEmpty() && aligned.v.isEmpty() && std::abs(v - first_[1]) <= near) {
+        v = first_[1];
+    }
+    if (chain && !aligned.v.isEmpty() && aligned.u.isEmpty() && std::abs(u - first_[0]) <= near) {
+        u = first_[0];
+    }
+    return aligned;
+}
+
+void NgSketcher::constrain_points(const QString &type, const QString &a, const QString &b) {
+    if (a.isEmpty() || b.isEmpty() || a == b) {
+        return;
+    }
+    try {
+        document_.command(json({{QStringLiteral("cmd"), QStringLiteral("sketch.add_constraint")},
+                                {QStringLiteral("sketch"), uid_},
+                                {QStringLiteral("constraint"), QJsonObject{{QStringLiteral("type"), type},
+                                                                           {QStringLiteral("a"), a},
+                                                                           {QStringLiteral("b"), b}}}}).toStdString());
+    } catch (const KernelError &) {
+        // What the sketch already holds is not held twice.
+    }
+}
+
+// A view's edge under the click becomes a fixed auxiliary curve of the view's sketch: constraints can name it.
+void NgSketcher::project_edge(double u, double v) {
+    const std::vector<NgSketchCurve> curves = surface_.outside_edge(u, v, reach());
+    if (curves.empty()) {
+        emit status(QCoreApplication::translate("cadcat", "Project a view edge: click a straight or round edge of the view"));
+        return;
+    }
+    const auto at = [](double x, double y) { return QJsonArray{x, y}; };
+    const NgSketchCurve &curve = curves.front();
+    if (curve.kind == NgSketchCurve::Kind::Line) {
+        project_base_plane(QString(), curve.a[0], curve.a[1], curve.b[0], curve.b[1], false);
+    } else {
+        QJsonObject command{{QStringLiteral("sketch"), uid_}, {QStringLiteral("construction"), true}};
+        if (curve.kind == NgSketchCurve::Kind::Circle) {
+            command.insert(QStringLiteral("cmd"), QStringLiteral("sketch.circle"));
+            command.insert(QStringLiteral("mode"), QStringLiteral("center"));
+            command.insert(QStringLiteral("center"), at(curve.a[0], curve.a[1]));
+            command.insert(QStringLiteral("radius"), curve.radius);
+        } else {
+            const double sweep = curve.end_angle - curve.start_angle;
+            const auto on = [&](double part) {
+                const double angle = curve.start_angle + sweep * part;
+                return at(curve.a[0] + curve.radius * std::cos(angle), curve.a[1] + curve.radius * std::sin(angle));
+            };
+            command.insert(QStringLiteral("cmd"), QStringLiteral("sketch.arc"));
+            command.insert(QStringLiteral("mode"), QStringLiteral("three_point"));
+            command.insert(QStringLiteral("start"), on(0.0));
+            command.insert(QStringLiteral("through"), on(0.5));
+            command.insert(QStringLiteral("end"), on(1.0));
+        }
+        QJsonObject made;
+        if (!run(json(command), &made)) {
+            return;
+        }
+        const QJsonArray entities = made.value(QStringLiteral("made")).toArray();
+        run(json({{QStringLiteral("cmd"), QStringLiteral("sketch.set_fixed")}, {QStringLiteral("sketch"), uid_},
+                  {QStringLiteral("entities"), entities}, {QStringLiteral("fixed"), true}}));
+    }
+    reload();
+    emit changed();
+}
+
+bool NgSketcher::snap_to_axes(double &u, double &v) const {
+    const double near = reach();
+    const bool on_x = std::abs(v) <= near;   // the horizontal axis
+    const bool on_y = std::abs(u) <= near;
+    if (on_x) {
+        v = 0;
+    }
+    if (on_y) {
+        u = 0;
+    }
+    return on_x != on_y;   // both: the origin, which anchor_at_origin holds
+}
+
+void NgSketcher::forget_tracked() {
+    tracked_.clear();
+    dwell_id_.clear();
+    if (dwell_ != nullptr) {
+        dwell_->stop();
+    }
+    guides_ = 0;
+}
+
+void NgSketcher::hint_snaps(double u, double v) {
+    pointer_[0] = u;
+    pointer_[1] = v;
+    const Point *point = point_near(u, v);
+    // A point the pointer rests at for a moment is remembered: later places line up with it.
+    const QString under = point != nullptr ? point->id : QString();
+    if (under != dwell_id_) {
+        dwell_id_ = under;
+        if (dwell_ == nullptr) {
+            dwell_ = new QTimer(this);
+            dwell_->setSingleShot(true);
+            dwell_->setInterval(500);
+            connect(dwell_, &QTimer::timeout, this, [this] {
+                if (!active_ || !draws_points() || point_by_id(dwell_id_) == nullptr) {
+                    return;
+                }
+                tracked_.removeAll(dwell_id_);
+                tracked_.append(dwell_id_);
+                while (tracked_.size() > 4) {
+                    tracked_.removeFirst();
+                }
+                on_move(pointer_[0], pointer_[1]);
+            });
+        }
+        if (under.isEmpty()) {
+            dwell_->stop();
+        } else {
+            dwell_->start();
+        }
+    }
+    const double px = surface_.sketch_scale();
+    std::vector<NgSketchCurve> marks;
+    const auto ring = [&marks](double cu, double cv, double radius) {
+        NgSketchCurve mark;
+        mark.kind = NgSketchCurve::Kind::Circle;
+        mark.a[0] = cu;
+        mark.a[1] = cv;
+        mark.radius = radius;
+        mark.color = SketchHover;
+        marks.push_back(mark);
+    };
+    for (const QString &id : tracked_) {
+        if (const Point *kept = point_by_id(id)) {
+            ring(kept->u, kept->v, 4.0 * px);
+        }
+    }
+    guides_ = 0;
+    double outside_u = 0, outside_v = 0;
+    if (point == nullptr && surface_.outside_point(u, v, reach(), outside_u, outside_v)) {
+        ring(outside_u, outside_v, 5.0 * px);
+    } else if (point == nullptr) {
+        const double near = reach();
+        const bool on_x = std::abs(v) <= near;
+        const bool on_y = std::abs(u) <= near;
+        double su = u;
+        double sv = v;
+        snap_to_axes(su, sv);
+        const Aligned aligned = align_points(su, sv);
+        const auto straight = [&marks](double u1, double v1, double u2, double v2, int color) {
+            NgSketchCurve mark;
+            mark.kind = NgSketchCurve::Kind::Line;
+            mark.a[0] = u1;
+            mark.a[1] = v1;
+            mark.b[0] = u2;
+            mark.b[1] = v2;
+            mark.color = color;
+            marks.push_back(mark);
+        };
+        if (on_x && on_y) {
+            ring(0, 0, 5.0 * px);
+        } else if (on_x) {
+            straight(su - 80 * px, 0, su + 80 * px, 0, SketchHover);
+        } else if (on_y) {
+            straight(0, sv - 80 * px, 0, sv + 80 * px, SketchHover);
+        }
+        for (const QString &id : {aligned.u, aligned.v}) {
+            if (const Point *reference = point_by_id(id)) {
+                straight(reference->u, reference->v, su, sv, SketchConstruction);
+                ++guides_;
+            }
+        }
+    }
+    if (marks.empty()) {
+        clear_hover();
+        return;
+    }
+    hover_ = marks;
+    hover_key_ = QStringLiteral("snap");
+    draw_selection();
+}
+
+void NgSketcher::anchor_on_axes() {
+    // A point clicked on an axis is held there by a Coincidence, one clicked above or level with another point by a
+    // vertical or horizontal constraint. The points are looked up first: they stand where they were clicked only
+    // until a constraint moves them. What the sketch already holds is refused by the kernel and says nothing.
+    const auto point_at = [this](const QPointF &at, const QString &not_this) {
+        for (const Point &point : points_) {
+            if (!point.axis && point.id != origin_id_ && point.id != not_this && std::hypot(point.u - at.x(), point.v - at.y()) <= 1e-7) {
+                return point.id;
+            }
+        }
+        return QString();
+    };
+    std::vector<std::pair<QString, bool>> on_axis;   // point, horizontal axis
+    for (const QPointF &at : axis_clicks_) {
+        if (const QString id = point_at(at, QString()); !id.isEmpty()) {
+            on_axis.emplace_back(id, std::abs(at.y()) <= 1e-9);
+        }
+    }
+    struct Level {
+        QString type, a, b;
+    };
+    std::vector<Level> levels;
+    for (const AlignedClick &click : aligned_clicks_) {
+        if (const QString id = point_at(click.at, click.reference); !id.isEmpty()) {
+            levels.push_back({click.vertical ? QStringLiteral("vertical_points") : QStringLiteral("horizontal_points"), click.reference, id});
+        }
+    }
+    QJsonArray held;
+    for (const QPointF &at : outside_clicks_) {
+        if (const QString id = point_at(at, QString()); !id.isEmpty()) {
+            held.append(id);
+        }
+    }
+    axis_clicks_.clear();
+    aligned_clicks_.clear();
+    outside_clicks_.clear();
+    bool added = false;
+    if (!held.isEmpty()) {
+        added = run(json({{QStringLiteral("cmd"), QStringLiteral("sketch.set_fixed")}, {QStringLiteral("sketch"), uid_},
+                          {QStringLiteral("entities"), held}, {QStringLiteral("fixed"), true}}));
+    }
+    for (const auto &[id, horizontal] : on_axis) {
+        const QString axis = ensure_axis(horizontal);
+        if (axis.isEmpty()) {
+            continue;
+        }
+        try {
+            document_.command(json({{QStringLiteral("cmd"), QStringLiteral("sketch.add_constraint")},
+                                    {QStringLiteral("sketch"), uid_},
+                                    {QStringLiteral("constraint"), QJsonObject{{QStringLiteral("type"), QStringLiteral("coincident")},
+                                                                               {QStringLiteral("point"), id},
+                                                                               {QStringLiteral("entity"), axis}}}}).toStdString());
+            added = true;
+        } catch (const KernelError &) {
+        }
+    }
+    for (const Level &level : levels) {
+        constrain_points(level.type, level.a, level.b);
+        added = true;
+    }
+    if (added) {
+        reload();
+    }
+}
+
 void NgSketcher::anchor_at_origin() {
     // What was started on the origin is held there by a Coincidence of its own (it can be picked and deleted), not by
     // sharing the origin's point.
+    anchor_on_axes();
     if (origin_id_.isEmpty()) {
         return;
     }
@@ -3950,32 +4502,34 @@ void NgSketcher::update_hover(double u, double v) {
     std::vector<NgSketchCurve> lit;
     QString key;
     const double near = reach();
-    if (const Point *point = point_near(u, v)) {
+    // Mirror and Symmetry take only a line or an axis: nothing else lights up.
+    const bool mirror = tool_ == Tool::Mirror || tool_ == Tool::Symmetry;
+    if (const Point *point = mirror ? nullptr : point_near(u, v)) {
         key = QStringLiteral("p:") + point->id;
         NgSketchCurve ring;
         ring.kind = NgSketchCurve::Kind::Circle;
         ring.a[0] = point->u;
         ring.a[1] = point->v;
-        ring.radius = 5.0 * viewer_.sketch_scale();
+        ring.radius = 5.0 * surface_.sketch_scale();
         ring.color = SketchHover;
         lit.push_back(ring);
-    } else if (std::hypot(u, v) <= near || (std::abs(v) <= near && u > 0 && u <= 70 * viewer_.sketch_scale()) || (std::abs(u) <= near && v > 0 && v <= 70 * viewer_.sketch_scale())) {
+    } else if ((!mirror && std::hypot(u, v) <= near) || (std::abs(v) <= near && u > 0 && u <= 70 * surface_.sketch_scale()) || (std::abs(u) <= near && v > 0 && v <= 70 * surface_.sketch_scale())) {
         NgSketchCurve mark;
         mark.color = SketchHover;
-        if (std::hypot(u, v) <= near) {
+        if (!mirror && std::hypot(u, v) <= near) {
             key = QStringLiteral("origin");
             mark.kind = NgSketchCurve::Kind::Circle;
-            mark.radius = 5.0 * viewer_.sketch_scale();
+            mark.radius = 5.0 * surface_.sketch_scale();
         } else {
             const bool horizontal = std::abs(v) <= near;
             key = horizontal ? QStringLiteral("axis:x") : QStringLiteral("axis:y");
-            const double length = 60.0 * viewer_.sketch_scale();
+            const double length = 60.0 * surface_.sketch_scale();
             mark.kind = NgSketchCurve::Kind::Line;
             mark.b[0] = horizontal ? length : 0.0;
             mark.b[1] = horizontal ? 0.0 : length;
         }
         lit.push_back(mark);
-    } else if (const Curve *curve = curve_near(u, v)) {
+    } else if (const Curve *curve = curve_near(u, v); curve != nullptr && (!mirror || curve->kind == NgSketchCurve::Kind::Line)) {
         key = QStringLiteral("c:") + curve->id;
         NgSketchCurve drawn;
         drawn.kind = curve->kind;
@@ -3989,7 +4543,7 @@ void NgSketcher::update_hover(double u, double v) {
         drawn.poly = curve->poly;
         drawn.color = SketchHover;
         lit.push_back(drawn);
-    } else if (external_ok() && !dim_symmetry_ && body_vertex_near(u, v) != nullptr) {
+    } else if (!mirror && external_ok() && !dim_symmetry_ && body_vertex_near(u, v) != nullptr) {
         // A corner of a body in the sketch plane (three faces meeting) lights up like the origin does.
         const BodyVertex *vertex = body_vertex_near(u, v);
         key = QStringLiteral("v:") + vertex->name;
@@ -3997,7 +4551,7 @@ void NgSketcher::update_hover(double u, double v) {
         ring.kind = NgSketchCurve::Kind::Circle;
         ring.a[0] = vertex->u;
         ring.a[1] = vertex->v;
-        ring.radius = 5.0 * viewer_.sketch_scale();
+        ring.radius = 5.0 * surface_.sketch_scale();
         ring.color = SketchHover;
         lit.push_back(ring);
     } else if (external_ok() && !dim_symmetry_) {
@@ -4239,6 +4793,7 @@ int NgSketcher::draw_multi(double u, double v, const QJsonValue &first_value, co
         flag();
         break;
     case Tool::Spline:
+    case Tool::SplineControl:
         if (std::hypot(u - spline_pts_.back().x(), v - spline_pts_.back().y()) >= kTiny) {
             spline_pts_.push_back(QPointF(u, v));
         }
@@ -4368,6 +4923,7 @@ int NgSketcher::draw_multi(double u, double v, const QJsonValue &first_value, co
 void NgSketcher::finish_spline() {
     const QVector<QPointF> points = spline_pts_;
     const QStringList ids = spline_ids_;
+    const bool by_control = tool_ == Tool::SplineControl;
     cancel_in_flight();
     if (points.size() < 2 || !active_) {
         draw_selection();
@@ -4384,6 +4940,9 @@ void NgSketcher::finish_spline() {
     }
     QJsonObject command{{QStringLiteral("cmd"), QStringLiteral("sketch.spline")}, {QStringLiteral("sketch"), uid_},
                         {QStringLiteral("points"), list}};
+    if (by_control) {
+        command.insert(QStringLiteral("degree"), static_cast<int>(std::min<qsizetype>(3, points.size() - 1)));
+    }
     if (construction_) {
         command.insert(QStringLiteral("construction"), true);
     }
@@ -4405,7 +4964,7 @@ void NgSketcher::rename_dimension(const QString &dimension_id) {
         }
         const QString old_name = dim.name;
         bool ok = false;
-        const QString name = QInputDialog::getText(&viewer_, QCoreApplication::translate("cadcat", "Rename dimension"),
+        const QString name = QInputDialog::getText(surface_.widget(), QCoreApplication::translate("cadcat", "Rename dimension"),
                                                    QCoreApplication::translate("cadcat", "Name (other values can use it):"), QLineEdit::Normal, old_name, &ok)
                                  .trimmed();
         if (!ok || name.isEmpty() || name == old_name) {
@@ -4430,7 +4989,7 @@ void NgSketcher::edit_dimension_expression(const QString &dimension_id) {
             continue;
         }
         bool ok = false;
-        const QString text = QInputDialog::getText(&viewer_, QCoreApplication::translate("cadcat", "Dimension value"),
+        const QString text = QInputDialog::getText(surface_.widget(), QCoreApplication::translate("cadcat", "Dimension value"),
                                                    QCoreApplication::translate("cadcat", "A value or an expression (d1 * 2, another dimension's name):"),
                                                    QLineEdit::Normal, dim.expression, &ok)
                                  .trimmed();
@@ -4528,8 +5087,23 @@ void NgSketcher::detach_dimension(const QString &dimension_id) {
     emit changed();
 }
 
+namespace {
+
+// What Ctrl+C took last, for a paste into another sketch (a drawing's sheet into a part's sketch).
+struct SharedCopy {
+    QJsonObject fragment;
+    QString source;
+};
+SharedCopy shared_copy;
+
+}   // namespace
+
+QString NgSketcher::copy_key() const {
+    return QString::number(reinterpret_cast<quintptr>(this)) + QLatin1Char('/') + QString::number(instance_) + QLatin1Char('/') + uid_;
+}
+
 void NgSketcher::copy_selection() {
-    if (!active_ || selection_.empty()) {
+    if (!active_ || (selection_.empty() && text_selected_.isEmpty() && window_texts_.isEmpty())) {
         emit status(QCoreApplication::translate("cadcat", "Copy: pick the elements with Select first"));
         return;
     }
@@ -4537,11 +5111,67 @@ void NgSketcher::copy_selection() {
     for (const Pick &pick : selection_) {
         clipboard_.append(pick.id);
     }
+    // The picked text, and the texts a window took with the rest.
+    if (!text_selected_.isEmpty()) {
+        clipboard_.append(text_selected_);
+    }
+    for (const QString &id : window_texts_) {
+        if (!clipboard_.contains(id)) {
+            clipboard_.append(id);
+        }
+    }
     paste_count_ = 0;
+    static int copies = 0;
+    instance_ = ++copies;   // (a sketcher made later never passes for this one)
+    shared_copy = SharedCopy();
+    try {
+        const QJsonObject answer = QJsonDocument::fromJson(QByteArray::fromStdString(document_.query(
+            json({{QStringLiteral("query"), QStringLiteral("sketch_fragment")}, {QStringLiteral("sketch"), uid_},
+                  {QStringLiteral("items"), QJsonArray::fromStringList(clipboard_)}}).toStdString()))).object();
+        shared_copy = {answer.value(QStringLiteral("fragment")).toObject(), copy_key()};
+    } catch (const std::exception &e) {
+        emit status(QString::fromUtf8(e.what()));
+    }
     emit status(QCoreApplication::translate("cadcat", "%1 element(s) copied").arg(clipboard_.size()));
 }
 
+void NgSketcher::paste_at_mouse() {
+    double u = 0, v = 0;
+    if (surface_.mouse_at(u, v)) {   // (else where it was last seen)
+        has_cursor_ = true;
+        cursor_[0] = u;
+        cursor_[1] = v;
+    }
+    paste_selection();
+}
+
+bool NgSketcher::something_copied() {
+    return !shared_copy.fragment.isEmpty();
+}
+
+bool NgSketcher::can_paste() const {
+    return !shared_copy.fragment.isEmpty() || !clipboard_.isEmpty();
+}
+
 void NgSketcher::paste_selection() {
+    // Copied elsewhere: the elements come with their shape and constraints, at the mouse.
+    if (active_ && !shared_copy.fragment.isEmpty() && (shared_copy.source != copy_key() || has_cursor_)) {
+        QJsonObject result;
+        if (!run(json({{QStringLiteral("cmd"), QStringLiteral("sketch.paste")}, {QStringLiteral("sketch"), uid_},
+                       {QStringLiteral("fragment"), shared_copy.fragment},
+                       {QStringLiteral("at"), pair(has_cursor_ ? cursor_[0] : 0.0, has_cursor_ ? cursor_[1] : 0.0)}}), &result)) {
+            return;
+        }
+        QStringList made;
+        for (const QJsonValue &value : result.value(QStringLiteral("made")).toArray()) {
+            made.append(value.toString());
+        }
+        reload();
+        emit changed();
+        select_items(made);
+        emit status(QCoreApplication::translate("cadcat", "Pasted"));
+        return;
+    }
     if (!active_ || clipboard_.isEmpty()) {
         emit status(QCoreApplication::translate("cadcat", "Paste: nothing copied (pick elements, then Ctrl+C)"));
         return;
@@ -4557,7 +5187,7 @@ void NgSketcher::paste_selection() {
         return;
     }
     ++paste_count_;
-    const double step = 20 * viewer_.sketch_scale() * paste_count_;
+    const double step = 20 * surface_.sketch_scale() * paste_count_;
     QJsonObject result;
     if (!run(json({{QStringLiteral("cmd"), QStringLiteral("sketch.move")}, {QStringLiteral("sketch"), uid_},
                    {QStringLiteral("entities"), entities}, {QStringLiteral("by"), pair(step, -step)},
@@ -4648,7 +5278,7 @@ void NgSketcher::translate_selection() {
 
 void NgSketcher::open_translate_dialog(const Pattern *edit) {
     translate_editing_ = edit != nullptr ? edit->id : QString();
-    translate_dialog_ = new QDialog(&viewer_, Qt::Tool);
+    translate_dialog_ = new QDialog(surface_.widget(), Qt::Tool);
     translate_dialog_->setWindowTitle(edit != nullptr ? QCoreApplication::translate("cadcat", "Pattern Definition") : QCoreApplication::translate("cadcat", "Translation Definition"));
     auto *layout = new QVBoxLayout(translate_dialog_);
 
@@ -4840,7 +5470,8 @@ void NgSketcher::translate_update() {
             preview.push_back(moved);
         }
     }
-    show(preview);
+    command_preview_ = preview;
+    show();
 }
 
 void NgSketcher::translate_pick_click(double u, double v) {
@@ -4860,7 +5491,7 @@ void NgSketcher::translate_pick_click(double u, double v) {
         }
     } else if (translate_pick_kind_ == 2) {
         const DimHit *best = nullptr;
-        double best_distance = 30 * viewer_.sketch_scale();
+        double best_distance = 30 * surface_.sketch_scale();
         for (const DimHit &hit : dim_hits_) {
             const double distance = std::hypot(hit.u - u, hit.v - v);
             if (!hit.sign && distance <= best_distance) {
@@ -5021,6 +5652,7 @@ void NgSketcher::translate_apply() {
 }
 
 void NgSketcher::translate_close() {
+    command_preview_.clear();
     translating_ = false;
     translate_editing_.clear();
     translate_pick_kind_ = 0;
@@ -5046,7 +5678,7 @@ void NgSketcher::rotate_selection() {
 void NgSketcher::open_rotate_dialog(const Pattern *edit) {
     rotate_editing_ = edit != nullptr ? edit->id : QString();
     rotate_center_id_.clear();
-    rotate_dialog_ = new QDialog(&viewer_, Qt::Tool);
+    rotate_dialog_ = new QDialog(surface_.widget(), Qt::Tool);
     rotate_dialog_->setWindowTitle(edit != nullptr ? QCoreApplication::translate("cadcat", "Pattern Definition") : QCoreApplication::translate("cadcat", "Rotation Definition"));
     auto *layout = new QVBoxLayout(rotate_dialog_);
     auto *mode_box = new QGroupBox(QCoreApplication::translate("cadcat", "Duplicate"), rotate_dialog_);
@@ -5182,7 +5814,8 @@ void NgSketcher::rotate_update() {
             }
         }
     }
-    show(preview);
+    command_preview_ = preview;
+    show();
 }
 
 void NgSketcher::rotate_pick_click(double u, double v) {
@@ -5296,6 +5929,7 @@ void NgSketcher::rotate_apply() {
 }
 
 void NgSketcher::rotate_close() {
+    command_preview_.clear();
     rotating_ = false;
     rotate_editing_.clear();
     if (rotate_dialog_ != nullptr) {
@@ -5319,7 +5953,7 @@ void NgSketcher::scale_selection() {
 void NgSketcher::open_connect_dialog(const ConnectRow *edit) {
     connect_editing_ = edit != nullptr ? edit->spline : QString();
     connect_next_ = 0;
-    connect_dialog_ = new QDialog(&viewer_, Qt::Tool);
+    connect_dialog_ = new QDialog(surface_.widget(), Qt::Tool);
     connect_dialog_->setWindowTitle(QCoreApplication::translate("cadcat", "Connect Curve Definition"));
     auto *layout = new QVBoxLayout(connect_dialog_);
     for (int e = 0; e < 2; ++e) {
@@ -5494,7 +6128,7 @@ void NgSketcher::open_offset_dialog(const OffsetRow *edit) {
     offset_editing_ = edit != nullptr ? edit->id : QString();
     offset_name_ = edit != nullptr ? edit->name : QString();
     offset_value0_ = edit != nullptr ? edit->value : 0.0;
-    offset_dialog_ = new QDialog(&viewer_, Qt::Tool);
+    offset_dialog_ = new QDialog(surface_.widget(), Qt::Tool);
     offset_dialog_->setWindowTitle(QCoreApplication::translate("cadcat", "Offset Definition"));
     auto *layout = new QVBoxLayout(offset_dialog_);
     auto *copies_box = new QGroupBox(QCoreApplication::translate("cadcat", "Instances"), offset_dialog_);
@@ -5691,7 +6325,7 @@ bool NgSketcher::gravity_center(double &u, double &v) const {
 
 void NgSketcher::open_scale_dialog() {
     scale_center_id_.clear();
-    scale_dialog_ = new QDialog(&viewer_, Qt::Tool);
+    scale_dialog_ = new QDialog(surface_.widget(), Qt::Tool);
     scale_dialog_->setWindowTitle(QCoreApplication::translate("cadcat", "Scale Definition"));
     auto *layout = new QVBoxLayout(scale_dialog_);
     auto *mode_box = new QGroupBox(QCoreApplication::translate("cadcat", "Duplicate"), scale_dialog_);
@@ -5790,7 +6424,8 @@ void NgSketcher::scale_update() {
         moved.color = SketchHover;
         preview.push_back(moved);
     }
-    show(preview);
+    command_preview_ = preview;
+    show();
 }
 
 void NgSketcher::scale_pick_click(double u, double v) {
@@ -5853,6 +6488,7 @@ void NgSketcher::scale_apply() {
 }
 
 void NgSketcher::scale_close() {
+    command_preview_.clear();
     scaling_ = false;
     if (scale_dialog_ != nullptr) {
         scale_dialog_->hide();
@@ -5967,9 +6603,22 @@ void NgSketcher::continue_chain(ChainArc kind) {
 }
 
 void NgSketcher::on_move(double u, double v) {
+    has_cursor_ = true;
+    cursor_[0] = u;
+    cursor_[1] = v;
     if (active_ && (tool_ == Tool::Select || tool_ == Tool::Dimension || tool_ == Tool::Fillet || tool_ == Tool::Trim
-                    || tool_ == Tool::Erase || tool_ == Tool::Break)) {
+                    || tool_ == Tool::Erase || tool_ == Tool::Break || tool_ == Tool::Mirror
+                    || tool_ == Tool::Symmetry || more_pick_tool())) {
         update_hover(u, v);
+    } else if (active_ && tool_ == Tool::ProjectEdge) {
+        hover_ = surface_.outside_edge(u, v, reach());   // the edge a click would take
+        for (NgSketchCurve &curve : hover_) {
+            curve.color = SketchHover;
+        }
+        hover_key_ = QStringLiteral("edge");
+        draw_selection();
+    } else if (active_ && draws_points()) {
+        hint_snaps(u, v);
     } else {
         clear_hover();
     }
@@ -5988,9 +6637,24 @@ void NgSketcher::on_move(double u, double v) {
     if (const Point *snap = point_near(u, v)) {
         u = snap->u;   // the preview goes to the point the click would take
         v = snap->v;
+    } else if (draws_points()) {
+        snap_to_axes(u, v);
+        align_points(u, v);
+    }
+    std::vector<NgSketchCurve> shape;
+    if (shape_preview(u, v, shape)) {
+        show(shape);
+        return;
+    }
+    if (more_draw_tool()) {
+        more_preview(u, v);
+        return;
+    }
+    if (more_pick_tool()) {
+        return;
     }
     std::vector<NgSketchCurve> preview;
-    if (tool_ == Tool::Spline) {
+    if (spline_tool(tool_)) {
         for (int i = 0; i + 1 < spline_pts_.size(); ++i) {
             preview.push_back(line(spline_pts_[i].x(), spline_pts_[i].y(), spline_pts_[i + 1].x(), spline_pts_[i + 1].y()));
         }
@@ -6072,7 +6736,12 @@ void NgSketcher::on_move(double u, double v) {
 
 bool NgSketcher::anchor_point(const QString &point_id, double u, double v) {
     // A point let go on the origin is held there; on an axis, it is held on that axis.
-    const QString anchor = anchor_near(u, v);
+    QString anchor = anchor_near(u, v);
+    if (anchor.isEmpty() && std::abs(v) <= reach()) {
+        anchor = QStringLiteral("axis:x");   // the whole axis, not only the drawn arrow
+    } else if (anchor.isEmpty() && std::abs(u) <= reach()) {
+        anchor = QStringLiteral("axis:y");
+    }
     if (anchor.isEmpty() || anchor == point_id) {
         return false;
     }
@@ -6101,7 +6770,7 @@ void NgSketcher::on_drag_begin(double u, double v) {
     drag_last_[0] = u;
     drag_last_[1] = v;
     // A dimension's value first, then a point, then a curve (which takes the whole sketch with it).
-    const double reach_here = 20 * viewer_.sketch_scale();
+    const double reach_here = 20 * surface_.sketch_scale();
     const DimHit *best = nullptr;
     double best_distance = reach_here;
     for (const DimHit &hit : dim_hits_) {
@@ -6123,8 +6792,12 @@ void NgSketcher::on_drag_begin(double u, double v) {
         }
         drag_kind_ = DragKind::Point;
         drag_id_ = point->id;
-    } else if (curve_near(u, v) != nullptr) {
+    } else if (const Curve *grabbed = curve_near(u, v)) {
         drag_kind_ = DragKind::Sketch;
+        drag_id_ = grabbed->id;
+    } else if (const QString text = text_at(u, v); !text.isEmpty()) {
+        drag_kind_ = DragKind::Text;
+        drag_id_ = text;
     } else {
         drag_kind_ = DragKind::Window;
         drag_start_[0] = u;
@@ -6241,7 +6914,7 @@ NgSketcher::PendingDim NgSketcher::point_pending(double mu, double mv) const {
     if (a == nullptr) {
         return result;
     }
-    const double px = viewer_.sketch_scale();
+    const double px = surface_.sketch_scale();
     Dim &dim = result.dim;
     dim.id = QStringLiteral("pending");
     dim.driven = dim_reference_;
@@ -6326,7 +6999,7 @@ NgSketcher::PendingDim NgSketcher::pending_for(double mu, double mv) const {
     if (a == nullptr) {
         return result;
     }
-    const double px = viewer_.sketch_scale();
+    const double px = surface_.sketch_scale();
     Dim &dim = result.dim;
     dim.id = QStringLiteral("pending");
     dim.driven = dim_reference_;
@@ -6502,16 +7175,27 @@ void NgSketcher::on_drag_to(double u, double v) {
         drag_depth_ = undo_depth();   // the first step of this drag
     }
     QJsonObject command{{QStringLiteral("cmd"), QStringLiteral("sketch.drag")}, {QStringLiteral("sketch"), uid_}};
-    if (drag_kind_ == DragKind::Point) {
+    if (drag_kind_ == DragKind::Text) {
+        command.insert(QStringLiteral("cmd"), QStringLiteral("sketch.move"));
+        command.insert(QStringLiteral("texts"), QJsonArray{drag_id_});
+        command.insert(QStringLiteral("by"), QJsonArray{du, dv});
+        text_selected_ = drag_id_;
+    } else if (drag_kind_ == DragKind::Point) {
         command.insert(QStringLiteral("entity"), drag_id_);
         command.insert(QStringLiteral("to"), QJsonArray{u, v});
     } else {
         // All of the sketch's own curves together: with only the constraints that give it its shape, it moves whole;
         // what is anchored or fixed holds back, as far as the constraints say.
         QJsonArray entities;
-        for (const Curve &curve : curves_) {
-            if (!curve.axis) {
-                entities.append(curve.id);
+        // On a drawing sheet, which holds many unrelated shapes, grabbing one of the picked moves just the picked.
+        const QStringList picked = surface_.draws_curves() ? selected_curves() : QStringList();
+        if (picked.contains(drag_id_)) {
+            entities = QJsonArray::fromStringList(picked);
+        } else {
+            for (const Curve &curve : curves_) {
+                if (!curve.axis) {
+                    entities.append(curve.id);
+                }
             }
         }
         if (entities.isEmpty()) {
@@ -6525,6 +7209,9 @@ void NgSketcher::on_drag_to(double u, double v) {
     if (run(json(command))) {
         drag_moved_ = true;
         reload();
+        if (surface_.draws_curves()) {
+            emit changed();   // the sheet prints the curves: it follows the mouse
+        }
     } else {
         drag_kind_ = DragKind::None;
     }
@@ -6536,7 +7223,27 @@ void NgSketcher::on_drag_end(double u, double v) {
     if (kind == DragKind::Window) {
         // What lies in the window joins the picks (as clicks add to them).
         const std::vector<Pick> hits = picks_in_window(drag_start_[0], drag_start_[1], u, v);
+        const double lo_u = std::min(drag_start_[0], u), hi_u = std::max(drag_start_[0], u);
+        const double lo_v = std::min(drag_start_[1], v), hi_v = std::max(drag_start_[1], v);
+        window_texts_.clear();
+        for (const auto &[id, poly] : text_shapes_) {
+            const bool inside = std::all_of(poly.begin(), poly.end(), [&](const std::array<double, 2> &p) {
+                return p[0] >= lo_u && p[0] <= hi_u && p[1] >= lo_v && p[1] <= hi_v;
+            });
+            const QString text = id;
+            // (a text has one outline per letter: it is taken only when all of them lie in the window)
+            if (inside && std::all_of(text_shapes_.begin(), text_shapes_.end(), [&](const auto &other) {
+                    return other.first != text || std::all_of(other.second.begin(), other.second.end(), [&](const std::array<double, 2> &p) {
+                               return p[0] >= lo_u && p[0] <= hi_u && p[1] >= lo_v && p[1] <= hi_v;
+                           });
+                }) && !window_texts_.contains(text)) {
+                window_texts_.append(text);
+            }
+        }
         clear_window();
+        if (!window_texts_.isEmpty()) {
+            reload();   // the texts taken are drawn lit
+        }
         related_.clear();
         selected_constraints_.clear();
         for (const Pick &hit : hits) {
@@ -6566,7 +7273,8 @@ void NgSketcher::on_drag_end(double u, double v) {
         reload();
     }
     if (drag_depth_ >= 0) {
-        merge_undo_since(drag_depth_, kind == DragKind::Point ? QStringLiteral("Move point") : QStringLiteral("Move sketch"));
+        merge_undo_since(drag_depth_, kind == DragKind::Point ? QStringLiteral("Move point")
+                                      : kind == DragKind::Text ? QStringLiteral("Move text") : QStringLiteral("Move sketch"));
         drag_depth_ = -1;
     }
     if (kind != DragKind::Dimension) {
@@ -6579,16 +7287,23 @@ void NgSketcher::on_double_click(double u, double v) {
     if (!active_) {
         return;
     }
-    if (tool_ == Tool::Spline && spline_pts_.size() >= 2) {
+    if (spline_tool(tool_) && spline_pts_.size() >= 2) {
         finish_spline();   // a double click ends the spline
         return;
     }
+    // The first click of the two has drawn the last line; the chain ends there. (A chain with no line yet goes on.)
+    if (tool_ == Tool::Line && clicks_ > 0 && !chain_start_id_.isEmpty()) {
+        cancel_in_flight();
+        clear_picks();
+        draw_selection();
+        return;
+    }
     for (const DimHit &hit : dim_hits_) {
-        if (hit.sign && std::hypot(hit.u - u, hit.v - v) <= 14 * viewer_.sketch_scale() && edit_pattern(hit.id)) {
+        if (hit.sign && std::hypot(hit.u - u, hit.v - v) <= 14 * surface_.sketch_scale() && edit_pattern(hit.id)) {
             return;   // the sign of a pattern: its definition opens again
         }
     }
-    const double reach_here = 30 * viewer_.sketch_scale();
+    const double reach_here = 30 * surface_.sketch_scale();
     const DimHit *best = nullptr;
     double best_distance = reach_here;
     for (const DimHit &hit : dim_hits_) {
@@ -6613,7 +7328,10 @@ void NgSketcher::on_double_click(double u, double v) {
             return;   // as in classic CAD
         }
     }
-    double value = best->value;
+    change_dimension_value(id, best->value, best->is_signed);
+}
+
+void NgSketcher::change_dimension_value(const QString &id, double value, bool is_signed) {
     bool is_angle = false;
     for (const Dim &dim : dims_) {
         is_angle = is_angle || (dim.id == id && dim.type == QLatin1String("angle"));
@@ -6621,7 +7339,7 @@ void NgSketcher::on_double_click(double u, double v) {
     if (is_angle) {
         value = value * 180.0 / 3.14159265358979323846;
     }
-    if (!ask_value(is_angle ? QCoreApplication::translate("cadcat", "Angle (degrees)") : QCoreApplication::translate("cadcat", "Dimension value (mm)"), value, best->is_signed)) {
+    if (!ask_value(is_angle ? QCoreApplication::translate("cadcat", "Angle (degrees)") : QCoreApplication::translate("cadcat", "Dimension value (mm)"), value, is_signed)) {
         return;
     }
     if (is_angle) {
@@ -6652,7 +7370,7 @@ void NgSketcher::on_double_click(double u, double v) {
             return;
         }
     }
-    if (best->is_signed && value < 0) {
+    if (is_signed && value < 0) {
         value = -value;   // a point from a line: the value is the size, the side is where the point lies
     }
     if (value <= kTiny) {
@@ -6670,7 +7388,7 @@ void NgSketcher::on_double_click(double u, double v) {
 void NgSketcher::on_escape() {
     // The classic Esc ends the running command and nothing more: what is in flight is taken back, a drawing tool gives
     // way to Select, and the picks of Select are let go. The sketch is left by Exit (the sketch tool bar).
-    if (tool_ == Tool::Spline && spline_pts_.size() >= 2) {
+    if (spline_tool(tool_) && spline_pts_.size() >= 2) {
         finish_spline();   // Esc ends a spline that has its points
         return;
     }
@@ -6686,7 +7404,7 @@ void NgSketcher::on_escape() {
         emit status(QCoreApplication::translate("cadcat", "click to draw, Esc ends the line, Esc again leaves"));
         return;
     }
-    if (clicks_ > 0 || !dim_first_.isEmpty() || !fillet_first_.isEmpty() || !dim_lines_.isEmpty() || translating_ || rotating_ || scaling_ || offsetting_ || connecting_) {
+    if (clicks_ > 0 || !more_first_.isEmpty() || !dim_first_.isEmpty() || !fillet_first_.isEmpty() || !dim_lines_.isEmpty() || translating_ || rotating_ || scaling_ || offsetting_ || connecting_) {
         cancel_in_flight();
         clear_picks();
         draw_selection();
@@ -6708,7 +7426,7 @@ void NgSketcher::on_context(double u, double v, const QPoint &global) {
     if (!active_) {
         return;
     }
-    if (tool_ == Tool::Spline && spline_pts_.size() >= 2) {
+    if (spline_tool(tool_) && spline_pts_.size() >= 2) {
         finish_spline();
         return;
     }
@@ -6716,7 +7434,7 @@ void NgSketcher::on_context(double u, double v, const QPoint &global) {
         // The classic menu of a dimension in the making.
         QTimer::singleShot(0, this, [this, global] {
             const bool two = dim_lines_.size() == 2;
-            QMenu menu(&viewer_);
+            QMenu menu(surface_.widget());
             QAction *reference = menu.addAction(QCoreApplication::translate("cadcat", "Reference"));
             reference->setCheckable(true);
             reference->setChecked(dim_reference_);
@@ -6854,7 +7572,7 @@ void NgSketcher::on_context(double u, double v, const QPoint &global) {
         return;
     }
     for (const DimHit &hit : dim_hits_) {
-        if (!hit.sign || std::hypot(hit.u - u, hit.v - v) > 14 * viewer_.sketch_scale()) {
+        if (!hit.sign || std::hypot(hit.u - u, hit.v - v) > 14 * surface_.sketch_scale()) {
             continue;
         }
         const QString pattern_id = hit.id;
@@ -6866,7 +7584,7 @@ void NgSketcher::on_context(double u, double v, const QPoint &global) {
             continue;
         }
         QTimer::singleShot(0, this, [this, pattern_id, global] {
-            QMenu menu(&viewer_);
+            QMenu menu(surface_.widget());
             QAction *edit = menu.addAction(QCoreApplication::translate("cadcat", "Edit pattern..."));
             QAction *free_copies = menu.addAction(QCoreApplication::translate("cadcat", "Make the copies independent"));
             QAction *chosen = menu.exec(global);
@@ -6886,7 +7604,7 @@ void NgSketcher::on_context(double u, double v, const QPoint &global) {
     if (tool_ == Tool::Select || tool_ == Tool::Dimension) {
         // A right click on the value of a dimension: its name and its value or expression.
         const DimHit *best = nullptr;
-        double best_distance = 30 * viewer_.sketch_scale();
+        double best_distance = 30 * surface_.sketch_scale();
         for (const DimHit &hit : dim_hits_) {
             const double distance = std::hypot(hit.u - u, hit.v - v);
             if (!hit.sign && distance <= best_distance) {
@@ -6898,7 +7616,7 @@ void NgSketcher::on_context(double u, double v, const QPoint &global) {
             const QString id = best->id;
             // Opened after the button is let go, or the release would take the first entry at once.
             QTimer::singleShot(0, this, [this, id, global] {
-                QMenu menu(&viewer_);
+                QMenu menu(surface_.widget());
                 QAction *rename = menu.addAction(QCoreApplication::translate("cadcat", "Rename..."));
                 QAction *expression = menu.addAction(QCoreApplication::translate("cadcat", "Value or expression..."));
                 bool locked = false;
@@ -6945,6 +7663,36 @@ void NgSketcher::on_context(double u, double v, const QPoint &global) {
             return;
         }
         emit status(QCoreApplication::translate("cadcat", "no dimension near (%1 values known)").arg(dim_hits_.size()));
+    }
+    // What is pasted from this menu lands where it was opened.
+    has_cursor_ = true;
+    cursor_[0] = u;
+    cursor_[1] = v;
+    if (tool_ == Tool::Select) {
+        const Point *under_point = point_near(u, v);
+        const Curve *under_curve = under_point == nullptr ? curve_near(u, v) : nullptr;
+        // Over a drawing sheet, and on an empty place of a part's sketch: Copy, Paste, Show, Delete. An element not yet
+        // picked is picked first; one of the picked stands for them all.
+        if (surface_.draws_curves() || (under_point == nullptr && under_curve == nullptr)) {
+            const QString under = under_point != nullptr ? under_point->id : under_curve != nullptr ? under_curve->id : QString();
+            if (const QString text = under.isEmpty() ? text_at(u, v) : QString(); !text.isEmpty() && !text_picked(text)) {
+                clear_picks();
+                text_selected_ = text;
+                reload();
+                draw_selection();
+            }
+            bool picked = under.isEmpty();
+            for (const Pick &pick : selection_) {
+                picked = picked || pick.id == under;
+            }
+            if (!picked) {
+                selection_.clear();
+                selection_.push_back({under, under_point != nullptr});
+                draw_selection();
+            }
+            clipboard_menu(global);
+            return;
+        }
     }
     if (drawing_tool() && (clicks_ > 0 || (point_near(u, v) == nullptr && curve_near(u, v) == nullptr))) {
         emit chain_menu_requested(global);   // how to draw on: arcs for a line in flight, the Construction switch
@@ -7040,6 +7788,14 @@ void NgSketcher::delete_selection() {
     } else {
         for (const Pick &pick : selection_) {
             items.append(pick.id);
+        }
+        if (!text_selected_.isEmpty()) {
+            items.append(text_selected_);
+        }
+        for (const QString &id : window_texts_) {
+            if (!items.contains(id)) {
+                items.append(id);
+            }
         }
     }
     if (items.isEmpty()) {

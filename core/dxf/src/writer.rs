@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! DXF writer (R12 or R2000).
+//! DXF writer (R12, or R2000 to R2018).
 
 use std::f64::consts::TAU;
 use std::fmt::Write as _;
@@ -20,6 +20,35 @@ pub enum DxfVersion {
     /// DXF R2000 (`AC1015`) with exact ellipses and splines.
     #[default]
     R2000,
+    /// The later versions, for programs that ask for them: what this writer
+    /// writes has no form newer than R2000's, so only `$ACADVER` differs.
+    R2004,
+    R2007,
+    R2010,
+    R2013,
+    R2018,
+}
+
+impl DxfVersion {
+    /// The version a command names (`r12`, `r2000`, ... `r2018`).
+    pub fn named(name: &str) -> Option<Self> {
+        [Self::R12, Self::R2000, Self::R2004, Self::R2007, Self::R2010, Self::R2013, Self::R2018]
+            .into_iter()
+            .find(|v| format!("{v:?}").eq_ignore_ascii_case(name))
+    }
+
+    /// Its `$ACADVER`.
+    fn acadver(self) -> &'static str {
+        match self {
+            Self::R12 => "AC1009",
+            Self::R2000 => "AC1015",
+            Self::R2004 => "AC1018",
+            Self::R2007 => "AC1021",
+            Self::R2010 => "AC1024",
+            Self::R2013 => "AC1027",
+            Self::R2018 => "AC1032",
+        }
+    }
 }
 
 /// Options for [`write_string`] and [`write_file`].
@@ -203,7 +232,7 @@ impl Writer {
     }
 
     fn r2000(&self) -> bool {
-        self.version == DxfVersion::R2000
+        self.version != DxfVersion::R12
     }
 
     fn document(&mut self, drawing: &Drawing) -> Result<String, Error> {
@@ -235,7 +264,7 @@ impl Writer {
 
         self.section("HEADER");
         self.pair(9, "$ACADVER");
-        self.pair(1, if self.r2000() { "AC1015" } else { "AC1009" });
+        self.pair(1, self.version.acadver());
         if self.r2000() {
             self.pair(9, "$DWGCODEPAGE");
             self.pair(3, "ANSI_1252");

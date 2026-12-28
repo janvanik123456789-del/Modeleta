@@ -9,6 +9,7 @@
 
 #include <gp_Ax1.hxx>
 
+#include "mitcad/geometry/extrude.hpp"
 #include "mitcad/geometry/profile.hpp"
 #include "mitcad/geometry/shape.hpp"
 #include "mitcad/geometry/target.hpp"
@@ -38,5 +39,10 @@ struct RevolveSpec {
 };
 
 ShapePtr revolve(const RevolveSpec& spec);
+
+// A thin revolution: the walls of a thin extrusion along the regions' loops and
+// along `chains` of sketch curves (keyed by `chain_keys`), turned as revolve().
+ShapePtr revolve_thin(const RevolveSpec& spec, const ThinWall& wall, const std::vector<Path>& chains,
+                      const std::vector<std::string>& chain_keys);
 
 } // namespace mitcad::geometry

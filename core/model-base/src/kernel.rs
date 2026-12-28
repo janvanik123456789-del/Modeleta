@@ -1273,6 +1273,17 @@ pub trait Kernel: Send {
         ))
     }
 
+    /// A thin revolution: the walls along the loops of `spec.regions` and
+    /// along `chains`, turned as [`Kernel::revolve`].
+    fn revolve_thin(
+        &self,
+        _spec: &RevolveSpec<'_, Self::Shape>,
+        _wall: ThinWall,
+        _chains: &[Vec<crate::sweeps::PathCurve>],
+    ) -> Result<Self::Shape, KernelError> {
+        Err(KernelError::Unsupported("thin revolutions"))
+    }
+
     // Boundary Fill: solids of the cells tool bodies enclose (mitcad#457;
     // `features/boundary_fill.rs`).
 

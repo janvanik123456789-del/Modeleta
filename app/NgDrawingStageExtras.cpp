@@ -936,7 +936,9 @@ void NgDrawingStage::paint_over(QPainter &painter) {
     if (sheet == nullptr) {
         return;
     }
-    paint_constraint_marks(painter, sheet);
+    if (!marks_hidden_) {
+        paint_constraint_marks(painter, sheet);
+    }
     if (tool_ == Tool::None) {
         return;
     }

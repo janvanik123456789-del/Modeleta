@@ -26,8 +26,38 @@ QJsonObject to_object(const QJsonObject &object, double offset) {
                        {QStringLiteral("offset"), offset}};
 }
 
-// One side of the extent.
-QJsonObject side_of(const NgPadLimit &limit, const QString &next_body) {
+// A number the kernel wrote: a value, or the name of a parameter, or text with a number first ("10 mm").
+double number_of(const QJsonValue &value, const QHash<QString, double> &parameters) {
+    if (value.isDouble()) {
+        return value.toDouble();
+    }
+    const QString text = value.toString();
+    if (parameters.contains(text)) {
+        return parameters.value(text);
+    }
+    return text.toDouble();
+}
+
+// The taper of a side or of the whole extent, in degrees with the settings' sign (the kernel's is the opposite:
+// there a positive one widens). The kernel writes radians, a parameter's name or "5 deg".
+double taper_of(const QJsonValue &value, const QHash<QString, double> &parameters) {
+    constexpr double kDegrees = 180.0 / 3.14159265358979323846;
+    const QString text = value.toString().trimmed();
+    if (text.endsWith(QLatin1String("deg"))) {
+        return -text.left(text.size() - 3).trimmed().toDouble();
+    }
+    return value.isUndefined() ? 0.0 : -number_of(value, parameters) * kDegrees;
+}
+
+QJsonObject tapered(QJsonObject side, double taper) {
+    if (taper != 0.0) {
+        side.insert(QStringLiteral("taper"), QStringLiteral("%1 deg").arg(-taper, 0, 'g', 12));
+    }
+    return side;
+}
+
+// One side of the extent, without its taper.
+QJsonObject shape_of(const NgPadLimit &limit, const QString &next_body) {
     switch (limit.kind) {
     case Kind::Dimension:
         return distance(limit.length);
@@ -45,16 +75,8 @@ QJsonObject side_of(const NgPadLimit &limit, const QString &next_body) {
     return distance(limit.length);
 }
 
-// A number the kernel wrote: a value, or the name of a parameter, or text with a number first ("10 mm").
-double number_of(const QJsonValue &value, const QHash<QString, double> &parameters) {
-    if (value.isDouble()) {
-        return value.toDouble();
-    }
-    const QString text = value.toString();
-    if (parameters.contains(text)) {
-        return parameters.value(text);
-    }
-    return text.toDouble();
+QJsonObject side_of(const NgPadLimit &limit, const QString &next_body) {
+    return tapered(shape_of(limit, next_body), limit.taper);
 }
 
 NgPadLimit limit_of(const QJsonObject &side, const QHash<QString, double> &parameters) {
@@ -73,23 +95,24 @@ NgPadLimit limit_of(const QJsonObject &side, const QHash<QString, double> &param
     } else {
         limit.length = number_of(side.value(QStringLiteral("distance")), parameters);
     }
+    limit.taper = taper_of(side.value(QStringLiteral("taper")), parameters);
     return limit;
 }
 
-} // namespace
-
-QJsonObject pad_extent(const NgPadSettings &settings) {
+QJsonObject extent_of(const NgPadSettings &settings) {
     const NgPadLimit &first = settings.first;
     if (settings.mirrored) {
         // Mirrored extent: the first limit on each side.
         if (first.kind == Kind::Dimension) {
-            return QJsonObject{{QStringLiteral("type"), QStringLiteral("symmetric")},
-                               {QStringLiteral("distance"), first.length},
-                               {QStringLiteral("full_length"), false}};
+            return tapered(QJsonObject{{QStringLiteral("type"), QStringLiteral("symmetric")},
+                                       {QStringLiteral("distance"), first.length},
+                                       {QStringLiteral("full_length"), false}},
+                           first.taper);
         }
         if (first.kind == Kind::UpToLast) {
-            return QJsonObject{{QStringLiteral("type"), QStringLiteral("through_all")},
-                               {QStringLiteral("both_sides"), true}};
+            return tapered(QJsonObject{{QStringLiteral("type"), QStringLiteral("through_all")},
+                                       {QStringLiteral("both_sides"), true}},
+                           first.taper);
         }
         const QJsonObject side = side_of(first, settings.next_body);
         return QJsonObject{{QStringLiteral("type"), QStringLiteral("two_sides")},
@@ -103,6 +126,12 @@ QJsonObject pad_extent(const NgPadSettings &settings) {
     return QJsonObject{{QStringLiteral("type"), QStringLiteral("two_sides")},
                        {QStringLiteral("side1"), side_of(first, settings.next_body)},
                        {QStringLiteral("side2"), side_of(settings.second, settings.next_body)}};
+}
+
+} // namespace
+
+QJsonObject pad_extent(const NgPadSettings &settings) {
+    return extent_of(settings);
 }
 
 QJsonObject pad_thin(const NgPadSettings &settings) {
@@ -242,6 +271,9 @@ NgPadSettings pad_settings_of(const QJsonObject &definition, const QHash<QString
         settings.next_body = settings.first.object.value(QStringLiteral("body")).toString();
     }
     settings.reverse = definition.value(QStringLiteral("flip")).toBool();
+    if (type != QLatin1String("two_sides")) {
+        settings.first.taper = taper_of(extent.value(QStringLiteral("taper")), parameters);
+    }
 
     const QJsonObject thin = definition.value(QStringLiteral("thin")).toObject();
     if (!thin.isEmpty()) {

@@ -1428,15 +1428,7 @@ impl<K: Kernel> ExchangeOps<K> for Document<K> {
                 )));
             }
         }
-        let version = match command.version.as_deref() {
-            None | Some("r2000") => mitcad_dxf::DxfVersion::R2000,
-            Some("r12") => mitcad_dxf::DxfVersion::R12,
-            Some(other) => {
-                return Err(ApiError(format!(
-                    "unknown DXF version “{other}” (expected r2000 or r12)"
-                )));
-            }
-        };
+        let version = dxf_file_version(command.version.as_deref())?;
         let options = mitcad_dxf::WriteOptions {
             version,
             ..mitcad_dxf::WriteOptions::default()
@@ -1488,15 +1480,7 @@ impl<K: Kernel> ExchangeOps<K> for Document<K> {
                 command.path
             )));
         }
-        let version = match command.version.as_deref() {
-            None | Some("r2000") => mitcad_dxf::DxfVersion::R2000,
-            Some("r12") => mitcad_dxf::DxfVersion::R12,
-            Some(other) => {
-                return Err(ApiError(format!(
-                    "unknown DXF version “{other}” (expected r2000 or r12)"
-                )));
-            }
-        };
+        let version = dxf_file_version(command.version.as_deref())?;
         let write = mitcad_dxf::WriteOptions {
             version,
             ..mitcad_dxf::WriteOptions::default()
@@ -1746,4 +1730,16 @@ pub(super) struct ExportBendTableCommand {
     format: Option<mitcad_model::sheet::bend_table::BendTableFormat>,
     #[serde(default)]
     reference_side: Option<mitcad_model::sheet::SheetReferenceSide>,
+}
+
+/// The DXF version a command asks for; R2000 when it names none.
+pub(super) fn dxf_file_version(name: Option<&str>) -> Result<mitcad_dxf::DxfVersion, ApiError> {
+    let Some(name) = name else {
+        return Ok(mitcad_dxf::DxfVersion::R2000);
+    };
+    mitcad_dxf::DxfVersion::named(name).ok_or_else(|| {
+        ApiError(format!(
+            "unknown DXF version “{name}” (expected r12, r2000, r2004, r2007, r2010, r2013 or r2018)"
+        ))
+    })
 }

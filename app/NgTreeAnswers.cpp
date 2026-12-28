@@ -57,7 +57,7 @@ void read_links(const QString &owner_file, QJsonObject &components, QHash<QStrin
             sub.components = ask(*other, QStringLiteral(R"({"query":"components"})")).object();
             sub.bodies = bodies_of(ask(*other, QStringLiteral(R"({"query":"bodies"})")));
             if (!other->is_product()) {
-                sub.timeline = ask(*other, QStringLiteral(R"({"query":"timeline"})")).object();
+                fill_linked_part(sub, *other, file);
             }
             linked.insert(file, sub);   // before the recursion: a file that links itself ends here
             read_links(file, sub.components, linked, depth + 1);
@@ -110,6 +110,16 @@ NgPartState read_part_state(const NgDocument &document) {
         // A file without the property opens as a part with no remembered state.
     }
     return state;
+}
+
+void fill_linked_part(NgLinkedAnswers &linked, const NgDocument &document, const QString &file) {
+    NgTreeAnswers own = gather_tree_answers(document, read_part_state(document), file);
+    linked.timeline = own.timeline;
+    linked.operations = own.operations;
+    linked.sketches = own.sketches;
+    linked.geo_sets = own.geo_sets;
+    linked.empty_bodies = own.empty_bodies;
+    linked.feature_body = own.feature_body;
 }
 
 NgTreeAnswers gather_tree_answers(const NgDocument &document, const NgPartState &state, const QString &file) {

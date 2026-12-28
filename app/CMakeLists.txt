@@ -40,9 +40,10 @@ qt_add_executable(cadcat WIN32
   NgStepNames.hpp NgStepNames.cpp
   NgFilePoints.hpp NgFilePoints.cpp
   NgFileCurves.cpp
+  NgImport.hpp NgImport.cpp NgTreeAnswers.hpp NgTreeAnswers.cpp
   NgDialogPlace.hpp
   NgLog.hpp NgLog.cpp
-  NgSketcher.hpp NgSketcher.cpp
+  NgSketchSurface.hpp NgSketcher.hpp NgSketcher.cpp NgSketcherMore.cpp NgSketcherPreview.cpp
   NgSketchShape.hpp NgSketchShape.cpp
   NgPad.hpp NgPad.cpp
   NgShellRevolve.cpp
@@ -102,9 +103,10 @@ qt_add_executable(cadcat WIN32
   NgShellDrawing.cpp
   NgDrawing.hpp NgDrawing.cpp
   NgDrawingStage.hpp NgDrawingStage.cpp NgDrawingStageExtras.cpp
+  NgSheetSurface.hpp NgSheetSurface.cpp NgViewSketch.hpp NgViewSketch.cpp
   NgPropertiesTabs.hpp NgPropertiesTabs.cpp
   NgPropertiesDialog.hpp NgPropertiesDialog.cpp
-  NgPadDialog.hpp NgPadDialog.cpp
+  NgPadDialog.hpp NgPadDialog.cpp NgExtrudePanel.hpp NgExtrudePanel.cpp
   NgOptionsDialog.hpp NgOptionsDialog.cpp
   NgDimensionStyles.hpp NgDimensionStyles.cpp
   NgAiPanel.hpp NgAiPanel.cpp

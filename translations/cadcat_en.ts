@@ -3383,7 +3383,7 @@ faces share it. It applies to what is shown from the next display on.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <source>Break (split a curve in two where you click)</source>
+        <source>Break at the crossings (split where other curves cross it)</source>
         <translation type="unfinished"></translation>
     </message>
     <message>

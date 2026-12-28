@@ -1852,6 +1852,10 @@ size in a design of any unit. Each command's result names the unit
 written (`units`; `export_drawing`: `file_units`, as its `units` is the
 unit of the values).
 
+A drawing's DXF file is R2000 (`AC1015`) unless `export_drawing` names a
+`dxf_version`: `r12`, or `r2004`, `r2007`, `r2010`, `r2013`, `r2018`, which
+differ from R2000 only in `$ACADVER`.
+
 Only the numbers and the header change with the unit: a sketch's file in
 millimetres and in inches holds the same entities on the same layers with
 the same line types (test

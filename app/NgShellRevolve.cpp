@@ -11,10 +11,12 @@
 #include <QCoreApplication>
 #include <QCheckBox>
 #include <QComboBox>
-#include <QDialog>
-#include <QDialogButtonBox>
+#include <QDockWidget>
+#include <QHBoxLayout>
+#include <QPushButton>
 #include <QDoubleSpinBox>
 #include <QFormLayout>
+#include <QHash>
 #include <QGroupBox>
 #include <QSignalBlocker>
 #include <QVariant>
@@ -170,6 +172,10 @@ void NgShell::revolve_dialog(Doc &doc, const QString &edit_uid, bool groove) {
             const QJsonArray profiles = old_def.value(QStringLiteral("profiles")).toArray();
             if (!profiles.isEmpty()) {
                 start_sketch_uid = profiles.first().toObject().value(QStringLiteral("sketch")).toString();
+            } else {
+                // Walls along curves have no profiles: the sketch is the curves'.
+                start_sketch_uid = old_def.value(QStringLiteral("thin")).toObject().value(QStringLiteral("curves")).toObject()
+                                       .value(QStringLiteral("sketch")).toString();
             }
             start_axis = old_def.value(QStringLiteral("axis"));
             const QJsonObject extent = old_def.value(QStringLiteral("extent")).toObject();
@@ -200,39 +206,66 @@ void NgShell::revolve_dialog(Doc &doc, const QString &edit_uid, bool groove) {
             }
         }
 
-        auto *dialog = new QDialog(this);
-        dialog->setAttribute(Qt::WA_DeleteOnClose);
-        dialog->setWindowTitle(groove ? QCoreApplication::translate("cadcat", "Groove Definition") : QCoreApplication::translate("cadcat", "Shaft Definition"));
-        auto *outer = new QVBoxLayout(dialog);
-        const auto angle_box = [dialog](double value) {
-            auto *box = new QDoubleSpinBox(dialog);
+        // The panel on the right, like Extrude's; what it shows is made and taken back again (a preview).
+        hold_pictures();
+        if (measure_dock_ != nullptr && measure_dock_->isVisible()) {
+            close_measure();
+        }
+        close_appearance();
+        close_insert();
+        close_constraint();
+        close_move();
+        close_extrude();
+        close_form();
+        if (revolve_dock_ == nullptr) {
+            revolve_dock_ = new QDockWidget(this);
+            revolve_dock_->setObjectName(QStringLiteral("revolve_panel"));
+            revolve_dock_->setTitleBarWidget(new QWidget(revolve_dock_));
+            revolve_dock_->setFeatures(QDockWidget::NoDockWidgetFeatures);
+            addDockWidget(Qt::RightDockWidgetArea, revolve_dock_);
+        }
+        auto *panel = new QWidget(revolve_dock_);
+        panel->setFixedWidth(280);
+        auto *outer = new QVBoxLayout(panel);
+        outer->setContentsMargins(8, 6, 8, 6);
+        const QString feature_name = groove ? tr("Revolved Cut") : QCoreApplication::translate("cadcat", "Revolve", "solid");
+        auto *title = new QLabel(feature_name, panel);
+        QFont bold = title->font();
+        bold.setBold(true);
+        title->setFont(bold);
+        outer->addWidget(title);
+        const auto angle_box = [panel](double value, const char *object) {
+            auto *box = new QDoubleSpinBox(panel);
+            box->setObjectName(QString::fromLatin1(object));
             box->setRange(0.0, 360.0);
             box->setDecimals(2);
             box->setSuffix(QStringLiteral(" deg"));
             box->setValue(value);
+            box->setKeyboardTracking(false);
             return box;
         };
-        auto *limits = new QGroupBox(QCoreApplication::translate("cadcat", "Limits"), dialog);
+        auto *limits = new QGroupBox(QCoreApplication::translate("cadcat", "Limits"), panel);
         auto *limits_form = new QFormLayout(limits);
-        auto *first = angle_box(first_angle);
-        auto *second = angle_box(second_angle);
+        auto *first = angle_box(first_angle, "revolve_angle1");
+        auto *second = angle_box(second_angle, "revolve_angle2");
         limits_form->addRow(QCoreApplication::translate("cadcat", "First angle:"), first);
         limits_form->addRow(QCoreApplication::translate("cadcat", "Second angle:"), second);
         outer->addWidget(limits);
-        auto *profile_group = new QGroupBox(QCoreApplication::translate("cadcat", "Profile"), dialog);
+        auto *profile_group = new QGroupBox(QCoreApplication::translate("cadcat", "Profile"), panel);
         auto *profile_form = new QFormLayout(profile_group);
-        auto *profile = new QComboBox(dialog);
+        auto *profile = new QComboBox(panel);
         for (const SketchRow &row : sketches) {
             profile->addItem(row.name, row.uid);
         }
         profile->setCurrentIndex(std::max(0, profile->findData(start_sketch_uid)));
         profile_form->addRow(QCoreApplication::translate("cadcat", "Selection:"), profile);
         outer->addWidget(profile_group);
-        // Classic CAD: a sketch that holds an axis gives it, the field is not to be chosen; without one any suitable element
-        // in the plane of the sketch is picked (here the sketch's own two axes, or a straight edge clicked in the view).
-        auto *axis_group = new QGroupBox(QCoreApplication::translate("cadcat", "Axis"), dialog);
+        // A sketch that holds an axis gives it, the field is not to be chosen; without one the sketch's own two axes, a
+        // main axis or a straight edge clicked in the view.
+        auto *axis_group = new QGroupBox(QCoreApplication::translate("cadcat", "Axis"), panel);
         auto *axis_form = new QFormLayout(axis_group);
-        auto *axis = new QComboBox(dialog);
+        auto *axis = new QComboBox(panel);
+        axis->setObjectName(QStringLiteral("revolve_axis"));
         auto picked_edge = std::make_shared<QJsonObject>(start_axis.isObject() && start_axis.toObject().contains(QStringLiteral("edge")) ? start_axis.toObject() : QJsonObject());
         const auto fill_axes = [axis, profile, sketches, start_axis, picked_edge] {
             const QSignalBlocker block(axis);
@@ -266,47 +299,110 @@ void NgShell::revolve_dialog(Doc &doc, const QString &edit_uid, bool groove) {
             }
         };
         fill_axes();
-        QObject::connect(profile, &QComboBox::currentIndexChanged, dialog, fill_axes);
         axis_form->addRow(QCoreApplication::translate("cadcat", "Selection:"), axis);
-        auto *reverse = new QCheckBox(QCoreApplication::translate("cadcat", "Reverse Direction"), dialog);
+        auto *reverse = new QCheckBox(QCoreApplication::translate("cadcat", "Reverse Direction"), panel);
         reverse->setChecked(reversed);
         axis_form->addRow(reverse);
         outer->addWidget(axis_group);
-        // A straight edge clicked in the view becomes the axis (when the sketch has no axis of its own).
+        // Walls along the sketch's curves, as Extrude's thin ones; an open line is enough for them.
+        auto *thin = new QGroupBox(QCoreApplication::translate("cadcat", "Thin Revolve"), panel);
+        thin->setObjectName(QStringLiteral("revolve_thin"));
+        thin->setCheckable(true);
+        thin->setChecked(old_def.contains(QStringLiteral("thin")));
+        auto *thin_form = new QFormLayout(thin);
+        const auto length_box = [thin](double value, const char *object) {
+            auto *box = new QDoubleSpinBox(thin);
+            box->setObjectName(QString::fromLatin1(object));
+            box->setRange(0.0, 100000.0);
+            box->setDecimals(3);
+            box->setSuffix(QStringLiteral(" mm"));
+            box->setValue(value);
+            return box;
+        };
+        // (An expression or a parameter is read as the number it gives.)
+        QHash<QString, double> values;
+        for (const QJsonValue &p : ask(R"({"query":"parameters"})").array()) {
+            values.insert(p.toObject().value(QStringLiteral("name")).toString(), p.toObject().value(QStringLiteral("value")).toDouble());
+        }
+        const NgPadSettings walls = pad_settings_of(old_def, values);
+        auto *thickness1 = length_box(walls.thick ? walls.thickness1 : 1.0, "revolve_thickness1");
+        auto *thickness2 = length_box(walls.thick ? walls.thickness2 : 0.0, "revolve_thickness2");
+        auto *neutral = new QCheckBox(QCoreApplication::translate("cadcat", "Neutral Fiber"), thin);
+        neutral->setChecked(walls.neutral_fiber);
+        auto *other_side = new QCheckBox(QCoreApplication::translate("cadcat", "Reverse Side"), thin);
+        other_side->setChecked(walls.reverse_side);
+        thin_form->addRow(QCoreApplication::translate("cadcat", "Thickness1:"), thickness1);
+        thin_form->addRow(QCoreApplication::translate("cadcat", "Thickness2:"), thickness2);
+        thin_form->addRow(neutral);
+        thin_form->addRow(other_side);
+        thickness2->setEnabled(!neutral->isChecked());
+        QObject::connect(neutral, &QCheckBox::toggled, panel, [thickness2](bool on) { thickness2->setEnabled(!on); });
+        outer->addWidget(thin);
+        auto *note = new QLabel(panel);
+        note->setObjectName(QStringLiteral("revolve_note"));
+        note->setWordWrap(true);
+        note->hide();
+        outer->addWidget(note);
+        outer->addStretch(1);
+        auto *buttons = new QHBoxLayout;
+        auto *ok = new QPushButton(QCoreApplication::translate("cadcat", "OK"), panel);
+        ok->setObjectName(QStringLiteral("revolve_ok"));
+        auto *cancel = new QPushButton(QCoreApplication::translate("cadcat", "Cancel"), panel);
+        cancel->setObjectName(QStringLiteral("revolve_cancel"));
+        buttons->addStretch(1);
+        buttons->addWidget(ok);
+        buttons->addWidget(cancel);
+        outer->addLayout(buttons);
+
         NgViewer *viewer = doc.viewer;
         NgDocument *kernel_document = doc.document.get();
-        QObject::connect(viewer, &NgViewer::element_picked, dialog, [viewer, kernel_document, axis, picked_edge, fill_axes](const QString &, const QString &, int, const QString &) {
-            if (!axis->isEnabled()) {
-                return;
-            }
-            for (const NgViewer::PickedName &name : viewer->picked_names()) {
-                if (name.kind == QLatin1String("edge")) {
-                    *picked_edge = kernel_document->edge_reference(name.body, name.name, name.ends);
-                    fill_axes();
+        // Makes the feature; with `preview` it is shown and taken back at once, the part never holds it.
+        const auto run = [=, this, &doc](bool preview) {
+            const auto say = [note](const QString &what) {
+                note->setText(what);
+                note->setVisible(!what.isEmpty());
+            };
+            say(QString());
+            const int at = profile->currentIndex();
+            QString problem;
+            QJsonArray profiles;
+            if (at >= 0) {
+                for (const QString &key : pad_region_keys(sketches.at(at).answer.value(QStringLiteral("regions")).toArray(),
+                                                          sketches.at(at).answer.value(QStringLiteral("entities")).toArray())) {
+                    profiles.append(QJsonObject{{QStringLiteral("sketch"), sketches.at(at).uid}, {QStringLiteral("region"), key}});
                 }
             }
-        });
-        QObject::connect(dialog, &QDialog::finished, dialog, [viewer] { viewer->drop_picks(); });
-        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, dialog);
-        outer->addWidget(buttons);
-        QObject::connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
-
-        const QString feature_name = groove ? QCoreApplication::translate("cadcat", "Groove") : QCoreApplication::translate("cadcat", "Shaft");
-        QObject::connect(buttons, &QDialogButtonBox::accepted, dialog, [=, &doc]() mutable {
-            const int at = profile->currentIndex();
+            NgPadSettings walls;
+            walls.thick = thin->isChecked();
+            walls.thickness1 = thickness1->value();
+            walls.thickness2 = thickness2->value();
+            walls.neutral_fiber = neutral->isChecked();
+            walls.reverse_side = other_side->isChecked();
+            // Walls run along the sketch's drawn curves, closed or not.
+            QJsonArray curve_ids;
+            if (walls.thick && at >= 0) {
+                for (const QJsonValue &value : sketches.at(at).answer.value(QStringLiteral("entities")).toArray()) {
+                    const QJsonObject entity = value.toObject();
+                    const QString type = entity.value(QStringLiteral("type")).toString();
+                    if (type != QLatin1String("point") && type != QLatin1String("text")
+                        && !entity.value(QStringLiteral("construction")).toBool(false)) {
+                        curve_ids.append(entity.value(QStringLiteral("id")).toString());
+                    }
+                }
+            }
             if (at < 0 || axis->count() == 0) {
-                report_error(feature_name + QCoreApplication::translate("cadcat", ": choose an axis"));
-                return;
+                problem = QCoreApplication::translate("cadcat", ": choose an axis");
+            } else if (walls.thick && curve_ids.isEmpty()) {
+                problem = QCoreApplication::translate("cadcat", ": the sketch holds no curve to give a wall");
+            } else if (!walls.thick && profiles.isEmpty()) {
+                problem = QCoreApplication::translate("cadcat", ": the sketch holds no closed profile");
+            }
+            if (!problem.isEmpty()) {
+                say(feature_name + problem);
+                doc.viewer->show_bodies(doc.document->shown_bodies(doc.swapped), false);
+                return false;
             }
             const SketchRow &row = sketches.at(at);
-            QJsonArray profiles;
-            for (const QString &key : pad_region_keys(row.answer.value(QStringLiteral("regions")).toArray())) {
-                profiles.append(QJsonObject{{QStringLiteral("sketch"), row.uid}, {QStringLiteral("region"), key}});
-            }
-            if (profiles.isEmpty()) {
-                report_error(feature_name + QCoreApplication::translate("cadcat", ": the sketch holds no closed profile"));
-                return;
-            }
             // The angles are turned into the kernel's radians; the first goes the positive way unless reversed.
             const double a1 = first->value() * kPi / 180.0;
             const double a2 = second->value() * kPi / 180.0;
@@ -322,7 +418,17 @@ void NgShell::revolve_dialog(Doc &doc, const QString &edit_uid, bool groove) {
                                      {QStringLiteral("angle2"), reverse->isChecked() ? a1 : a2}};
             }
             QJsonObject def = old_def.isEmpty() ? QJsonObject{{QStringLiteral("type"), QStringLiteral("revolve")}} : old_def;
-            def.insert(QStringLiteral("profiles"), profiles);
+            QJsonObject thin_def = pad_thin(walls);
+            if (thin_def.isEmpty()) {
+                def.remove(QStringLiteral("thin"));
+                def.insert(QStringLiteral("profiles"), profiles);
+            } else {
+                thin_def.insert(QStringLiteral("curves"), QJsonObject{{QStringLiteral("sketch"), sketches.at(at).uid},
+                                                                      {QStringLiteral("curves"), curve_ids},
+                                                                      {QStringLiteral("chain"), true}});
+                def.insert(QStringLiteral("thin"), thin_def);
+                def.remove(QStringLiteral("profiles"));   // the kernel refuses profiles beside the walls' curves
+            }
             def.insert(QStringLiteral("axis"), axis->currentData().value<QJsonValue>());
             def.insert(QStringLiteral("extent"), extent);
             if (edit_uid.isEmpty()) {
@@ -336,27 +442,47 @@ void NgShell::revolve_dialog(Doc &doc, const QString &edit_uid, bool groove) {
                                             ? QJsonObject{{QStringLiteral("cmd"), QStringLiteral("add_feature")}, {QStringLiteral("def"), def}}
                                             : QJsonObject{{QStringLiteral("cmd"), QStringLiteral("edit_feature")},
                                                           {QStringLiteral("uid"), edit_uid}, {QStringLiteral("def"), def}};
+            const auto send = [&doc](const QJsonObject &json) {
+                return QJsonDocument::fromJson(QByteArray::fromStdString(
+                                                   doc.document->command(QJsonDocument(json).toJson(QJsonDocument::Compact).toStdString())))
+                    .object();
+            };
+            QString token;
             try {
-                const QJsonObject result = QJsonDocument::fromJson(QByteArray::fromStdString(
-                                               doc.document->command(QJsonDocument(command).toJson(QJsonDocument::Compact).toStdString())))
-                                               .object();
-                const QString error = result.value(QStringLiteral("error")).toString();
+                if (preview) {
+                    token = send(QJsonObject{{QStringLiteral("cmd"), QStringLiteral("begin_command")}}).value(QStringLiteral("token")).toString();
+                }
+                QJsonObject result;
+                QString error;
+                try {
+                    result = send(command);
+                    error = result.value(QStringLiteral("error")).toString();
+                } catch (const KernelError &refused) {
+                    error = QString::fromStdString(refused.what());
+                }
+                if (preview) {
+                    doc.viewer->show_bodies(doc.document->shown_bodies(doc.swapped), false);
+                    for (const char *name : {"restore_command", "discard_command"}) {
+                        send(QJsonObject{{QStringLiteral("cmd"), QLatin1String(name)}, {QStringLiteral("token"), token}});
+                    }
+                }
                 if (!error.isEmpty()) {
-                    report_error(feature_name + QStringLiteral(": ") + error);
-                    if (!edit_uid.isEmpty()) {
+                    say(feature_name + QStringLiteral(": ") + error);
+                    if (!preview && !edit_uid.isEmpty()) {
                         refresh_document(doc, false);
                     }
-                    return;
+                    return false;
+                }
+                if (preview) {
+                    return true;
                 }
                 if (edit_uid.isEmpty()) {
                     const QString made = result.value(QStringLiteral("uid")).toString();
-                    try {   // the sketch goes out of the picture, as with a Pad
-                        doc.document->command(QJsonDocument(QJsonObject{{QStringLiteral("cmd"), QStringLiteral("set_feature_visible")},
-                                                                        {QStringLiteral("uid"), row.uid},
-                                                                        {QStringLiteral("visible"), false}})
-                                                  .toJson(QJsonDocument::Compact).toStdString());
-                    } catch (const KernelError &) {
-                    }
+                    // The sketch goes out of the picture, in the same Undo step as the feature.
+                    into_last_step(doc, [&] {
+                        send(QJsonObject{{QStringLiteral("cmd"), QStringLiteral("set_feature_visible")},
+                                         {QStringLiteral("uid"), row.uid}, {QStringLiteral("visible"), false}});
+                    });
                     if (born) {
                         doc.empty_bodies.removeAll(doc.work_body);
                         doc.work_body = made + QStringLiteral(".b0");
@@ -366,19 +492,110 @@ void NgShell::revolve_dialog(Doc &doc, const QString &edit_uid, bool groove) {
                     }
                     leave_geometrical_set(doc);
                 }
-                refresh_document(doc, edit_uid.isEmpty());
-                activate_workbench(&doc);
-                update_part_bar();
-                hint_->setText(feature_name + (edit_uid.isEmpty() ? QCoreApplication::translate("cadcat", " added") : QCoreApplication::translate("cadcat", " edited")));
-                dialog->accept();
+                into_last_step(doc, [this, &doc] { save_part_state(doc); });
+                return true;
             } catch (const KernelError &error) {
-                report_error(QString::fromStdString(error.what()));
+                say(QString::fromStdString(error.what()));
+                return false;
+            }
+        };
+        const auto preview = [run] { run(true); };
+        // A new feature starts on the first axis it can be made about (a construction line across the profile is passed over).
+        const auto offer = [axis, run, edit_uid] {
+            for (int i = 0; edit_uid.isEmpty() && axis->isEnabled() && i < axis->count(); ++i) {
+                const QSignalBlocker block(axis);
+                axis->setCurrentIndex(i);
+                if (run(true)) {
+                    return;
+                }
+            }
+            if (edit_uid.isEmpty() && axis->isEnabled() && axis->count() > 0) {
+                const QSignalBlocker block(axis);
+                axis->setCurrentIndex(0);
+            }
+            run(true);
+        };
+        for (QDoubleSpinBox *box : {first, second}) {
+            QObject::connect(box, &QDoubleSpinBox::valueChanged, panel, preview);
+        }
+        QObject::connect(profile, &QComboBox::currentIndexChanged, panel, [fill_axes, offer] {
+            fill_axes();
+            offer();
+        });
+        QObject::connect(axis, &QComboBox::currentIndexChanged, panel, preview);
+        QObject::connect(reverse, &QCheckBox::toggled, panel, preview);
+        // The axis chosen stays; only where it no longer works (walls cross it) is another one offered.
+        QObject::connect(thin, &QGroupBox::toggled, panel, [run, offer] {
+            if (!run(true)) {
+                offer();
             }
         });
-        dialog->show();   // not modal: an edge is clicked in the view meanwhile
-        hint_->setText(QCoreApplication::translate("cadcat", "%1: the profile, the angles and the axis").arg(groove ? QCoreApplication::translate("cadcat", "Groove") : QCoreApplication::translate("cadcat", "Shaft")));
+        for (QDoubleSpinBox *box : {thickness1, thickness2}) {
+            QObject::connect(box, &QDoubleSpinBox::valueChanged, panel, preview);
+        }
+        QObject::connect(neutral, &QCheckBox::toggled, panel, preview);
+        QObject::connect(other_side, &QCheckBox::toggled, panel, preview);
+        // A straight edge clicked in the view becomes the axis (when the sketch has no axis of its own).
+        QObject::connect(viewer, &NgViewer::element_picked, panel, [viewer, kernel_document, axis, picked_edge, fill_axes, preview](const QString &, const QString &, int, const QString &) {
+            if (!axis->isEnabled()) {
+                return;
+            }
+            for (const NgViewer::PickedName &name : viewer->picked_names()) {
+                if (name.kind == QLatin1String("edge")) {
+                    *picked_edge = kernel_document->edge_reference(name.body, name.name, name.ends);
+                    fill_axes();
+                    preview();
+                }
+            }
+        });
+        QObject::connect(cancel, &QPushButton::clicked, panel, [this] { close_revolve(); });
+        QObject::connect(ok, &QPushButton::clicked, panel, [this, run, feature_name, edit_uid, &doc] {
+            if (!run(true)) {
+                return;   // what stands in the way is written in the panel
+            }
+            if (!run(false)) {
+                return;
+            }
+            close_revolve(false);
+            refresh_document(doc, edit_uid.isEmpty());
+            activate_workbench(&doc);
+            update_part_bar();
+            hint_->setText(feature_name + (edit_uid.isEmpty() ? QCoreApplication::translate("cadcat", " added") : QCoreApplication::translate("cadcat", " edited")));
+        });
+        if (QWidget *old = revolve_dock_->widget()) {
+            old->hide();
+            old->setParent(nullptr);   // no longer found by name while it waits to be deleted
+            old->deleteLater();
+        }
+        revolve_dock_->setWidget(panel);
+        revolve_doc_ = &doc;
+        revolve_dock_->show();
+        offer();
     } catch (const KernelError &error) {
         report_error(QString::fromStdString(error.what()));
+    }
+}
+
+void NgShell::close_revolve(bool restore_picture) {
+    Doc *doc = revolve_doc_;
+    revolve_doc_ = nullptr;
+    if (doc == nullptr) {
+        return;
+    }
+    if (revolve_dock_ != nullptr) {
+        revolve_dock_->hide();
+        if (QWidget *old = revolve_dock_->widget()) {
+            old->disconnect();
+            old->hide();
+            old->setParent(nullptr);
+            old->deleteLater();   // with it go its connections to the view
+        }
+    }
+    if (std::find(docs_.begin(), docs_.end(), doc) != docs_.end() && doc->viewer != nullptr) {
+        doc->viewer->drop_picks();
+        if (restore_picture) {
+            doc->viewer->show_bodies(doc->document->shown_bodies(doc->swapped), false);
+        }
     }
 }
 

@@ -16,12 +16,12 @@ use mitcad_model_base::ids::{EntityUid, FeatureUid};
 use mitcad_model_base::parameters::{ParamId, Parameters};
 use mitcad_model_base::values::{ValueInput, resolve_value};
 use mitcad_sketch::def::SketchDef;
-use mitcad_sketch::edit::SketchEdit;
+use mitcad_sketch::edit::{EditReport, SketchEdit};
 use mitcad_sketch::EntityKind;
 use mitcad_sketch::solve::SketchStatus;
 
 use super::P2;
-use super::annotate_def::{PenPattern, PenWidth, SketchItem, SketchPen};
+use super::annotate_def::{PenPattern, PenWidth, SketchItem, SketchPen, TextFormat};
 
 /// The ids of the items a layer draws: from here, a block of 4096 for each
 /// layer, so that they never meet the annotation ids (which count up from
@@ -108,7 +108,9 @@ impl ViewSketch {
     }
 
     /// The sketch with its dimensions' parameters, for the solver.
-    fn opened(&self) -> Result<(SketchDef, Parameters), String> {
+    /// The sketch with a parameter for each dimension's value, as the
+    /// editor and the `sketch` query take it.
+    pub fn opened(&self) -> Result<(SketchDef, Parameters), String> {
         let mut params = Parameters::default();
         let def = self.sketch.map_params(&mut |slot, value: &f64| {
             resolve_value(
@@ -140,16 +142,24 @@ impl ViewSketch {
         &mut self,
         change: impl FnOnce(&mut SketchEdit) -> Result<R, String>,
     ) -> Result<R, String> {
+        self.edit_reported(change).map(|(result, _)| result)
+    }
+
+    /// [`ViewSketch::edit`] with what the edit made and removed.
+    pub fn edit_reported<R>(
+        &mut self,
+        change: impl FnOnce(&mut SketchEdit) -> Result<R, String>,
+    ) -> Result<(R, EditReport), String> {
         let (def, mut params) = self.opened()?;
         let mut edit = SketchEdit::new(def, &mut params, OWNER, &self.name);
         let result = change(&mut edit)?;
-        let (def, _) = edit.finish()?;
+        let (def, report) = edit.finish()?;
         self.sketch = def.map_params(&mut |_, id: &ParamId| {
             params
                 .value(*id)
                 .ok_or_else(|| "a dimension lost its value".to_owned())
         })?;
-        Ok(result)
+        Ok((result, report))
     }
 
     /// The curve a drawn item with id `id` is.
@@ -199,6 +209,16 @@ impl ViewSketch {
     /// turn) as the view's [`SketchItem`]s, numbered from its block of ids. The
     /// construction curves are left out. The positions are the stored
     /// solution.
+    pub fn items_at(&self, pen: SketchPen, scale: f64) -> Vec<SketchItem> {
+        let mut items = self.items(pen);
+        for item in &mut items {
+            if let SketchItem::Text { height, .. } = item {
+                *height = height.map(|h| h * scale);
+            }
+        }
+        items
+    }
+
     pub fn items(&self, pen: SketchPen) -> Vec<SketchItem> {
         let at = |id: EntityUid| -> Option<P2> {
             match self.sketch.entity(id).map(|e| &e.kind) {
@@ -225,6 +245,29 @@ impl ViewSketch {
                 id
             })
         };
+        // The solved shapes of the curves that are neither straight nor round
+        // (splines, ellipses): the sheet draws them as chains of short lines
+        // under the curve's one id.
+        let other = |kind: &EntityKind| {
+            !matches!(
+                kind,
+                EntityKind::Point { .. }
+                    | EntityKind::Line { .. }
+                    | EntityKind::Circle { .. }
+                    | EntityKind::Arc { .. }
+            )
+        };
+        let solved = self
+            .sketch
+            .entities
+            .iter()
+            .any(|e| !e.construction && other(&e.kind))
+            .then(|| {
+                let (def, mut params) = self.opened().ok()?;
+                let edit = SketchEdit::new(def, &mut params, OWNER, &self.name);
+                edit.solved().ok()
+            })
+            .flatten();
         for entity in &self.sketch.entities {
             if entity.construction {
                 continue;
@@ -263,8 +306,38 @@ impl ViewSketch {
                             pen: pen_of(entity.id.0), refs: Vec::new() });
                     }
                 }
-                _ => {}
+                EntityKind::Point { .. } => {}
+                _ => {
+                    if let Some(curve) = solved.as_ref().and_then(|s| s.curves.get(&entity.id)) {
+                        let (t0, t1) = curve.domain();
+                        let points = curve.sample(t0, t1);
+                        let id = take(entity.id.0);
+                        for pair in points.windows(2) {
+                            items.push(SketchItem::Line {
+                                id,
+                                from: pair[0],
+                                to: pair[1],
+                                pen: pen_of(entity.id.0), rectangle: None, refs: Vec::new() });
+                        }
+                    }
+                }
             }
+        }
+        // Its texts as the drawing's own texts, which the sheet prints with
+        // its fonts. Their height is in paper mm: the view's mm here, so the
+        // caller scales it (`ViewSketch::items_at`).
+        for text in &self.sketch.texts {
+            items.push(SketchItem::Text {
+                id: take(text.id.0),
+                text: text.text.clone(),
+                at: text.at,
+                height: Some(text.height),
+                style: Default::default(),
+                color: pen.color,
+                format: TextFormat { bold: text.bold, italic: text.italic, ..Default::default() },
+                rich: Vec::new(),
+                width: None,
+            });
         }
         items
     }

@@ -141,6 +141,41 @@ void curves() {
               && std::abs(from_step.first().pieces.first().toObject().value(QStringLiteral("end")).toDouble() - 1.5707963267948966) < 1e-9, "the arc of a STEP set");
 }
 
+// An assembly: the elements go to the product they belong to; the axis systems of the supplemental geometry.
+void parts() {
+    const QString text = QStringLiteral(
+        "#1=PRODUCT('FRAMES','','',(#90));\n"
+        "#2=PRODUCT_DEFINITION_FORMATION_WITH_SPECIFIED_SOURCE(' ',' ',#1,.NOT_KNOWN.);\n"
+        "#3=PRODUCT_DEFINITION(' ',' ',#2,#90);\n"
+        "#4=PRODUCT_DEFINITION_SHAPE(' ',' ',#3);\n"
+        "#5=SHAPE_REPRESENTATION(' ',(#90),#91);\n"
+        "#6=SHAPE_DEFINITION_REPRESENTATION(#4,#5);\n"
+        "#10=CARTESIAN_POINT('Point.1',(1.,2.,3.));\n"
+        "#11=GEOMETRIC_SET('NONE',(#10));\n"
+        "#12=GEOMETRICALLY_BOUNDED_SURFACE_SHAPE_REPRESENTATION('NONE',(#11),#91);\n"
+        "#13=SHAPE_REPRESENTATION_RELATIONSHIP(' ',' ',#5,#12);\n"
+        "#20=CARTESIAN_POINT('',(10.,0.,0.));\n"
+        "#21=DIRECTION('',(0.,1.,0.));\n"
+        "#22=DIRECTION('',(1.,0.,0.));\n"
+        "#23=AXIS2_PLACEMENT_3D('LEHRE',#20,#21,#22);\n"
+        "#24=CONSTRUCTIVE_GEOMETRY_REPRESENTATION('supplemental geometry',(#23),#91);\n"
+        "#25=CONSTRUCTIVE_GEOMETRY_REPRESENTATION_RELATIONSHIP('supplemental geometry','',#5,#24);\n");
+    const QHash<qulonglong, QString> owners = step_owners(text);
+    check(owners.value(10) == QLatin1String("FRAMES"), "STEP: a point of a geometric set belongs to its product");
+    check(owners.value(23) == QLatin1String("FRAMES"), "STEP: an axis system belongs to its product");
+    const QVector<FileFrame> frames = step_frames_of(text);
+    check(frames.size() == 1 && frames.first().name == QLatin1String("LEHRE"), "STEP: the axis system is read with its name");
+    check(frames.size() == 1 && frames.first().origin[0] == 10.0 && frames.first().z_axis[1] == 1.0 && frames.first().x_axis[0] == 1.0,
+          "STEP: the axis system's origin and axes");
+    check(step_planes_of(text).isEmpty(), "STEP: an axis system is no plane");
+    const QByteArray one = text.toLatin1();
+    check(step_without_wire_sets(one) == one, "STEP: a single part goes to the kernel as it is");
+    const QByteArray two = one + "#30=PRODUCT('OTHER','','',(#90));\n";
+    const QByteArray hidden = step_without_wire_sets(two);
+    check(!hidden.contains("#13=") && hidden.contains("#11=GEOMETRIC_SET") && hidden.contains("#25="),
+          "STEP: in an assembly the tie to a set of points is left out, nothing else");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -155,6 +190,7 @@ int main(int argc, char **argv) {
     if (argc > 1) {
         return 0;
     }
+    parts();
     iges();
     step();
     planes();

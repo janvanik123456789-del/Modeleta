@@ -2469,6 +2469,10 @@ pub struct Document<K: Kernel> {
     /// step recorded last (mitcad#1750, [`Document::set_sketch_step_kind`]).
     /// Runtime context only.
     sketch_step_kind: Option<String>,
+    /// The view's sketch layer that the sketch commands edit while it is
+    /// set, in place of a sketch of the design ([`Document::set_view_layer`]).
+    view_layer: Option<(String, u32, u32)>,
+    view_pen: Option<crate::drawing::view_sketch_def::CurvePen>,
     recorded_sketch_step: Option<(FeatureUid, u32)>,
     sketch_step_changes: Vec<EntityUid>,
     /// The slicers' data folders the 3MF export looks printer presets up
@@ -2601,6 +2605,8 @@ impl<K: Kernel> Document<K> {
             conversation_copy: RwLock::new(None),
             hang_session: Default::default(),
             sketch_step_kind: None,
+            view_layer: None,
+            view_pen: None,
             recorded_sketch_step: None,
             sketch_step_changes: Vec::new(),
             slicer_folders: None,
@@ -3242,6 +3248,8 @@ impl<K: Kernel> Document<K> {
             conversation_copy: RwLock::new(None),
             hang_session: Default::default(),
             sketch_step_kind: None,
+            view_layer: None,
+            view_pen: None,
             recorded_sketch_step: None,
             sketch_step_changes: Vec::new(),
             slicer_folders: self.slicer_folders.clone(),
@@ -5164,6 +5172,9 @@ impl<K: Kernel> Document<K> {
         check: bool,
         edit: impl FnOnce(&mut SketchEdit<'_>) -> Result<T, String>,
     ) -> Result<(T, EditReport), ModelError> {
+        if let Some(target) = self.view_layer.clone() {
+            return self.edit_view_layer(&target, what, check, edit);
+        }
         if let Some(entry) = self.state.entry(sketch) {
             self.state.editable(entry.component)?;
         }
@@ -5268,6 +5279,91 @@ impl<K: Kernel> Document<K> {
             self.recorded_sketch_step = Some((sketch, step));
         }
         result
+    }
+
+    /// Makes the sketch commands edit layer `layer` of view `view` of
+    /// `drawing` in place of the sketch they name; `None` ends that. The
+    /// layer is made when the view has none of that number.
+    pub fn set_view_layer(&mut self, target: Option<(String, u32, u32)>) {
+        self.view_layer = target;
+    }
+
+    /// The pen the curves made in that layer get (its `curve` is not read).
+    pub fn set_view_pen(&mut self, pen: Option<crate::drawing::view_sketch_def::CurvePen>) {
+        self.view_pen = pen;
+    }
+
+    /// The sketch of the layer [`Document::set_view_layer`] names, with the
+    /// parameters of its dimensions; an empty one before anything is drawn
+    /// in it. `None` without such a layer set.
+    pub fn view_layer_sketch(&self) -> Option<Result<(SketchDef, Parameters), ModelError>> {
+        let (drawing, view, layer) = self.view_layer.as_ref()?;
+        Some(self.find_drawing(drawing).and_then(|drawing| {
+            let (_, found) = drawing
+                .find_view(*view)
+                .ok_or_else(|| invalid(format!("{} has no view {view}", drawing.name)))?;
+            match found.sketches.iter().find(|l| l.id == *layer) {
+                Some(layer) => layer.opened().map_err(invalid),
+                None => Ok(Default::default()),
+            }
+        }))
+    }
+
+    fn edit_view_layer<T>(
+        &mut self,
+        (drawing, view, layer): &(String, u32, u32),
+        what: &str,
+        check: bool,
+        edit: impl FnOnce(&mut SketchEdit<'_>) -> Result<T, String>,
+    ) -> Result<(T, EditReport), ModelError> {
+        use crate::drawing::view_sketch_def::ViewSketch;
+        let old = self.find_drawing(drawing)?.clone();
+        let (si, _) = old
+            .find_view(*view)
+            .ok_or_else(|| invalid(format!("{} has no view {view}", old.name)))?;
+        let mut changed = old.clone();
+        let vi = changed.sheets[si].view_index(*view).expect("found above");
+        let layers = &mut changed.sheets[si].views[vi].sketches;
+        let at = match layers.iter().position(|l| l.id == *layer) {
+            Some(at) => at,
+            None => {
+                layers.push(ViewSketch::new(*layer, "Sketch"));
+                layers.len() - 1
+            }
+        };
+        let layer = &mut layers[at];
+        if layer.locked {
+            return Err(invalid(format!("layer {} is locked", layer.id)));
+        }
+        let (value, report) = layer.edit_reported(edit).map_err(invalid)?;
+        // Each new curve is the next annotation of the drawing; those that
+        // are gone give their numbers up.
+        let curves: Vec<u32> = layer
+            .sketch
+            .entities
+            .iter()
+            .filter(|e| !e.is_point())
+            .map(|e| e.id.0)
+            .collect();
+        layer.ids.retain(|p| curves.contains(&p[0]));
+        layer.pens.retain(|p| curves.contains(&p.curve));
+        let mut next = old.next_annotation_id();
+        for curve in curves {
+            if !layer.ids.iter().any(|p| p[0] == curve) {
+                layer.ids.push([curve, next]);
+                next += 1;
+                if let Some(pen) = &self.view_pen {
+                    let mut pen = pen.clone();
+                    pen.curve = curve;
+                    layer.pens.push(pen);
+                }
+            }
+        }
+        if !check {
+            let label = what.replace("{sketch}", &format!("view {view} of {}", old.name));
+            self.set_drawing(old.uid, label, changed)?;
+        }
+        Ok((value, report))
     }
 
     /// The kind of step the sketch edits of the running command record

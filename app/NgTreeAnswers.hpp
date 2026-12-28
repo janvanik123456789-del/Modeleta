@@ -31,6 +31,9 @@ struct NgPartState {
 NgPartState read_part_state(const NgDocument &document);
 
 // Every answer the tree is built from. `file` is the document's file (its linked files are read beside it).
+// A linked part's own rows: what its window would show, gathered from the opened file.
+void fill_linked_part(NgLinkedAnswers &linked, const NgDocument &document, const QString &file);
+
 NgTreeAnswers gather_tree_answers(const NgDocument &document, const NgPartState &state, const QString &file);
 
 // The tree of the document: a product's or a part's, titled `title`.

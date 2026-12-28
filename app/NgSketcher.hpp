@@ -9,6 +9,7 @@
 // meet and profiles close), a line drawn near horizontal or vertical is made so (the classic auto constraint). It knows
 // the kernel only through NgDocument's JSON and the view only through its sketch signals.
 
+#include "NgSketchSurface.hpp"
 #include "NgSketcherSettings.hpp"
 #include "NgViewer.hpp"
 
@@ -34,6 +35,7 @@
 
 #include <functional>
 #include <array>
+#include <utility>
 #include <vector>
 
 namespace cadcat {
@@ -43,6 +45,9 @@ class NgDocument;
 // A sketch as the kernel's `sketch` query has it: the plane and the lines, circles and arcs (the other curves are
 // not drawn yet).
 bool read_sketch_display(NgDocument &document, const QString &uid, NgDisplayedSketch &out);
+
+// The outlines of a sketch's texts (the `texts` of the sketch query), each curve with its text's id.
+std::vector<std::pair<QString, NgSketchCurve>> ng_text_curves(const QJsonArray &texts);
 
 // The distances that place a point from a line (a hole's positioning sketch), as lines in the part: from the point to the foot on the line,
 // with the value as text, so they can be shown and edited without opening the sketch.
@@ -65,10 +70,17 @@ public:
     enum class Tool {
         Select, Line, Rectangle, Circle, Arc, Point, Fillet, Trim, Dimension, Erase, Axis,
         // The drop-down groups (the classic Profile, Circle, Spline, Conic and Transformation toolbars)
-        RectOriented, RectCentered, Circle3, CircleTan3, ArcCenter, Hexagon, Slot, Ellipse, Spline, Connect, Mirror, Symmetry, Offset, Break, Translate, Rotate, Scale
+        RectOriented, RectCentered, Circle3, CircleTan3, ArcCenter, Hexagon, Slot, Ellipse, Spline, Connect, Mirror, Symmetry, Offset, Break, Translate, Rotate, Scale,
+        // MitCad's further palette tools (NgSketcherMore.cpp)
+        LineMid, Centerline, RectRounded, SlotCenter, SlotArc, Circle2, CircleTan2, ArcTangent, PolygonIn, PolygonOut, Conic,
+        Chamfer, Extend, ExtendMeet, Text,
+        ProjectEdge,   // a drawing view's edge taken into its sketch
+        SlotOverall, Slot3Arc, PolygonEdge, SplineControl, SplitPoint
     };
 
+    // Sketching in the 3D view, or on any other surface (which is to outlive the sketcher).
     NgSketcher(NgDocument &document, NgViewer &viewer, QObject *parent = nullptr);
+    NgSketcher(NgDocument &document, NgSketchSurface &surface, QObject *parent = nullptr);
 
     // The axis of a sketch (the classic Axis element, the line a Shaft or a Groove turns about): the id of its line, "" when none.
     // It is kept as the comment of a user parameter, so the file and the kernel's undo carry it.
@@ -83,6 +95,13 @@ public:
     void end();
 
     bool active() const { return active_; }
+    QString selected_text() const { return text_selected_; }
+    int guide_count() const { return guides_; }
+    int tracked_count() const { return static_cast<int>(tracked_.size()); }
+    int lit_count() const { return lit_count_; }   // the elements drawn as picked
+    bool hovering() const { return !hover_key_.isEmpty(); }
+    int point_marks() const { return static_cast<int>(points_.size()); }
+    int preview_size() const { return preview_size_; }   // the curves of the shape shown under the pointer
     QString sketch_uid() const { return uid_; }
     void set_tool(Tool tool);
     Tool tool() const { return tool_; }
@@ -122,6 +141,8 @@ public:
     void detach_dimension(const QString &dimension_id);
     void switch_round_dimension(const QString &dimension_id, const QString &type);   // radius <-> diameter   // a following dimension holds its own value again
     void paste_selection();
+    bool can_paste() const;
+    static bool something_copied();   // a paste would bring something, in whatever sketch
     void set_selection_construction(bool on);
     // Lights up what a row of the tree stands for: an element, or a constraint with what it holds (none: nothing).
     void select_items(const QStringList &ids);
@@ -130,6 +151,21 @@ public:
     // "perpendicular", "equal", "collinear", "tangent", "concentric", "midpoint", "fix", "unfix".
     void apply_constraint(const QString &kind);
     bool has_selection() const { return !selection_.empty(); }
+    QStringList selected_curves() const;
+    QStringList text_ids() const;   // the sketch's texts
+    bool text_picked(const QString &id) const { return id == text_selected_ || window_texts_.contains(id); }
+    bool has_copyable() const { return !selection_.empty() || !text_selected_.isEmpty() || !window_texts_.isEmpty(); }
+    void paste_at_mouse();   // Ctrl+V: what was copied lands where the mouse is
+    void show_selection();   // the view goes to the picked elements, however small or far off they are
+    // Edits of the picked elements or of the whole sketch: "equation", "lines_arcs", "duplicates", "convert", "simplify",
+    // "join_ends", "close_line", "clean", "unlink", "link", "boundary".
+    void tidy(const QString &what);
+    std::size_t text_pieces() const { return text_shapes_.size(); }
+    void finish_drawing() { finish_spline(); }
+    void auto_constrain();                          // the kernel finds the constraints and dimensions of the sketch
+    void import_drawing(const QString &path);       // a DXF or an SVG drawing into the sketch
+    bool add_text(double u, double v, const QString &text, double height);
+    bool add_equation_curve(const QString &x, const QString &y, double from, double to);
 
     // Projects elements of the bodies into the sketch as reference geometry (the kernel's `sketch.project`): each
     // source is {body uid, face / edge / vertex name}. `section`: where the sketch's plane cuts them instead of
@@ -365,6 +401,10 @@ private:
     void translate_close();
     QStringList clipboard_;                 // what Ctrl+C took
     int paste_count_ = 0;                   // each paste lies a step further
+    QString copy_key() const;               // which sketch of which sketcher this is, for the shared clipboard
+    int instance_ = 0;
+    bool has_cursor_ = false;               // where the mouse was last: a paste from another sketch goes there
+    double cursor_[2] = {0, 0};
     struct Pick {
         QString id;
         bool point = false;
@@ -385,16 +425,45 @@ private:
         bool helper = false;        // hidden helper geometry: not drawn, not listed in the tree, only a dimension reaches it
     };
 
+    static bool spline_tool(Tool tool) { return tool == Tool::Spline || tool == Tool::SplineControl; }
+    struct LooseEnd { double u, v; QString point; };
+    std::vector<LooseEnd> loose_ends() const;
+    int remove_duplicates();
+    bool replace_with_lines_and_arcs(const QString &id, double tolerance);
+    std::vector<std::pair<QString, std::vector<std::array<double, 2>>>> text_shapes_;   // drawn outlines of the sketch texts
+    void draw_texts(const QJsonArray &texts);
+    bool erase_text(double u, double v);
+    QString text_at(double u, double v) const;
+    QString text_selected_;   // the text picked with Select (Delete takes it)
+    QStringList window_texts_;   // the texts lying wholly in the last window (Copy takes them)
+    bool more_pick_tool() const;    // a further tool that picks elements
+    bool more_draw_tool() const;    // a further tool that takes points
+    void more_pick(double u, double v);
+    void more_draw(double u, double v, const QString &snap_id);
+    void more_preview(double u, double v);
+    bool shape_preview(double u, double v, std::vector<NgSketchCurve> &out) const;   // NgSketcherPreview.cpp
+    bool more_run(QJsonObject command, bool flag_construction);
+    bool extra_constraint(const QString &kind, const std::vector<QString> &points, const std::vector<QString> &curves);
+    template <class Action> void cancel_in_flight_keeping(Action action) {
+        action();   // needs first_id_, which cancel_in_flight clears
+        cancel_in_flight();
+    }
+    std::vector<QPointF> more_points_;
+    std::vector<QJsonValue> more_values_;
+    QString more_first_;
+    QPointF more_at_;
     void on_click(double u, double v);
     void on_move(double u, double v);
     void on_escape();
     void on_double_click(double u, double v);
+    void change_dimension_value(const QString &id, double value, bool is_signed);   // asks for it and sets it
     void on_drag_begin(double u, double v);
     void on_drag_to(double u, double v);
     void on_drag_end(double u, double v);
     // Holds the point to the origin, or to an axis it lies on: how a sketch is anchored.
     bool anchor_point(const QString &point_id, double u, double v);
     void on_context(double u, double v, const QPoint &global);
+    void clipboard_menu(const QPoint &global);   // Copy, Paste, Show: the right click of Select
     void reload();                  // the sketch as the kernel has it, drawn in the view
     bool run(const QByteArray &command, QJsonObject *result = nullptr);
     QJsonObject read_sketch();      // the kernel's `sketch` query of this sketch
@@ -471,7 +540,7 @@ private:
     void save_symmetries(const std::vector<Symmetry> &all);
     QSet<QString> open_marked_;   // sketches whose free ends are ringed (mark_open_ends)
     QString own_axis_id_;   // the line that is the sketch's Axis (drawn dash-dot)
-    NgViewer &viewer_;
+    NgSketchSurface &surface_;
     bool active_ = false;
     QString uid_;
     Tool tool_ = Tool::Select;
@@ -499,8 +568,33 @@ private:
     int state_color(bool constrained, bool internal) const;
     void clear_picks();
     void anchor_at_origin();
+    bool draws_points() const;                       // the tool's clicks make points of the sketch
+    bool snap_to_axes(double &u, double &v) const;   // true when the place went onto one axis (not the origin)
+    void anchor_on_axes();
+    struct Aligned {
+        QString u;   // the point this place stands above or below
+        QString v;   // the point it is level with
+    };
+    Aligned align_points(double &u, double &v) const;   // with the outline's first point and the remembered ones
+    void hint_snaps(double u, double v);                // what a click would take lights up; a point rested at is remembered
+    void forget_tracked();
+    struct AlignedClick {
+        QPointF at;
+        QString reference;
+        bool vertical;
+    };
+    std::vector<AlignedClick> aligned_clicks_;
+    QStringList tracked_;   // the points rested at with the current tool
+    QString dwell_id_;
+    class QTimer *dwell_ = nullptr;
+    double pointer_[2] = {0, 0};
+    int guides_ = 0;
+    void constrain_points(const QString &type, const QString &a, const QString &b);
+    std::vector<QPointF> axis_clicks_;               // the places of this shape clicked on an axis
+    std::vector<QPointF> outside_clicks_;            // and on a corner or centre outside the sketch: held there
+    void project_edge(double u, double v);
     // A drag with the Select tool: a point on its own, a curve with the whole sketch, or a dimension's place.
-    enum class DragKind { None, Point, Sketch, Dimension, Window };
+    enum class DragKind { None, Point, Sketch, Dimension, Window, Text };
     DragKind drag_kind_ = DragKind::None;
     QString drag_id_;
     double drag_last_[2] = {0, 0};
@@ -554,6 +648,9 @@ private:
     QString fillet_first_;          // the Fillet tool's first line
 
     int clicks_ = 0;                // the clicks of the shape in flight
+    int preview_size_ = 0;
+    std::vector<NgSketchCurve> command_preview_;   // of the open Translate, Rotate or Scale
+    int lit_count_ = 0;
     double first_[2] = {0, 0};      // its first point
     double second_[2] = {0, 0};     // an arc's second
     QString first_id_;              // ... and the id of the sketch point it is on ("" for a new one)

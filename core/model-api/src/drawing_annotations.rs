@@ -6659,7 +6659,10 @@ impl<K: Kernel> DrawingAnnotationsOps<K> for Document<K> {
             // Its layers that are sketches with constraints (Modeleta): the
             // solution they hold, drawn as the lines and arcs above are.
             for layer in view.sketches.iter().filter(|l| l.visible && !view.hidden) {
-                for item in layer.items(SketchPen::default()) {
+                let origin = map.at([0.0, 0.0]);
+                let unit = map.at([1.0, 0.0]);
+                let scale = (unit[0] - origin[0]).hypot(unit[1] - origin[1]);
+                for item in layer.items_at(SketchPen::default(), scale) {
                     let laid = annotate::lay_out_sketch(&item, &map, defaults.text(None));
                     let mut entry = sketch_entry(&item, Some(view.id), &laid);
                     entry["layer"] = json!(layer.id);

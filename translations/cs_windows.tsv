@@ -294,7 +294,7 @@ Hyperbola by Focus	Hyperbola z ohniska
 Axis (the line a Revolve or a Revolve Cut turns about)	Osa (čára, kolem které otáčí rotace a rotační vybrání)
 Corner (round two lines)	Zaoblení rohu (dvě čáry)
 Trim (cut a curve at the others)	Oříznout (odstranit kus křivky mezi ostatními)
-Break (split a curve in two where you click)	Rozdělit (křivku na dvě v místě kliknutí)
+Break at the crossings (split where other curves cross it)	Rozdělit v průsečících (kde ji protínají jiné křivky)
 Erase	Smazat
 Close arc	Uzavřít oblouk
 Complement of an arc	Doplněk oblouku

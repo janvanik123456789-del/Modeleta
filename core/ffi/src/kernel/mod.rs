@@ -2012,6 +2012,15 @@ impl Kernel for OcctKernel {
         extrude_curves::extrude_curves(spec, chains)
     }
 
+    fn revolve_thin(
+        &self,
+        spec: &RevolveSpec<'_, Self::Shape>,
+        wall: mitcad_model::ThinWall,
+        chains: &[Vec<mitcad_model::PathCurve>],
+    ) -> Result<Self::Shape, KernelError> {
+        extrude_curves::revolve_thin(spec, wall, chains)
+    }
+
     // Boundary Fill (mitcad#457; boundary_fill.rs).
 
     fn boundary_cells(

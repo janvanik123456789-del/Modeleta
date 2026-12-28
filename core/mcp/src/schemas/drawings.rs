@@ -886,6 +886,7 @@ fn drawings(name: &str) -> Option<Value> {
                 "view": view(),
                 "layer": {"type": "integer", "minimum": 1, "description": "The layer by its number in the view; the first one when left out (made if the view has none)"},
                 "new_layer": {"type": "string", "description": "Makes a new layer with this name (not with layer)"},
+                "sketcher": {"type": "boolean", "description": "True: the sketch.* commands and the sketch query work on this layer until false is given; no ops run. The answer has the layer's origin on the sheet and the scale."},
                 "name": {"type": "string", "description": "Renames the layer"},
                 "visible": {"type": "boolean", "description": "Draws the layer or not"},
                 "locked": {"type": "boolean", "description": "A locked layer takes no ops"},

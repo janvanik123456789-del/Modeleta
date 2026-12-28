@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::base::apply_tool;
+use super::base::{apply_tool, body_lumps};
 use super::curve_loop::{self, ProfileCurves};
 use super::path::{self, SketchCurves};
 use super::reference::{Across, ExtentObject};
@@ -233,6 +233,39 @@ pub struct Thin<P = ParamId> {
     pub edges: Option<WallEdges>,
 }
 
+impl<P> Thin<P> {
+    /// The wall with its parameters mapped by `f`, under their names.
+    pub(crate) fn map_params<Q, E>(
+        &self,
+        f: &mut dyn FnMut(&str, &P) -> Result<Q, E>,
+    ) -> Result<Thin<Q>, E> {
+        let thickness = f("thin.thickness", &self.thickness)?;
+        let thickness2 = match &self.thickness2 {
+            None => None,
+            Some(t) => Some(f("thin.thickness2", t)?),
+        };
+        let side2 = match &self.side2 {
+            None => None,
+            Some(side) => Some(ThinSide {
+                location: side.location,
+                thickness: f("thin.side2.thickness", &side.thickness)?,
+                thickness2: match &side.thickness2 {
+                    None => None,
+                    Some(t) => Some(f("thin.side2.thickness2", t)?),
+                },
+            }),
+        };
+        Ok(Thin {
+            location: self.location,
+            thickness,
+            thickness2,
+            side2,
+            curves: self.curves.clone(),
+            edges: self.edges.clone(),
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThinSide<P = ParamId> {
@@ -283,6 +316,12 @@ pub struct ExtrudeDef<P = ParamId> {
     #[serde(default, skip_serializing_if = "is_false")]
     pub flip: bool,
     pub operation: Operation,
+    /// One body holds all the solids, apart or not: a new body does not
+    /// become a body per solid, and a join keeps what does not touch the
+    /// first participant in it instead of refusing it or making further
+    /// bodies. Off (as in designs before it): as the operation does.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub one_body: bool,
     /// The bodies a Join, Cut or Intersect works on; empty for all bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub participants: Vec<BodyUid>,
@@ -526,21 +565,7 @@ impl<P> ExtrudeDef<P> {
         };
         let thin = match &self.thin {
             None => None,
-            Some(thin) => Some(Thin {
-                location: thin.location,
-                thickness: f("thin.thickness", &thin.thickness)?,
-                thickness2: map_option("thin.thickness2", &thin.thickness2, f)?,
-                side2: match &thin.side2 {
-                    None => None,
-                    Some(side) => Some(ThinSide {
-                        location: side.location,
-                        thickness: f("thin.side2.thickness", &side.thickness)?,
-                        thickness2: map_option("thin.side2.thickness2", &side.thickness2, f)?,
-                    }),
-                },
-                curves: thin.curves.clone(),
-                edges: thin.edges.clone(),
-            }),
+            Some(thin) => Some(thin.map_params(f)?),
         };
         Ok(ExtrudeDef {
             profiles: self.profiles.clone(),
@@ -549,6 +574,7 @@ impl<P> ExtrudeDef<P> {
             thin,
             flip: self.flip,
             operation: self.operation,
+            one_body: self.one_body,
             participants: self.participants.clone(),
             cut_scope: self.cut_scope.clone(),
             object_links: self.object_links.clone(),
@@ -1287,6 +1313,75 @@ impl<'a> SideView<'a> {
     }
 }
 
+impl ExtrudeDef {
+    /// [`apply_operation`] for this extrusion, keeping one body where
+    /// `one_body` asks for it. Cuts and joins keep the solids of such a body
+    /// together.
+    fn apply_extrusion<K: Kernel>(
+        &self,
+        ctx: &mut EvalContext<'_, K>,
+        participants: Vec<(BodyUid, K::Shape)>,
+        tool: K::Shape,
+    ) -> Result<FeatureOutput<K::Shape>, String> {
+        if self.one_body && self.operation.makes_bodies() {
+            // Without compounds, a body per solid as below.
+            let solids = ctx.kernel.solids(&tool).map_err(|e| e.to_string())?;
+            if solids.len() > 1
+                && let Ok(body) = ctx.kernel.compound(&solids)
+            {
+                let mut output = FeatureOutput {
+                    tool: Some(tool),
+                    ..FeatureOutput::default()
+                };
+                output.changes.push(BodyChange::Set(ctx.new_body(), body));
+                return Ok(output);
+            }
+        }
+        if !(self.one_body && self.operation == Operation::Join) || participants.is_empty() {
+            return apply_operation(ctx, self.operation, participants, tool, "extrusion");
+        }
+        let (target, shape) = participants[0].clone();
+        let bodies: Vec<BodyUid> = participants.iter().map(|(uid, _)| *uid).collect();
+        let mut output = match apply_operation(ctx, self.operation, participants, tool.clone(), "extrusion") {
+            Ok(output) => output,
+            // Apart from every body: the tool's solids join the first one's.
+            Err(e) if e == "the extrusion does not touch any participant body" => {
+                let mut solids = body_lumps(ctx.kernel, &shape);
+                solids.extend(ctx.kernel.solids(&tool).map_err(|e| e.to_string())?);
+                let body = ctx.kernel.compound(&solids).map_err(|_| e)?;
+                let mut output = FeatureOutput {
+                    tool: Some(tool),
+                    ..FeatureOutput::default()
+                };
+                output.changes.push(BodyChange::Set(target, body));
+                return Ok(output);
+            }
+            Err(e) => return Err(e),
+        };
+        // Solids of the tool that touched nothing are no bodies of their own.
+        let mut apart = Vec::new();
+        let mut changes = Vec::new();
+        for change in output.changes {
+            match change {
+                BodyChange::Set(uid, solid) if !bodies.contains(&uid) => apart.push(solid),
+                other => changes.push(other),
+            }
+        }
+        if !apart.is_empty() {
+            let own = changes.iter().position(|c| matches!(c, BodyChange::Set(uid, _) if *uid == target));
+            let mut solids = match own.map(|i| changes.remove(i)) {
+                Some(BodyChange::Set(_, joined)) => body_lumps(ctx.kernel, &joined),
+                _ => body_lumps(ctx.kernel, &shape),
+            };
+            solids.extend(apart);
+            let body = ctx.kernel.compound(&solids).map_err(|e| e.to_string())?;
+            changes.push(BodyChange::Set(target, body));
+        }
+        output.changes = changes;
+        Ok(output)
+    }
+}
+
 impl<K: Kernel> Evaluate<K> for ExtrudeDef {
     fn evaluate(&self, ctx: &mut EvalContext<'_, K>) -> Result<FeatureOutput<K::Shape>, String> {
         if self.surface {
@@ -1303,21 +1398,21 @@ impl<K: Kernel> Evaluate<K> for ExtrudeDef {
             } else {
                 self.face_tool(ctx, face, &participants, uid, None)?
             };
-            return apply_operation(ctx, self.operation, participants, tool, "extrusion");
+            return self.apply_extrusion(ctx, participants, tool);
         }
         if let Some(edges) = self.wall_edges() {
             // Thin walls along a body's edges (mitcad#3535).
             let participants = participant_bodies(ctx, self.operation, &self.participants)?;
             let uid = ctx.uid;
             let tool = self.edge_wall_tool(ctx, edges, &participants, uid, None)?;
-            return apply_operation(ctx, self.operation, participants, tool, "extrusion");
+            return self.apply_extrusion(ctx, participants, tool);
         }
         if let Some(edges) = &self.profile_edges {
             // The areas a body's edges bound (mitcad#5020).
             let participants = participant_bodies(ctx, self.operation, &self.participants)?;
             let uid = ctx.uid;
             let tool = self.edge_profile_tool(ctx, edges, &participants, uid, None)?;
-            return apply_operation(ctx, self.operation, participants, tool, "extrusion");
+            return self.apply_extrusion(ctx, participants, tool);
         }
         let (sketch, regions) = self.sketch_regions(ctx)?;
         // A sketch on a cylindrical or conical face (mitcad#1768): its
@@ -1346,7 +1441,7 @@ impl<K: Kernel> Evaluate<K> for ExtrudeDef {
                     face.face
                 )
             })?;
-            return apply_operation(ctx, self.operation, participants, tool, "extrusion");
+            return self.apply_extrusion(ctx, participants, tool);
         }
         let discovery = self
             .active_cut_scope()
@@ -1402,7 +1497,7 @@ impl<K: Kernel> Evaluate<K> for ExtrudeDef {
                 }
                 result => result,
             },
-            _ => apply_operation(ctx, self.operation, participants, tool, "extrusion"),
+            _ => self.apply_extrusion(ctx, participants, tool),
         }
     }
 
@@ -1711,7 +1806,7 @@ impl ExtrudeDef {
                 }
                 result => result,
             },
-            _ => apply_operation(ctx, self.operation, participants, tool, "extrusion"),
+            _ => self.apply_extrusion(ctx, participants, tool),
         }
     }
 

@@ -1,6 +1,6 @@
 """Builds the portable Modeleta: a folder and a zip that run on a machine with nothing installed.
 
-    python tools\\make-portable.py [--build build\\release] [--name Modeleta-0.2.0-portable-2026-12-25]
+    python tools\\make-portable.py [--build build\\release] [--name Modeleta-0.3.0-portable-2026-12-28]
 
 Takes modeleta.exe (and modeleta-mcp.exe) from the release build, lets windeployqt add Qt and its plugins, then follows
 the imports of every program and library to the OpenCASCADE tree and to the Visual C++ runtime, so that only what is
@@ -141,6 +141,10 @@ def main():
     for notice in glob.glob(os.path.join(OCCT, "share", "*", "copyright")):
         shutil.copy2(notice, os.path.join(licences, os.path.basename(os.path.dirname(notice)) + ".txt"))
     shutil.copy2(os.path.join(ROOT, "LICENSE"), out)
+    guide = os.path.join(ROOT, "docs", "NAVOD-%s.md" % version.rsplit(".", 1)[0])
+    if os.path.exists(guide):
+        with open(guide, encoding="utf-8") as source, open(os.path.join(out, "NAVOD.txt"), "w", encoding="utf-8-sig", newline="\r\n") as copy:
+            copy.write(source.read())
     with open(os.path.join(out, "README.txt"), "w", encoding="utf-8-sig", newline="\r\n") as f:
         f.write(README.format(version=version, day=day))
 

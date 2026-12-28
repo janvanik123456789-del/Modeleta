@@ -859,7 +859,7 @@ These results hold for every feature that applies a tool to bodies
 (primitives, forms, patterns, mirrors and the others; "as for extrude"
 means these rules).
 
-- **New body** makes a body per solid (`<extrude>.b0`, `.b1`, …).
+- **New body** makes a body per solid (`<extrude>.b0`, `.b1`, …); with `"one_body": true` one body (`<extrude>.b0`) holds all of them, apart or not, and a join keeps what does not touch the first participant in that body. A cut or join keeps the solids of such a body together.
 - **Join** fuses the tool with every participant it touches; joined bodies
   merge into the first of them, and a tool solid that touches nothing
   becomes a new body. A tool solid that merges with no body (one that

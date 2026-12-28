@@ -84,6 +84,12 @@ struct NgLinkedAnswers {
     QJsonObject components;  // {"query":"components"} of the linked file
     QJsonArray bodies;       // {"query":"bodies"} of the linked file
     QJsonObject timeline;    // {"query":"timeline"} of a linked part: its datums, bodies and features
+    // What the part's own window shows beyond the timeline, as in NgTreeAnswers below: what came ready, the sets ...
+    QHash<QString, QString> operations;
+    QHash<QString, QJsonObject> sketches;
+    QJsonObject geo_sets;
+    QStringList empty_bodies;
+    QHash<QString, QString> feature_body;
 };
 
 struct NgTreeAnswers {

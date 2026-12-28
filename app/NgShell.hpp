@@ -63,6 +63,8 @@ namespace cadcat {
 
 class NgAppearancePanel;
 class NgMovePanel;
+class NgExtrudePanel;
+struct NgPadChoices;
 
 // A shown text (a window's title, a button's label) against its English source, in any language: the debug hooks find
 // windows and buttons by these, so they work with the program in Czech too.
@@ -77,6 +79,7 @@ struct FilePlane;
 class NgDocument;
 class NgDrawingStage;
 class NgSketcher;
+class NgViewSketch;
 struct NgTreeNode;
 class NgTreeOverlay;
 class NgViewer;
@@ -98,6 +101,10 @@ public:
     // Makes the toolbars that stand only while they are used (the Drawing one, the Sketcher one) so that the list of the
     // commands is whole: for --dump-commands and --check-commands, never in a window the person works in.
     void prepare_command_listing();
+    // Starts a sketch on a plane ("xy") of the part in focus, as picking the plane does; for the window tests.
+    bool sketch_on(const QString &plane);
+    // A new drawing with one empty view; its sketcher not yet opened. Null when it cannot be. For the window tests.
+    NgViewSketch *view_sketch_trial();
 
     // Takes a document the caller already made (main's --demo) and
     // shows it in a new subwindow.
@@ -178,15 +185,15 @@ private:
         NgGraphics graphics;                // Graphic Properties of the bodies, faces and wireframe elements (kept in part_state)
         QStringList linked_elements;        // pasted With Link (they follow their source): kept in part_state too
         QStringList dead_elements;          // planes, axes and points pasted as a result (fixed in place, no parameters): kept in part_state
+        int sketch_base = -1;               // the Undo depth before the open sketch was entered: its steps become one when it is left
+        int sketch_floor = -1;              // the depth inside it, below which Undo does not go while it is open
         QString selected_plane;             // the origin plane selected now ("xy", "yz", "xz"), "" when none
-        QString sketch_edit_uid;            // a sketch taken up again for editing: hidden when the edit is over
         std::function<void(const QString &)> sketch_listener;   // a dialog waiting for a sketch (the Extruded Surface's profile): told which one the tree clicked
         std::function<void(const QString &)> construction_listener;   // a dialog waiting for a point, axis or plane of the part (the Line's): told which one is clicked
         std::function<void(const QString &)> sketch_item_listener;   // a dialog waiting for a point of a sketch: told "sketch uid/point id" of a row picked in the tree
         std::function<void(const QString &)> feature_listener;   // a dialog waiting for features (the Pattern's objects): told the uid of a feature row picked in the tree
         std::function<void(const QString &)> plane_listener;   // a dialog waiting for a plane (the Draft's neutral element): told when one is clicked
         bool awaiting_plane = false;        // Insert > Sketch was chosen before a plane: the next plane starts it
-        NgPadSettings pad_settings;         // the last Pad Definition: the next one starts from it
         QString sel_kind, sel_uid, sel_label, sel_component, sel_component_name;   // the tree row selected now (for F2)
         QString state_written;              // the part_state text the file holds (read or written), to write only changes
         QString work_body;                  // the work object (Define In Work Object): a body's uid or an empty body's token
@@ -325,7 +332,7 @@ private:
     // Save puts the assembly where the user says and its parts beside it; closing the program removes the folder.
     QString session_root() const;
     bool in_session(const QString &path) const;
-    void split_into_session(Doc &doc, const QString &stem);
+    void split_into_session(Doc &doc, const QString &stem, const std::function<bool(NgDocument &, const QString &)> &fill = {});
     bool save_out_of_session(Doc &doc, const QString &path);
     // Only the imported assembly itself (the root) leaves the session when saved; a part or a sub-assembly of it is kept
     // in the session, and the root then counts as having work to lose: closing asks to save it.
@@ -344,7 +351,16 @@ private:
     void rename_selected();                 // F2: the selected row of the tree gets a new name
     void warn_open_profile(Doc &doc, const QString &sketch, const QString &edit_uid, bool pocket);   // marks the free ends; offers a wall
     // The Pad Definition: a new Pad, or the Pad of that uid edited. wall_sketch: that sketch as a thin wall (an open profile).
-    void pad_dialog(Doc &doc, const QString &edit_uid, bool pocket = false, const QString &wall_sketch = QString());
+    void pad_dialog(Doc &doc, const QString &edit_uid, bool pocket = false, const QString &wall_sketch = QString(),
+                    const NgPadSettings *from_panel = nullptr, bool preview = false);
+    // The Extrude panel on the right: it shows the feature as typed and pad_dialog() makes it.
+    void open_extrude_panel(Doc &doc, const QString &edit_uid, bool pocket, const NgPadChoices &choices, const NgPadSettings &start);
+    void extrude_preview();
+    void extrude_commit();
+    void close_extrude(bool restore_picture = true);
+    void close_revolve(bool restore_picture = true);
+    void dock_form(QDialog *form);   // a command's window shown in the panel on the right
+    void close_form();               // cancels it
     void revolve_dialog(Doc &doc, const QString &edit_uid, bool groove);   // the Shaft / Groove Definition
     void insert_fillet(int kind = 0);   // 0 Edge Fillet, 1 Variable Radius Fillet, 2 Chordal Fillet
     void fillet_dialog(Doc &doc, const QString &edit_uid, int kind = 0);
@@ -486,6 +502,7 @@ private:
         NgDrawingStage *content = nullptr;
         Doc *owner = nullptr;
         QString title;   // the document's name, the drawing's follows
+        NgViewSketch *view_sketch = nullptr;   // the sketcher of a view (goes with the content)
     };
     std::vector<DrawingWindow> drawings_;
     QMenu *drawing_menu_ = nullptr;
@@ -607,6 +624,11 @@ private:
     NgDocument *read_part(const QString &absolute_file);          // an open part, else the file read once (read again when it changed)
     void select_assembly_row_of(Doc &doc, const QString &file);   // the tree row of the part a clicked wireframe element belongs to
     void wire_sketcher(Doc *doc, NgSketcher *sketcher);           // the signals of a part's sketcher
+    void build_sketcher_bar();               // the Sketcher toolbar, made once
+    NgSketcher *focused_sketcher(bool start = false);   // of the drawing or of the part in focus; `start`: opened on a drawing
+    void sync_view_sketch_bar();             // the toolbar over a drawing: shown while a view of it is sketched in
+    QList<QAction *> sketch_part_only_;      // the toolbar's entries that need the 3D window
+    QList<QAction *> sketch_view_only_;      // and those for a drawing view alone
     void enter_part(Doc &window, const QString &component, const QString &name, const QString &link, const QString &occurrence);
     void leave_part(Doc &window, bool refresh = true);            // back to the assembly: the part waits in the window's session
     Doc *window_doc_of(Doc &any);                                 // the document of the window a hosted Doc belongs to
@@ -747,6 +769,17 @@ private:
     bool insert_has_middle_ = false;
     int insert_placed_ = 0;
     NgMovePanel *move_panel_ = nullptr;
+    NgExtrudePanel *extrude_panel_ = nullptr;
+    QDockWidget *extrude_dock_ = nullptr;
+    Doc *extrude_doc_ = nullptr;   // what the panel works on, while it is shown
+    QString extrude_edit_;         // the feature edited, "" for a new one
+    bool extrude_cut_ = false;
+    QDockWidget *revolve_dock_ = nullptr;
+    QDockWidget *form_dock_ = nullptr;
+    Doc *form_doc_ = nullptr;
+    QAction *bar_plane_ = nullptr;
+    QAction *bar_axis_ = nullptr;
+    Doc *revolve_doc_ = nullptr;   // what the Revolve panel works on, while it is shown
     QPointer<NgViewer> move_viewer_;
     QStringList move_bodies_;       // what moves: bodies of a part ...
     QStringList move_tops_;         // ... or components of an assembly
@@ -822,6 +855,7 @@ private:
     void build_geo_bar();
     // Geometrical Sets: folders of construction elements, kept in the file as a note of a user parameter.
     QJsonObject geo_sets(Doc &doc) const;
+    void edit_parameters(Doc &doc);   // the user parameters as a table
     void write_geo_sets(Doc &doc, const QJsonObject &sets);
     void insert_geo_set();
     void follow_section_projections(Doc &doc);   // a section the source split into more pieces is projected again
@@ -830,6 +864,7 @@ private:
     void leave_geometrical_set(Doc &doc);   // a solid feature makes its body the work object: no set is active then
     void harmonize_work_object(Doc &doc);   // a file with a set active and a body the later work object: the later one counts
     // What is written after a feature is made (its set, its place in the timeline) joins that step: one action, one undo.
+    static int undo_depth_of(Doc &doc);
     void into_last_step(Doc &doc, const std::function<void()> &action);
     // A construction element that depends on no body (an offset of an origin plane, a point by coordinates) moves up the timeline
     // as far as what it refers to allows, so that any feature may use it, whatever the order it was made in.

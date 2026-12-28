@@ -15,6 +15,8 @@ pub mod ffi {
         type Frame = crate::kernel::profile::ffi::Frame;
         type ExtrudeFeatureInput = crate::kernel::profile_feature::ffi::ExtrudeFeatureInput;
         type SweepCurve = crate::kernel::sweeps::ffi::SweepCurve;
+        type Region = crate::kernel::profile::ffi::Region;
+        type RevolveInput = crate::kernel::profile_feature::ffi::RevolveInput;
 
         fn extrude_curves(
             feature: &str,
@@ -25,11 +27,29 @@ pub mod ffi {
             keys: &[String],
             bodies: &ShapeList,
         ) -> Result<SharedPtr<Shape>>;
+
+        #[allow(clippy::too_many_arguments)]
+        fn revolve_thin(
+            feature: &str,
+            frame: &Frame,
+            regions: &[Region],
+            input: &RevolveInput,
+            wall_location: u8,
+            wall_thickness: f64,
+            wall_thickness2: f64,
+            curves: &[SweepCurve],
+            chains: &[usize],
+            keys: &[String],
+            bodies: &ShapeList,
+        ) -> Result<SharedPtr<Shape>>;
     }
 }
 
 use cxx::SharedPtr;
-use mitcad_model::{EntityUid, ExtrudeFeatureSpec, KernelError, PathCurve, RegionKey, SegmentKey};
+use mitcad_model::{
+    EntityUid, ExtrudeFeatureSpec, KernelError, PathCurve, RegionKey, RevolveSpec, SegmentKey,
+    ThinWall, WallLocation,
+};
 
 use super::{Shape, failed, profile, profile_feature, sweeps};
 
@@ -64,6 +84,42 @@ pub fn extrude_curves(
         &spec.feature.to_string(),
         &profile::frame(&spec.frame),
         &input,
+        &curves,
+        &counts,
+        &keys,
+        &bodies.list(),
+    )
+    .map_err(failed)
+}
+
+pub fn revolve_thin(
+    spec: &RevolveSpec<'_, SharedPtr<Shape>>,
+    wall: ThinWall,
+    chains: &[Vec<PathCurve>],
+) -> Result<SharedPtr<Shape>, KernelError> {
+    let regions: Vec<profile::ffi::Region> = spec.regions.iter().map(profile::region).collect();
+    let mut bodies = profile_feature::Bodies::default();
+    let input = profile_feature::revolve_input(spec, &mut bodies)?;
+    let curves: Vec<sweeps::ffi::SweepCurve> = chains.iter().flatten().map(sweeps::curve).collect();
+    let counts: Vec<usize> = chains.iter().map(Vec::len).collect();
+    let keys = chains
+        .iter()
+        .map(|c| key(c))
+        .collect::<Result<Vec<_>, _>>()?;
+    let location = match wall.location {
+        WallLocation::Side1 => 0,
+        WallLocation::Center => 1,
+        WallLocation::Side2 => 2,
+        WallLocation::Both => 3,
+    };
+    ffi::revolve_thin(
+        &spec.feature.to_string(),
+        &profile::frame(&spec.frame),
+        &regions,
+        &input,
+        location,
+        wall.thickness,
+        wall.thickness2,
         &curves,
         &counts,
         &keys,

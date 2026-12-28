@@ -30,6 +30,7 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListView>
 #include <QPushButton>
 #include <QStackedWidget>
 #include <QStyle>
@@ -130,6 +131,8 @@ void NgShell::plane_dialog(const QString &edit_uid, int initial_type) {
         return;
     }
     const NgViewer::Preselection held_at_start = doc->viewer->preselection();   // before anything drops it
+    close_extrude();
+    close_form();
     if (edit_uid.isEmpty()) {
         ensure_geo_set(*doc);
     }
@@ -306,6 +309,12 @@ void NgShell::plane_dialog(const QString &edit_uid, int initial_type) {
                     QCoreApplication::translate("cadcat", "Through three points"), QCoreApplication::translate("cadcat", "Through two lines"), QCoreApplication::translate("cadcat", "Through point and line"),
                     QCoreApplication::translate("cadcat", "Through planar curve"), QCoreApplication::translate("cadcat", "Normal to curve"), QCoreApplication::translate("cadcat", "Tangent to surface")});
     top->addRow(QCoreApplication::translate("cadcat", "Plane type:"), type);
+    // What is not made yet is not offered.
+    if (auto *list = qobject_cast<QListView *>(type->view())) {
+        for (const int row : {TwoLines, PointAndLine, Tangent}) {
+            list->setRowHidden(row, true);
+        }
+    }
     layout->addLayout(top);
     auto *pages = new QStackedWidget(dialog);
     layout->addWidget(pages);
@@ -333,6 +342,7 @@ void NgShell::plane_dialog(const QString &edit_uid, int initial_type) {
         auto *box = new QCheckBox(text, dialog);
         box->setEnabled(false);
         box->setToolTip(later);
+        box->hide();
         return box;
     };
     const auto changed = [state] { state->dirty = true; };
@@ -864,7 +874,7 @@ void NgShell::plane_dialog(const QString &edit_uid, int initial_type) {
         adapt(page);
         replay_preselection(*doc, held_at_start);   // what was selected when the command started goes into the fields
     }
-    dialog->show();   // not modal: the elements are clicked in the view and the tree meanwhile
+    dock_form(dialog);   // not modal: the elements are clicked in the view and the tree meanwhile
     hint_->setText(QCoreApplication::translate("cadcat", "Plane Definition: click the elements in the view or the tree"));
 }
 

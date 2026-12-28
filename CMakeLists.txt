@@ -14,7 +14,7 @@ if(POLICY CMP0141)
 endif()
 
 project(CADCAT
-  VERSION 0.2.0
+  VERSION 0.3.0
   DESCRIPTION "classic-style CAD on the Mitcad kernel"
   LANGUAGES CXX)
 

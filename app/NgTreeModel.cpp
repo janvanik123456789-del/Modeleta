@@ -366,6 +366,19 @@ QVector<NgTreeNode> sketch_children(const QJsonObject &sketch) {
         geometry.children.append(
             sketch_item(QStringLiteral("%1.%2").arg(kind).arg(++counted[kind]), icon, item_id(text(entity, "id"))));
     }
+    // Texts are no entities: a row each, after the curves.
+    int text_number = 0;
+    for (const QJsonValue &value : sketch.value(QStringLiteral("texts")).toArray()) {
+        const QJsonObject row = value.toObject();
+        const QString id = QStringLiteral("t%1").arg(row.value(QStringLiteral("id")).toVariant().toString().remove(QLatin1Char('t')));
+        QString written = text(row, "text").simplified();
+        if (written.size() > 20) {
+            written = written.left(20) + QStringLiteral("...");
+        }
+        const QString label = QStringLiteral("Text.%1").arg(++text_number);
+        geometry.children.append(sketch_item(written.isEmpty() ? label : QStringLiteral("%1 (%2)").arg(label, written),
+                                             QStringLiteral("sk_text"), item_id(id)));
+    }
     if (!geometry.children.isEmpty()) {
         out.append(geometry);
     }
@@ -1301,6 +1314,11 @@ QVector<NgTreeNode> placements(const ProductContext &context, const QJsonArray &
                 NgTreeAnswers part;
                 part.timeline = sub.timeline;
                 part.bodies = sub.bodies;
+                part.operations = sub.operations;   // the padlocks of what came ready
+                part.sketches = sub.sketches;
+                part.geo_sets = sub.geo_sets;       // the Geometrical Sets
+                part.empty_bodies = sub.empty_bodies;
+                part.feature_body = sub.feature_body;
                 definition.children = build_part_tree(definition_name, part).children;
                 for (NgTreeNode &child : definition.children) {
                     tag_context(child, file, sub.bodies);   // what the picture calls each row, before the ids are taken off

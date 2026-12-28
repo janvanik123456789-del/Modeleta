@@ -463,7 +463,7 @@ pub(crate) fn compile(sys: &System) -> (Vec<Equation>, HashSet<(usize, usize)>) 
             perpendicular_equations(&mut b, plan);
             continue;
         }
-        constraint_equations(&mut b, r, i, &classes, tangent_plans[i].as_ref());
+        constraint_equations(&mut b, r, i, &classes, tangent_plans[i].as_ref(), &controlled);
     }
     let mut eqs = b.eqs;
     eqs.sort_by_key(|e| e.key);
@@ -1414,6 +1414,7 @@ fn constraint_equations(
     idx: usize,
     classes: &[usize],
     tangent: Option<&TanPlan>,
+    controlled: &HashSet<(usize, usize)>,
 ) {
     use Constraint::*;
     let z = ValueSrc::Zero;
@@ -1660,12 +1661,29 @@ fn constraint_equations(
                 EntityData::Fitted { fit, .. } => fit.clone(),
                 _ => data.points(),
             };
-            if let EntityData::Fitted { ctrl, ends, .. } = &data {
-                // Free ends: their tangent handles are fixed too.
-                if ends[0] == SplineEnd::Free {
+            if let EntityData::Fitted {
+                ctrl,
+                ends,
+                targets,
+                fit,
+                ..
+            } = &data
+            {
+                // Free ends: their tangent handles are fixed too. So are
+                // those of the ends a tangency or a smooth join takes: it
+                // replaces the natural condition, and the fixed curve would
+                // turn there with all its fit points in place.
+                let taken = |end: usize| {
+                    let j = if end == 0 { 0 } else { fit.len() - 1 };
+                    ends[end] == SplineEnd::Free
+                        || (ends[end] == SplineEnd::Natural
+                            && controlled.contains(&(e.index(), end))
+                            && targets.get(j).copied().flatten().is_none())
+                };
+                if taken(0) {
                     pts.push(ctrl[1]);
                 }
-                if ends[1] == SplineEnd::Free && ctrl.len() > 3 {
+                if taken(1) && ctrl.len() > 3 {
                     pts.push(ctrl[ctrl.len() - 2]);
                 }
             }

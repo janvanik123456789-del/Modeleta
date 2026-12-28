@@ -21,7 +21,7 @@ use super::{
     CheckContext, EvalContext, Evaluate, FeatureInfo, FeatureOutput, References, ToolUse, is_false,
 };
 use crate::ids::{BodyUid, FeatureUid};
-use crate::kernel::{Axis, FaceRevolveSpec, Kernel, RevolveSpec, Target};
+use crate::kernel::{Axis, FaceRevolveSpec, Kernel, RevolveSpec, Target, ThinWall, WallLocation};
 use crate::links::OccurrenceLink;
 use crate::parameters::ParamId;
 use crate::profile::{ProfileRegion, SketchFrame};
@@ -131,6 +131,11 @@ pub struct RevolveDef<P = ParamId> {
     /// `profile_face` or `project_axis`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_edges: Option<super::extrude::ProfileEdges>,
+    /// A thin revolution: walls along the profiles' loops, or along
+    /// `thin.curves` instead of profiles, turned about the axis; the wall
+    /// lies as an extrusion's. No `side2` or `edges`.
+    #[serde(default = "Default::default", skip_serializing_if = "Option::is_none")]
+    pub thin: Option<super::extrude::Thin<P>>,
 }
 
 impl<P> RevolveDef<P> {
@@ -185,6 +190,10 @@ impl<P> RevolveDef<P> {
             profile_curves: self.profile_curves.clone(),
             sheet_walls: self.sheet_walls,
             profile_edges: self.profile_edges.clone(),
+            thin: match &self.thin {
+                None => None,
+                Some(thin) => Some(thin.map_params(f)?),
+            },
         })
     }
 
@@ -195,6 +204,12 @@ impl<P> RevolveDef<P> {
             .map(|p| p.sketch)
             .or_else(|| self.curves.as_ref().and_then(SheetCurves::sketch))
             .or_else(|| self.profile_curves.first().map(|c| c.sketch))
+            .or_else(|| self.wall_curves().map(|c| c.sketch))
+    }
+
+    /// The sketch curves a thin revolution's walls follow instead of profiles.
+    fn wall_curves(&self) -> Option<&path::SketchCurves> {
+        self.thin.as_ref().and_then(|t| t.curves.as_ref())
     }
 }
 
@@ -206,6 +221,9 @@ impl FeatureInfo for RevolveDef {
             curves.add_references(&mut references);
         }
         curve_loop::add_references(&self.profile_curves, &mut references);
+        if let Some(curves) = self.wall_curves() {
+            curves.add_references(&mut references);
+        }
         self.axis.add_to(&mut references);
         if let RevolveExtent::ToObject { object } = &self.extent {
             object.add_references(&mut references);
@@ -275,9 +293,35 @@ impl FeatureInfo for RevolveDef {
                 "project_axis with a curve feature's curve and no sketch profiles",
             ));
         }
+        if let Some(thin) = &self.thin {
+            if self.surface
+                || self.curves.is_some()
+                || self.profile_face.is_some()
+                || self.profile_edges.is_some()
+                || !self.profile_curves.is_empty()
+            {
+                return Err(
+                    "a thin revolution turns walls of sketch profiles or sketch curves".to_owned(),
+                );
+            }
+            if thin.side2.is_some() || thin.edges.is_some() {
+                return Err("a thin revolution has one wall, of its sketch".to_owned());
+            }
+            if thin.location == WallLocation::Both && thin.thickness2.is_none() {
+                return Err("a wall on both sides needs thickness2".to_owned());
+            }
+            if let Some(curves) = &thin.curves {
+                if !self.profiles.is_empty() {
+                    return Err("thin walls along curves take no profiles".to_owned());
+                }
+                curves.check_in_plane(ctx)?;
+            }
+        }
         if let Some(edges) = &self.profile_edges {
             // A profile of body edges (mitcad#5020), alone.
             check_edge_profile(self, ctx, edges)?;
+        } else if self.wall_curves().is_some() {
+            // Walls along sketch curves (checked above).
         } else if self.profile_curves.is_empty() {
             surface_sweeps::check_sheet_inputs(
                 ctx,
@@ -405,7 +449,9 @@ impl<K: Kernel> Evaluate<K> for RevolveDef {
         // A surface revolution of a profile of curves (mitcad#3212) turns
         // its loops and open chains, where they lie.
         let mut curve_chains = None;
-        let (sketch_frame, regions) = if self.profile_curves.is_empty() {
+        let (sketch_frame, regions) = if let Some(curves) = self.wall_curves() {
+            (ctx.sketch(curves.sketch)?.frame, Vec::new())
+        } else if self.profile_curves.is_empty() {
             match (&self.curves, self.profiles.is_empty()) {
                 // A curve feature's curve (mitcad#5021), where the feature
                 // has it now: turned as a profile of curves' chains are,
@@ -490,7 +536,39 @@ impl<K: Kernel> Evaluate<K> for RevolveDef {
             angle2,
             target,
         };
-        let tool = ctx.kernel.revolve(&spec).map_err(|e| e.to_string())?;
+        let tool = match &self.thin {
+            None => ctx.kernel.revolve(&spec),
+            Some(thin) => {
+                let wall = ThinWall {
+                    location: thin.location,
+                    thickness: ctx.positive(thin.thickness)?,
+                    thickness2: thin
+                        .thickness2
+                        .map(|t| ctx.positive(t))
+                        .transpose()?
+                        .unwrap_or(0.0),
+                };
+                let chains = match &thin.curves {
+                    None => Vec::new(),
+                    Some(curves) => {
+                        // Turned with the frame where side two starts past
+                        // the profile.
+                        let moved = Transform::between_frames(&sketch_frame, &spec.frame);
+                        let pieces = curves
+                            .curves_on(ctx, &sketch_frame)?
+                            .into_iter()
+                            .map(|p| crate::sweeps::PathCurve {
+                                curve: super::rib::moved_curve(&moved, &p.curve),
+                                name: p.name,
+                            })
+                            .collect::<Vec<_>>();
+                        path::wall_chains(pieces, &spec.frame)?
+                    }
+                };
+                ctx.kernel.revolve_thin(&spec, wall, &chains)
+            }
+        }
+        .map_err(|e| e.to_string())?;
         if let (Some(scope), Some(discovery)) = (scope, discovery) {
             return scope.apply(ctx, discovery, tool);
         }
@@ -509,6 +587,7 @@ impl<K: Kernel> Evaluate<K> for RevolveDef {
     ) -> Option<Result<K::Shape, String>> {
         if !ctx.rebuild_tools
             || self.surface
+            || self.thin.is_some()
             || self.profile_face.is_some()
             || self.profile_edges.is_some()
             || self.active_cut_scope().is_some()

@@ -194,6 +194,7 @@ QVector<FilePoint> step_points_of(const QString &text) {
     for (auto all = point.globalMatch(text); all.hasNext();) {
         const QRegularExpressionMatch match = all.next();
         FilePoint made;
+        made.id = match.captured(1).toULongLong();
         made.name = match.captured(2);
         made.name.replace(QStringLiteral("''"), QStringLiteral("'"));
         for (int i = 0; i < 3; ++i) {
@@ -210,7 +211,10 @@ QVector<FilePoint> step_points_of(const QString &text) {
     return points;
 }
 
-QVector<FilePlane> step_planes_of(const QString &text) {
+namespace {
+
+// The planes and the axis placements of the constructive geometry representations (either output may be null).
+void constructive_of(const QString &text, QVector<FilePlane> *planes_out, QVector<FileFrame> *frames_out) {
     const double unit = step_unit(text);
     // Every entity by its number: "#12 = NAME ( ... ) ;"
     static const QRegularExpression entity(QStringLiteral("#(\\d+)\\s*=\\s*([A-Z0-9_]+)\\s*\\(((?:'(?:[^']|'')*'|[^;'])*)\\)\\s*;"));
@@ -282,19 +286,23 @@ QVector<FilePlane> step_planes_of(const QString &text) {
     }
     std::sort(items.begin(), items.end());
 
-    QVector<FilePlane> planes;
     for (const qulonglong item : items) {
-        const auto plane = entities.constFind(item);
-        if (plane == entities.constEnd() || plane->type != QLatin1String("PLANE")) {
+        const auto entry = entities.constFind(item);
+        if (entry == entities.constEnd()) {
             continue;
         }
-        const auto placement = entities.constFind(refs_of(plane->parameters).value(0));
+        const bool plane = entry->type == QLatin1String("PLANE");
+        if (!plane && entry->type != QLatin1String("AXIS2_PLACEMENT_3D")) {
+            continue;
+        }
+        const auto placement = plane ? entities.constFind(refs_of(entry->parameters).value(0)) : entry;
         if (placement == entities.constEnd() || placement->type != QLatin1String("AXIS2_PLACEMENT_3D")) {
             continue;
         }
         const QVector<qulonglong> refs = refs_of(placement->parameters);
         FilePlane made;
-        made.name = name_of(plane->parameters);
+        made.id = item;
+        made.name = name_of(entry->parameters);
         std::array<double, 3> normal{0, 0, 1}, x{1, 0, 0};
         if (!values(refs.value(0), "CARTESIAN_POINT", made.origin)) {
             continue;
@@ -318,9 +326,35 @@ QVector<FilePlane> step_planes_of(const QString &text) {
         for (double &c : made.origin) {
             c *= unit;
         }
-        planes.append(made);
+        if (plane && planes_out != nullptr) {
+            planes_out->append(made);
+        } else if (!plane && frames_out != nullptr) {
+            frames_out->append(FileFrame{made.name, made.origin, x, normal, item, QString()});
+        }
     }
+}
+
+} // namespace
+
+QVector<FilePlane> step_planes_of(const QString &text) {
+    QVector<FilePlane> planes;
+    constructive_of(text, &planes, nullptr);
     return planes;
+}
+
+QVector<FileFrame> step_frames_of(const QString &text) {
+    QVector<FileFrame> frames;
+    constructive_of(text, nullptr, &frames);
+    return frames;
+}
+
+QVector<FileFrame> file_frames(const QString &path) {
+    const QString suffix = QFileInfo(path).suffix().toLower();
+    QFile file(path);
+    if ((suffix != QLatin1String("stp") && suffix != QLatin1String("step")) || !file.open(QIODevice::ReadOnly)) {
+        return {};
+    }
+    return step_frames_of(QString::fromUtf8(file.readAll()));
 }
 
 QVector<FilePlane> file_planes(const QString &path) {

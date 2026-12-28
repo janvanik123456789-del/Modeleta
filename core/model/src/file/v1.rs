@@ -413,6 +413,7 @@ impl Converter<'_> {
                     thin: None,
                     flip: false,
                     operation,
+                    one_body: false,
                     participants,
                     cut_scope: None,
                     object_links: BTreeMap::new(),

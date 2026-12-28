@@ -259,6 +259,69 @@ int main() {
             check(exported.value("error").isNull() && QFileInfo(out).size() > 0, format);
             QFile::remove(out);
         }
+        // A DXF file in the version asked for.
+        {
+            const QString out = QDir::temp().filePath("cadcat-version-test.dxf");
+            const QJsonObject exported = command(*doc, {{"cmd", "export_drawing"}, {"drawing", "D1"}, {"path", out}, {"dxf_version", "r2013"}});
+            QFile file(out);
+            check(exported.value("error").isNull() && file.open(QIODevice::ReadOnly) && file.readAll().contains("AC1027"), "a DXF of the version asked for");
+            file.close();
+            QFile::remove(out);
+        }
+    }
+    // The sample part of 0.3: a plate 160 x 100 x 20 with a pocket 80 x 50 x 8, drawn and dimensioned; the thickness
+    // changed to 25 recomputes the part and the drawing, and the sheet prints to PDF.
+    {
+        auto doc = cadcat::NgDocument::new_part();
+        block(*doc, 160, 100, 20);
+        const QString sketch = command(*doc, {{"cmd", "sketch.create"}, {"plane", "xy"}}).value("uid").toString();
+        command(*doc, {{"cmd", "sketch.rectangle"}, {"sketch", sketch}, {"mode", "two_point"},
+                       {"a", QJsonArray{40, 25}}, {"b", QJsonArray{120, 75}}});
+        const QString region = query(*doc, {{"query", "sketch"}, {"uid", sketch}}).value("regions").toArray().at(0).toObject().value("key").toString();
+        const QJsonObject pocket = command(*doc, {{"cmd", "add_feature"}, {"def", QJsonObject{{"type", "extrude"},
+            {"profiles", QJsonArray{QJsonObject{{"sketch", sketch}, {"region", region}}}},
+            {"extent", QJsonObject{{"type", "distance"}, {"distance", 8}}}, {"flip", false}, {"operation", "cut"}}}});
+        check(pocket.value("error").toString().isEmpty(), "sample: the pocket is cut");
+        const auto volume = [&] {
+            double all = 0;
+            for (const QJsonValue &body : query(*doc, {{"query", "properties"}}).value("bodies").toArray()) {
+                all += body.toObject().value("volume").toDouble();
+            }
+            return all;
+        };
+        check(std::abs(volume() - 288000) < 1.0, "sample: 288 000 mm3 with the pocket");
+        command(*doc, {{"cmd", "add_drawing"}, {"name", "Plate"}, {"size", "A3"}, {"template", "iso"}});
+        command(*doc, {{"cmd", "add_drawing_view"}, {"drawing", "D1"}, {"type", "base"}, {"direction", "front"}, {"at", QJsonArray{150, 200}}, {"scale", "1:1"}});
+        command(*doc, {{"cmd", "add_drawing_view"}, {"drawing", "D1"}, {"type", "base"}, {"direction", "top"}, {"at", QJsonArray{150, 90}}, {"scale", "1:1"}});
+        const auto sheet_of = [&] { return query(*doc, {{"query", "drawing"}, {"drawing", "D1"}, {"sheet", 0}, {"geometry", true}}); };
+        const QRectF box = cadcat::read_sheet(sheet_of()).views.first().box;
+        check(std::abs(box.width() - 160) < 0.5 && std::abs(box.height() - 20) < 0.5, "sample: the front view is 160 x 20");
+        // The thickness: between the lower and the upper edge of the front view.
+        const double x = box.left() + 20;
+        const QJsonObject made = command(*doc, {{"cmd", "add_drawing_annotation"}, {"drawing", "D1"}, {"view", 1}, {"type", "linear"},
+            {"picks", QJsonArray{QJsonArray{x, box.top() + 0.2}, QJsonArray{x, box.bottom() - 0.2}}}, {"at", QJsonArray{box.left() - 12, box.center().y()}}});
+        check(made.value("error").isNull(), "sample: the thickness is dimensioned");
+        const auto dimension = [&] {
+            return sheet_of().value("sheets").toArray().at(0).toObject().value("annotations").toArray().at(0).toObject();
+        };
+        check(std::abs(dimension().value("value").toDouble() - 20) < 1e-6, "sample: the dimension reads 20");
+        QString extrude;
+        for (const QJsonValue &feature : query(*doc, {{"query", "timeline"}}).value("features").toArray()) {
+            if (extrude.isEmpty() && feature.toObject().value("type").toString() == "extrude") {
+                extrude = feature.toObject().value("uid").toString();
+            }
+        }
+        QJsonObject def = query(*doc, {{"query", "feature"}, {"uid", extrude}}).value("def").toObject();
+        def.insert("extent", QJsonObject{{"type", "distance"}, {"distance", 25}});
+        const QJsonObject edited = command(*doc, {{"cmd", "edit_feature"}, {"uid", extrude}, {"def", def}});
+        check(edited.value("error").toString().isEmpty(), "sample: the thickness is changed");
+        check(std::abs(volume() - 368000) < 1.0, "sample: 368 000 mm3 after the change");
+        const QRectF now = cadcat::read_sheet(sheet_of()).views.first().box;
+        check(std::abs(now.height() - 25) < 0.5, "sample: the front view follows the part");
+        check(!dimension().value("broken").toBool() && std::abs(dimension().value("value").toDouble() - 25) < 1e-6, "sample: the dimension reads 25");
+        const QString out = QDir::temp().filePath("modeleta-sample-plate.pdf");
+        const QJsonObject printed = command(*doc, {{"cmd", "export_drawing"}, {"drawing", "D1"}, {"path", out}});
+        check(printed.value("error").isNull() && QFileInfo(out).size() > 1000, "sample: the drawing prints to PDF");
     }
     // A dimension whose edge is chamfered away afterwards stays, but is marked broken with a warning.
     {

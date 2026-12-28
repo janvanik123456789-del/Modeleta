@@ -7,6 +7,7 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QTemporaryDir>
 
 namespace cadcat {
 
@@ -182,7 +183,8 @@ std::unique_ptr<NgDocument> import_neutral(const QString &path) {
     const QVector<FileCurve> curves = file_curves(path);
     std::unique_ptr<NgDocument> document;
     try {
-        document = NgDocument::import_file(path.toStdString());
+        const QTemporaryDir folder;
+        document = NgDocument::import_file(kernel_input(path, folder.path()).toStdString());
     } catch (const KernelError &) {
         if (points.isEmpty() && planes.isEmpty() && curves.isEmpty()) {
             throw;
@@ -192,6 +194,13 @@ std::unique_ptr<NgDocument> import_neutral(const QString &path) {
     if (document->is_product()) {
         return document;   // an assembly: its parts keep what they hold
     }
+    add_file_elements(*document, points, planes, curves, file_frames(path));
+    return document;
+}
+
+void add_file_elements(NgDocument &target, const QVector<FilePoint> &points, const QVector<FilePlane> &planes,
+                       const QVector<FileCurve> &curves, const QVector<FileFrame> &frames) {
+    NgDocument *document = &target;
     const int depth = undo_depth(*document);
     QStringList members = ready_surfaces(*document);
     QStringList dead;
@@ -231,11 +240,30 @@ std::unique_ptr<NgDocument> import_neutral(const QString &path) {
             // a curve the kernel cannot make is left out
         }
     }
-    if (members.isEmpty()) {
-        return document;
+    // The axis systems stand on their own, not in a Geometrical Set.
+    bool framed = false;
+    for (const FileFrame &frame : frames) {
+        const auto along = [&frame](const std::array<double, 3> &direction) {
+            return QJsonObject{{QStringLiteral("origin"), vec(frame.origin)}, {QStringLiteral("direction"), vec(direction)}};
+        };
+        try {
+            add_feature(*document, QJsonObject{{QStringLiteral("type"), QStringLiteral("coordinate_system")},
+                                               {QStringLiteral("origin"), QJsonObject{{QStringLiteral("point"), vec(frame.origin)}}},
+                                               {QStringLiteral("z_axis"), along(frame.z_axis)},
+                                               {QStringLiteral("x_axis"), along(frame.x_axis)}},
+                        frame.name);
+            framed = true;
+        } catch (const KernelError &) {
+            // an axis system the kernel cannot make is left out
+        }
     }
-    write_geo_sets(*document, add_members(read_geo_sets(*document), members));
-    add_dead_elements(*document, dead);
+    if (members.isEmpty() && !framed) {
+        return;
+    }
+    if (!members.isEmpty()) {
+        write_geo_sets(*document, add_members(read_geo_sets(*document), members));
+        add_dead_elements(*document, dead);
+    }
     if (undo_depth(*document) > depth + 1) {
         run(*document, QJsonObject{{QStringLiteral("cmd"), QStringLiteral("merge_undo")}, {QStringLiteral("depth"), depth},
                                    {QStringLiteral("label"), QStringLiteral("Import")}});
@@ -245,7 +273,6 @@ std::unique_ptr<NgDocument> import_neutral(const QString &path) {
         run(*document, QJsonObject{{QStringLiteral("cmd"), QStringLiteral("mark_saved")}});
     } catch (const KernelError &) {
     }
-    return document;
 }
 
 } // namespace cadcat

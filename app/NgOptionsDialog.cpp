@@ -1550,6 +1550,25 @@ public:
         problem_->setStyleSheet(QStringLiteral("color: #c0392b;"));
         problem_->hide();
         top->addWidget(problem_);
+        // A whole set at once: the commands marked (two or more), else every command the set has an icon for.
+        auto *set_row = new QHBoxLayout;
+        set_row->addWidget(new QLabel(QCoreApplication::translate("cadcat", "Icon set:")));
+        auto *sets = new QComboBox;
+        sets->setObjectName(QStringLiteral("icon_set"));
+        sets->addItem(QCoreApplication::translate("cadcat", "The program's own"), QString());
+        for (const auto &source : ng_icon_sources()) {
+            sets->addItem(source.second, source.first);
+        }
+        set_row->addWidget(sets);
+        auto *assign = new QPushButton(QCoreApplication::translate("cadcat", "Assign"));
+        assign->setObjectName(QStringLiteral("icon_set_apply"));
+        assign->setAutoDefault(false);
+        set_row->addWidget(assign);
+        auto *assigned = new QLabel;
+        assigned->setObjectName(QStringLiteral("icon_set_told"));
+        set_row->addWidget(assigned, 1);
+        top->addLayout(set_row);
+        connect(assign, &QPushButton::clicked, this, [this, sets, assigned] { assigned->setText(assign_set(sets->currentData().toString())); });
         table_ = new QTableWidget(0, 5);
         table_->setHorizontalHeaderLabels({QCoreApplication::translate("cadcat", "Toolbar"), QCoreApplication::translate("cadcat", "Icon"),
                                            QCoreApplication::translate("cadcat", "Name"), QCoreApplication::translate("cadcat", "Description"),
@@ -1639,6 +1658,33 @@ public:
     }
 
 private:
+    QString assign_set(const QString &source) {
+        QList<int> rows;
+        for (const QModelIndex &index : table_->selectionModel()->selectedRows()) {
+            rows << index.row();
+        }
+        if (rows.size() < 2) {
+            rows.clear();
+            for (int row = 0; row < int(commands_.size()); ++row) {
+                rows << row;
+            }
+        }
+        int done = 0;
+        for (const int row : rows) {
+            QString choice;
+            if (!source.isEmpty()) {
+                const QString name = ng_icon_counterpart(source, commands_[row].default_icon_key);
+                if (name.isEmpty() || ng_library_icon(name).isNull()) {
+                    continue;   // the set has nothing for this one: it stays as it was
+                }
+                choice = QStringLiteral("lib:") + name;
+            }
+            icon_choice_[row] = choice;
+            table_->item(row, 1)->setIcon(choice.isEmpty() ? commands_[row].action->property("ng_default_icon").value<QIcon>() : ng_icon_of_choice(choice));
+            ++done;
+        }
+        return QCoreApplication::translate("cadcat", "%1 of %2 commands changed").arg(done).arg(rows.size());
+    }
     QKeySequence shortcut_of(int row) const { return static_cast<QKeySequenceEdit *>(table_->cellWidget(row, 4))->keySequence(); }
     // What is kept for the row: nothing when it is the program's key, "-" when the key was taken away.
     QString shortcut_choice(int row) const {

@@ -133,6 +133,11 @@ geometry::ExtrudeFeatureSpec extrude_spec(rust::Str feature, const Frame& frame,
 std::shared_ptr<geometry::Shape> revolve(rust::Str feature, const Frame& frame,
                                          rust::Slice<const Region> regions, const RevolveInput& input,
                                          const ShapeList& bodies) {
+  return geometry::revolve(revolve_spec(feature, frame, regions, input, bodies));
+}
+
+geometry::RevolveSpec revolve_spec(rust::Str feature, const Frame& frame, rust::Slice<const Region> regions,
+                                   const RevolveInput& input, const ShapeList& bodies) {
   geometry::RevolveSpec spec;
   spec.feature = std::string(feature);
   spec.frame = to_geometry(frame);
@@ -143,7 +148,7 @@ std::shared_ptr<geometry::Shape> revolve(rust::Str feature, const Frame& frame,
     spec.angle2 = input.angle2;
   }
   spec.target = target(input.target, bodies);
-  return geometry::revolve(spec);
+  return spec;
 }
 
 std::shared_ptr<geometry::Shape> hole_tool(rust::Str feature, const HoleInput& input,

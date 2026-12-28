@@ -45,6 +45,22 @@ pub(super) struct EditViewSketchCommand {
     locked: Option<bool>,
     #[serde(default)]
     ops: Vec<Op>,
+    /// True: the sketch commands and the `sketch` query work on this layer
+    /// until false is given. The answer says where the layer's origin lies
+    /// on the sheet and how many sheet mm one mm of it is.
+    #[serde(default)]
+    sketcher: Option<bool>,
+    /// With `sketcher`: the pen the curves drawn by the sketch commands get.
+    #[serde(default)]
+    pen_width: Option<PenWidth>,
+    #[serde(default)]
+    pen_pattern: Option<PenPattern>,
+    #[serde(default)]
+    pen_color: Option<String>,
+    /// Curves of the layer (`c3`) that take the `pen_*` given here; what is
+    /// not given stays, an empty colour is the sheet's ink again.
+    #[serde(default)]
+    set_pen: Vec<String>,
     /// What the points of the ops are in: `view` (the view's coordinates,
     /// the default) or `sheet` (the sheet's mm, as the drawing tools click
     /// them; a rectangle's `corner`, `width` and `height` stay the view's).
@@ -135,6 +151,29 @@ impl<K: Kernel> DrawingViewSketchOps<K> for Document<K> {
         let (si, view) = old
             .find_view(c.view)
             .ok_or_else(|| ApiError(format!("{} has no view {}", old.name, c.view)))?;
+        if let Some(open) = c.sketcher {
+            let map = super::drawings::view_map(&old.sheets[si], view);
+            if open && !map.breaks.is_empty() {
+                return Err(ApiError("a broken view cannot be sketched in yet".to_owned()));
+            }
+            let layer = c
+                .layer
+                .or_else(|| view.sketches.first().map(|l| l.id))
+                .unwrap_or(1);
+            let color = match &c.pen_color {
+                Some(code) => super::drawing_annotations::parse_color(code)?,
+                None => None,
+            };
+            self.set_view_layer(open.then(|| (c.drawing.clone(), c.view, layer)));
+            self.set_view_pen(open.then(|| CurvePen {
+                curve: 0,
+                width: c.pen_width,
+                pattern: c.pen_pattern,
+                color,
+            }));
+            return Ok(json!({"drawing": old.uid, "view": c.view, "layer": layer,
+                             "origin": map.at([0.0, 0.0]), "scale": map.scale}));
+        }
         let mut changed = old.clone();
         let vi = changed.sheets[si].view_index(view.id).expect("found above");
         let layers = &mut changed.sheets[si].views[vi].sketches;
@@ -208,6 +247,20 @@ impl<K: Kernel> DrawingViewSketchOps<K> for Document<K> {
             for curve in curves {
                 layer.ids.push([curve, next]);
                 next += 1;
+            }
+        }
+        if !c.set_pen.is_empty() {
+            let color = match &c.pen_color {
+                Some(code) => Some(super::drawing_annotations::parse_color(code)?),
+                None => None,
+            };
+            for name in &c.set_pen {
+                let curve = name
+                    .strip_prefix('c')
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .filter(|n| layer.ids.iter().any(|p| p[0] == *n))
+                    .ok_or_else(|| ApiError(format!("the layer has no curve {name}")))?;
+                layer.set_pen(curve, c.pen_width, c.pen_pattern, color);
             }
         }
         let id = layer.id;

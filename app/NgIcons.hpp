@@ -19,6 +19,8 @@ namespace cadcat {
 QIcon toolbar_icon(const QString &key);
 // The key an icon was drawn from by toolbar_icon (copies of the icon share it); empty for any other icon.
 QString toolbar_icon_key(const QIcon &icon);
+// Gives an icon from elsewhere (a picture of the icon library) a key, so that its button keeps the command id of the key.
+void name_toolbar_icon(const QIcon &icon, const QString &key);
 // The keys of all icons toolbar_icon can draw, sorted.
 QStringList toolbar_icon_keys();
 

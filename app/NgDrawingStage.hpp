@@ -97,6 +97,8 @@ public:
     bool model_layer() const { return layer_model_; }
     bool drawn_layer() const { return layer_drawn_; }
     bool hidden_layer() const { return layer_hidden_; }
+    // While the sketcher is open in a view it shows its own signs: the sheet's marks of constraints are left out.
+    void set_marks_hidden(bool hidden) { marks_hidden_ = hidden; }
     void print_sheet();
     bool print_to(QPrinter &printer);
     // For tests: the real distance of the calibration, instead of the question.
@@ -175,6 +177,7 @@ private:
     bool layer_model_ = true;
     bool layer_drawn_ = true;
     bool layer_hidden_ = true;
+    bool marks_hidden_ = false;
     QJsonObject full_sheet_;   // the sheet shown, before anything was left out
     QWidget *overlay_ = nullptr;
     QTreeWidget *tree_ = nullptr;

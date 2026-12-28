@@ -26,6 +26,7 @@ struct NgPadLimit {
     double length = 0.0;     // mm, for Dimension
     QJsonObject object;      // the kernel's <object> a plane or a surface limit refers to
     double offset = 0.0;     // mm, for a plane or a surface
+    double taper = 0.0;      // degrees: a positive one narrows the profile as it goes, a negative one widens it
 };
 
 struct NgPadSettings {

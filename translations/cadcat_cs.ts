@@ -1155,6 +1155,295 @@
 <context>
     <name>cadcat</name>
     <message>
+        <source>Thin Revolve</source>
+        <translation>Tenkostěnná rotace</translation>
+    </message>
+    <message>
+        <source>: the sketch holds no curve to give a wall</source>
+        <translation>: náčrt neobsahuje křivku, které by šlo dát stěnu</translation>
+    </message>
+    <message>
+        <source>Icon set:</source>
+        <translation>Sada ikon:</translation>
+    </message>
+    <message>
+        <source>Assign</source>
+        <translation>Přiřadit</translation>
+    </message>
+    <message>
+        <source>%1 of %2 commands changed</source>
+        <translation>Změněno %1 z %2 příkazů</translation>
+    </message>
+    <message>
+        <source>Elongated Hole by its overall length</source>
+        <translation>Drážka podle celkové délky</translation>
+    </message>
+    <message>
+        <source>Cylindrical Elongated Hole by three points</source>
+        <translation>Oblouková drážka třemi body</translation>
+    </message>
+    <message>
+        <source>Polygon by one side</source>
+        <translation>Mnohoúhelník stranou</translation>
+    </message>
+    <message>
+        <source>Spline by control points</source>
+        <translation>Spline s řídicími body</translation>
+    </message>
+    <message>
+        <source>Split at a point</source>
+        <translation>Rozdělit v bodě</translation>
+    </message>
+    <message>
+        <source>Convert curves</source>
+        <translation>Převod křivek</translation>
+    </message>
+    <message>
+        <source>Replace with lines and arcs</source>
+        <translation>Nahradit úsečkami a oblouky</translation>
+    </message>
+    <message>
+        <source>Convert to a curve</source>
+        <translation>Převést na křivku</translation>
+    </message>
+    <message>
+        <source>Simplify a spline</source>
+        <translation>Zjednodušit spline</translation>
+    </message>
+    <message>
+        <source>Curve from an equation</source>
+        <translation>Křivka podle rovnice</translation>
+    </message>
+    <message>
+        <source>Repair the sketch</source>
+        <translation>Opravy náčrtu</translation>
+    </message>
+    <message>
+        <source>Clean up</source>
+        <translation>Vyčistit</translation>
+    </message>
+    <message>
+        <source>Remove duplicates</source>
+        <translation>Odstranit duplikáty</translation>
+    </message>
+    <message>
+        <source>Join open ends</source>
+        <translation>Spojit otevřené konce</translation>
+    </message>
+    <message>
+        <source>Close with a line</source>
+        <translation>Uzavřít úsečkou</translation>
+    </message>
+    <message>
+        <source>Projection and parameters</source>
+        <translation>Promítnutí a parametry</translation>
+    </message>
+    <message>
+        <source>Unlink the projected geometry</source>
+        <translation>Převést na nepropojenou geometrii</translation>
+    </message>
+    <message>
+        <source>Link the projection again</source>
+        <translation>Propojit promítnutí</translation>
+    </message>
+    <message>
+        <source>Profile boundary</source>
+        <translation>Hranice profilu</translation>
+    </message>
+    <message>
+        <source>Edit parameters</source>
+        <translation>Upravit parametry</translation>
+    </message>
+    <message>
+        <source>Expression</source>
+        <translation>Výraz</translation>
+    </message>
+    <message>
+        <source>The width must be smaller than the overall length</source>
+        <translation>Šířka musí být menší než celková délka</translation>
+    </message>
+    <message>
+        <source>Select the elements first</source>
+        <translation>Nejdřív vyberte prvky</translation>
+    </message>
+    <message>
+        <source>t from:</source>
+        <translation>t od:</translation>
+    </message>
+    <message>
+        <source>t to:</source>
+        <translation>t do:</translation>
+    </message>
+    <message>
+        <source>Duplicate curves removed: %1</source>
+        <translation>Odstraněno duplicitních křivek: %1</translation>
+    </message>
+    <message>
+        <source>Largest gap to close (mm)</source>
+        <translation>Největší mezera ke spojení (mm)</translation>
+    </message>
+    <message>
+        <source>Cleaned: %1 curves removed</source>
+        <translation>Vyčištěno: odstraněno křivek: %1</translation>
+    </message>
+    <message>
+        <source>Points removed: %1 of %2</source>
+        <translation>Ubráno bodů: %1 z %2</translation>
+    </message>
+    <message>
+        <source>No point can be removed within this tolerance</source>
+        <translation>V této toleranci nelze ubrat žádný bod</translation>
+    </message>
+    <message>
+        <source>Tolerance (mm)</source>
+        <translation>Tolerance (mm)</translation>
+    </message>
+    <message>
+        <source>Writes a text into the sketch as outlines</source>
+        <translation>Napíše do náčrtu text jako obrysy</translation>
+    </message>
+    <message>
+        <source>letters label engrave</source>
+        <translation>písmena popis gravírování</translation>
+    </message>
+    <message>
+        <source>Finds constraints and dimensions for the whole sketch</source>
+        <translation>Najde vazby a kóty pro celý náčrt</translation>
+    </message>
+    <message>
+        <source>automatic constraints</source>
+        <translation>automatické vazby</translation>
+    </message>
+    <message>
+        <source>Inserts a DXF or SVG drawing into the sketch</source>
+        <translation>Vloží do náčrtu kresbu DXF nebo SVG</translation>
+    </message>
+    <message>
+        <source>import dxf svg</source>
+        <translation>import dxf svg</translation>
+    </message>
+    <message>
+        <source>Tangent arc: click the end of a line or an arc</source>
+        <translation>Tečný oblouk: klikněte na konec úsečky nebo oblouku</translation>
+    </message>
+    <message>
+        <source>Tangent arc: click where it ends</source>
+        <translation>Tečný oblouk: klikněte, kde končí</translation>
+    </message>
+    <message>
+        <source>Chamfer distance (mm)</source>
+        <translation>Sražení (mm)</translation>
+    </message>
+    <message>
+        <source>Sketch text</source>
+        <translation>Text v náčrtu</translation>
+    </message>
+    <message>
+        <source>Text height (mm)</source>
+        <translation>Výška textu (mm)</translation>
+    </message>
+    <message>
+        <source>Click point %1 of %2</source>
+        <translation>Klikněte na bod %1 z %2</translation>
+    </message>
+    <message>
+        <source>Number of sides</source>
+        <translation>Počet stran</translation>
+    </message>
+    <message>
+        <source>Elongated Hole from its centre</source>
+        <translation>Drážka od středu</translation>
+    </message>
+    <message>
+        <source>Rounded Rectangle</source>
+        <translation>Zaoblený obdélník</translation>
+    </message>
+    <message>
+        <source>Polygon (corners on the circle)</source>
+        <translation>Mnohoúhelník (rohy na kružnici)</translation>
+    </message>
+    <message>
+        <source>Polygon (sides on the circle)</source>
+        <translation>Mnohoúhelník (strany na kružnici)</translation>
+    </message>
+    <message>
+        <source>Two Point Circle</source>
+        <translation>Kružnice ze dvou bodů</translation>
+    </message>
+    <message>
+        <source>Circle tangent to two lines</source>
+        <translation>Kružnice tečná ke dvěma úsečkám</translation>
+    </message>
+    <message>
+        <source>Tangent Arc</source>
+        <translation>Tečný oblouk</translation>
+    </message>
+    <message>
+        <source>Line from its middle</source>
+        <translation>Úsečka od středu</translation>
+    </message>
+    <message>
+        <source>Center line</source>
+        <translation>Osová čára</translation>
+    </message>
+    <message>
+        <source>Chamfer (bevel two lines)</source>
+        <translation>Sražení (dvě úsečky)</translation>
+    </message>
+    <message>
+        <source>Extend (to the next curve)</source>
+        <translation>Prodloužit (k další křivce)</translation>
+    </message>
+    <message>
+        <source>Extend two curves until they meet</source>
+        <translation>Prodloužit dvě křivky do průsečíku</translation>
+    </message>
+    <message>
+        <source>Symmetric</source>
+        <translation>Symetrie</translation>
+    </message>
+    <message>
+        <source>Curvature continuity</source>
+        <translation>Spojitost křivosti</translation>
+    </message>
+    <message>
+        <source>Constrain automatically</source>
+        <translation>Zavazbit automaticky</translation>
+    </message>
+    <message>
+        <source>Insert a DXF or SVG drawing</source>
+        <translation>Vložit kresbu DXF nebo SVG</translation>
+    </message>
+    <message>
+        <source>Nothing more to undo in this sketch</source>
+        <translation>V tomto náčrtu už není co vrátit</translation>
+    </message>
+    <message>
+        <source>Taper:</source>
+        <translation>Úkos:</translation>
+    </message>
+    <message>
+        <source>Taper angle (+ narrows, - widens)</source>
+        <translation>Úkos (+ zužuje, - rozšiřuje)</translation>
+    </message>
+    <message>
+        <source>Extrude</source>
+        <comment>solid</comment>
+        <translation>Vytažení</translation>
+    </message>
+    <message>
+        <source>Extruded Cut</source>
+        <translation>Vybrání</translation>
+    </message>
+    <message>
+        <source>The sketch is not closed</source>
+        <translation>Náčrt není uzavřený</translation>
+    </message>
+    <message>
+        <source>over-constrained</source>
+        <translation>přeurčený</translation>
+    </message>
+    <message>
         <source> (model changed)</source>
         <translation> (model změněn)</translation>
     </message>
@@ -3633,8 +3922,8 @@ a projeví se od dalšího zobrazení.</translation>
         <translation>Oříznout (odstranit kus křivky mezi ostatními)</translation>
     </message>
     <message>
-        <source>Break (split a curve in two where you click)</source>
-        <translation>Rozdělit (křivku na dvě v místě kliknutí)</translation>
+        <source>Break at the crossings (split where other curves cross it)</source>
+        <translation>Rozdělit v průsečících (kde ji protínají jiné křivky)</translation>
     </message>
     <message>
         <source>Erase</source>
@@ -11944,9 +12233,102 @@ Délka obrysu: %2 mm</translation>
         <source>That plane is not under a component of this product</source>
         <translation>Ta rovina nepatří žádnému dílu této sestavy</translation>
     </message>
+    <message>
+        <source>View sketch</source>
+        <translation>Náčrt v pohledu</translation>
+    </message>
+    <message>
+        <source>The part&apos;s sketcher in the active view (double-click a view to make it active)</source>
+        <translation>Náčrtník dílu v aktivním pohledu (pohled se aktivuje dvojklikem)</translation>
+    </message>
+    <message>
+        <source>Sketch in the view: pick a view first (double-click it)</source>
+        <translation>Náčrt v pohledu: nejdřív vyberte pohled (dvojklikem)</translation>
+    </message>
+    <message>
+        <source>Fillet</source>
+        <translation>Zaoblení</translation>
+    </message>
+    <message>
+        <source>View sketch: the part&apos;s sketcher in the active view (double-click a view to make it active)</source>
+        <translation>Náčrt v pohledu: náčrtník dílu v aktivním pohledu (pohled se aktivuje dvojklikem)</translation>
+    </message>
+    <message>
+        <source>Opens the sketcher in the active view</source>
+        <translation>Otevře náčrtník v aktivním pohledu</translation>
+    </message>
+    <message>
+        <source>draw sketch in a view</source>
+        <translation>náčrt kreslení v pohledu</translation>
+    </message>
+    <message>
+        <source>Show the selected</source>
+        <translation>Zobrazit vybrané</translation>
+    </message>
+    <message>
+        <source>Show: pick the elements with Select first</source>
+        <translation>Zobrazit: nejdřív vyberte prvky nástrojem Výběr</translation>
+    </message>
+    <message>
+        <source>Pasted</source>
+        <translation>Vloženo</translation>
+    </message>
+    <message>
+        <source>Project a view edge</source>
+        <translation>Promítnout hranu pohledu</translation>
+    </message>
+    <message>
+        <source>Project a view edge (click the edge; it becomes a fixed auxiliary curve)</source>
+        <translation>Promítnout hranu pohledu (klikněte na hranu; vznikne z ní pevná pomocná křivka)</translation>
+    </message>
+    <message>
+        <source>Project a view edge: click a straight or round edge of the view</source>
+        <translation>Promítnout hranu: klikněte na rovnou nebo kulatou hranu pohledu</translation>
+    </message>
+    <message>
+        <source>Takes an edge of the drawing view into its sketch</source>
+        <translation>Převezme hranu pohledu do jeho náčrtu</translation>
+    </message>
+    <message>
+        <source>project view edge</source>
+        <translation>promítnout hranu pohledu</translation>
+    </message>
+    <message>
+        <source>Revolved Cut</source>
+        <translation>Rotační vybrání</translation>
+    </message>
+    <message>
+        <source>Revolve</source>
+        <comment>solid</comment>
+        <translation>Rotace</translation>
+    </message>
+    <message>
+        <source>Makes a new plane to sketch on</source>
+        <translation>Vytvoří novou rovinu pro náčrt</translation>
+    </message>
+    <message>
+        <source>Makes the axis of a hole, a cylinder or a cone</source>
+        <translation>Vytvoří osu díry, válce nebo kužele</translation>
+    </message>
+    <message>
+        <source>plane datum offset</source>
+        <translation>rovina pomocná odsazená</translation>
+    </message>
+    <message>
+        <source>axis datum</source>
+        <translation>osa pomocná</translation>
+    </message>
 </context>
 <context>
     <name>cadcat::NgShell</name>
+    <message>
+        <source>Extruded Cut</source>
+        <translation>Vybrání</translation>
+    </message>
+    <message>
+        <source>Extrude</source>
+        <translation>Vytažení</translation>
+    </message>
     <message>
         <source>&amp;File</source>
         <translation>&amp;Soubor</translation>
@@ -13034,6 +13416,22 @@ Délka obrysu: %2 mm</translation>
     <message>
         <source>&lt;h3&gt;Modeleta %1&lt;/h3&gt;&lt;p&gt;A parametric 3D CAD: parts, assemblies and drawings.&lt;/p&gt;&lt;p&gt;Its kernel started as a changed copy of Mitcad (MIT License). It is built with Qt and Open CASCADE Technology.&lt;/p&gt;&lt;p&gt;MIT License.&lt;/p&gt;</source>
         <translation>&lt;h3&gt;Modeleta %1&lt;/h3&gt;&lt;p&gt;Parametrický 3D CAD: díly, sestavy a výkresy.&lt;/p&gt;&lt;p&gt;Jeho jádro vzniklo jako upravená kopie programu Mitcad (licence MIT). Staví na Qt a Open CASCADE Technology.&lt;/p&gt;&lt;p&gt;Licence MIT.&lt;/p&gt;</translation>
+    </message>
+    <message>
+        <source>Revolve</source>
+        <translation>Rotace</translation>
+    </message>
+    <message>
+        <source>Revolved Cut</source>
+        <translation>Rotační vybrání</translation>
+    </message>
+    <message>
+        <source>Plane</source>
+        <translation>Rovina</translation>
+    </message>
+    <message>
+        <source>Axis</source>
+        <translation>Osa</translation>
     </message>
 </context>
 <context>

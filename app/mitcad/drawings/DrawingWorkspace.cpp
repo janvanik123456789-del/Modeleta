@@ -5301,7 +5301,7 @@ void DrawingWorkspace::logTitleBlock(const QJsonObject& sheet) {
   }
 }
 
-void DrawingWorkspace::exportDrawing(const QString& format) {
+void DrawingWorkspace::exportDrawing(const QString& format, const QString& dxfVersion) {
   const QString suggested =
       QDir(dialogStartFolder(DialogGroup::Export, QDir::homePath())).filePath(m_name + QLatin1Char('.') + format);
   const QString title = m_cutSheet ? tr("Export Cut Sheet") : tr("Export Drawing");
@@ -5317,7 +5317,7 @@ void DrawingWorkspace::exportDrawing(const QString& format) {
       return;
     }
     rememberDialogFolder(DialogGroup::Export, path);
-    exportTo(path, unit == offered ? QString() : unit);
+    exportTo(path, unit == offered ? QString() : unit, dxfVersion);
     return;
   }
   const QString filter = format == QStringLiteral("pdf")   ? tr("PDF (*.pdf)")
@@ -5331,7 +5331,7 @@ void DrawingWorkspace::exportDrawing(const QString& format) {
   exportTo(path);
 }
 
-bool DrawingWorkspace::exportTo(const QString& path, const QString& units) {
+bool DrawingWorkspace::exportTo(const QString& path, const QString& units, const QString& dxfVersion) {
   // A cut sheet (mitcad#853): its parts' outlines, their names with Part
   // Names on the LABEL Layer.
   if (m_cutSheet) {
@@ -5367,6 +5367,9 @@ bool DrawingWorkspace::exportTo(const QString& path, const QString& units) {
   }
   if (!units.isEmpty()) {
     command.insert(QStringLiteral("units"), units);
+  }
+  if (!dxfVersion.isEmpty()) {
+    command.insert(QStringLiteral("dxf_version"), dxfVersion);
   }
   QJsonObject result;
   qDebug().noquote() << QStringLiteral("Drawing export: %1").arg(QDir::toNativeSeparators(path));

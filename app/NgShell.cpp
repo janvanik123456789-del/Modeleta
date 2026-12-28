@@ -10,13 +10,16 @@
 #include "NgDocument.hpp"
 #include "NgNames.hpp"
 #include "NgFilePoints.hpp"
+#include "NgImport.hpp"
 #include "NgLog.hpp"
 #include "Envelope.hpp"
 #include "MeasurePanel.hpp"
 #include "Analysis.hpp"
+#include "NgTreeAnswers.hpp"
 #include "NgTreeModel.hpp"
 #include "NgTreeOverlay.hpp"
 #include "NgIcons.hpp"
+#include "NgIconLibrary.hpp"
 #include "NgMeasure.hpp"
 #include "NgInertia.hpp"
 #include "NgSaveManagement.hpp"
@@ -27,9 +30,11 @@
 #include "NgPartSettings.hpp"
 #include "NgTreeSettings.hpp"
 #include "NgSketcherSettings.hpp"
+#include "NgExtrudePanel.hpp"
 #include "NgPadDialog.hpp"
 #include "NgPropertiesDialog.hpp"
 #include "NgSketcher.hpp"
+#include "NgViewSketch.hpp"
 #include "NgViewer.hpp"
 #include "NgWorkbench.hpp"
 
@@ -51,6 +56,7 @@
 #include <QEvent>
 #include <QFile>
 #include <QFileDialog>
+#include <QTableWidget>
 #include <QDockWidget>
 #include <math_Matrix.hxx>
 #include <math_Jacobi.hxx>
@@ -89,6 +95,7 @@
 #include <QScopeGuard>
 #include <QSettings>
 #include <QShortcut>
+#include <QTemporaryDir>
 #include <QTimer>
 #include <QRadioButton>
 #include <QStackedWidget>
@@ -344,10 +351,7 @@ NgShell::NgShell(QWidget *parent) : QMainWindow(parent) {
                                         [this] { new_document(false); });
     QAction *new_assembly = mechanical->addAction(tr("&Assembly"), this,
                           [this] { new_document(true); });
-    // Version 0.1 does not start a new part or assembly yet (the design comes back with Modeleta's own tools): greyed
-    // here, on the File bar and on the start page.
-    new_action_->setEnabled(false);
-    (void)new_assembly;   // 0.2: an assembly can be started
+    (void)new_assembly;
     // Drawing sits under Assembly Design (a drawing belongs to the part or product in focus).
     drawing_menu_ = mechanical->addMenu(tr("&Drawing"));
     connect(drawing_menu_, &QMenu::aboutToShow, this, [this] { rebuild_drawing_menu(); });
@@ -449,7 +453,6 @@ QWidget *NgShell::build_start_page() {
 
     auto *part = new QPushButton(QCoreApplication::translate("cadcat", "New &Part"));
     auto *product = new QPushButton(QCoreApplication::translate("cadcat", "New &Assembly"));
-    part->setEnabled(false);   // version 0.1: see the File menu
     auto *line = new QHBoxLayout;
     line->addWidget(part);
     line->addWidget(product);
@@ -531,8 +534,10 @@ void NgShell::add_edit_actions() {
     edit->addSeparator();
     edit->addAction(tr("Cu&t"), QKeySequence::Cut)->setEnabled(false);
     copy_action_ = edit->addAction(tr("&Copy"), QKeySequence::Copy, this, [this] {
-        if (Doc *current = active_doc(); current != nullptr && current->sketcher != nullptr && current->sketcher->active()) {
-            current->sketcher->copy_selection();
+        if (NgSketcher *current = focused_sketcher(); current != nullptr && current->active()) {
+            current->copy_selection();
+        } else if (active_drawing() != nullptr) {
+            return;
         } else if (Doc *part = active_doc(); part != nullptr && !part->document->is_product()) {
             if (copy_selection(*part, QModelIndex())) {
                 return;
@@ -547,8 +552,15 @@ void NgShell::add_edit_actions() {
         }
     });
     paste_action_ = edit->addAction(tr("&Paste"), QKeySequence::Paste, this, [this] {
-        if (Doc *current = active_doc(); current != nullptr && current->sketcher != nullptr && current->sketcher->active()) {
-            current->sketcher->paste_selection();
+        // Over a drawing with no tool in hand, Ctrl+V takes Select up first.
+        const bool take_up = active_drawing() != nullptr && focused_sketcher() == nullptr && NgSketcher::something_copied();
+        if (NgSketcher *current = focused_sketcher(take_up); current != nullptr && current->active()) {
+            if (take_up) {
+                current->set_tool(NgSketcher::Tool::Select);
+            }
+            current->paste_at_mouse();
+        } else if (active_drawing() != nullptr) {
+            return;
         } else if (Doc *part = active_doc(); part != nullptr && !part->document->is_product()) {
             paste_body(*part, part->sel_kind.isEmpty() ? QStringLiteral("root") : part->sel_kind, part->sel_uid, false);
         }
@@ -613,12 +625,15 @@ void NgShell::add_standard_bar() {
     add(redo_action_, "redo", tr("Redo"));
 }
 
+namespace {
+QIcon sketch_icon(const QString &key);
+} // namespace
+
 void NgShell::build_part_bar() {
     // The classic vertical Part Design toolbar, as one bar: Sketch and Body, the sketch-based features, the
     // dress-up ones, patterns and Boolean operations. An icon is greyed while nothing could take it
     // (a new part: no sketch to raise, no body to cut); update_part_bar() decides after every command.
     part_bar_ = new QToolBar(QCoreApplication::translate("cadcat", "Part Design"), this);
-    retire_bar(part_bar_);
     part_bar_->setObjectName(QStringLiteral("PartDesignBar"));
     part_bar_->setToolButtonStyle(Qt::ToolButtonIconOnly);
     part_bar_->setMovable(true);
@@ -637,10 +652,10 @@ void NgShell::build_part_bar() {
     bar_body_ = add("body_new", tr("Body"), [this] { insert_body(); });   // above Sketch: far from Pad's like icon
     bar_sketch_ = add("sketch", tr("Sketch"), [this] { begin_sketch(); });
     part_bar_->addSeparator();
-    bar_pad_ = add("pad", tr("Pad"), [this] { insert_pad(); });
-    bar_pocket_ = add("pocket", tr("Pocket"), [this] { insert_pocket(); });
-    bar_shaft_ = add("shaft", tr("Shaft"), [this] { insert_shaft(); });
-    bar_groove_ = add("groove", tr("Groove"), [this] { insert_groove(); });
+    bar_pad_ = add("pad", tr("Extrude"), [this] { insert_pad(); });
+    bar_pocket_ = add("pocket", tr("Extruded Cut"), [this] { insert_pocket(); });
+    bar_shaft_ = add("shaft", tr("Revolve"), [this] { insert_shaft(); });
+    bar_groove_ = add("groove", tr("Revolved Cut"), [this] { insert_groove(); });
     bar_rib_ = add("rib", tr("Rib"), [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { rib_dialog(*doc, QString(), false); } });
     bar_slot_ = add("slot", tr("Slot"), [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { rib_dialog(*doc, QString(), true); } });
     bar_hole_ = add("hole", tr("Hole"), [this] { insert_hole(); });
@@ -723,6 +738,10 @@ void NgShell::build_part_bar() {
             button->setPopupMode(QToolButton::MenuButtonPopup);
         }
         bar_boolean_ = boolean;
+    }
+    // What this version has not made over yet is not shown (docs/DIL-0.3.md): the commands come back one by one.
+    for (QAction *action : part_bar_->actions()) {
+        action->setVisible(action == bar_sketch_ || action == bar_pad_ || action == bar_pocket_ || action == bar_shaft_ || action == bar_groove_);
     }
     build_common_bar();   // under the solid bar, in its column
     build_geo_bar();
@@ -1784,6 +1803,7 @@ void NgShell::open_measure() {
     }
     close_appearance();   // one command panel on the right at a time
     close_move();
+    close_extrude();
     close_insert();
     close_constraint();
     if (measure_dock_ == nullptr) {
@@ -2004,6 +2024,7 @@ void NgShell::open_appearance() {
     }
     close_measure();
     close_move();
+    close_extrude();
     close_insert();
     close_constraint();
     if (appearance_dock_ == nullptr) {
@@ -3193,7 +3214,6 @@ void NgShell::build_geo_bar() {
     // surfaces and their operations, in one more vertical bar. What the kernel can do and the dialogs do not yet reach
     // stands grey; points and planes work.
     geo_bar_ = new QToolBar(QCoreApplication::translate("cadcat", "Wireframe and Surface"), this);
-    retire_bar(geo_bar_);
     geo_bar_->setObjectName(QStringLiteral("GeometryBar"));
     geo_bar_->setToolButtonStyle(Qt::ToolButtonIconOnly);
     geo_bar_->setMovable(true);
@@ -3350,6 +3370,28 @@ void NgShell::build_geo_bar() {
     flyout({{QT_TRANSLATE_NOOP("cadcat", "Trim"), "gs_trim", none}});
     flyout({{QT_TRANSLATE_NOOP("cadcat", "Shape fillet"), "gs_fillet", none}, {QT_TRANSLATE_NOOP("cadcat", "Edge fillet"), "gs_edge_fillet", none}, {QT_TRANSLATE_NOOP("cadcat", "Variable fillet"), "gs_var_fillet", none}});
     flyout({{QT_TRANSLATE_NOOP("cadcat", "Extrapolate"), "gs_extrapolate", [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { extrapolate_dialog(*doc); } }}});
+    // Only what this version has made over shows here (docs/DIL-0.3.md): planes and the axis.
+    for (QAction *action : geo_bar_->actions()) {
+        action->setVisible(false);
+    }
+    bar_plane_ = geo_bar_->addAction(toolbar_icon(QStringLiteral("plane")), tr("Plane"), this, [this] { plane_dialog(QString(), 0); });
+    if (auto *button = qobject_cast<QToolButton *>(geo_bar_->widgetForAction(bar_plane_))) {
+        auto *menu = new QMenu(button);
+        const std::pair<const char *, int> kinds[] = {{QT_TRANSLATE_NOOP("cadcat", "Plane (offset from a plane)"), 0},
+                                                      {QT_TRANSLATE_NOOP("cadcat", "Plane (parallel through a point)"), 1},
+                                                      {QT_TRANSLATE_NOOP("cadcat", "Plane (angle or normal to a plane)"), 2},
+                                                      {QT_TRANSLATE_NOOP("cadcat", "Plane (through three points)"), 3},
+                                                      {QT_TRANSLATE_NOOP("cadcat", "Plane (through a planar curve)"), 6},
+                                                      {QT_TRANSLATE_NOOP("cadcat", "Plane (normal to a curve)"), 7}};
+        for (const auto &[text, type] : kinds) {
+            menu->addAction(QCoreApplication::translate("cadcat", text), this, [this, type = type] { plane_dialog(QString(), type); });
+        }
+        button->setMenu(menu);
+        button->setPopupMode(QToolButton::MenuButtonPopup);
+    }
+    bar_axis_ = geo_bar_->addAction(toolbar_icon(QStringLiteral("gs_axis")), tr("Axis"), this, [this] { insert_axis(); });
+    bar_plane_->setToolTip(bar_plane_->text());
+    bar_axis_->setToolTip(bar_axis_->text());
 }
 
 
@@ -3366,6 +3408,62 @@ QJsonObject NgShell::geo_sets(Doc &doc) const {
     } catch (const KernelError &) {
     }
     return QJsonObject();
+}
+
+void NgShell::edit_parameters(Doc &doc) {
+    QDialog dialog(this);
+    dialog.setWindowTitle(QCoreApplication::translate("cadcat", "Edit parameters"));
+    QVBoxLayout layout(&dialog);
+    QTableWidget table(0, 2, &dialog);
+    table.setHorizontalHeaderLabels({QCoreApplication::translate("cadcat", "Name"), QCoreApplication::translate("cadcat", "Expression")});
+    table.horizontalHeader()->setStretchLastSection(true);
+    QStringList before;
+    try {
+        const QJsonArray rows = QJsonDocument::fromJson(QByteArray::fromStdString(doc.document->query(R"({"query":"parameters"})"))).array();
+        for (const QJsonValue &value : rows) {
+            const QJsonObject row = value.toObject();
+            const QString name = row.value(QStringLiteral("name")).toString();
+            if (name.startsWith(QLatin1String("cadcat_"))) {
+                continue;   // the program's own
+            }
+            const int at = table.rowCount();
+            table.insertRow(at);
+            auto *label = new QTableWidgetItem(name);
+            label->setFlags(label->flags() & ~Qt::ItemIsEditable);
+            table.setItem(at, 0, label);
+            before.append(row.value(QStringLiteral("expression")).toString());
+            table.setItem(at, 1, new QTableWidgetItem(before.last()));
+        }
+    } catch (const KernelError &failure) {
+        statusBar()->showMessage(QString::fromStdString(failure.what()), 8000);
+        return;
+    }
+    QDialogButtonBox buttons(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    connect(&buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout.addWidget(&table);
+    layout.addWidget(&buttons);
+    dialog.resize(420, 360);
+    if (dialog.exec() != QDialog::Accepted) {
+        return;
+    }
+    for (int i = 0; i < table.rowCount(); ++i) {
+        const QString now = table.item(i, 1)->text();
+        if (now == before.value(i)) {
+            continue;
+        }
+        try {
+            doc.document->command(QJsonDocument(QJsonObject{{QStringLiteral("cmd"), QStringLiteral("set_parameter")},
+                                                            {QStringLiteral("name"), table.item(i, 0)->text()},
+                                                            {QStringLiteral("expression"), now}})
+                                      .toJson(QJsonDocument::Compact).toStdString());
+        } catch (const KernelError &failure) {
+            statusBar()->showMessage(QString::fromStdString(failure.what()), 8000);
+        }
+    }
+    if (doc.sketcher != nullptr && doc.sketcher->active()) {
+        doc.sketcher->refresh();
+    }
 }
 
 void NgShell::write_geo_sets(Doc &doc, const QJsonObject &sets) {
@@ -3420,6 +3518,15 @@ void NgShell::insert_geo_set() {
         hint_->setText(QCoreApplication::translate("cadcat", "A new Geometrical Set is the one the next point or plane is made in"));
     } catch (const KernelError &error) {
         report_error(QString::fromStdString(error.what()));
+    }
+}
+
+int NgShell::undo_depth_of(Doc &doc) {
+    try {
+        return QJsonDocument::fromJson(QByteArray::fromStdString(doc.document->query(R"({"query":"document"})")))
+            .object().value(QStringLiteral("undo_depth")).toInt(-1);
+    } catch (const KernelError &) {
+        return -1;
     }
 }
 
@@ -3768,13 +3875,13 @@ void NgShell::refresh_from_part_windows(Doc &assembly) {
 bool NgShell::limit_menu(QMenu *menu) {
     // The View and Window menus are wholly of viewing; the drawing submenu wholly of drawings.
     QStringList live = {tr("&Import..."), tr("Save &as..."), tr("Save A&ll"), tr("Save Mana&gement..."), tr("E&xit"), tr("&Drawing"), tr("&Options..."),
-                        tr("&Assembly"), tr("Insert &Part..."), tr("&Ground / Release"), tr("Rigid Grou&p"), tr("&Interference Check..."), tr("Degrees of &freedom..."), tr("&Coincidence..."), tr("Co&ntact..."), tr("&Offset..."), tr("An&gle..."), tr("&Delete\tDel"), tr("&Measure"), tr("Measure &Inertia..."), tr("Measure I&nertia..."), tr("&Axis System...")};
+                        tr("&Assembly"), tr("Insert &Part..."), tr("&Ground / Release"), tr("Rigid Grou&p"), tr("&Interference Check..."), tr("Degrees of &freedom..."), tr("&Coincidence..."), tr("Co&ntact..."), tr("&Offset..."), tr("An&gle..."), tr("&Delete\tDel"), tr("&Measure"), tr("Measure &Inertia..."), tr("Measure I&nertia..."), tr("&Axis System..."), tr("Sketch"), tr("Extrude"), tr("Extruded Cut"), tr("Revolve"), tr("Revolved Cut"), tr("Plane"), tr("Axis")};
     bool any = false;
     for (QAction *action : menu->actions()) {
         if (action->isSeparator()) {
             continue;
         }
-        const bool kept = action == open_action_ || action == save_action_ || action == undo_action_ || action == redo_action_
+        const bool kept = action == new_action_ || action == open_action_ || action == save_action_ || action == undo_action_ || action == redo_action_
                           || std::find(recent_actions_.begin(), recent_actions_.end(), action) != recent_actions_.end()
                           || (drawing_menu_ != nullptr && action == drawing_menu_->menuAction())
                           || live.contains(action->text());
@@ -3877,6 +3984,12 @@ void NgShell::update_part_bar() {
     bar_rib_->setEnabled(!sketching && unused_sketch);
     bar_slot_->setEnabled(!sketching && unused_sketch && has_body);
     bar_hole_->setEnabled(!sketching && has_body);
+    if (bar_plane_ != nullptr) {
+        bar_plane_->setEnabled(!sketching);
+    }
+    if (bar_axis_ != nullptr) {
+        bar_axis_->setEnabled(!sketching && has_body);
+    }
     bar_fillet_->setEnabled(!sketching && has_body);
     bar_chamfer_->setEnabled(!sketching && has_body);
     bar_draft_->setEnabled(!sketching && has_body);
@@ -4379,6 +4492,15 @@ void NgShell::on_activation(QMdiSubWindow *window) {
     if (Doc *now = active_doc(); constraint_dock_ != nullptr && (now == nullptr || now->viewer != constraint_viewer_)) {
         close_constraint();
     }
+    if (Doc *now = active_doc(); form_dock_ != nullptr && form_dock_->isVisible() && now != form_doc_) {
+        close_form();
+    }
+    if (Doc *now = active_doc(); revolve_doc_ != nullptr && now != revolve_doc_) {
+        close_revolve();
+    }
+    if (Doc *now = active_doc(); extrude_doc_ != nullptr && now != extrude_doc_) {
+        close_extrude();
+    }
     Q_UNUSED(window);
     NgViewer *viewer = active_viewer();
 
@@ -4572,8 +4694,13 @@ void NgShell::wire_sketcher(Doc *doc, NgSketcher *sketcher) {
                     grey(QCoreApplication::translate("cadcat", "Parents/Children..."));
                     menu.addSeparator();
                     grey(QCoreApplication::translate("cadcat", "Cut"), QKeySequence::Cut);
-                    grey(QCoreApplication::translate("cadcat", "Copy"), QKeySequence::Copy);
-                    grey(QCoreApplication::translate("cadcat", "Paste"), QKeySequence::Paste);
+                    menu.addAction(QCoreApplication::translate("cadcat", "Copy"), QKeySequence::Copy, this,
+                                   [doc] { doc->sketcher->copy_selection(); });
+                    menu.addAction(QCoreApplication::translate("cadcat", "Paste"), QKeySequence::Paste, this,
+                                   [doc] { doc->sketcher->paste_selection(); })
+                        ->setEnabled(doc->sketcher->can_paste());
+                    menu.addAction(QCoreApplication::translate("cadcat", "Show the selected"), this,
+                                   [doc] { doc->sketcher->show_selection(); });
                     grey(QCoreApplication::translate("cadcat", "Paste Special..."));
                     menu.addSeparator();
                     menu.addAction(tr("Delete"), QKeySequence(Qt::Key_Delete), this, [doc] { doc->sketcher->delete_selection(); });
@@ -6042,6 +6169,15 @@ void NgShell::update_graphic_bar() {
 
 void NgShell::apply_graphic(NgGraphicField field, const QVariant &value) {
     if (DrawingWindow *drawing = active_drawing(); drawing != nullptr) {
+        // What the sketcher draws next on the sheet takes the pen chosen here.
+        const auto follow = qScopeGuard([drawing, field] {
+            if (drawing->view_sketch != nullptr) {
+                drawing->view_sketch->pen_changed();
+                drawing->view_sketch->pen_to_selection(field == NgGraphicField::Color   ? NgViewSketch::Pen::Color
+                                                       : field == NgGraphicField::Width ? NgViewSketch::Pen::Width
+                                                                                        : NgViewSketch::Pen::Pattern);
+            }
+        });
         if (field == NgGraphicField::Color) {
             drawing->content->set_color(value.value<QColor>());
             return;
@@ -6628,7 +6764,9 @@ bool NgShell::openPath(const QString &requested) {
     const QVector<FilePoint> points = cad ? QVector<FilePoint>() : file_points(path);
     const QVector<FilePlane> planes = cad ? QVector<FilePlane>() : file_planes(path);
     const QVector<FileCurve> curves = cad ? QVector<FileCurve>() : file_curves(path);
+    const QVector<FileFrame> frames = cad ? QVector<FileFrame>() : file_frames(path);
     QJsonObject import_report;
+    const QTemporaryDir kernel_folder;   // a STEP assembly's copy without its point sets, while the kernel reads it
     try {
         // A neutral file is imported, a CADCAT file opened.
         const QString suffix = QFileInfo(path).suffix().toLower();
@@ -6637,11 +6775,11 @@ bool NgShell::openPath(const QString &requested) {
                              || suffix == QLatin1String("brep") || suffix == QLatin1String("brp") || suffix == QLatin1String("stl");
         try {
             document = cad       ? NgDocument::import_cad(path.toStdString(), &import_report)
-                       : neutral ? NgDocument::import_file(path.toStdString())
+                       : neutral ? NgDocument::import_file(kernel_input(path, kernel_folder.path()).toStdString())
                                  : NgDocument::open(path.toStdString());
             log_line(QStringLiteral("step: file read"));
         } catch (const KernelError &) {
-            if (points.isEmpty() && planes.isEmpty() && curves.isEmpty()) {
+            if (points.isEmpty() && planes.isEmpty() && curves.isEmpty() && frames.isEmpty()) {
                 throw;
             }
             document = NgDocument::new_part();   // a file of points alone: a part to hold them
@@ -6775,10 +6913,41 @@ bool NgShell::openPath(const QString &requested) {
         made->viewer->sync_size();
         log_line(QStringLiteral("view %1 x %2, picture %3 x %4 before the split").arg(made->viewer->width()).arg(made->viewer->height())
                      .arg(made->viewer->picture_size().width()).arg(made->viewer->picture_size().height()));
-        split_into_session(*made, QFileInfo(path).completeBaseName());   // the parts as documents of their own
+        // The parts as documents of their own; each gets the file's points, planes, curves and axis systems of its own.
+        QVector<FilePoint> own_points = points;
+        QVector<FilePlane> own_planes = planes;
+        QVector<FileCurve> own_curves = curves;
+        QVector<FileFrame> own_frames = frames;
+        assign_parts(path, own_points, own_planes, own_curves, own_frames);
+        split_into_session(*made, QFileInfo(path).completeBaseName(), [&](NgDocument &part, const QString &component) {
+            const auto of = [&component](const auto &all) {
+                std::decay_t<decltype(all)> own;
+                for (const auto &element : all) {
+                    if (element.part == component) {
+                        own.append(element);
+                    }
+                }
+                return own;
+            };
+            const auto p = of(own_points);
+            const auto l = of(own_planes);
+            const auto c = of(own_curves);
+            const auto f = of(own_frames);
+            if (p.isEmpty() && l.isEmpty() && c.isEmpty() && f.isEmpty()) {
+                return false;
+            }
+            add_file_elements(part, p, l, c, f);
+            log_line(QStringLiteral("import: %1 gets %2 points, %3 planes, %4 curves, %5 axis systems")
+                         .arg(component).arg(p.size()).arg(l.size()).arg(c.size()).arg(f.size()));
+            return true;
+        });
     }
-    if (imported && !cad && !(points.isEmpty() && planes.isEmpty() && curves.isEmpty()) && made != nullptr && !made->document->is_product()) {
+    if (imported && !cad && !(points.isEmpty() && planes.isEmpty() && curves.isEmpty() && frames.isEmpty()) && made != nullptr && !made->document->is_product()) {
         import_points(*made, points, planes, curves);
+        if (!frames.isEmpty()) {
+            add_file_elements(*made->document, {}, {}, {}, frames);
+            rebuild_tree(*made);
+        }
         hint_->setText(QCoreApplication::translate("cadcat", "Imported %1: %2 point(s), %3 curve(s), %4 plane(s)").arg(QFileInfo(path).fileName())
                            .arg(points.size()).arg(curves.size()).arg(planes.size()));
         // The view is not drawn yet: it takes the points in once it is.
@@ -7119,7 +7288,7 @@ const int kSplitAtImport = qEnvironmentVariableIsSet("MODELETA_DEBUG_SPLIT_LIMIT
 
 }  // namespace
 
-void NgShell::split_into_session(Doc &doc, const QString &stem) {
+void NgShell::split_into_session(Doc &doc, const QString &stem, const std::function<bool(NgDocument &, const QString &)> &fill) {
     // A folder of its own for this assembly (two imports of the same file do not meet).
     QDir root(session_root());
     root.mkpath(QStringLiteral("."));
@@ -7159,7 +7328,7 @@ void NgShell::split_into_session(Doc &doc, const QString &stem) {
         // sub-assembly stays inside the assembly, its parts are files of their own all the same.
         const QSet<QString> repeating = repeating_components(components.value(QStringLiteral("occurrences")).toArray());
         struct Row {
-            QString uid, name, kind;
+            QString uid, name, kind, component;
             int depth = 0;
         };
         QVector<Row> rows;
@@ -7172,6 +7341,7 @@ void NgShell::split_into_session(Doc &doc, const QString &stem) {
             }
             Row row;
             row.uid = uid;
+            row.component = component.value(QStringLiteral("name")).toString();
             row.kind = holders.contains(uid) ? QStringLiteral("product") : QStringLiteral("part");
             row.depth = depths.value(uid, 0);
             const QString base = file_name_of(component.value(QStringLiteral("name")).toString());
@@ -7196,6 +7366,17 @@ void NgShell::split_into_session(Doc &doc, const QString &stem) {
                                       {QStringLiteral("kind"), row.kind},
                                       {QStringLiteral("base"), folder}};
             doc.document->command(QJsonDocument(command).toJson(QJsonDocument::Compact).toStdString());
+            if (fill && row.kind == QLatin1String("part")) {
+                const QString part_file = QDir(folder).filePath(row.name);
+                try {
+                    const std::unique_ptr<NgDocument> part = NgDocument::open(part_file.toStdString());
+                    if (fill(*part, row.component)) {
+                        part->save_as(part_file.toStdString());
+                    }
+                } catch (const KernelError &error) {
+                    log_line(QStringLiteral("import: elements of %1 are left out: %2").arg(row.component, QString::fromStdString(error.what())));
+                }
+            }
         }
         const QString file = QDir(folder).filePath(name + QLatin1Char('.') + design_suffix(true));
         if (depth_before > 0) {   // into the import's own step: nothing of the split to undo on its own
@@ -8577,7 +8758,7 @@ void read_links(const QString &owner_file, QJsonObject &components,
             sub.components = ask(R"({"query":"components"})").object();
             sub.bodies = cadcat::bodies_of(ask(R"({"query":"bodies"})"));
             if (!other->is_product()) {
-                sub.timeline = ask(R"({"query":"timeline"})").object();
+                cadcat::fill_linked_part(sub, *other, file);
             }
             const cadcat::NgLinkedAnswers answered = sub;
             linked.insert(file, sub);   // before the recursion: a file that links itself ends here
@@ -9521,13 +9702,15 @@ void NgShell::set_workbench_menu(const QString &id) {
             greyed(sketcher, tr("Positioned Sketch"));
         }
         insert_menu_->addAction(tr("&Axis System..."), this, [this] { insert_axis_system(); });
+        insert_menu_->addAction(tr("Plane"), this, [this] { plane_dialog(QString(), 0); });
+        insert_menu_->addAction(tr("Axis"), this, [this] { insert_axis(); });
         insert_menu_->addSeparator();
         {
             QMenu *based = insert_menu_->addMenu(tr("Sketch-&Based Features"));
-            based->addAction(tr("Pad"), this, [this] { insert_pad(); });
-            based->addAction(tr("Pocket"), this, [this] { insert_pocket(); });
-            based->addAction(tr("Shaft"), this, [this] { insert_shaft(); });
-            based->addAction(tr("Groove"), this, [this] { insert_groove(); });
+            based->addAction(tr("Extrude"), this, [this] { insert_pad(); });
+            based->addAction(tr("Extruded Cut"), this, [this] { insert_pocket(); });
+            based->addAction(tr("Revolve"), this, [this] { insert_shaft(); });
+            based->addAction(tr("Revolved Cut"), this, [this] { insert_groove(); });
             based->addAction(tr("Rib"), this, [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { rib_dialog(*doc, QString(), false); } });
             based->addAction(tr("Slot"), this, [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { rib_dialog(*doc, QString(), true); } });
             based->addAction(tr("Hole"), this, [this] { insert_hole(); });
@@ -11018,11 +11201,20 @@ void NgShell::undo_redo(bool redo) {
         try {
             doc->document->command(redo ? R"({"cmd":"redo"})" : R"({"cmd":"undo"})");
             refresh_drawings(doc);
+            for (DrawingWindow &drawing : drawings_) {
+                if (drawing.owner == doc && drawing.view_sketch != nullptr) {
+                    drawing.view_sketch->reload();
+                }
+            }
         } catch (const KernelError &error) {
             report_error(QString::fromStdString(error.what()));
         }
         update_titles();
         update_undo_state(doc);
+        return;
+    }
+    if (!redo && doc->sketcher != nullptr && doc->sketcher->active() && doc->sketch_floor >= 0 && undo_depth_of(*doc) <= doc->sketch_floor) {
+        hint_->setText(QCoreApplication::translate("cadcat", "Nothing more to undo in this sketch"));
         return;
     }
     appearance_save();   // a colour the Appearance panel has not written yet is the step to take back
@@ -11581,28 +11773,36 @@ void NgShell::prepare_command_listing() {
     }
 }
 
-void NgShell::start_sketch(Doc &doc, QString plane, QString existing) {
-    doc.awaiting_plane = false;
-    doc.viewer->set_plane_hover(false);
-    doc.selected_plane.clear();
-    if (!(existing.isEmpty() ? doc.sketcher->begin(plane) : doc.sketcher->resume(existing))) {
-        return;
+namespace {
+
+// The sketcher draws with Mitcad's pictures (docs/DIL-0.3.md); a key Mitcad has no picture for keeps the program's own.
+QIcon sketch_icon(const QString &key) {
+    const QString name = ng_icon_counterpart(QStringLiteral("mitcad"), key);
+    const QIcon icon = name.isEmpty() ? QIcon() : ng_library_icon(name);
+    if (icon.isNull()) {
+        return toolbar_icon(key);
     }
-    doc.sketch_edit_uid = existing;   // a sketch taken up again is hidden when the edit is over
-    if (existing.isEmpty()) {
-        add_to_active_set(doc);   // a Geometrical Set that is the work object takes the new sketch
-        rebuild_tree(doc);
+    name_toolbar_icon(icon, key);
+    return icon;
+}
+
+} // namespace
+
+bool NgShell::sketch_on(const QString &plane) {
+    Doc *doc = active_doc();
+    if (doc == nullptr || doc->sketcher == nullptr || doc->sketcher->active()) {
+        return false;
     }
-    doc.sketcher->set_tool(NgSketcher::Tool::Select);   // a sketch opens for picking; drawing is chosen
-    if (QAction *select = sketch_tool_actions_.value(static_cast<int>(NgSketcher::Tool::Select))) {
-        select->setChecked(true);
-    }
+    start_sketch(*doc, plane, QString());
+    return doc->sketcher->active();
+}
+
+void NgShell::build_sketcher_bar() {
     if (sketcher_bar_ == nullptr) {
         // One toolbar for the whole Sketcher (classic CAD scatters it over five), the tools of MitCad's sketch palette:
         // Create (Line, Rectangle, Circle, Arc, Point), Modify (Fillet, Trim), a dimension, the Constraints menu
         // with MitCad's shortcuts, Erase and the settings (Construction, Snap to grid).
         sketcher_bar_ = new QToolBar(QCoreApplication::translate("cadcat", "Sketcher"), this);
-        retire_bar(sketcher_bar_);
         sketcher_bar_->setObjectName(QStringLiteral("SketcherBar"));
         sketcher_bar_->setToolButtonStyle(Qt::ToolButtonIconOnly);
         addToolBarBreak(Qt::RightToolBarArea);   // its own column, left of the Part Design one
@@ -11612,15 +11812,15 @@ void NgShell::start_sketch(Doc &doc, QString plane, QString existing) {
         // The tools. A drop-down group is the classic: the button shows the tool used last, the menu lists the group, and
         // what the kernel or the sketcher cannot do yet stays grey.
         const auto add_tool = [&](const char *text, const char *icon, NgSketcher::Tool tool, bool separator_after) {
-            QAction *action = sketcher_bar_->addAction(toolbar_icon(QString::fromLatin1(icon)), QCoreApplication::translate("cadcat", text));
+            QAction *action = sketcher_bar_->addAction(sketch_icon(QString::fromLatin1(icon)), QCoreApplication::translate("cadcat", text));
             action->setToolTip(QCoreApplication::translate("cadcat", text));
             action->setCheckable(true);
             action->setActionGroup(group);
             action->setChecked(tool == NgSketcher::Tool::Select);
             sketch_tool_actions_.insert(static_cast<int>(tool), action);
             connect(action, &QAction::triggered, this, [this, tool] {
-                if (Doc *current = active_doc(); current != nullptr && current->sketcher != nullptr) {
-                    current->sketcher->set_tool(tool);
+                if (NgSketcher *current = focused_sketcher(true); current != nullptr) {
+                    current->set_tool(tool);
                 }
             });
             if (separator_after) {
@@ -11633,6 +11833,7 @@ void NgShell::start_sketch(Doc &doc, QString plane, QString existing) {
             int tool;      // an NgSketcher::Tool, or -1
             int command;   // 0 Translate, 1 Rotate, 2 Scale, or -1; with neither the entry is grey
         };
+        const FlyEntry kSeparator{nullptr, nullptr, -1, -1};   // a line between two groups of a menu
         const auto add_flyout = [&](const std::vector<FlyEntry> &entries, bool checkable, bool separator_after) {
             QAction *main = new QAction(sketcher_bar_);
             main->setCheckable(checkable);
@@ -11641,28 +11842,30 @@ void NgShell::start_sketch(Doc &doc, QString plane, QString existing) {
             }
             auto *menu = new QMenu(sketcher_bar_);
             const auto run_entry = [this](int tool, int command) {
-                Doc *current = active_doc();
-                if (current == nullptr || current->sketcher == nullptr) {
+                NgSketcher *current = focused_sketcher(true);
+                if (current == nullptr) {
                     return;
                 }
                 if (command == 0) {
-                    current->sketcher->translate_selection();
+                    current->translate_selection();
                 } else if (command == 1) {
-                    current->sketcher->rotate_selection();
+                    current->rotate_selection();
                 } else if (command == 2) {
-                    current->sketcher->scale_selection();
+                    current->scale_selection();
                 } else if (tool >= 0) {
-                    current->sketcher->set_tool(static_cast<NgSketcher::Tool>(tool));
+                    current->set_tool(static_cast<NgSketcher::Tool>(tool));
                 }
             };
             bool first = true;
             for (const FlyEntry &entry : entries) {
-                QAction *item = menu->addAction(toolbar_icon(QString::fromLatin1(entry.icon)), QCoreApplication::translate("cadcat", entry.text));
-                const bool available = entry.tool >= 0 || entry.command >= 0;
-                item->setEnabled(available);
-                if (!available) {
+                if (entry.text == nullptr) {
+                    menu->addSeparator();
                     continue;
                 }
+                if (entry.tool < 0 && entry.command < 0) {
+                    continue;
+                }
+                QAction *item = menu->addAction(sketch_icon(QString::fromLatin1(entry.icon)), QCoreApplication::translate("cadcat", entry.text));
                 if (entry.tool >= 0) {
                     sketch_tool_actions_.insert(entry.tool, main);
                 }
@@ -11703,43 +11906,92 @@ void NgShell::start_sketch(Doc &doc, QString plane, QString existing) {
 
         add_tool(QT_TRANSLATE_NOOP("cadcat", "Select"), "select", T::Select, true);
         add_tool(QT_TRANSLATE_NOOP("cadcat", "Line"), "line", T::Line, false);
+        // The Line button keeps its command and offers the other way of drawing a line.
+        if (auto *button = qobject_cast<QToolButton *>(sketcher_bar_->widgetForAction(sketcher_bar_->actions().last()))) {
+            auto *menu = new QMenu(button);
+            QAction *middle = menu->addAction(sketch_icon(QStringLiteral("sk_line_mid")),
+                                              QCoreApplication::translate("cadcat", "Line from its middle"));
+            middle->setIconVisibleInMenu(true);
+            connect(middle, &QAction::triggered, this, [this] {
+                if (NgSketcher *current = focused_sketcher(true); current != nullptr && current->active()) {
+                    current->set_tool(NgSketcher::Tool::LineMid);
+                }
+            });
+            button->setMenu(menu);
+            button->setPopupMode(QToolButton::MenuButtonPopup);
+        }
         add_flyout({
             {QT_TRANSLATE_NOOP("cadcat", "Rectangle"), "geo_rectangle", id(T::Rectangle), -1},
-            {QT_TRANSLATE_NOOP("cadcat", "Oriented Rectangle"), "sk_rect_oriented", id(T::RectOriented), -1},
-            {QT_TRANSLATE_NOOP("cadcat", "Parallelogram"), "sk_parallelogram", -1, -1},
-            {QT_TRANSLATE_NOOP("cadcat", "Elongated Hole"), "sk_slot", id(T::Slot), -1},
-            {QT_TRANSLATE_NOOP("cadcat", "Cylindrical Elongated Hole"), "sk_slot_arc", -1, -1},
-            {QT_TRANSLATE_NOOP("cadcat", "Keyhole Profile"), "sk_keyhole", -1, -1},
-            {QT_TRANSLATE_NOOP("cadcat", "Hexagon"), "sk_hexagon", id(T::Hexagon), -1},
             {QT_TRANSLATE_NOOP("cadcat", "Centered Rectangle"), "sk_rect_centered", id(T::RectCentered), -1},
+            {QT_TRANSLATE_NOOP("cadcat", "Oriented Rectangle"), "sk_rect_oriented", id(T::RectOriented), -1},
+            {QT_TRANSLATE_NOOP("cadcat", "Rounded Rectangle"), "sk_rect_round", id(T::RectRounded), -1},
+            {QT_TRANSLATE_NOOP("cadcat", "Parallelogram"), "sk_parallelogram", -1, -1},
             {QT_TRANSLATE_NOOP("cadcat", "Centered Parallelogram"), "sk_parallelogram_c", -1, -1},
+            kSeparator,
+            {QT_TRANSLATE_NOOP("cadcat", "Elongated Hole"), "sk_slot", id(T::Slot), -1},
+            {QT_TRANSLATE_NOOP("cadcat", "Elongated Hole from its centre"), "sk_slot_center", id(T::SlotCenter), -1},
+            {QT_TRANSLATE_NOOP("cadcat", "Elongated Hole by its overall length"), "sk_slot_overall", id(T::SlotOverall), -1},
+            {QT_TRANSLATE_NOOP("cadcat", "Cylindrical Elongated Hole"), "sk_slot_arc", id(T::SlotArc), -1},
+            {QT_TRANSLATE_NOOP("cadcat", "Cylindrical Elongated Hole by three points"), "sk_slot_arc3", id(T::Slot3Arc), -1},
+            {QT_TRANSLATE_NOOP("cadcat", "Keyhole Profile"), "sk_keyhole", -1, -1},
+            kSeparator,
+            {QT_TRANSLATE_NOOP("cadcat", "Hexagon"), "sk_hexagon", id(T::Hexagon), -1},
+            {QT_TRANSLATE_NOOP("cadcat", "Polygon (corners on the circle)"), "sk_polygon_in", id(T::PolygonIn), -1},
+            {QT_TRANSLATE_NOOP("cadcat", "Polygon (sides on the circle)"), "sk_polygon_out", id(T::PolygonOut), -1},
+            {QT_TRANSLATE_NOOP("cadcat", "Polygon by one side"), "sk_polygon_edge", id(T::PolygonEdge), -1},
         }, true, false);
         add_flyout({
             {QT_TRANSLATE_NOOP("cadcat", "Circle"), "geo_circle", id(T::Circle), -1},
+            {QT_TRANSLATE_NOOP("cadcat", "Two Point Circle"), "sk_circle2", id(T::Circle2), -1},
             {QT_TRANSLATE_NOOP("cadcat", "Three Point Circle"), "sk_circle3", id(T::Circle3), -1},
-            {QT_TRANSLATE_NOOP("cadcat", "Circle Using Coordinates"), "sk_circle_xy", -1, -1},
+            {QT_TRANSLATE_NOOP("cadcat", "Circle tangent to two lines"), "sk_circle_tan2", id(T::CircleTan2), -1},
             {QT_TRANSLATE_NOOP("cadcat", "Tri-Tangent Circle"), "sk_circle_tan3", id(T::CircleTan3), -1},
+            {QT_TRANSLATE_NOOP("cadcat", "Circle Using Coordinates"), "sk_circle_xy", -1, -1},
+            kSeparator,
             {QT_TRANSLATE_NOOP("cadcat", "Three Point Arc"), "geo_arc", id(T::Arc), -1},
-            {QT_TRANSLATE_NOOP("cadcat", "Three Point Arc Starting With Limits"), "sk_arc_limits", -1, -1},
             {QT_TRANSLATE_NOOP("cadcat", "Arc (center, start, end)"), "sk_arc_center", id(T::ArcCenter), -1},
+            {QT_TRANSLATE_NOOP("cadcat", "Tangent Arc"), "sk_arc_tangent", id(T::ArcTangent), -1},
+            {QT_TRANSLATE_NOOP("cadcat", "Three Point Arc Starting With Limits"), "sk_arc_limits", -1, -1},
         }, true, false);
         add_flyout({
             {QT_TRANSLATE_NOOP("cadcat", "Spline (double click or Esc ends it)"), "sk_spline", id(T::Spline), -1},
+            {QT_TRANSLATE_NOOP("cadcat", "Spline by control points"), "sk_spline_control", id(T::SplineControl), -1},
             {QT_TRANSLATE_NOOP("cadcat", "Connect (tangent curve between two curves)"), "sk_connect", id(T::Connect), -1},
         }, true, false);
         add_flyout({
             {QT_TRANSLATE_NOOP("cadcat", "Ellipse"), "sk_ellipse", id(T::Ellipse), -1},
+            {QT_TRANSLATE_NOOP("cadcat", "Conic"), "sk_conic", id(T::Conic), -1},
             {QT_TRANSLATE_NOOP("cadcat", "Parabola by Focus"), "sk_parabola", -1, -1},
             {QT_TRANSLATE_NOOP("cadcat", "Hyperbola by Focus"), "sk_hyperbola", -1, -1},
-            {QT_TRANSLATE_NOOP("cadcat", "Conic"), "sk_conic", -1, -1},
         }, true, false);
-        add_tool(QT_TRANSLATE_NOOP("cadcat", "Point"), "point", T::Point, true);
+        add_tool(QT_TRANSLATE_NOOP("cadcat", "Point"), "point", T::Point, false);
+        add_tool(QT_TRANSLATE_NOOP("cadcat", "Sketch text"), "sk_text", T::Text, true);
+        sketch_part_only_.append(sketch_tool_actions_.value(id(T::Text)));   // a view's layer keeps curves only
         add_tool(QT_TRANSLATE_NOOP("cadcat", "Axis (the line a Revolve or a Revolve Cut turns about)"), "sk_axis", T::Axis, false);
         add_tool(QT_TRANSLATE_NOOP("cadcat", "Corner (round two lines)"), "sk_corner", T::Fillet, false);
+        // The other way of treating a corner is under the same button.
+        if (auto *button = qobject_cast<QToolButton *>(sketcher_bar_->widgetForAction(sketcher_bar_->actions().last()))) {
+            auto *menu = new QMenu(button);
+            QAction *chamfer = menu->addAction(sketch_icon(QStringLiteral("sk_chamfer")),
+                                               QCoreApplication::translate("cadcat", "Chamfer (bevel two lines)"));
+            chamfer->setIconVisibleInMenu(true);
+            sketch_tool_actions_.insert(id(T::Chamfer), button->defaultAction());
+            connect(chamfer, &QAction::triggered, this, [this] {
+                if (NgSketcher *current = focused_sketcher(true); current != nullptr && current->active()) {
+                    current->set_tool(NgSketcher::Tool::Chamfer);
+                }
+            });
+            button->setMenu(menu);
+            button->setPopupMode(QToolButton::MenuButtonPopup);
+        }
         add_flyout({
             {QT_TRANSLATE_NOOP("cadcat", "Trim (cut a curve at the others)"), "trim", id(T::Trim), -1},
-            {QT_TRANSLATE_NOOP("cadcat", "Break (split a curve in two where you click)"), "sk_break", id(T::Break), -1},
             {QT_TRANSLATE_NOOP("cadcat", "Erase"), "erase", id(T::Erase), -1},
+            {QT_TRANSLATE_NOOP("cadcat", "Break at the crossings (split where other curves cross it)"), "sk_break", id(T::Break), -1},
+            {QT_TRANSLATE_NOOP("cadcat", "Split at a point"), "sk_split_point", id(T::SplitPoint), -1},
+            kSeparator,
+            {QT_TRANSLATE_NOOP("cadcat", "Extend (to the next curve)"), "sk_extend", id(T::Extend), -1},
+            {QT_TRANSLATE_NOOP("cadcat", "Extend two curves until they meet"), "sk_extend_meet", id(T::ExtendMeet), -1},
             {QT_TRANSLATE_NOOP("cadcat", "Close arc"), "sk_close", -1, -1},
             {QT_TRANSLATE_NOOP("cadcat", "Complement of an arc"), "sk_complement", -1, -1},
         }, true, false);
@@ -11747,9 +11999,11 @@ void NgShell::start_sketch(Doc &doc, QString plane, QString existing) {
         add_flyout({
             {QT_TRANSLATE_NOOP("cadcat", "Mirror (pick the elements, then the axis)"), "sk_mirror", id(T::Mirror), -1},
             {QT_TRANSLATE_NOOP("cadcat", "Symmetry (mirror, the original becomes auxiliary)"), "sk_symmetry", id(T::Symmetry), -1},
+            kSeparator,
             {QT_TRANSLATE_NOOP("cadcat", "Translate (the picked elements)"), "sk_translate", -1, 0},
             {QT_TRANSLATE_NOOP("cadcat", "Rotate (the picked elements)"), "sk_rotate", -1, 1},
             {QT_TRANSLATE_NOOP("cadcat", "Scale (the picked elements, or all)"), "sk_scale", -1, 2},
+            kSeparator,
             {QT_TRANSLATE_NOOP("cadcat", "Offset (pick a curve)"), "sk_offset", id(T::Offset), -1},
         }, false, false);
 
@@ -11766,7 +12020,7 @@ void NgShell::start_sketch(Doc &doc, QString plane, QString existing) {
             project_button->setPopupMode(QToolButton::MenuButtonPopup);
             project_button->setMenu(project_menu);
             for (const auto &entry : projects) {
-                QAction *action = project_menu->addAction(toolbar_icon(QString::fromLatin1(entry.icon)), QCoreApplication::translate("cadcat", entry.text));
+                QAction *action = project_menu->addAction(sketch_icon(QString::fromLatin1(entry.icon)), QCoreApplication::translate("cadcat", entry.text));
                 connect(action, &QAction::triggered, this, [this, project_button, action, mode = entry.mode] {
                     project_button->setIcon(action->icon());
                     project_button->setToolTip(action->text());
@@ -11783,8 +12037,25 @@ void NgShell::start_sketch(Doc &doc, QString plane, QString existing) {
                     }
                 }
             });
-            sketcher_bar_->addWidget(project_button);
+            sketch_part_only_.append(sketcher_bar_->addWidget(project_button));
             sketcher_bar_->addSeparator();
+        }
+
+        {
+            const QIcon icon = sketch_icon(QStringLiteral("sk_project"));
+            QAction *edge = sketcher_bar_->addAction(icon, QCoreApplication::translate("cadcat", "Project a view edge"));
+            edge->setObjectName(QStringLiteral("sketchViewEdge"));
+            edge->setToolTip(QCoreApplication::translate("cadcat", "Project a view edge (click the edge; it becomes a fixed auxiliary curve)"));
+            edge->setCheckable(true);
+            edge->setActionGroup(group);
+            edge->setVisible(false);
+            sketch_view_only_.append(edge);
+            sketch_tool_actions_.insert(id(T::ProjectEdge), edge);
+            connect(edge, &QAction::triggered, this, [this] {
+                if (NgSketcher *current = focused_sketcher(true); current != nullptr && current->active()) {
+                    current->set_tool(NgSketcher::Tool::ProjectEdge);
+                }
+            });
         }
 
         // MitCad's Constraints menu: what the Select tool picked gets the constraint (Shift+letter).
@@ -11797,9 +12068,11 @@ void NgShell::start_sketch(Doc &doc, QString plane, QString existing) {
             {QT_TRANSLATE_NOOP("cadcat", "Anchor to origin"), "origin", "Shift+A"},
             {QT_TRANSLATE_NOOP("cadcat", "Midpoint"), "midpoint", "Shift+M"}, {QT_TRANSLATE_NOOP("cadcat", "Concentric"), "concentric", "Shift+O"},
             {QT_TRANSLATE_NOOP("cadcat", "Collinear"), "collinear", "Shift+L"},
+            {QT_TRANSLATE_NOOP("cadcat", "Symmetric"), "symmetric", "Shift+Y"},
+            {QT_TRANSLATE_NOOP("cadcat", "Curvature continuity"), "smooth", ""},
         };
         for (const auto &entry : constraint_list) {
-            QAction *action = constraints->addAction(QString::fromLatin1(entry.text));
+            QAction *action = constraints->addAction(QCoreApplication::translate("cadcat", entry.text));
             {
                 // The sign the sketch draws for it.
                 const QString kind = QString::fromLatin1(entry.kind);
@@ -11807,7 +12080,7 @@ void NgShell::start_sketch(Doc &doc, QString plane, QString existing) {
                                      : kind == QLatin1String("unfix") || kind == QLatin1String("fix") ? QStringLiteral("sk_fix")
                                      : kind == QLatin1String("origin")                                ? QStringLiteral("sk_coincident")
                                                                                                       : QStringLiteral("sk_") + kind;
-                action->setIcon(toolbar_icon(sign));
+                action->setIcon(sketch_icon(sign));
             }
             if (entry.keys[0] != '"\0') {
                 action->setShortcut(QKeySequence(QString::fromLatin1(entry.keys)));
@@ -11815,28 +12088,90 @@ void NgShell::start_sketch(Doc &doc, QString plane, QString existing) {
             addAction(action);   // the shortcut works in the window, not only in the open menu
             sketch_constraint_actions_.append(action);
             connect(action, &QAction::triggered, this, [this, kind = QString::fromLatin1(entry.kind)] {
-                if (Doc *current = active_doc(); current != nullptr && current->sketcher != nullptr && current->sketcher->active()) {
-                    current->sketcher->apply_constraint(kind);
+                if (NgSketcher *current = focused_sketcher(true); current != nullptr && current->active()) {
+                    current->apply_constraint(kind);
                 }
             });
         }
         auto *constraints_button = new QToolButton(sketcher_bar_);
-        constraints_button->setIcon(toolbar_icon(QStringLiteral("sk_constraints")));
+        constraints_button->setIcon(sketch_icon(QStringLiteral("sk_constraints")));
         constraints_button->setToolTip(QCoreApplication::translate("cadcat", "Constraints (pick with Select)"));
         constraints_button->setMenu(constraints);
         constraints_button->setPopupMode(QToolButton::InstantPopup);
         sketcher_bar_->addWidget(constraints_button);
+        const auto on_sketch = [this](const char *icon, const QString &label, auto &&apply) {
+            QAction *action = sketcher_bar_->addAction(sketch_icon(QString::fromLatin1(icon)), label);
+            action->setToolTip(label);
+            connect(action, &QAction::triggered, this, [this, apply] {
+                if (NgSketcher *current = focused_sketcher(true); current != nullptr && current->active()) {
+                    apply(*current);
+                }
+            });
+        };
+        // Groups of edits of the picked elements or of the whole sketch.
+        struct Edit {
+            const char *icon;
+            const char *label;
+            const char *what;
+        };
+        const auto group_of = [this](const char *icon, const QString &title, std::initializer_list<Edit> edits) {
+            auto *button = new QToolButton(sketcher_bar_);
+            button->setIcon(sketch_icon(QString::fromLatin1(icon)));
+            button->setToolTip(title);
+            button->setPopupMode(QToolButton::InstantPopup);
+            auto *menu = new QMenu(button);
+            for (const Edit &entry : edits) {
+                QAction *action = menu->addAction(sketch_icon(QString::fromLatin1(entry.icon)),
+                                                  QCoreApplication::translate("cadcat", entry.label));
+                action->setIconVisibleInMenu(true);
+                const QString what = QString::fromLatin1(entry.what);
+                connect(action, &QAction::triggered, this, [this, what] {
+                    if (NgSketcher *current = focused_sketcher(true); current != nullptr && current->active()) {
+                        if (what == QLatin1String("parameters")) {
+                            if (Doc *part = active_doc(); part != nullptr) {
+                                edit_parameters(*part);
+                            }
+                        } else {
+                            current->tidy(what);
+                        }
+                    }
+                });
+            }
+            button->setMenu(menu);
+            return sketcher_bar_->addWidget(button);
+        };
+        group_of("sk_convert", QCoreApplication::translate("cadcat", "Convert curves"),
+                 {{"sk_lines_arcs", QT_TRANSLATE_NOOP("cadcat", "Replace with lines and arcs"), "lines_arcs"},
+                  {"sk_convert", QT_TRANSLATE_NOOP("cadcat", "Convert to a curve"), "convert"},
+                  {"sk_simplify", QT_TRANSLATE_NOOP("cadcat", "Simplify a spline"), "simplify"},
+                  {"sk_equation", QT_TRANSLATE_NOOP("cadcat", "Curve from an equation"), "equation"}});
+        group_of("sk_clean", QCoreApplication::translate("cadcat", "Repair the sketch"),
+                 {{"sk_clean", QT_TRANSLATE_NOOP("cadcat", "Clean up"), "clean"},
+                  {"sk_duplicates", QT_TRANSLATE_NOOP("cadcat", "Remove duplicates"), "duplicates"},
+                  {"sk_join_ends", QT_TRANSLATE_NOOP("cadcat", "Join open ends"), "join_ends"},
+                  {"sk_close_line", QT_TRANSLATE_NOOP("cadcat", "Close with a line"), "close_line"}});
+        sketch_part_only_.append(group_of("sk_unlink", QCoreApplication::translate("cadcat", "Projection and parameters"),
+                 {{"sk_unlink", QT_TRANSLATE_NOOP("cadcat", "Unlink the projected geometry"), "unlink"},
+                  {"sk_link", QT_TRANSLATE_NOOP("cadcat", "Link the projection again"), "link"},
+                  {"sk_boundary", QT_TRANSLATE_NOOP("cadcat", "Profile boundary"), "boundary"},
+                  {"sk_parameters", QT_TRANSLATE_NOOP("cadcat", "Edit parameters"), "parameters"}}));
+        on_sketch("sk_auto", QCoreApplication::translate("cadcat", "Constrain automatically"),
+                  [](NgSketcher &sketcher) { sketcher.auto_constrain(); });
+        on_sketch("sk_import", QCoreApplication::translate("cadcat", "Insert a DXF or SVG drawing"), [this](NgSketcher &sketcher) {
+            sketcher.import_drawing(QFileDialog::getOpenFileName(this, QCoreApplication::translate("cadcat", "Insert a DXF or SVG drawing"),
+                                                                 QString(), QStringLiteral("DXF, SVG (*.dxf *.svg)")));
+        });
 
         sketcher_bar_->addSeparator();
 
         // The settings (MitCad's Settings panel): Construction, Snap to grid.
         const auto setting = [this](const char *icon, const QString &text, auto &&apply) {
-            QAction *action = sketcher_bar_->addAction(toolbar_icon(QString::fromLatin1(icon)), text);
+            QAction *action = sketcher_bar_->addAction(sketch_icon(QString::fromLatin1(icon)), text);
             action->setToolTip(text);
             action->setCheckable(true);
             connect(action, &QAction::toggled, this, [this, apply](bool on) {
-                if (Doc *current = active_doc(); current != nullptr && current->sketcher != nullptr) {
-                    apply(*current->sketcher, on);
+                if (NgSketcher *current = focused_sketcher(); current != nullptr) {
+                    apply(*current, on);
                 }
             });
         };
@@ -11844,24 +12179,67 @@ void NgShell::start_sketch(Doc &doc, QString plane, QString existing) {
         sketch_construction_action_ = sketcher_bar_->actions().last();
         setting("grid", QCoreApplication::translate("cadcat", "Grid (shown, clicks snap to it)"), [](NgSketcher &sketcher, bool on) { sketcher.set_snap_to_grid(on); });
         sketch_snap_action_ = sketcher_bar_->actions().last();
+        // Over a drawing sheet these have nothing to do, or what they make never reaches the print.
+        for (QAction *action : {sketch_tool_actions_.value(id(T::Point)), sketch_tool_actions_.value(id(T::Axis)),
+                                sketch_tool_actions_.value(id(T::Dimension)), sketch_snap_action_}) {
+            sketch_part_only_.append(action);
+        }
         sketcher_bar_->addSeparator();
 
-        QAction *normal_view = sketcher_bar_->addAction(toolbar_icon(QStringLiteral("sk_view")), QCoreApplication::translate("cadcat", "Sketch view"));
+        QAction *normal_view = sketcher_bar_->addAction(sketch_icon(QStringLiteral("sk_view")), QCoreApplication::translate("cadcat", "Sketch view"));
         normal_view->setToolTip(QCoreApplication::translate("cadcat", "Sketch view (look straight at the sketch plane)"));
+        sketch_part_only_.append(normal_view);
         connect(normal_view, &QAction::triggered, this, [this] {
             if (Doc *current = active_doc(); current != nullptr && current->viewer != nullptr) {
                 current->viewer->look_at_sketch();
             }
         });
 
-        QAction *exit = sketcher_bar_->addAction(toolbar_icon(QStringLiteral("exit_sketch")), QCoreApplication::translate("cadcat", "Exit sketch"));
+        QAction *exit = sketcher_bar_->addAction(sketch_icon(QStringLiteral("exit_sketch")), QCoreApplication::translate("cadcat", "Exit sketch"));
         exit->setToolTip(QCoreApplication::translate("cadcat", "Finish Sketch"));
+        sketch_part_only_.append(exit);
         connect(exit, &QAction::triggered, this, [this] {
-            if (Doc *current = active_doc(); current != nullptr && current->sketcher != nullptr) {
-                current->sketcher->end();
+            if (NgSketcher *current = focused_sketcher(); current != nullptr) {
+                current->end();
             }
         });
     }
+}
+
+NgSketcher *NgShell::focused_sketcher(bool start) {
+    if (const DrawingWindow *drawing = active_drawing(); drawing != nullptr) {
+        if (drawing->view_sketch == nullptr || (start && !drawing->view_sketch->open())) {
+            return nullptr;
+        }
+        return drawing->view_sketch->sketcher();
+    }
+    Doc *doc = active_doc();
+    return doc != nullptr ? doc->sketcher : nullptr;
+}
+
+void NgShell::start_sketch(Doc &doc, QString plane, QString existing) {
+    close_extrude();
+    doc.awaiting_plane = false;
+    doc.viewer->set_plane_hover(false);
+    doc.selected_plane.clear();
+    // The sketch keeps its own history while it is open; the part gets it as one step when it is left.
+    const int base = doc.sketcher->active() ? -1 : undo_depth_of(doc);
+    if (!(existing.isEmpty() ? doc.sketcher->begin(plane) : doc.sketcher->resume(existing))) {
+        return;
+    }
+    if (existing.isEmpty()) {
+        add_to_active_set(doc);   // a Geometrical Set that is the work object takes the new sketch
+        rebuild_tree(doc);
+    }
+    if (base >= 0) {
+        doc.sketch_base = base;
+        doc.sketch_floor = undo_depth_of(doc);
+    }
+    doc.sketcher->set_tool(NgSketcher::Tool::Select);   // a sketch opens for picking; drawing is chosen
+    if (QAction *select = sketch_tool_actions_.value(static_cast<int>(NgSketcher::Tool::Select))) {
+        select->setChecked(true);
+    }
+    build_sketcher_bar();
     for (QAction *action : sketch_constraint_actions_) {
         action->setEnabled(true);
     }
@@ -11874,6 +12252,12 @@ void NgShell::start_sketch(Doc &doc, QString plane, QString existing) {
         if (sketch_snap_action_ != nullptr) {
             sketch_snap_action_->setChecked(start.snap_to_grid);
         }
+        // The sketch's drop-down menus show their icons (the other menus of the program show none).
+        for (const QToolButton *button : sketcher_bar_->findChildren<QToolButton *>()) {
+            for (QAction *action : button->menu() != nullptr ? button->menu()->actions() : QList<QAction *>()) {
+                action->setIconVisibleInMenu(true);
+            }
+        }
     }
     sketcher_bar_->show();
     QTimer::singleShot(0, this, [this] { update_part_bar(); });   // the other bars go away once the sketch is on
@@ -11881,8 +12265,8 @@ void NgShell::start_sketch(Doc &doc, QString plane, QString existing) {
     paste_action_->setEnabled(true);
     if (sketch_escape_ == nullptr) {
         sketch_escape_ = new QShortcut(QKeySequence(Qt::Key_Escape), this, [this] {
-            if (Doc *current = active_doc(); current != nullptr && current->sketcher != nullptr) {
-                current->sketcher->escape();
+            if (NgSketcher *current = focused_sketcher(); current != nullptr) {
+                current->escape();
             }
         });
     }
@@ -11909,16 +12293,16 @@ void NgShell::leave_sketch(Doc &doc) {
         action->setEnabled(false);
     }
     doc.viewer->set_direction(NgViewer::Direction::Iso);   // back from looking at the plane
-    if (!doc.sketch_edit_uid.isEmpty()) {
-        // The body was edited through its sketch: the sketch goes back to being hidden (it was shown while it was open).
+    // All that was done in the sketch is one step of the part's history.
+    if (doc.sketch_base >= 0 && undo_depth_of(doc) > doc.sketch_base + 1) {
         try {
-            doc.document->command(command_json(QJsonObject{{QStringLiteral("cmd"), QStringLiteral("set_feature_visible")}, {QStringLiteral("uid"), doc.sketch_edit_uid},
-                                                           {QStringLiteral("visible"), false}}).toStdString());
+            doc.document->command(command_json(QJsonObject{{QStringLiteral("cmd"), QStringLiteral("merge_undo")},
+                                                           {QStringLiteral("depth"), doc.sketch_base},
+                                                           {QStringLiteral("label"), QStringLiteral("Sketch")}}).toStdString());
         } catch (const KernelError &) {
         }
-        doc.sketch_edit_uid.clear();
-        rebuild_tree(doc);
     }
+    doc.sketch_base = doc.sketch_floor = -1;
     refresh_document(doc, false);
     activate_workbench(&doc);
     hint_->setText(QCoreApplication::translate("cadcat", "Sketch left"));
@@ -12967,7 +13351,16 @@ void NgShell::warn_open_profile(Doc &doc_ref, const QString &sketch, const QStri
     box->show();
 }
 
-void NgShell::pad_dialog(Doc &doc, const QString &edit_uid, bool pocket, const QString &wall_sketch) {
+void NgShell::pad_dialog(Doc &doc, const QString &edit_uid, bool pocket, const QString &wall_sketch,
+                         const NgPadSettings *from_panel, bool preview) {
+    // A preview says why there is nothing to show in the panel, not in a message.
+    const auto fail = [this, preview](const QString &what) {
+        if (preview) {
+            extrude_panel_->show_note(what);
+        } else {
+            report_error(what);
+        }
+    };
     const auto ask = [&doc](const QByteArray &json) {
         return QJsonDocument::fromJson(QByteArray::fromStdString(doc.document->query(json.toStdString())));
     };
@@ -13034,7 +13427,7 @@ void NgShell::pad_dialog(Doc &doc, const QString &edit_uid, bool pocket, const Q
             }
         }
         if (choices.sketches.isEmpty()) {
-            report_error(QCoreApplication::translate("cadcat", "Pad: draw a sketch first (Insert > Sketcher > Sketch)"));
+            fail(QCoreApplication::translate("cadcat", "Pad: draw a sketch first (Insert > Sketcher > Sketch)"));
             return;
         }
 
@@ -13051,10 +13444,10 @@ void NgShell::pad_dialog(Doc &doc, const QString &edit_uid, bool pocket, const Q
         const bool born = bodies.isEmpty() || into_empty;
 
         QJsonObject old_def;
-        NgPadSettings pad = doc.pad_settings;
+        NgPadSettings pad;   // a new one always starts from the defaults, nothing is carried over
         if (edit_uid.isEmpty()) {
             if (unused_sketch.isEmpty()) {
-                report_error(QCoreApplication::translate("cadcat", "Pad: every sketch is used; draw a new one (Insert > Sketcher > Sketch)"));
+                fail(QCoreApplication::translate("cadcat", "Pad: every sketch is used; draw a new one (Insert > Sketcher > Sketch)"));
                 return;
             }
             pad.profile = unused_sketch;
@@ -13076,17 +13469,16 @@ void NgShell::pad_dialog(Doc &doc, const QString &edit_uid, bool pocket, const Q
         // A Pocket is the same definition cutting; an existing one is known by its operation.
         const bool cutting = pocket || old_def.value(QStringLiteral("operation")).toString() == QLatin1String("cut");
         if (cutting && edit_uid.isEmpty() && born) {
-            report_error(QCoreApplication::translate("cadcat", "Pocket: there is no body to cut yet (make a Pad first)"));
+            fail(QCoreApplication::translate("cadcat", "Pocket: there is no body to cut yet (make a Pad first)"));
             return;
         }
         const auto is_open = [&ask](const QString &sketch) {
             return pad_profile_open(ask(QStringLiteral(R"({"query":"sketch","uid":"%1"})").arg(sketch).toUtf8()).object());
         };
-        const bool thick_before = pad.thick;
         if (!wall_sketch.isEmpty()) {
             pad.profile = wall_sketch;   // the wall the message about an open profile offered
             pad.thick = true;
-        } else if (edit_uid.isEmpty() && is_open(pad.profile)) {
+        } else if (edit_uid.isEmpty() && !preview && from_panel == nullptr && is_open(pad.profile)) {
             warn_open_profile(doc, pad.profile, edit_uid, pocket);
             return;
         }
@@ -13159,23 +13551,24 @@ void NgShell::pad_dialog(Doc &doc, const QString &edit_uid, bool pocket, const Q
         }
         const QString offered_profile = pad.profile;
         const bool offered_reverse = pad.reverse;
-        if (!run_pad_dialog(this, choices, pad, cutting ? QCoreApplication::translate("cadcat", "Pocket Definition") : QCoreApplication::translate("cadcat", "Pad Definition"))) {
+        if (from_panel != nullptr) {
+            pad = *from_panel;
+        } else {
+            open_extrude_panel(doc, edit_uid, cutting, choices, pad);
             return;
         }
         // Another open sketch picked in the dialog, without Thick: the same message.
         if (!pad.thick && is_open(pad.profile)) {
-            warn_open_profile(doc, pad.profile, edit_uid, pocket);
+            if (preview) {
+                fail(QCoreApplication::translate("cadcat", "The sketch is not closed"));
+            } else {
+                warn_open_profile(doc, pad.profile, edit_uid, pocket);
+            }
             return;
         }
         // Another sketch picked in the window: its material may lie on the other side. A direction turned by hand stays.
         if (edit_uid.isEmpty() && cutting && pad.profile != offered_profile && pad.reverse == offered_reverse) {
             pad.reverse = pocket_reverse(pad.profile);
-        }
-        if (edit_uid.isEmpty()) {
-            doc.pad_settings = pad;
-            if (!wall_sketch.isEmpty()) {
-                doc.pad_settings.thick = thick_before;   // the wall of an open profile is not carried over to the next Pad
-            }
         }
 
         // The limits that need an object, and the body "Up to next" reaches, must be there.
@@ -13184,13 +13577,13 @@ void NgShell::pad_dialog(Doc &doc, const QString &edit_uid, bool pocket, const Q
                    && limit.object.isEmpty();
         };
         if (needs_object(pad.first) || (!pad.mirrored && needs_object(pad.second))) {
-            report_error(QCoreApplication::translate("cadcat", "Pad: choose the plane or the surface the limit goes up to"));
+            fail(QCoreApplication::translate("cadcat", "Pad: choose the plane or the surface the limit goes up to"));
             return;
         }
         const bool next = pad.first.kind == NgPadLimit::Kind::UpToNext
                           || (!pad.mirrored && pad.second.kind == NgPadLimit::Kind::UpToNext);
         if (next && pad.next_body.isEmpty()) {
-            report_error(QCoreApplication::translate("cadcat", "Pad: there is no body for the Pad to go up to"));
+            fail(QCoreApplication::translate("cadcat", "Pad: there is no body for the Pad to go up to"));
             return;
         }
 
@@ -13212,7 +13605,7 @@ void NgShell::pad_dialog(Doc &doc, const QString &edit_uid, bool pocket, const Q
         }
         const bool walls_along_curves = pad.thick && !curve_ids.isEmpty();
         if (profiles.isEmpty() && !walls_along_curves) {
-            report_error(pad.thick ? QCoreApplication::translate("cadcat", "Pad: the sketch holds no curve to give a wall")
+            fail(pad.thick ? QCoreApplication::translate("cadcat", "Pad: the sketch holds no curve to give a wall")
                                    : QCoreApplication::translate("cadcat", "Pad: the sketch holds no closed profile (tick Thick to give an open line a wall)"));
             return;
         }
@@ -13239,9 +13632,25 @@ void NgShell::pad_dialog(Doc &doc, const QString &edit_uid, bool pocket, const Q
         if (edit_uid.isEmpty()) {
             def.insert(QStringLiteral("operation"),
                        cutting ? QStringLiteral("cut") : born ? QStringLiteral("new_body") : QStringLiteral("join"));
+            if (!cutting) {
+                // A Pad stays in one body, also where its shapes stand apart (a text, two circles, a further sketch).
+                def.insert(QStringLiteral("one_body"), true);
+            }
             if (!born) {
                 def.insert(QStringLiteral("participants"), QJsonArray{target});
             }
+        }
+        // A preview is made inside a command that is taken back at once: the part itself never holds it.
+        QString token;
+        const auto put_back = [&doc, &token] {
+            for (const char *name : {"restore_command", "discard_command"}) {
+                doc.document->command(command_json(QJsonObject{{QStringLiteral("cmd"), QLatin1String(name)},
+                                                               {QStringLiteral("token"), token}}).toStdString());
+            }
+        };
+        if (preview) {
+            token = QJsonDocument::fromJson(QByteArray::fromStdString(doc.document->command(R"({"cmd":"begin_command"})")))
+                        .object().value(QStringLiteral("token")).toString();
         }
         {
             // A plane the Pad goes up to may stand later in the timeline than the Pad: if it depends on no body it moves up.
@@ -13263,11 +13672,25 @@ void NgShell::pad_dialog(Doc &doc, const QString &edit_uid, bool pocket, const Q
                                         : QJsonObject{{QStringLiteral("cmd"), QStringLiteral("edit_feature")},
                                                       {QStringLiteral("uid"), edit_uid},
                                                       {QStringLiteral("def"), def}};
+        if (preview) {
+            try {
+                const QString problem = QJsonDocument::fromJson(QByteArray::fromStdString(
+                                            doc.document->command(command_json(command).toStdString())))
+                                            .object().value(QStringLiteral("error")).toString();
+                extrude_panel_->show_note(problem);
+                doc.viewer->show_bodies(doc.document->shown_bodies(doc.swapped), false);
+            } catch (const KernelError &error) {
+                extrude_panel_->show_note(QString::fromStdString(error.what()));
+                doc.viewer->show_bodies(doc.document->shown_bodies(doc.swapped), false);
+            }
+            put_back();
+            return;
+        }
         const QJsonObject result = QJsonDocument::fromJson(QByteArray::fromStdString(
                                        doc.document->command(command_json(command).toStdString()))).object();
         const QString error = result.value(QStringLiteral("error")).toString();
         if (!error.isEmpty()) {
-            report_error(QCoreApplication::translate("cadcat", "Pad: ") + error);
+            fail(QCoreApplication::translate("cadcat", "Pad: ") + error);
             if (!edit_uid.isEmpty()) {
                 refresh_document(doc, false);   // the failed edit stands in the timeline with its error
             }
@@ -13275,13 +13698,12 @@ void NgShell::pad_dialog(Doc &doc, const QString &edit_uid, bool pocket, const Q
         }
         if (edit_uid.isEmpty()) {
             const QString made = result.value(QStringLiteral("uid")).toString();
-            // The sketch a Pad used goes out of the picture, as in classic CAD.
-            try {
+            // The sketch a Pad used goes out of the picture, as in classic CAD: part of the same Undo step as the Pad.
+            into_last_step(doc, [&doc, &pad] {
                 doc.document->command(command_json(QJsonObject{{QStringLiteral("cmd"), QStringLiteral("set_feature_visible")},
                                                                {QStringLiteral("uid"), pad.profile},
                                                                {QStringLiteral("visible"), false}}).toStdString());
-            } catch (const KernelError &) {
-            }
+            });
             if (born) {
                 doc.empty_bodies.removeAll(doc.work_body);
                 doc.work_body = made + QStringLiteral(".b0");
@@ -13291,12 +13713,122 @@ void NgShell::pad_dialog(Doc &doc, const QString &edit_uid, bool pocket, const Q
             }
             leave_geometrical_set(doc);   // the body is the work object now, as in classic CAD
         }
+        // What the program writes beside the design about the new feature belongs to the feature's Undo step.
+        into_last_step(doc, [this, &doc] { save_part_state(doc); });
         refresh_document(doc, edit_uid.isEmpty());
         activate_workbench(&doc);
         hint_->setText(QStringLiteral("%1 %2").arg(cutting ? QCoreApplication::translate("cadcat", "Pocket") : QCoreApplication::translate("cadcat", "Pad"),
                                                     edit_uid.isEmpty() ? QStringLiteral("added") : QStringLiteral("edited")));
     } catch (const KernelError &error) {
-        report_error(QString::fromStdString(error.what()));
+        fail(QString::fromStdString(error.what()));
+    }
+}
+
+void NgShell::open_extrude_panel(Doc &doc, const QString &edit_uid, bool pocket, const NgPadChoices &choices, const NgPadSettings &start) {
+    hold_pictures();
+    if (measure_dock_ != nullptr && measure_dock_->isVisible()) {
+        close_measure();   // only when it is up: it redraws every window
+    }
+    close_appearance();
+    close_insert();
+    close_constraint();
+    close_move();
+    close_revolve();
+    close_form();
+    if (extrude_dock_ == nullptr) {
+        extrude_panel_ = new NgExtrudePanel(this);
+        extrude_dock_ = new QDockWidget(this);
+        extrude_dock_->setObjectName(QStringLiteral("extrude_panel"));
+        extrude_dock_->setTitleBarWidget(new QWidget(extrude_dock_));
+        extrude_dock_->setFeatures(QDockWidget::NoDockWidgetFeatures);
+        extrude_dock_->setWidget(extrude_panel_);
+        addDockWidget(Qt::RightDockWidgetArea, extrude_dock_);
+        connect(extrude_panel_, &NgExtrudePanel::changed, this, [this] { extrude_preview(); });
+        connect(extrude_panel_, &NgExtrudePanel::accepted, this, [this] { extrude_commit(); });
+        connect(extrude_panel_, &NgExtrudePanel::rejected, this, [this] { close_extrude(); });
+    }
+    extrude_doc_ = &doc;
+    extrude_edit_ = edit_uid;
+    extrude_cut_ = pocket;
+    extrude_panel_->start(choices, start, pocket);
+    extrude_dock_->show();
+    extrude_preview();
+}
+
+void NgShell::extrude_preview() {
+    if (extrude_doc_ == nullptr || std::find(docs_.begin(), docs_.end(), extrude_doc_) == docs_.end()) {
+        return;
+    }
+    const NgPadSettings pad = extrude_panel_->settings();
+    pad_dialog(*extrude_doc_, extrude_edit_, extrude_cut_, QString(), &pad, true);
+}
+
+void NgShell::extrude_commit() {
+    if (extrude_doc_ == nullptr || std::find(docs_.begin(), docs_.end(), extrude_doc_) == docs_.end()) {
+        close_extrude(false);
+        return;
+    }
+    Doc *doc = extrude_doc_;
+    extrude_preview();
+    if (extrude_panel_->has_note()) {
+        return;   // what stands in the way is written in the panel, which keeps what was typed
+    }
+    const NgPadSettings pad = extrude_panel_->settings();
+    const QString edit_uid = extrude_edit_;
+    const bool pocket = extrude_cut_;
+    close_extrude();
+    pad_dialog(*doc, edit_uid, pocket, QString(), &pad);
+}
+
+void NgShell::dock_form(QDialog *form) {
+    hold_pictures();
+    if (measure_dock_ != nullptr && measure_dock_->isVisible()) {
+        close_measure();
+    }
+    close_appearance();
+    close_insert();
+    close_constraint();
+    close_move();
+    if (form_dock_ == nullptr) {
+        form_dock_ = new QDockWidget(this);
+        form_dock_->setObjectName(QStringLiteral("form_panel"));
+        form_dock_->setTitleBarWidget(new QWidget(form_dock_));
+        form_dock_->setFeatures(QDockWidget::NoDockWidgetFeatures);
+        addDockWidget(Qt::RightDockWidgetArea, form_dock_);
+    }
+    form_doc_ = active_doc();
+    form->setWindowFlags(Qt::Widget);
+    form->setMinimumWidth(0);
+    form->setFixedWidth(320);
+    form_dock_->setWidget(form);
+    connect(form, &QDialog::finished, this, [this, form] {
+        if (form_dock_->widget() == form) {
+            form_dock_->hide();
+        }
+    });
+    form_dock_->show();
+    form->show();
+}
+
+void NgShell::close_form() {
+    if (form_dock_ == nullptr) {
+        return;
+    }
+    if (auto *form = qobject_cast<QDialog *>(form_dock_->widget()); form != nullptr && form_dock_->isVisible()) {
+        form->reject();
+    }
+    form_dock_->hide();
+}
+
+void NgShell::close_extrude(bool restore_picture) {
+    close_revolve(restore_picture);   // one panel of a feature at a time
+    Doc *doc = extrude_doc_;
+    extrude_doc_ = nullptr;
+    if (extrude_dock_ != nullptr) {
+        extrude_dock_->hide();
+    }
+    if (restore_picture && doc != nullptr && std::find(docs_.begin(), docs_.end(), doc) != docs_.end() && doc->viewer != nullptr) {
+        doc->viewer->show_bodies(doc->document->shown_bodies(doc->swapped), false);
     }
 }
 

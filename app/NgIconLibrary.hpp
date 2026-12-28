@@ -28,6 +28,8 @@ std::vector<NgIconGroup> ng_icon_groups(const QString &source);
 QStringList ng_icon_names(const QString &source, const QString &group);
 // The icon "<source>/<name>" stands for (null when there is none).
 QIcon ng_library_icon(const QString &path);
+// The icon "<source>/<name>" that stands for the program's icon `key` in that source; empty when the source has none.
+QString ng_icon_counterpart(const QString &source, const QString &key);
 // The theme an icon name belongs to; "general" when no rule names it.
 QString ng_icon_group_of(const QString &source, const QString &name);
 

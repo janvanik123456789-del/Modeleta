@@ -179,7 +179,7 @@ public:
   // Exports the drawing to a file (pdf, svg, dxf by its extension); false
   // with the model's reason shown. `units`: a DXF file's length unit when
   // not its sheet's (or the design's) (mitcad#1408).
-  bool exportTo(const QString& path, const QString& units = QString());
+  bool exportTo(const QString& path, const QString& units = QString(), const QString& dxfVersion = QString());
   // File › Print (mitcad#1089): the drawing's sheets (a cut sheet's one) as
   // SVG files in `folder`, as its export writes them, without a status
   // message; empty with the model's reason in `error` when they could not be
@@ -209,7 +209,7 @@ public:
   // Export… of the bar and the ribbon's (mitcad#1008): the drawing as
   // "pdf", "svg", "dxf" or "dwg" (a cut sheet's: "dxf" or "svg"), its file
   // asked for.
-  void exportDrawing(const QString& format);
+  void exportDrawing(const QString& format, const QString& dxfVersion = QString());
   // A cut sheet's export puts the parts' names on the layer LABEL; logs
   // "Cut sheet labels: on".
   void setCutLabels(bool on);

@@ -42,6 +42,8 @@ void NgShell::insert_axis() {
 void NgShell::axis_dialog(Doc &doc_ref, const QString &edit_uid) {
     Doc *doc = &doc_ref;
     const NgViewer::Preselection held_at_start = doc->viewer->preselection();   // before anything drops it
+    close_extrude();
+    close_form();
     NgViewer *viewer = doc->viewer;
     if (edit_uid.isEmpty()) {
         ensure_geo_set(*doc);
@@ -261,7 +263,7 @@ void NgShell::axis_dialog(Doc &doc_ref, const QString &edit_uid) {
             }
         }
     }
-    dialog->show();   // not modal: the face is picked meanwhile
+    dock_form(dialog);   // not modal: the face is picked meanwhile
     hint_->setText(QCoreApplication::translate("cadcat", "Axis: click the wall of a hole, a cylinder or a cone"));
 }
 

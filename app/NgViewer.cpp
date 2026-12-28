@@ -4029,6 +4029,25 @@ void NgViewer::fit_all() {
     }
 }
 
+void NgViewer::fit_sketch_box(double u0, double v0, double u1, double v1) {
+    if (!initialized_) {
+        return;
+    }
+    const NgSketchFrame &f = sketch_frame_;
+    Bnd_Box box;
+    for (const double u : {u0, u1}) {
+        for (const double v : {v0, v1}) {
+            box.Add(gp_Pnt(f.origin[0] + u * f.x_axis[0] + v * f.y_axis[0], f.origin[1] + u * f.x_axis[1] + v * f.y_axis[1],
+                           f.origin[2] + u * f.x_axis[2] + v * f.y_axis[2]));
+        }
+    }
+    held_pivot_.reset();
+    occt_->view->FitAll(box, 0.2);
+    occt_->view->ZFitAll();
+    occt_->view->Redraw();
+    sync_datum_planes();
+}
+
 void NgViewer::zoom_step(double factor) {
     if (!initialized_) {
         return;
@@ -4274,7 +4293,7 @@ void NgViewer::set_displayed_sketches(const std::vector<NgDisplayedSketch> &sket
         }
         for (std::size_t i = 0; i < sketch.curves.size(); ++i) {
             const TopoDS_Shape edge = sketch_edge(sketch.frame, sketch.curves[i]);
-            if (edge.IsNull()) {
+            if (edge.IsNull() || sketch.curve_ids.value(static_cast<int>(i)).isEmpty()) {
                 continue;
             }
             SketchElement element{prefix + sketch.curve_ids.value(static_cast<int>(i)), {}};
@@ -4459,6 +4478,8 @@ namespace {
 Quantity_Color color_of(int code, const Quantity_Color &fallback) {
     switch (code) {
     case SketchGreen:
+    case SketchConstructionDone:
+    case SketchAxisDone:
         return Quantity_Color(0.15, 0.85, 0.2, Quantity_TOC_RGB);
     case SketchBlue:
         return Quantity_Color(0.3, 0.55, 1.0, Quantity_TOC_RGB);   // the shape is defined, its place is not
@@ -4520,9 +4541,9 @@ void NgViewer::set_sketch_curves(const std::vector<NgSketchCurve> &saved, const 
             Handle(AIS_Shape) shape = new AIS_Shape(edge);
             shape->SetColor(color_of(curve.color, color));
             shape->SetWidth(curve.color == SketchHover ? 4.0 : 2.0);
-            if (curve.color == SketchAxis) {
+            if (curve.color == SketchAxis || curve.color == SketchAxisDone) {
                 shape->Attributes()->WireAspect()->SetTypeOfLine(Aspect_TOL_DOTDASH);
-            } else if (curve.color == SketchConstruction) {
+            } else if (curve.color == SketchConstruction || curve.color == SketchConstructionDone) {
                 shape->Attributes()->WireAspect()->SetTypeOfLine(Aspect_TOL_DASH);   // auxiliary geometry is dashed
             }
             occt_->context->Display(shape, AIS_WireFrame, -1, false);

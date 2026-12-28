@@ -19,6 +19,8 @@
 #include "NgDocument.hpp"
 #include "NgDrawing.hpp"
 #include "NgDrawingStage.hpp"
+#include "NgViewSketch.hpp"
+#include "NgIconLibrary.hpp"
 #include "NgTreeOverlay.hpp"
 #include "NgViewer.hpp"
 #include "drawings/DrawingSheetView.hpp"
@@ -54,6 +56,7 @@
 #include <QScreen>
 #include <QTimer>
 #include <QToolBar>
+#include <QActionGroup>
 #include <QToolButton>
 
 #include <algorithm>
@@ -189,6 +192,8 @@ void NgShell::close_drawings_of(const Doc *owner) {
     drawings_.erase(std::remove_if(drawings_.begin(), drawings_.end(), [owner](const DrawingWindow &drawing) { return drawing.owner == owner; }),
                     drawings_.end());
     // Deleted at once, not later: the environment in the window reads the document that is about to go.
+    // Silently: the document's own window may be on its way out, and an activation would reach for it.
+    const QSignalBlocker silent(mdi_);
     for (const DrawingWindow &drawing : mine) {
         delete drawing.window;
     }
@@ -242,6 +247,18 @@ void NgShell::add_drawing() {
     } else {
         new_sheet();
     }
+}
+
+NgViewSketch *NgShell::view_sketch_trial() {
+    new_sheet();
+    DrawingWindow *drawing = active_drawing();
+    if (drawing == nullptr || drawing->view_sketch == nullptr) {
+        return nullptr;
+    }
+    const QString added = QStringLiteral(R"({"cmd":"add_drawing_view","drawing":"%1","type":"base","subject":{"type":"empty"},"scale":"1:1","at":[100,100]})");
+    drawing->owner->document->command(added.arg(drawing->content->drawing()).toStdString());
+    drawing->content->refresh();
+    return drawing->view_sketch;
 }
 
 void NgShell::new_sheet() {
@@ -807,6 +824,7 @@ void NgShell::open_drawing(Doc &doc, const QString &uid) {
         }
     }
     auto *content = new NgDrawingStage(doc.document.get(), QFileInfo(doc.base_name).completeBaseName());
+    NgViewSketch *view_sketch = NgViewSketch::attach(*content, *doc.document);
     QMdiSubWindow *window = mdi_->addSubWindow(content);
     window->setAttribute(Qt::WA_DeleteOnClose);
     DrawingWindow entry;
@@ -814,7 +832,49 @@ void NgShell::open_drawing(Doc &doc, const QString &uid) {
     entry.content = content;
     entry.owner = &doc;
     entry.title = doc.base_name;
+    entry.view_sketch = view_sketch;
     drawings_.push_back(entry);
+    connect(view_sketch, &NgViewSketch::opened, this, [this, view_sketch] {
+        NgSketcher *sketcher = view_sketch->sketcher();
+        connect(sketcher, &NgSketcher::tool_changed, this, [this](int tool) {
+            if (QAction *action = sketch_tool_actions_.value(tool)) {
+                action->setChecked(true);
+            }
+        });
+        // The right click of a drawing tool: how a line's chain goes on, and the Construction switch.
+        connect(sketcher, &NgSketcher::chain_menu_requested, this, [this, sketcher](const QPoint &pos) {
+            QMenu menu(this);
+            if (sketcher->chain_in_flight()) {
+                menu.addAction(tr("Continue with a line"), this, [sketcher] { sketcher->continue_chain(NgSketcher::ChainArc::None); });
+                menu.addAction(tr("Continue with a tangent arc"), this, [sketcher] { sketcher->continue_chain(NgSketcher::ChainArc::Tangent); })
+                    ->setEnabled(sketcher->tangent_possible());
+                menu.addAction(tr("Continue with an arc through three points"), this,
+                               [sketcher] { sketcher->continue_chain(NgSketcher::ChainArc::ThreePoint); });
+                menu.addSeparator();
+            }
+            QAction *construction = menu.addAction(tr("Construction element"));
+            construction->setCheckable(true);
+            construction->setChecked(sketcher->construction());
+            connect(construction, &QAction::toggled, this, [this](bool on) { sketch_construction_action_->setChecked(on); });
+            menu.exec(pos);
+        });
+        if (sketch_construction_action_ != nullptr) {
+            sketcher->set_construction(sketch_construction_action_->isChecked());
+            sketcher->set_snap_to_grid(sketch_snap_action_->isChecked());
+        }
+        sync_view_sketch_bar();
+    });
+    connect(view_sketch, &NgViewSketch::closed, this, [this] {
+        // No tool is in hand any more.
+        for (QAction *action : sketch_tool_actions_) {
+            if (action->isChecked() && action->actionGroup() != nullptr) {
+                action->actionGroup()->setExclusive(false);
+                action->setChecked(false);
+                action->actionGroup()->setExclusive(true);
+            }
+        }
+        sync_view_sketch_bar();
+    });
     content->status = [this](const QString &text) { hint_->setText(text); };
     content->state_changed = [this] { sync_drawing_bars(); };
     content->hidden_changed = [this, content, uid, owner = &doc] {
@@ -1006,6 +1066,9 @@ void NgShell::build_drawing_bar() {
         action->setToolTip(tip);
         connect(action, &QAction::triggered, this, [this, run] {
             if (DrawingWindow *drawing = active_drawing(); drawing != nullptr) {
+                if (drawing->view_sketch != nullptr) {
+                    drawing->view_sketch->close();   // a tool of the drawing puts the sketcher away
+                }
                 run(*drawing->content);
             }
         });
@@ -1049,24 +1112,6 @@ void NgShell::build_drawing_bar() {
     end_group();
     tool("drawing_center_mark", QCoreApplication::translate("cadcat", "Center Mark"), "drawing.center_mark");
     tool("drawing_centerline", QCoreApplication::translate("cadcat", "Centerline"), "drawing.centerline");
-    end_group();
-    // What is drawn by hand, with the pen of the graphic bar: the sketcher's tools, under its icons and in its groups.
-    const auto own = [&](const char *key, const QString &tip, NgDrawingStage::Tool kind) {
-        add(key, tip, [kind](NgDrawingStage &stage) { stage.begin_tool(kind); });
-    };
-    using Draw = NgDrawingStage::Tool;
-    own("line", QCoreApplication::translate("cadcat", "Line"), Draw::Line);
-    end_group();
-    own("geo_rectangle", QCoreApplication::translate("cadcat", "Rectangle"), Draw::Rectangle);
-    own("sk_rect_oriented", QCoreApplication::translate("cadcat", "Oriented Rectangle"), Draw::RectangleOriented);
-    own("sk_slot", QCoreApplication::translate("cadcat", "Elongated Hole"), Draw::Slot);
-    own("sk_hexagon", QCoreApplication::translate("cadcat", "Hexagon"), Draw::Hexagon);
-    own("sk_rect_centered", QCoreApplication::translate("cadcat", "Centered Rectangle"), Draw::RectangleCentered);
-    end_group();
-    own("geo_circle", QCoreApplication::translate("cadcat", "Circle"), Draw::Circle);
-    own("sk_circle3", QCoreApplication::translate("cadcat", "Three Point Circle"), Draw::Circle3);
-    own("geo_arc", QCoreApplication::translate("cadcat", "Three Point Arc"), Draw::Arc);
-    own("sk_arc_center", QCoreApplication::translate("cadcat", "Arc (center, start, end)"), Draw::ArcCenter);
     end_group();
     tool("drawing_text", QCoreApplication::translate("cadcat", "Text"), "drawing.text");
     tool("drawing_note", QCoreApplication::translate("cadcat", "Note"), "drawing.note");
@@ -1124,7 +1169,16 @@ void NgShell::build_drawing_bar() {
         QMenu menu(this);
         for (const char *format : {"pdf", "svg", "dxf", "dwg"}) {
             const QString name = QString::fromLatin1(format);
-            menu.addAction(name.toUpper(), this, [&stage, name] { stage.workspace().exportDrawing(name); });
+            if (name != QLatin1String("dxf")) {
+                menu.addAction(name.toUpper(), this, [&stage, name] { stage.workspace().exportDrawing(name); });
+                continue;
+            }
+            // DXF in the version the receiving program asks for.
+            QMenu *versions = menu.addMenu(name.toUpper());
+            for (const char *version : {"r2000", "r12", "r2004", "r2007", "r2010", "r2013", "r2018"}) {
+                const QString v = QString::fromLatin1(version);
+                versions->addAction(v.toUpper(), this, [&stage, name, v] { stage.workspace().exportDrawing(name, v); });
+            }
         }
         menu.exec(QCursor::pos());
     });
@@ -1186,6 +1240,12 @@ void NgShell::sync_drawing_bars() {
 }
 
 void NgShell::update_drawing_bar() {
+    // A view is sketched in only while its window is in front: the kernel's sketch commands go to that view until then.
+    for (DrawingWindow &other : drawings_) {
+        if (other.view_sketch != nullptr && other.view_sketch->sketcher() != nullptr && other.window != mdi_->currentSubWindow()) {
+            other.view_sketch->close();
+        }
+    }
     DrawingWindow *drawing = active_drawing();
     if (drawing != nullptr && drawing_bar_ == nullptr) {
         build_drawing_bar();
@@ -1194,6 +1254,15 @@ void NgShell::update_drawing_bar() {
         measure_bar_->setVisible(drawing == nullptr);   // Measure works in the 3D window; a drawing has its own dimensions
     }
     if (drawing == nullptr) {
+        for (QAction *action : sketch_part_only_) {
+            action->setVisible(true);
+        }
+        for (QAction *action : sketch_view_only_) {
+            action->setVisible(false);
+        }
+        if (Doc *part = active_doc(); sketcher_bar_ != nullptr && part != nullptr) {
+            sketcher_bar_->setVisible(part->sketcher != nullptr && part->sketcher->active());
+        }
         if (drawing_bar_ != nullptr) {
             drawing_bar_->setVisible(false);
         }
@@ -1207,7 +1276,33 @@ void NgShell::update_drawing_bar() {
         }
     }
     drawing_bar_->setVisible(true);
+    build_sketcher_bar();
+    sync_view_sketch_bar();
     sync_drawing_bars();
+}
+
+void NgShell::sync_view_sketch_bar() {
+    DrawingWindow *drawing = active_drawing();
+    if (sketcher_bar_ == nullptr || drawing == nullptr) {
+        return;
+    }
+    for (QAction *action : sketch_part_only_) {
+        action->setVisible(false);
+    }
+    for (QAction *action : sketch_view_only_) {
+        action->setVisible(true);
+    }
+    sketcher_bar_->setVisible(true);
+    copy_action_->setEnabled(true);   // Ctrl+C and Ctrl+V work on what is drawn on the sheet
+    paste_action_->setEnabled(true);
+    for (QAction *action : sketch_constraint_actions_) {
+        action->setEnabled(true);
+    }
+    for (const QToolButton *button : sketcher_bar_->findChildren<QToolButton *>()) {
+        for (QAction *action : button->menu() != nullptr ? button->menu()->actions() : QList<QAction *>()) {
+            action->setIconVisibleInMenu(true);
+        }
+    }
 }
 
 void NgShell::cancel_orientation() {

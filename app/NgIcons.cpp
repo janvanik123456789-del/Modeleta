@@ -819,6 +819,15 @@ const QHash<QString, Draw> &drawings() {
              tube(p, path);
              classic_dot(p, QPointF(12, 12), 1.8);
          }},
+        {"sk_text", [](QPainter &p) {
+             QPainterPath path;
+             path.moveTo(5, 20);
+             path.lineTo(12, 4);
+             path.lineTo(19, 20);
+             path.moveTo(8, 14);
+             path.lineTo(16, 14);
+             tube(p, path);
+         }},
         {"sk_parabola", [](QPainter &p) {
              QPainterPath path;
              path.moveTo(4, 3.5);
@@ -1742,6 +1751,10 @@ QHash<qint64, QString> &icon_keys() {
     return keys;
 }
 } // namespace
+
+void name_toolbar_icon(const QIcon &icon, const QString &key) {
+    icon_keys().insert(icon.cacheKey(), key);
+}
 
 QStringList toolbar_icon_keys() {
     QStringList keys = drawings().keys();

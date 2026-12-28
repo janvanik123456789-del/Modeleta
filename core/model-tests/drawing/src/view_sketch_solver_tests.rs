@@ -511,3 +511,66 @@ fn a_layer_curve_is_picked_by_its_id_changed_in_pen_and_deleted_with_what_hangs_
     run(&mut doc, json!({"cmd": "undo"})).unwrap();
     assert_eq!(drawn_lines(&drawing_query(&doc)).len(), 2);
 }
+
+/// The part's own sketch commands draw, constrain and drag in a view's layer
+/// (the trial of docs/VYKRESY-NACRT-NASTROJE.md).
+#[test]
+fn the_sketch_commands_work_in_a_layer_of_a_view() {
+    let mut doc = Document::new(MockKernel::default());
+    run(&mut doc, json!({"cmd": "add_drawing"})).unwrap();
+    run(
+        &mut doc,
+        json!({"cmd": "add_drawing_view", "drawing": "D1", "type": "base",
+               "subject": {"type": "empty"}, "scale": "1:1", "at": [100, 100]}),
+    )
+    .unwrap();
+    doc.set_view_layer(Some(("D1".to_owned(), 1, 1)));
+    run(
+        &mut doc,
+        json!({"cmd": "sketch.add_line", "sketch": "F999999", "start": [0, 0], "end": [30, 4]}),
+    )
+    .unwrap();
+    let layer = |doc: &Document<MockKernel>| {
+        drawing_query(doc)["sheets"][0]["views"][0]["sketches"][0].clone()
+    };
+    let drawn = layer(&doc);
+    let line = drawn["curves"][0]["id"].clone();
+    run(
+        &mut doc,
+        json!({"cmd": "sketch.add_constraint", "sketch": "F999999",
+               "constraint": {"type": "horizontal", "line": line}}),
+    )
+    .unwrap();
+    let level = layer(&doc);
+    let ends = level["curves"][0]["points"].clone();
+    assert!((ends[0][1].as_f64().unwrap() - ends[1][1].as_f64().unwrap()).abs() < 1e-9, "{ends}");
+    let end_point = level["points"][1]["id"].clone();
+    run(
+        &mut doc,
+        json!({"cmd": "sketch.drag", "sketch": "F999999", "entity": end_point, "to": [50, 20]}),
+    )
+    .unwrap();
+    // The sketcher reads the layer with the part's own query.
+    let read: Value = serde_json::from_str(
+        &doc.query(&json!({"query": "sketch", "uid": "F999999"}).to_string())
+            .unwrap(),
+    )
+    .unwrap();
+    let kinds: Vec<&str> = read["entities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds.iter().filter(|k| **k == "line").count(), 1, "{kinds:?}");
+    assert_eq!(kinds.iter().filter(|k| **k == "point").count(), 2, "{kinds:?}");
+    assert_eq!(read["constraints"].as_array().unwrap().len(), 1, "{read}");
+    let ends = layer(&doc)["curves"][0]["points"].clone();
+    assert!((ends[1][0].as_f64().unwrap() - 50.0).abs() < 1e-9, "{ends}");
+    assert!((ends[0][1].as_f64().unwrap() - 20.0).abs() < 1e-9, "the line stays level: {ends}");
+    assert_eq!(drawn_lines(&drawing_query(&doc)).len(), 1);
+    run(&mut doc, json!({"cmd": "undo"})).unwrap();
+    let back = layer(&doc)["curves"][0]["points"].clone();
+    assert!((back[1][0].as_f64().unwrap() - 30.0).abs() < 1e-9, "{back}");
+    doc.set_view_layer(None);
+}
