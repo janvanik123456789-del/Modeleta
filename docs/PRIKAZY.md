@@ -65,6 +65,8 @@ Id příkazu se nikdy nemění. Druh říká, co spuštění udělá: pohled (m�
 | `solid.hole` | Díra | Vyvrtá díru s průměrem, hloubkou, závitem nebo zahloubením |  | formulář |
 | `solid.fillet` | Zaoblení hran | Zaoblí vybrané hrany poloměrem |  | formulář |
 | `solid.chamfer` | Sražení | Sraží vybrané hrany |  | formulář |
+| `pattern.mirror` | Zrcadlit | Přidá zrcadlenou kopii tělesa podle roviny |  | formulář |
+| `pattern.repeat` | Obdélníkové pole | Rozmístí prvek do řad a sloupců |  | formulář |
 | `solid.draft` | Úkos | Nakloní plochy o úhel úkosu pro odlévání |  | formulář |
 | `solid.shell` | Skořepina | Vyduté těleso se stěnami dané tloušťky |  | formulář |
 | `solid.thickness` | Tloušťka | Změní tloušťku vybraných ploch |  | formulář |
@@ -82,8 +84,6 @@ Id příkazu se nikdy nemění. Druh říká, co spuštění udělá: pohled (m�
 | `transform.scale` | Měřítko | Zvětší nebo zmenší prvek kolem bodu v poměru |  | formulář |
 | `transform.affinity` | Afinita | Natáhne prvek různými poměry ve třech osách |  | formulář |
 | `transform.split` | Rozdělit | Rozdělí těleso, plochu nebo křivku jiným prvkem |  | formulář |
-| `pattern.mirror` | Zrcadlit | Přidá zrcadlenou kopii tělesa podle roviny |  | formulář |
-| `pattern.repeat` | Obdélníkové pole | Rozmístí prvek do řad a sloupců |  | formulář |
 
 ## Dráty a plochy
 

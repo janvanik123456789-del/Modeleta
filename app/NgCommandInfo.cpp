@@ -76,8 +76,8 @@ const std::vector<Row> &rows() {
         {"transform.scale", "TransformationsBar/gs_scaling", QT_TRANSLATE_NOOP("cadcat", "Enlarges or shrinks an element about a point by a ratio"), QT_TRANSLATE_NOOP("cadcat", "scale resize ratio"), "form"},
         {"transform.affinity", "TransformationsBar/gs_affinity", QT_TRANSLATE_NOOP("cadcat", "Stretches an element by different ratios along three axes"), QT_TRANSLATE_NOOP("cadcat", "scale stretch axes ratio"), "form"},
         {"transform.split", "TransformationsBar/gs_split", QT_TRANSLATE_NOOP("cadcat", "Cuts a solid, a surface or a curve with another element"), QT_TRANSLATE_NOOP("cadcat", "cut trim divide"), "form"},
-        {"pattern.mirror", "TransformationsBar/mirror", QT_TRANSLATE_NOOP("cadcat", "Adds a mirrored copy of the body across a plane"), QT_TRANSLATE_NOOP("cadcat", "symmetry copy reflect"), "form"},
-        {"pattern.repeat", "TransformationsBar/pattern", QT_TRANSLATE_NOOP("cadcat", "Repeats an element in rows and columns"), QT_TRANSLATE_NOOP("cadcat", "array copy grid"), "form"},
+        {"pattern.mirror", "PartDesignBar/mirror", QT_TRANSLATE_NOOP("cadcat", "Adds a mirrored copy of the body across a plane"), QT_TRANSLATE_NOOP("cadcat", "symmetry copy reflect"), "form"},
+        {"pattern.repeat", "PartDesignBar/pattern", QT_TRANSLATE_NOOP("cadcat", "Repeats an element in rows and columns"), QT_TRANSLATE_NOOP("cadcat", "array copy grid"), "form"},
         // GeometryBar
         {"surface.project", "GeometryBar/gs_project", QT_TRANSLATE_NOOP("cadcat", "Projects a curve onto a surface along a direction"), QT_TRANSLATE_NOOP("cadcat", "curve surface projection"), "form"},
         {"surface.intersect", "GeometryBar/gs_intersect", QT_TRANSLATE_NOOP("cadcat", "Makes the curve where two surfaces or planes meet"), QT_TRANSLATE_NOOP("cadcat", "intersection curve"), "form"},

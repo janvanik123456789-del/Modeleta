@@ -18,6 +18,7 @@
 //! (`model-api/src/drawings.rs`).
 
 pub mod def;
+pub mod words;
 // The stored parts of annotations, tables and templates (mitcad#777).
 pub mod annotate_def;
 pub mod style;

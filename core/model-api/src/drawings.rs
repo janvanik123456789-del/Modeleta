@@ -5240,6 +5240,9 @@ impl<K: Kernel> DrawingsLocal<K> for Document<K> {
         };
         drawing.component = component;
         drawing.defaults.decimals = c.decimals;
+        if mitcad_model::drawing::words::czech() {
+            drawing.defaults.decimal_separator = mitcad_model_drawing::DecimalSeparator::Comma;
+        }
         drawing.defaults.text_height = c.text_height;
         if let Some(name) = &c.name {
             drawing.name = name.clone();

@@ -40,6 +40,7 @@
 #include <BRepExtrema_DistShapeShape.hxx>
 #include <BRepGProp.hxx>
 #include <BRepLib.hxx>
+#include <BOPAlgo_ArgumentAnalyzer.hxx>
 #include <BRepOffsetAPI_DraftAngle.hxx>
 #include <BRepOffsetAPI_MakeOffsetShape.hxx>
 #include <BRepOffsetAPI_MakeThickSolid.hxx>
@@ -4697,6 +4698,26 @@ std::optional<std::string> cannot_tilt(const TopoDS_Face& face, const gp_Dir& pu
   }
 }
 
+// Whether faces of the shape cross each other where they share nothing
+// (OCCT's self-interference check, as check_geometry runs it). A draft past
+// the other side of a thin wall gives such a solid without complaint
+// (Modeleta).
+bool faces_cross(const TopoDS_Shape& shape) {
+  BOPAlgo_ArgumentAnalyzer analyzer;
+  analyzer.SetShape1(shape);
+  analyzer.ArgumentTypeMode() = false;
+  analyzer.SelfInterMode() = true;
+  analyzer.SmallEdgeMode() = false;
+  analyzer.SetRunParallel(true);
+  detail::interruptible([&](const Message_ProgressRange& range) { analyzer.Perform(range); });
+  for (const BOPAlgo_CheckResult& result : analyzer.GetCheckResult()) {
+    if (result.GetCheckStatus() == BOPAlgo_SelfIntersect) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Drafts the faces of the body in the pull direction, each about its own
 // neutral plane (`neutrals`, one per face: the fixed plane, or the plane
 // through a face's fixed edge, mitcad#2834).
@@ -4789,6 +4810,14 @@ ShapePtr draft_faces(const Shape& body, const std::vector<int>& faces, const std
       const std::string why = "; at this angle the face narrows to a point before it ends";
       throw std::invalid_argument(face_error(name, "draft failed on a face" + why, "draft failed on face " + name + why));
     }
+  }
+  // A face tilted through another one of the body (a thin wall of a shell),
+  // unless the body came crossing itself already.
+  if (!faces.empty() && faces_cross(maker.Shape()) && !faces_cross(body.occt())) {
+    const std::string name = detail::primary_name(body, faces.front());
+    const std::string why = "; at this angle the face passes through another face of the body, as through a wall "
+                            "thinner than the draft needs";
+    throw std::invalid_argument(face_error(name, "draft failed on a face" + why, "draft failed on face " + name + why));
   }
   // The modifier rebuilds every face it touches; ModifiedShape gives the image.
   detail::FaceNamer namer(maker.Shape());

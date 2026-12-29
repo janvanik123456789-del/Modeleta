@@ -1,34 +1,26 @@
 // SPDX-License-Identifier: MIT
-// Hole (docs/DIRY.md): the classic way of placing it. Pick up to two edges, click a planar face: a sketch with a point appears at the
-// click, already held by its distances from the edges, and a simple hole stands there; the values are edited afterwards.
+// Hole (docs/DIRY.md): pick up to two edges, click a planar face: a sketch with a point appears at the click, already held by its
+// distances from the edges, and a simple hole stands there; the Hole panel on the right then says what it is like. The whole hole
+// is one Undo step, and Cancel leaves no trace (the panel works inside a checkpoint of the document).
 #include "NgShell.hpp"
 #include "NgDocument.hpp"
+#include "NgHolePanel.hpp"
 #include "NgLog.hpp"
 #include "NgSketcher.hpp"
 #include "NgThreadDatabase.hpp"
 #include "NgViewer.hpp"
 
 #include <QCoreApplication>
+#include <QDockWidget>
+#include <QHash>
 #include <QJsonArray>
-#include <QLabel>
 #include <QJsonDocument>
 #include <QJsonObject>
-
-#include <QCheckBox>
-#include <QComboBox>
-#include <QDialog>
-#include <QDialogButtonBox>
-#include <QDoubleSpinBox>
-#include <QInputDialog>
-#include <QFormLayout>
-#include <QPushButton>
+#include <QLabel>
 #include <QShortcut>
-#include <QTabWidget>
-#include <QVBoxLayout>
 
 #include <algorithm>
 #include <cmath>
-#include <memory>
 
 namespace cadcat {
 
@@ -60,6 +52,8 @@ void NgShell::insert_hole() {
     }
     NgViewer *viewer = doc->viewer;
     disconnect(hole_pick_);
+    close_extrude();   // one command at a time
+    close_form();
     // The classic way: the edges and the face picked first, then the command. The face's click is the place when it was the last pick.
     {
         const NgViewer::PickInfo info = viewer->last_pick();
@@ -121,6 +115,32 @@ void NgShell::insert_hole() {
     });
 }
 
+// Ends a command checkpoint; with `restore` the document and its Undo history are as they were when it began.
+void NgShell::end_checkpoint(Doc &doc, const QString &token, bool restore) {
+    const auto send = [&doc, &token](const char *name) {
+        try {
+            doc.document->command(command_json(QJsonObject{{QStringLiteral("cmd"), QLatin1String(name)}, {QStringLiteral("token"), token}}).toStdString());
+        } catch (const KernelError &) {
+        }
+    };
+    if (restore) {
+        send("restore_command");
+    }
+    send("discard_command");
+}
+
+// The steps made since `depth` become one Undo step.
+void NgShell::merge_steps(Doc &doc, int depth, const QString &label) {
+    if (depth < 0 || undo_depth_of(doc) <= depth) {
+        return;
+    }
+    try {
+        doc.document->command(command_json(QJsonObject{{QStringLiteral("cmd"), QStringLiteral("merge_undo")},
+                                                       {QStringLiteral("depth"), depth}, {QStringLiteral("label"), label}}).toStdString());
+    } catch (const KernelError &) {
+    }
+}
+
 // The positioning sketch with its point held by the edges' distances, then a simple hole on the point (Ø10, 10 deep, the side that cuts).
 bool NgShell::make_hole(Doc &doc, const QString &face_body, const QString &face_name, const std::array<double, 3> &click,
                         const std::vector<std::pair<QString, QString>> &edges, bool with_dialog) {
@@ -129,15 +149,18 @@ bool NgShell::make_hole(Doc &doc, const QString &face_body, const QString &face_
     const auto feature_count = [&doc] {
         return QJsonDocument::fromJson(QByteArray::fromStdString(doc.document->query(R"({"query":"timeline"})"))).object().value(QStringLiteral("features")).toArray().size();
     };
-    const int start_count = feature_count();
+    const int depth = undo_depth_of(doc);
+    QString token;
+    try {
+        token = QJsonDocument::fromJson(QByteArray::fromStdString(doc.document->command(R"({"cmd":"begin_command"})")))
+                    .object().value(QStringLiteral("token")).toString();
+    } catch (const KernelError &error) {
+        report_error(QString::fromStdString(error.what()));
+        return false;
+    }
     // What was made for a hole that failed goes back (the sketch, its point and dimensions, a feature that stands with an error).
-    const auto rollback = [&doc, &feature_count, start_count] {
-        try {
-            for (int guard = 0; guard < 64 && feature_count() > start_count; ++guard) {
-                doc.document->command(R"({"cmd":"undo"})");
-            }
-        } catch (const KernelError &) {
-        }
+    const auto rollback = [this, &doc, &token] {
+        end_checkpoint(doc, token, true);
     };
     // The positioning sketch, then the hole that stands on its point.
     start_sketch(doc, face);
@@ -209,12 +232,20 @@ bool NgShell::make_hole(Doc &doc, const QString &face_body, const QString &face_
         leave_geometrical_set(doc);
         refresh_document(doc, true);
         activate_workbench(&doc);
-        hint_->setText(QCoreApplication::translate("cadcat", "Hole added"));
         if (with_dialog) {
-            hole_dialog(doc, made, start_count);   // the values are edited in the classic Hole Definition; Cancel takes the whole hole back
+            open_hole_panel(doc, made, token, depth);   // the panel holds the checkpoint: OK keeps the hole, Cancel takes it back
+        } else {
+            end_checkpoint(doc, token, false);
+            save_part_state(doc);   // what the program writes beside the design belongs to the hole's Undo step
+            merge_steps(doc, depth, QStringLiteral("Add Hole"));
+            refresh_document(doc, false);
+            hint_->setText(QCoreApplication::translate("cadcat", "Hole added"));
         }
     } catch (const KernelError &error) {
+        rollback();
+        refresh_document(doc, false);
         report_error(QString::fromStdString(error.what()));
+        return false;
     }
     return true;
 }
@@ -284,429 +315,410 @@ void NgShell::light_feature_faces(Doc &doc, const QString &uid) {
     doc.constraint_lit = true;   // the next row picked lets the lit faces go
 }
 
-// The classic Hole Definition: the Extension and Type tabs of a hole that stands already (its values are changed with Preview and OK).
-void NgShell::hole_dialog(Doc &doc, const QString &uid, int rollback_to) {
+// What the Hole panel works on, while it is shown.
+struct NgHoleSession {
+    NgShell::Doc *doc = nullptr;
+    QString uid;
+    QString token;                  // the document's checkpoint: Cancel restores it
+    int depth = 0;                  // the Undo steps before the command
+    bool is_new = false;
+    QString sketch;                 // the sketch that places the hole
+    QJsonObject old_def;
+    QHash<QString, double> parameters;
+    NgHoleSettings start;           // what the panel was given: a value left as it was keeps its expression
+    QJsonObject applied;            // the definition the document holds now
+    QStringList position_ids;
+    QVector<double> positions;      // as the sketch holds them now
+    QVector<NgThreadType> types;
+    bool foreign_thread = false;    // a thread from a file, kept as it is
+    // Values changed once in this panel are written as numbers from then on, also when they are back where they were: the
+    // document holds the changed number, and the old definition may only name the parameter it was written into.
+    bool diameter_changed = false, depth_changed = false, tip_changed = false;
+    QMetaObject::Connection spot;
+};
+
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+
+bool same(double a, double b) {
+    return std::abs(a - b) < 1e-9;
+}
+
+// The definition the panel's values describe, on top of the hole's own.
+QJsonObject hole_def(const NgHoleSession &session, const NgHoleSettings &now) {
+    const QJsonObject &old_def = session.old_def;
+    const NgHoleSettings &start = session.start;
+    const QJsonObject old_extent = old_def.value(QStringLiteral("extent")).toObject();
+    QJsonObject def = old_def;
+    if (session.diameter_changed) {
+        def.insert(QStringLiteral("diameter"), now.diameter);
+    }
+    if (now.through) {
+        def.insert(QStringLiteral("extent"), QJsonObject{{QStringLiteral("type"), QStringLiteral("through_all")}});
+    } else if (start.through || session.depth_changed) {
+        def.insert(QStringLiteral("extent"), QJsonObject{{QStringLiteral("type"), QStringLiteral("distance")}, {QStringLiteral("depth"), now.depth}});
+    } else {
+        def.insert(QStringLiteral("extent"), old_extent);
+    }
+    if (now.flat || now.through) {
+        def.insert(QStringLiteral("flat"), true);
+        def.remove(QStringLiteral("tip_angle"));
+    } else {
+        def.remove(QStringLiteral("flat"));
+        if (session.tip_changed || !old_def.contains(QStringLiteral("tip_angle"))) {
+            def.insert(QStringLiteral("tip_angle"), now.tip_angle * kPi / 180.0);
+        }
+    }
+    def.remove(QStringLiteral("kind"));
+    def.remove(QStringLiteral("taper"));
+    const double head_angle = now.head_angle * kPi / 180.0;
+    switch (now.type) {
+    case NgHoleSettings::Simple:
+        break;
+    case NgHoleSettings::Tapered:
+        def.insert(QStringLiteral("taper"), now.taper * kPi / 180.0);
+        break;
+    case NgHoleSettings::Counterbored:
+        def.insert(QStringLiteral("kind"), QJsonObject{{QStringLiteral("type"), QStringLiteral("counterbore")},
+                                                       {QStringLiteral("diameter"), now.head_diameter}, {QStringLiteral("depth"), now.head_depth}});
+        break;
+    case NgHoleSettings::Countersunk:
+        def.insert(QStringLiteral("kind"), QJsonObject{{QStringLiteral("type"), QStringLiteral("countersink")},
+                                                       {QStringLiteral("diameter"), now.head_diameter}, {QStringLiteral("angle"), head_angle}});
+        break;
+    case NgHoleSettings::Counterdrilled:
+        def.insert(QStringLiteral("kind"), QJsonObject{{QStringLiteral("type"), QStringLiteral("counterdrill")},
+                                                       {QStringLiteral("diameter"), now.head_diameter},
+                                                       {QStringLiteral("depth"), now.head_depth}, {QStringLiteral("angle"), head_angle}});
+        break;
+    }
+    if (!session.foreign_thread) {
+        def.remove(QStringLiteral("thread"));
+        // The thread is the kernel's, modelled or only marked: a drawing draws and names it (docs/DIRY.md).
+        if (now.threaded && now.thread_type >= 0 && now.thread_size >= 0) {
+            const NgThreadRow &row = session.types.at(now.thread_type).rows.at(now.thread_size);
+            QJsonObject thread{{QStringLiteral("standard"), QStringLiteral("custom")},
+                               {QStringLiteral("custom"), QJsonObject{{QStringLiteral("major"), row.major}, {QStringLiteral("pitch"), row.pitch},
+                                                                      {QStringLiteral("designation"), row.designation}}},
+                               {QStringLiteral("right_handed"), now.right_handed},
+                               {QStringLiteral("modeled"), now.modeled}};
+            if (now.thread_length > 0) {
+                thread.insert(QStringLiteral("length"), now.thread_length);
+            }
+            def.insert(QStringLiteral("thread"), thread);
+        }
+    }
+    if (now.reverse) {
+        def.insert(QStringLiteral("flip"), true);
+    } else {
+        def.remove(QStringLiteral("flip"));
+    }
+    return def;
+}
+
+// What the database gave is kept beside the hole (the panel finds the size again from it).
+QJsonObject hole_meta(const NgHoleSession &session, const NgHoleSettings &now) {
+    if (!now.threaded || now.thread_type < 0 || now.thread_size < 0) {
+        return {};
+    }
+    const NgThreadType &type = session.types.at(now.thread_type);
+    return QJsonObject{{QStringLiteral("type"), type.name}, {QStringLiteral("designation"), type.rows.at(now.thread_size).designation}};
+}
+
+} // namespace
+
+// The panel for a hole that stands. `token` is the checkpoint a new hole was made inside (empty: an existing hole is
+// edited, the checkpoint is made here); `depth` the Undo steps before the command.
+void NgShell::open_hole_panel(Doc &doc, const QString &uid, QString token, int depth) {
+    const bool is_new = !token.isEmpty();
     const auto ask = [&doc](const QByteArray &json) {
         return QJsonDocument::fromJson(QByteArray::fromStdString(doc.document->query(json.toStdString())));
     };
-    QJsonObject old_def;
-    QJsonObject parameters;   // name -> value
+    auto session = std::make_shared<NgHoleSession>();
+    session->doc = &doc;
+    session->uid = uid;
+    session->is_new = is_new;
     try {
-        old_def = ask(QStringLiteral(R"({"query":"feature","uid":"%1"})").arg(uid).toUtf8()).object().value(QStringLiteral("def")).toObject();
+        session->old_def = ask(QStringLiteral(R"({"query":"feature","uid":"%1"})").arg(uid).toUtf8()).object().value(QStringLiteral("def")).toObject();
         for (const QJsonValue &p : ask(R"({"query":"parameters"})").array()) {
-            parameters.insert(p.toObject().value(QStringLiteral("name")).toString(), p.toObject().value(QStringLiteral("value")));
+            session->parameters.insert(p.toObject().value(QStringLiteral("name")).toString(), p.toObject().value(QStringLiteral("value")).toDouble());
+        }
+        if (session->old_def.value(QStringLiteral("type")).toString() != QLatin1String("hole")) {
+            return;
+        }
+        if (!is_new) {
+            close_extrude();
+            depth = undo_depth_of(doc);
+            token = QJsonDocument::fromJson(QByteArray::fromStdString(doc.document->command(R"({"cmd":"begin_command"})")))
+                        .object().value(QStringLiteral("token")).toString();
         }
     } catch (const KernelError &error) {
+        if (is_new) {
+            end_checkpoint(doc, token, true);
+        }
         report_error(QString::fromStdString(error.what()));
         return;
     }
-    if (old_def.value(QStringLiteral("type")).toString() != QLatin1String("hole")) {
-        return;
-    }
-    constexpr double kPi = 3.14159265358979323846;
-    const auto number = [&parameters](const QJsonValue &value, double fallback) {
+    session->token = token;
+    session->depth = depth;
+
+    const QJsonObject &def = session->old_def;
+    const auto number = [&session](const QJsonValue &value, double fallback) {
         if (value.isString()) {
-            return parameters.value(value.toString()).toDouble(fallback);
+            return session->parameters.value(value.toString(), fallback);
         }
         return value.isDouble() ? value.toDouble() : fallback;
     };
-    const QJsonObject old_kind = old_def.value(QStringLiteral("kind")).toObject();
-    const QString kind_type = old_kind.isEmpty() ? QStringLiteral("simple") : old_kind.value(QStringLiteral("type")).toString();
-    const QJsonObject old_extent = old_def.value(QStringLiteral("extent")).toObject();
-    const bool through = old_extent.value(QStringLiteral("type")).toString() == QLatin1String("through_all");
-    const double diameter0 = number(old_def.value(QStringLiteral("diameter")), 10.0);
-    const double depth0 = number(old_extent.value(QStringLiteral("depth")), 10.0);
-    const bool flat0 = old_def.value(QStringLiteral("flat")).toBool(false);
-    const double tip0 = number(old_def.value(QStringLiteral("tip_angle")), 118.0 * kPi / 180.0) * 180.0 / kPi;
+    NgHoleSettings &start = session->start;
+    const QJsonObject kind = def.value(QStringLiteral("kind")).toObject();
+    const QJsonObject extent = def.value(QStringLiteral("extent")).toObject();
+    start.through = extent.value(QStringLiteral("type")).toString() == QLatin1String("through_all");
+    start.diameter = number(def.value(QStringLiteral("diameter")), 10.0);
+    start.depth = number(extent.value(QStringLiteral("depth")), 10.0);
+    start.flat = def.value(QStringLiteral("flat")).toBool(false);
+    start.tip_angle = number(def.value(QStringLiteral("tip_angle")), 118.0 * kPi / 180.0) * 180.0 / kPi;
+    start.reverse = def.value(QStringLiteral("flip")).toBool(false);
+    const QString kind_type = kind.value(QStringLiteral("type")).toString();
+    if (kind_type == QLatin1String("counterbore")) {
+        start.type = NgHoleSettings::Counterbored;
+    } else if (kind_type == QLatin1String("countersink")) {
+        start.type = NgHoleSettings::Countersunk;
+    } else if (kind_type == QLatin1String("counterdrill")) {
+        start.type = NgHoleSettings::Counterdrilled;
+    } else if (def.contains(QStringLiteral("taper"))) {
+        start.type = NgHoleSettings::Tapered;
+    }
+    start.taper = number(def.value(QStringLiteral("taper")), 5.0 * kPi / 180.0) * 180.0 / kPi;
+    start.head_diameter = number(kind.value(QStringLiteral("diameter")), start.diameter * 1.8);
+    start.head_depth = number(kind.value(QStringLiteral("depth")), start.diameter * 0.6);
+    start.head_angle = number(kind.value(QStringLiteral("angle")), kPi / 2.0) * 180.0 / kPi;
 
-    auto *dialog = new QDialog(this);
-    dialog->setAttribute(Qt::WA_DeleteOnClose);
-    dialog->setWindowTitle(QCoreApplication::translate("cadcat", "Hole Definition"));
-    auto *outer = new QVBoxLayout(dialog);
-    auto *tabs = new QTabWidget(dialog);
-    outer->addWidget(tabs);
-    const auto length_spin = [dialog](double value) {
-        auto *spin = new QDoubleSpinBox(dialog);
-        spin->setDecimals(4);
-        spin->setRange(0.0001, 100000.0);
-        spin->setSuffix(QStringLiteral(" mm"));
-        spin->setValue(value);
-        return spin;
-    };
-    const auto angle_spin = [dialog](double value, double low, double high) {
-        auto *spin = new QDoubleSpinBox(dialog);
-        spin->setDecimals(3);
-        spin->setRange(low, high);
-        spin->setSuffix(QStringLiteral(" deg"));
-        spin->setValue(value);
-        return spin;
-    };
+    // The types are the CSV files of the thread directory, the sizes their rows (docs/DIRY.md).
+    session->types = load_thread_types();
+    const QJsonObject thread = def.value(QStringLiteral("thread")).toObject();
+    session->foreign_thread = !thread.isEmpty() && thread.value(QStringLiteral("standard")).toString() != QLatin1String("custom");
+    const QJsonObject meta = read_thread_meta(*doc.document).value(uid).toObject();
+    const QJsonObject custom = thread.value(QStringLiteral("custom")).toObject();
+    for (int t = 0; t < session->types.size() && start.thread_type < 0; ++t) {
+        const NgThreadType &type = session->types.at(t);
+        for (int r = 0; r < type.rows.size(); ++r) {
+            const NgThreadRow &row = type.rows.at(r);
+            const bool by_meta = !meta.isEmpty() && type.name == meta.value(QStringLiteral("type")).toString()
+                                 && row.designation == meta.value(QStringLiteral("designation")).toString();
+            const bool by_size = !custom.isEmpty() && same(row.major, number(custom.value(QStringLiteral("major")), 0.0))
+                                 && same(row.pitch, number(custom.value(QStringLiteral("pitch")), 0.0));
+            if (by_meta || by_size) {
+                start.thread_type = t;
+                start.thread_size = r;
+                break;
+            }
+        }
+    }
+    start.threaded = start.thread_type >= 0;
+    if (start.thread_type < 0) {
+        for (int t = 0; t < session->types.size(); ++t) {
+            if (session->types.at(t).name.startsWith(QLatin1String("ISO"), Qt::CaseInsensitive)) {
+                start.thread_type = t;   // a new thread starts with the metric table
+                break;
+            }
+        }
+    }
+    start.right_handed = thread.value(QStringLiteral("right_handed")).toBool(true);
+    start.modeled = thread.value(QStringLiteral("modeled")).toBool(false);
+    start.thread_length = number(thread.value(QStringLiteral("length")), 0.0);
 
-    // Extension
-    auto *extension = new QWidget(dialog);
-    auto *ext_form = new QFormLayout(extension);
-    auto *extent_box = new QComboBox(extension);
-    extent_box->addItem(QCoreApplication::translate("cadcat", "Blind"));
-    extent_box->addItem(QCoreApplication::translate("cadcat", "Up To Last"));
-    extent_box->setCurrentIndex(through ? 1 : 0);
-    ext_form->addRow(QCoreApplication::translate("cadcat", "Extension:"), extent_box);
-    auto *diameter = length_spin(diameter0);
-    ext_form->addRow(QCoreApplication::translate("cadcat", "Diameter:"), diameter);
-    auto *depth = length_spin(depth0);
-    ext_form->addRow(QCoreApplication::translate("cadcat", "Depth:"), depth);
-    auto *bottom = new QComboBox(extension);
-    bottom->addItem(QCoreApplication::translate("cadcat", "Flat"));
-    bottom->addItem(QCoreApplication::translate("cadcat", "V-Bottom"));
-    bottom->setCurrentIndex(flat0 ? 0 : 1);
-    ext_form->addRow(QCoreApplication::translate("cadcat", "Bottom:"), bottom);
-    auto *tip = angle_spin(tip0, 1.0, 179.0);
-    ext_form->addRow(QCoreApplication::translate("cadcat", "Angle:"), tip);
-    auto *reverse = new QCheckBox(QCoreApplication::translate("cadcat", "Reverse Direction"), extension);
-    reverse->setChecked(old_def.value(QStringLiteral("flip")).toBool(false));
-    ext_form->addRow(reverse);
-    // The dimensions that place the hole (distances from the edges), edited here without opening the sketch.
-    struct PlaceDim {
-        QString id;
-        QDoubleSpinBox *box;
-        double original;
-    };
-    auto place_dims = std::make_shared<std::vector<PlaceDim>>();
-    const QString place_sketch = old_def.value(QStringLiteral("placement")).toObject().value(QStringLiteral("sketch")).toString();
-    if (!place_sketch.isEmpty()) {
+    // The distances that place the hole (from the edges), edited here without opening the sketch.
+    session->sketch = def.value(QStringLiteral("placement")).toObject().value(QStringLiteral("sketch")).toString();
+    if (!session->sketch.isEmpty()) {
         try {
-            const QJsonObject sketch_rows = ask(QStringLiteral(R"({"query":"sketch","uid":"%1"})").arg(place_sketch).toUtf8()).object();
-            int n = 0;
-            for (const QJsonValue &value : sketch_rows.value(QStringLiteral("dimensions")).toArray()) {
+            const QJsonObject rows = ask(QStringLiteral(R"({"query":"sketch","uid":"%1"})").arg(session->sketch).toUtf8()).object();
+            for (const QJsonValue &value : rows.value(QStringLiteral("dimensions")).toArray()) {
                 const QJsonObject row = value.toObject();
                 if (row.value(QStringLiteral("driven")).toBool(false) || !row.value(QStringLiteral("measured")).isDouble()) {
                     continue;
                 }
-                auto *box = new QDoubleSpinBox(extension);
-                box->setRange(0.0, 100000.0);
-                box->setDecimals(3);
-                box->setSuffix(QStringLiteral(" mm"));
-                const double measured = std::abs(row.value(QStringLiteral("measured")).toDouble());
-                box->setValue(measured);
-                ext_form->addRow(QCoreApplication::translate("cadcat", "Position %1:").arg(++n), box);
-                place_dims->push_back({row.value(QStringLiteral("id")).toString(), box, measured});
+                session->position_ids << row.value(QStringLiteral("id")).toString();
+                session->positions << std::abs(row.value(QStringLiteral("measured")).toDouble());
             }
         } catch (const KernelError &) {
         }
     }
-    auto *position = new QPushButton(QCoreApplication::translate("cadcat", "Positioning Sketch..."), extension);
-    ext_form->addRow(position);
-    tabs->addTab(extension, QCoreApplication::translate("cadcat", "Extension"));
-    const auto refresh_extension = [=] {
-        depth->setEnabled(extent_box->currentIndex() == 0);
-        const bool blind = extent_box->currentIndex() == 0;
-        bottom->setEnabled(blind);
-        tip->setEnabled(blind && bottom->currentIndex() == 1);
-    };
-    QObject::connect(extent_box, &QComboBox::currentIndexChanged, dialog, refresh_extension);
-    QObject::connect(bottom, &QComboBox::currentIndexChanged, dialog, refresh_extension);
-    refresh_extension();
+    start.positions = session->positions;
 
-    // Type
-    auto *type_page = new QWidget(dialog);
-    auto *type_form = new QFormLayout(type_page);
-    auto *type_box = new QComboBox(type_page);
-    const QStringList type_names{QCoreApplication::translate("cadcat", "Simple"), QCoreApplication::translate("cadcat", "Tapered"), QCoreApplication::translate("cadcat", "Counterbored"), QCoreApplication::translate("cadcat", "Countersunk"), QCoreApplication::translate("cadcat", "Counterdrilled")};
-    const QStringList type_keys{QStringLiteral("simple"), QStringLiteral("tapered"), QStringLiteral("counterbore"), QStringLiteral("countersink"), QStringLiteral("counterdrill")};
-    for (const QString &name : type_names) {
-        type_box->addItem(name);
-    }
-    const bool tapered0 = old_def.contains(QStringLiteral("taper"));
-    type_box->setCurrentIndex(std::max<qsizetype>(0, type_keys.indexOf(tapered0 && kind_type == QLatin1String("simple") ? QStringLiteral("tapered") : kind_type)));
-    type_form->addRow(QCoreApplication::translate("cadcat", "Type:"), type_box);
-    auto *taper = angle_spin(number(old_def.value(QStringLiteral("taper")), 5.0 * kPi / 180.0) * 180.0 / kPi, 0.001, 89.0);
-    const int taper_row = type_form->rowCount();
-    type_form->addRow(QCoreApplication::translate("cadcat", "Taper angle:"), taper);
-    auto *c_diameter = length_spin(number(old_kind.value(QStringLiteral("diameter")), diameter0 * 2.0));
-    const int c_diameter_row = type_form->rowCount();
-    type_form->addRow(QCoreApplication::translate("cadcat", "Diameter:"), c_diameter);
-    auto *c_depth = length_spin(number(old_kind.value(QStringLiteral("depth")), depth0 / 2.0));
-    const int c_depth_row = type_form->rowCount();
-    type_form->addRow(QCoreApplication::translate("cadcat", "Depth:"), c_depth);
-    auto *c_angle = angle_spin(number(old_kind.value(QStringLiteral("angle")), kPi / 2.0) * 180.0 / kPi, 1.0, 179.0);
-    const int c_angle_row = type_form->rowCount();
-    type_form->addRow(QCoreApplication::translate("cadcat", "Angle:"), c_angle);
-    tabs->addTab(type_page, QCoreApplication::translate("cadcat", "Type"));
-    const auto refresh_type = [=] {
-        const QString key = type_keys.at(type_box->currentIndex());
-        type_form->setRowVisible(taper_row, key == QLatin1String("tapered"));
-        type_form->setRowVisible(c_diameter_row, key != QLatin1String("simple") && key != QLatin1String("tapered"));
-        type_form->setRowVisible(c_depth_row, key == QLatin1String("counterbore") || key == QLatin1String("counterdrill"));
-        type_form->setRowVisible(c_angle_row, key == QLatin1String("countersink") || key == QLatin1String("counterdrill"));
-    };
-    QObject::connect(type_box, &QComboBox::currentIndexChanged, dialog, refresh_type);
-    refresh_type();
-
-    const auto same = [](double a, double b) { return std::abs(a - b) < 1e-9; };
-    // Thread Definition: the types are the CSV files of the thread directory, the sizes their rows (docs/DIRY.md)
-    const QVector<NgThreadType> types = load_thread_types();
-    const QJsonObject old_thread = old_def.value(QStringLiteral("thread")).toObject();
-    const bool foreign_thread = !old_thread.isEmpty() && old_thread.value(QStringLiteral("standard")).toString() != QLatin1String("custom");
-    const QJsonObject old_meta = read_thread_meta(*doc.document).value(uid).toObject();
-    int start_type = -1, start_size = -1;
-    {
-        const QJsonObject custom = old_thread.value(QStringLiteral("custom")).toObject();
-        for (int t = 0; t < types.size() && start_type < 0; ++t) {
-            for (int r = 0; r < types.at(t).rows.size(); ++r) {
-                const NgThreadRow &row = types.at(t).rows.at(r);
-                const bool by_meta = !old_meta.isEmpty() && types.at(t).name == old_meta.value(QStringLiteral("type")).toString()
-                                     && row.designation == old_meta.value(QStringLiteral("designation")).toString();
-                const bool by_size = !custom.isEmpty() && same(row.major, number(custom.value(QStringLiteral("major")), 0.0))
-                                     && same(row.pitch, number(custom.value(QStringLiteral("pitch")), 0.0));
-                if (by_meta || by_size) {
-                    start_type = t;
-                    start_size = r;
-                    break;
-                }
-            }
-        }
-    }
-    auto *thread_page = new QWidget(dialog);
-    auto *thread_form = new QFormLayout(thread_page);
-    auto *threaded = new QCheckBox(QCoreApplication::translate("cadcat", "Threaded"), thread_page);
-    threaded->setChecked(start_type >= 0 || foreign_thread);
-    thread_form->addRow(threaded);
-    auto *thread_type = new QComboBox(thread_page);
-    for (const NgThreadType &type : types) {
-        thread_type->addItem(type.name);
-    }
-    auto *thread_size = new QComboBox(thread_page);
-    thread_form->addRow(QCoreApplication::translate("cadcat", "Thread type:"), thread_type);
-    thread_form->addRow(QCoreApplication::translate("cadcat", "Thread size:"), thread_size);
-    auto *right = new QCheckBox(QCoreApplication::translate("cadcat", "Right-Threaded"), thread_page);
-    right->setChecked(old_thread.value(QStringLiteral("right_handed")).toBool(true));
-    thread_form->addRow(right);
-    auto *modeled = new QCheckBox(QCoreApplication::translate("cadcat", "Model the thread (cut into the wall; the bore is then the thread's minor diameter)"), thread_page);
-    modeled->setChecked(old_thread.value(QStringLiteral("modeled")).toBool(false));
-    thread_form->addRow(modeled);
-    auto *thread_info = new QLabel(thread_page);
-    thread_info->setWordWrap(true);
-    thread_form->addRow(thread_info);
-    tabs->addTab(thread_page, QCoreApplication::translate("cadcat", "Thread Definition"));
-    const auto fill_sizes = [=] {
-        thread_size->blockSignals(true);
-        thread_size->clear();
-        if (thread_type->currentIndex() >= 0) {
-            for (const NgThreadRow &row : types.at(thread_type->currentIndex()).rows) {
-                thread_size->addItem(row.designation);
-            }
-        }
-        thread_size->blockSignals(false);
-    };
-    const auto current_row = [=]() -> const NgThreadRow * {
-        if (thread_type->currentIndex() < 0 || thread_size->currentIndex() < 0) {
-            return nullptr;
-        }
-        return &types.at(thread_type->currentIndex()).rows.at(thread_size->currentIndex());
-    };
-    const auto refresh_thread = [=] {
-        const bool on = threaded->isChecked() && !foreign_thread;
-        thread_type->setEnabled(on);
-        thread_size->setEnabled(on);
-        right->setEnabled(on);
-        modeled->setEnabled(on);
-        threaded->setEnabled(!foreign_thread);
-        const NgThreadRow *row = current_row();
-        if (foreign_thread) {
-            thread_info->setText(QCoreApplication::translate("cadcat", "The thread of this hole (%1) comes from a file and is kept as it is.").arg(old_thread.value(QStringLiteral("designation")).toString()));
-        } else if (on && row != nullptr) {
-            thread_info->setText(QCoreApplication::translate("cadcat", "%1: major %2 mm, pitch %3 mm, inner diameter %4 mm (tap drill %5 mm)")
-                                     .arg(row->designation).arg(row->major).arg(row->pitch).arg(row->minor).arg(row->tap_drill));
-        } else {
-            thread_info->setText(types.isEmpty() ? QCoreApplication::translate("cadcat", "No thread table: put .csv files into %1").arg(thread_directory()) : QString());
-        }
-    };
-    const auto take_bore = [=] {
-        // A thread from the database sets the hole's inner diameter.
-        if (const NgThreadRow *row = current_row(); row != nullptr && threaded->isChecked() && !foreign_thread) {
-            diameter->setValue(row->tap_drill);
-        }
-    };
-    if (start_type >= 0) {
-        thread_type->setCurrentIndex(start_type);
-    }
-    fill_sizes();
-    if (start_size >= 0) {
-        thread_size->setCurrentIndex(start_size);
-    }
-    QObject::connect(thread_type, &QComboBox::currentIndexChanged, dialog, [=] { fill_sizes(); take_bore(); refresh_thread(); });
-    QObject::connect(thread_size, &QComboBox::currentIndexChanged, dialog, [=] { take_bore(); refresh_thread(); });
-    QObject::connect(threaded, &QCheckBox::toggled, dialog, [=] { take_bore(); refresh_thread(); });
-    refresh_thread();
-
-    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, dialog);
-    auto *preview = buttons->addButton(QCoreApplication::translate("cadcat", "Preview"), QDialogButtonBox::ActionRole);
-    outer->addWidget(buttons);
-
-    auto applied = std::make_shared<int>(0);   // the changes Preview made: Cancel takes them back
-    // The def the fields describe; a value that was not touched keeps what it was (a parameter's name stays).
-    const auto build = [=, &number]() {
-        QJsonObject def = old_def;
-        def.insert(QStringLiteral("diameter"), same(diameter->value(), diameter0) ? old_def.value(QStringLiteral("diameter")) : QJsonValue(diameter->value()));
-        if (extent_box->currentIndex() == 1) {
-            def.insert(QStringLiteral("extent"), QJsonObject{{QStringLiteral("type"), QStringLiteral("through_all")}});
-        } else {
-            def.insert(QStringLiteral("extent"), QJsonObject{{QStringLiteral("type"), QStringLiteral("distance")},
-                                                              {QStringLiteral("depth"), same(depth->value(), depth0) && !through ? old_extent.value(QStringLiteral("depth")) : QJsonValue(depth->value())}});
-        }
-        if (bottom->currentIndex() == 0 || extent_box->currentIndex() == 1) {
-            def.insert(QStringLiteral("flat"), true);
-            def.remove(QStringLiteral("tip_angle"));
-        } else {
-            def.remove(QStringLiteral("flat"));
-            def.insert(QStringLiteral("tip_angle"), same(tip->value(), tip0) && old_def.contains(QStringLiteral("tip_angle")) ? old_def.value(QStringLiteral("tip_angle")) : QJsonValue(tip->value() * kPi / 180.0));
-        }
-        const QString key = type_keys.at(type_box->currentIndex());
-        def.remove(QStringLiteral("kind"));
-        def.remove(QStringLiteral("taper"));
-        if (key == QLatin1String("tapered")) {
-            def.insert(QStringLiteral("taper"), taper->value() * kPi / 180.0);
-        } else if (key == QLatin1String("counterbore")) {
-            def.insert(QStringLiteral("kind"), QJsonObject{{QStringLiteral("type"), key}, {QStringLiteral("diameter"), c_diameter->value()}, {QStringLiteral("depth"), c_depth->value()}});
-        } else if (key == QLatin1String("countersink")) {
-            def.insert(QStringLiteral("kind"), QJsonObject{{QStringLiteral("type"), key}, {QStringLiteral("diameter"), c_diameter->value()}, {QStringLiteral("angle"), c_angle->value() * kPi / 180.0}});
-        } else if (key == QLatin1String("counterdrill")) {
-            def.insert(QStringLiteral("kind"), QJsonObject{{QStringLiteral("type"), key}, {QStringLiteral("diameter"), c_diameter->value()},
-                                                          {QStringLiteral("depth"), c_depth->value()}, {QStringLiteral("angle"), c_angle->value() * kPi / 180.0}});
-        }
-        if (!foreign_thread) {
-            def.remove(QStringLiteral("thread"));
-            const NgThreadRow *row = current_row();
-            if (threaded->isChecked() && modeled->isChecked() && row != nullptr) {
-                def.insert(QStringLiteral("thread"), QJsonObject{{QStringLiteral("standard"), QStringLiteral("custom")},
-                                                                  {QStringLiteral("custom"), QJsonObject{{QStringLiteral("major"), row->major}, {QStringLiteral("pitch"), row->pitch}}},
-                                                                  {QStringLiteral("right_handed"), right->isChecked()},
-                                                                  {QStringLiteral("modeled"), true}});
-            }
-        }
-        if (reverse->isChecked()) {
-            def.insert(QStringLiteral("flip"), true);
-        } else {
-            def.remove(QStringLiteral("flip"));
-        }
-        return def;
-    };
-    const auto apply = [=, &doc]() {
-        try {
-            for (PlaceDim &dim : *place_dims) {
-                if (std::abs(dim.box->value() - dim.original) > 1e-9) {
-                    doc.document->command(command_json(QJsonObject{{QStringLiteral("cmd"), QStringLiteral("sketch.set_dimension")}, {QStringLiteral("sketch"), place_sketch},
-                                                                   {QStringLiteral("dimension"), dim.id}, {QStringLiteral("value"), QString::number(dim.box->value(), 'g', 12)}}).toStdString());
-                    dim.original = dim.box->value();
-                    ++*applied;
-                }
-            }
-            const QJsonObject result = QJsonDocument::fromJson(QByteArray::fromStdString(doc.document->command(
-                                           command_json(QJsonObject{{QStringLiteral("cmd"), QStringLiteral("edit_feature")}, {QStringLiteral("uid"), uid},
-                                                                    {QStringLiteral("def"), build()}}).toStdString()))).object();
-            const QString error = result.value(QStringLiteral("error")).toString();
-            ++*applied;
-            if (error.isEmpty() && !foreign_thread) {
-                // What the database gave is kept beside the hole (the dialog finds the size again from it).
-                QJsonObject meta;
-                if (const NgThreadRow *row = current_row(); row != nullptr && threaded->isChecked()) {
-                    meta = QJsonObject{{QStringLiteral("type"), types.at(thread_type->currentIndex()).name}, {QStringLiteral("designation"), row->designation}};
-                }
-                *applied += write_thread_meta(*doc.document, uid, meta);
-            }
-            refresh_document(doc, false);
-            if (!error.isEmpty()) {
-                report_error(QCoreApplication::translate("cadcat", "Hole: ") + error);
-                return false;
-            }
-        } catch (const KernelError &error) {
-            report_error(QString::fromStdString(error.what()));
-            return false;
-        }
-        return true;
-    };
-    QObject::connect(preview, &QPushButton::clicked, dialog, [apply] { apply(); });
-    QObject::connect(buttons, &QDialogButtonBox::accepted, dialog, [this, dialog, apply, &doc] {
-        if (apply()) {
-            activate_workbench(&doc);
-            hint_->setText(QCoreApplication::translate("cadcat", "Hole edited"));
-            dialog->accept();
-        }
-    });
-    // The dimensions are drawn in the part (a line from the hole to the edge with its value); a double click on one asks for a new value.
-    auto spot_ids = std::make_shared<QStringList>();
-    const auto show_marks = [place_dims, place_sketch, spot_ids, &doc] {
-        std::vector<NgViewer::MeasureMark> marks;
-        std::vector<std::array<double, 3>> spots;
-        spot_ids->clear();
-        for (const NgPlacementDimension &dim : placement_dimensions(*doc.document, place_sketch)) {
-            NgViewer::MeasureMark mark;
-            for (int i = 0; i < 3; ++i) {
-                mark.a[i] = dim.a[i];
-                mark.b[i] = dim.b[i];
-            }
-            mark.text = QString::number(dim.value, 'g', 6);
-            marks.push_back(mark);
-            spots.push_back({(dim.a[0] + dim.b[0]) / 2, (dim.a[1] + dim.b[1]) / 2, (dim.a[2] + dim.b[2]) / 2});
-            spot_ids->append(dim.id);
-        }
-        doc.viewer->set_measure_marks(std::move(marks));
-        doc.viewer->set_edit_spots(std::move(spots));
-    };
-    show_marks();
-    QObject::connect(preview, &QPushButton::clicked, dialog, show_marks);
-    QObject::connect(doc.viewer, &NgViewer::spot_double_clicked, dialog, [dialog, place_dims, spot_ids, apply, show_marks](int index) {
-        if (index < 0 || index >= spot_ids->size()) {
-            return;
-        }
-        for (PlaceDim &dim : *place_dims) {
-            if (dim.id == spot_ids->at(index)) {
-                bool ok = false;
-                const double value = QInputDialog::getDouble(dialog, QCoreApplication::translate("cadcat", "Hole position"), QCoreApplication::translate("cadcat", "Distance (mm):"), dim.box->value(), 0.0, 100000.0, 3, &ok);
-                if (ok) {
-                    dim.box->setValue(value);
-                    if (apply()) {
-                        show_marks();
-                    }
-                }
+    if (hole_dock_ == nullptr) {
+        hole_panel_ = new NgHolePanel(this);
+        hole_dock_ = new QDockWidget(this);
+        hole_dock_->setObjectName(QStringLiteral("hole_panel"));
+        hole_dock_->setTitleBarWidget(new QWidget(hole_dock_));
+        hole_dock_->setFeatures(QDockWidget::NoDockWidgetFeatures);
+        hole_dock_->setWidget(hole_panel_);
+        addDockWidget(Qt::RightDockWidgetArea, hole_dock_);
+        connect(hole_panel_, &NgHolePanel::changed, this, [this] { hole_apply(); });
+        connect(hole_panel_, &NgHolePanel::accepted, this, [this] { hole_accept(); });
+        connect(hole_panel_, &NgHolePanel::rejected, this, [this] { close_hole(); });
+        connect(hole_panel_, &NgHolePanel::position_sketch_wanted, this, [this] {
+            if (hole_ == nullptr) {
                 return;
             }
-        }
-    });
-    QObject::connect(dialog, &QDialog::finished, dialog, [&doc] {
-        doc.viewer->set_measure_marks({});
-        doc.viewer->set_edit_spots({});
-    });
-    QObject::connect(position, &QPushButton::clicked, dialog, [this, dialog, apply, &doc, old_def] {
-        const QString sketch = old_def.value(QStringLiteral("placement")).toObject().value(QStringLiteral("sketch")).toString();
-        if (!sketch.isEmpty() && apply()) {
-            dialog->accept();
-            start_sketch(doc, QString(), sketch);   // the positioning sketch is taken up again; the dimensions of the point are edited there
-        }
-    });
-    QObject::connect(buttons, &QDialogButtonBox::rejected, dialog, [this, dialog, &doc, applied, rollback_to] {
-        try {
-            if (rollback_to >= 0) {
-                // A new hole: all of it goes (the hole, its sketch with the point and the dimensions).
-                const auto count = [&doc] {
-                    return QJsonDocument::fromJson(QByteArray::fromStdString(doc.document->query(R"({"query":"timeline"})"))).object().value(QStringLiteral("features")).toArray().size();
-                };
-                for (int guard = 0; guard < 64 && count() > rollback_to; ++guard) {
-                    doc.document->command(R"({"cmd":"undo"})");
-                }
-            } else {
-                for (int i = 0; i < *applied; ++i) {
-                    doc.document->command(R"({"cmd":"undo"})");
-                }
+            Doc *doc = hole_->doc;
+            const QString sketch = hole_->sketch;
+            if (!sketch.isEmpty() && hole_accept()) {
+                start_sketch(*doc, QString(), sketch);   // further points in it make further holes
             }
-            refresh_document(doc, false);
-            activate_workbench(&doc);
-        } catch (const KernelError &error) {
-            report_error(QString::fromStdString(error.what()));
+        });
+    }
+    hole_panel_->start(start, session->types,
+                       session->foreign_thread ? thread.value(QStringLiteral("designation")).toString() : QString());
+    // A threaded hole saved as a plain one (0.4 before the thread went to the kernel) is given its thread now.
+    const bool unmarked = !is_new && start.threaded && thread.isEmpty();
+    session->applied = unmarked ? session->old_def : hole_def(*session, hole_panel_->settings());
+    session->spot = connect(doc.viewer, &NgViewer::spot_double_clicked, this, [this](int index) {
+        if (hole_ == nullptr) {
+            return;
         }
-        dialog->reject();
+        const auto marks = placement_dimensions(*hole_->doc->document, hole_->sketch);
+        if (index >= 0 && index < static_cast<int>(marks.size())) {
+            hole_panel_->focus_position(static_cast<int>(hole_->position_ids.indexOf(marks.at(index).id)));
+        }
     });
-    dialog->show();   // not modal: the part is looked at meanwhile
-    hint_->setText(QCoreApplication::translate("cadcat", "Hole Definition"));
+    hole_ = session;
+    hole_dock_->show();
+    if (unmarked) {
+        hole_apply();
+    }
+    hole_marks();
+    hint_->setText(QCoreApplication::translate("cadcat", "Hole"));
+}
+
+// The distances drawn in the part (a line from the hole to the edge with its value); a double click goes to its field.
+void NgShell::hole_marks() {
+    if (hole_ == nullptr) {
+        return;
+    }
+    std::vector<NgViewer::MeasureMark> marks;
+    std::vector<std::array<double, 3>> spots;
+    for (const NgPlacementDimension &dim : placement_dimensions(*hole_->doc->document, hole_->sketch)) {
+        NgViewer::MeasureMark mark;
+        for (int i = 0; i < 3; ++i) {
+            mark.a[i] = dim.a[i];
+            mark.b[i] = dim.b[i];
+        }
+        mark.text = QString::number(dim.value, 'g', 6);
+        marks.push_back(mark);
+        spots.push_back({(dim.a[0] + dim.b[0]) / 2, (dim.a[1] + dim.b[1]) / 2, (dim.a[2] + dim.b[2]) / 2});
+    }
+    hole_->doc->viewer->set_measure_marks(std::move(marks));
+    hole_->doc->viewer->set_edit_spots(std::move(spots));
+}
+
+// The panel's values go into the hole (the checkpoint keeps the way back).
+void NgShell::hole_apply() {
+    if (hole_ == nullptr || std::find(docs_.begin(), docs_.end(), hole_->doc) == docs_.end()) {
+        return;
+    }
+    NgHoleSession &session = *hole_;
+    Doc &doc = *session.doc;
+    const NgHoleSettings now = hole_panel_->settings();
+    QString problem;
+    try {
+        for (qsizetype i = 0; i < session.positions.size() && i < now.positions.size(); ++i) {
+            if (!same(now.positions.at(i), session.positions.at(i))) {
+                doc.document->command(command_json(QJsonObject{{QStringLiteral("cmd"), QStringLiteral("sketch.set_dimension")}, {QStringLiteral("sketch"), session.sketch},
+                                                               {QStringLiteral("dimension"), session.position_ids.at(i)},
+                                                               {QStringLiteral("value"), QString::number(now.positions.at(i), 'g', 12)}}).toStdString());
+                session.positions[i] = now.positions.at(i);
+            }
+        }
+        session.diameter_changed = session.diameter_changed || !same(now.diameter, session.start.diameter);
+        session.depth_changed = session.depth_changed || !same(now.depth, session.start.depth);
+        session.tip_changed = session.tip_changed || !same(now.tip_angle, session.start.tip_angle);
+        const QJsonObject def = hole_def(session, now);
+        // A hole that stands with an error is tried again: what stood in the way may be gone.
+        if (def != session.applied || hole_panel_->has_note()) {
+            session.applied = def;
+            problem = QJsonDocument::fromJson(QByteArray::fromStdString(doc.document->command(
+                          command_json(QJsonObject{{QStringLiteral("cmd"), QStringLiteral("edit_feature")}, {QStringLiteral("uid"), session.uid},
+                                                   {QStringLiteral("def"), def}}).toStdString()))).object().value(QStringLiteral("error")).toString();
+        }
+        if (problem.isEmpty() && !session.foreign_thread) {
+            write_thread_meta(*doc.document, session.uid, hole_meta(session, now));
+        }
+    } catch (const KernelError &error) {
+        problem = QString::fromStdString(error.what());
+    }
+    hole_panel_->show_note(problem.isEmpty() ? QString() : QCoreApplication::translate("cadcat", "Hole: ") + problem);
+    doc.viewer->show_bodies(doc.document->shown_bodies(doc.swapped), false);
+    hole_marks();
+}
+
+// OK: the hole stays as shown, the whole command one Undo step. False while something stands in the way.
+bool NgShell::hole_accept() {
+    if (hole_ == nullptr) {
+        return true;
+    }
+    hole_apply();
+    if (hole_panel_->has_note()) {
+        return false;   // what stands in the way is written in the panel, which keeps what was typed
+    }
+    const std::shared_ptr<NgHoleSession> session = hole_;
+    Doc &doc = *session->doc;
+    end_hole_panel();
+    end_checkpoint(doc, session->token, false);
+    save_part_state(doc);   // what the program writes beside the design belongs to the hole's Undo step
+    merge_steps(doc, session->depth, session->is_new ? QStringLiteral("Add Hole") : QStringLiteral("Edit Hole"));
+    refresh_document(doc, false);
+    activate_workbench(&doc);
+    hint_->setText(session->is_new ? QCoreApplication::translate("cadcat", "Hole added") : QCoreApplication::translate("cadcat", "Hole edited"));
+    return true;
+}
+
+NgShell::Doc *NgShell::hole_doc() const {
+    return hole_ != nullptr ? hole_->doc : nullptr;
+}
+
+bool NgShell::hole_at(const QString &body, const QString &face, const std::array<double, 3> &point,
+                      const std::vector<std::pair<QString, QString>> &edges) {
+    Doc *doc = active_doc();
+    return doc != nullptr && make_hole(*doc, body, face, point, edges, true);
+}
+
+void NgShell::hole_edit(const QString &uid) {
+    if (Doc *doc = active_doc(); doc != nullptr) {
+        open_hole_panel(*doc, uid);
+    }
+}
+
+// The panel goes; what it did stays or goes is the caller's to say.
+void NgShell::end_hole_panel() {
+    disconnect(hole_->spot);
+    Doc *doc = hole_->doc;
+    hole_.reset();
+    hole_dock_->hide();
+    if (std::find(docs_.begin(), docs_.end(), doc) != docs_.end() && doc->viewer != nullptr) {
+        doc->viewer->set_measure_marks({});
+        doc->viewer->set_edit_spots({});
+        doc->viewer->drop_picks();
+    }
+}
+
+// Cancel, and another command taking over: nothing of the command stays.
+void NgShell::close_hole() {
+    close_dress();   // whatever closes the Hole panel closes the Fillet and Chamfer one
+    if (hole_escape_ != nullptr && hole_escape_->isEnabled()) {
+        cancel_hole();   // the command was still waiting for its face
+    }
+    if (hole_ == nullptr) {
+        return;
+    }
+    const std::shared_ptr<NgHoleSession> session = hole_;
+    Doc *doc = session->doc;
+    end_hole_panel();
+    if (std::find(docs_.begin(), docs_.end(), doc) == docs_.end()) {
+        return;
+    }
+    end_checkpoint(*doc, session->token, true);
+    refresh_document(*doc, false);
 }
 
 } // namespace cadcat

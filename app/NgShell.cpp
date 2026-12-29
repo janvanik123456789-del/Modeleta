@@ -671,6 +671,18 @@ void NgShell::build_part_bar() {
         button->setPopupMode(QToolButton::MenuButtonPopup);
     }
     bar_chamfer_ = add("chamfer", tr("Chamfer"), [this] { insert_chamfer(); });
+    bar_mirror_ = add("mirror", tr("Mirror"), [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { mirror_dialog(*doc, QString()); } });
+    bar_pattern_ = add("pattern", tr("Rectangular Pattern"), [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { pattern_dialog(*doc, QString()); } });
+    if (auto *button = qobject_cast<QToolButton *>(part_bar_->widgetForAction(bar_pattern_))) {
+        // The patterns' sub-toolbar: the drop-down offers the circular one.
+        auto *menu = new QMenu(button);
+        menu->addAction(toolbar_icon(QStringLiteral("pattern")), QCoreApplication::translate("cadcat", "Rectangular Pattern"), this,
+                        [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { pattern_dialog(*doc, QString(), false); } });
+        menu->addAction(toolbar_icon(QStringLiteral("pattern")), QCoreApplication::translate("cadcat", "Circular Pattern"), this,
+                        [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { pattern_dialog(*doc, QString(), true); } });
+        button->setMenu(menu);
+        button->setPopupMode(QToolButton::MenuButtonPopup);
+    }
     bar_draft_ = add("draft", tr("Draft Angle"), [this] { insert_draft(); });
     bar_shell_ = add("shell", tr("Shell"), [this] { insert_shell(); });
     bar_thickness_ = add("thickness", tr("Thickness"), [this] { insert_thickness(); });
@@ -741,7 +753,9 @@ void NgShell::build_part_bar() {
     }
     // What this version has not made over yet is not shown (docs/DIL-0.3.md): the commands come back one by one.
     for (QAction *action : part_bar_->actions()) {
-        action->setVisible(action == bar_sketch_ || action == bar_pad_ || action == bar_pocket_ || action == bar_shaft_ || action == bar_groove_);
+        action->setVisible(action == bar_sketch_ || action == bar_pad_ || action == bar_pocket_ || action == bar_shaft_ || action == bar_groove_ || action == bar_hole_
+                           || action == bar_fillet_ || action == bar_chamfer_ || action == bar_mirror_ || action == bar_pattern_
+                           || action == bar_draft_ || action == bar_shell_);
     }
     build_common_bar();   // under the solid bar, in its column
     build_geo_bar();
@@ -806,22 +820,6 @@ void NgShell::build_common_bar() {
     add("gs_affinity", tr("Affinity"), [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { translate_dialog(*doc, QString(), TRANSFORM_AFFINITY); } });
     common_bar_->addSeparator();
     add("gs_split", tr("Split"), [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { split_dialog(*doc); } });
-    common_bar_->addSeparator();
-    add("mirror", tr("Mirror"), [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { mirror_dialog(*doc, QString()); } });
-    add("pattern", tr("Rectangular Pattern"), [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { pattern_dialog(*doc, QString()); } });
-    if (const auto actions = common_bar_->actions(); !actions.isEmpty()) {
-        if (auto *button = qobject_cast<QToolButton *>(common_bar_->widgetForAction(actions.last()))) {
-            // The classic Pattern sub-toolbar: the last used one stays on the button, the drop-down offers the other
-            auto *menu = new QMenu(button);
-            menu->addAction(toolbar_icon(QStringLiteral("pattern")), QCoreApplication::translate("cadcat", "Rectangular Pattern"), this,
-                            [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { pattern_dialog(*doc, QString(), false); } });
-            menu->addAction(toolbar_icon(QStringLiteral("pattern")), QCoreApplication::translate("cadcat", "Circular Pattern"), this, [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { pattern_dialog(*doc, QString(), true); } });
-            menu->addAction(toolbar_icon(QStringLiteral("pattern")), QCoreApplication::translate("cadcat", "User Pattern"), this, [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { user_pattern_dialog(*doc, QString()); } });
-            menu->addAction(toolbar_icon(QStringLiteral("pattern")), QCoreApplication::translate("cadcat", "Curve Pattern"), this, [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { curve_pattern_dialog(*doc, QString()); } });
-            button->setMenu(menu);
-            button->setPopupMode(QToolButton::MenuButtonPopup);
-        }
-    }
 }
 
 void NgShell::build_tools_bar() {
@@ -2820,11 +2818,12 @@ void NgShell::measure_assign_material() {
     try {
         const QJsonArray known = QJsonDocument::fromJson(QByteArray::fromStdString(doc->document->query(R"({"query":"materials"})"))).array();
         const bool here = std::any_of(known.begin(), known.end(), [&id](const QJsonValue &m) { return m.toObject().value(QStringLiteral("id")).toString() == id; });
+        std::vector<QJsonObject> commands;
         if (!here) {
-            doc->document->command(command_json(QJsonObject{{QStringLiteral("cmd"), QStringLiteral("create_material")}, {QStringLiteral("id"), id},
-                                                            {QStringLiteral("name"), measure_panel_->material_name()},
-                                                            {QStringLiteral("density"), measure_panel_->material_density()},
-                                                            {QStringLiteral("class"), QStringLiteral("other")}}).toStdString());
+            commands.push_back(QJsonObject{{QStringLiteral("cmd"), QStringLiteral("create_material")}, {QStringLiteral("id"), id},
+                                           {QStringLiteral("name"), measure_panel_->material_name()},
+                                           {QStringLiteral("density"), measure_panel_->material_density()},
+                                           {QStringLiteral("class"), QStringLiteral("other")}});
         }
         QStringList names, uids;
         bool nothing = false;
@@ -2838,9 +2837,19 @@ void NgShell::measure_assign_material() {
             }
         }
         for (const QString &uid : uids) {
-            doc->document->command(command_json(QJsonObject{{QStringLiteral("cmd"), QStringLiteral("set_body_material")}, {QStringLiteral("uid"), uid},
-                                                            {QStringLiteral("material"), id}}).toStdString());
+            commands.push_back(QJsonObject{{QStringLiteral("cmd"), QStringLiteral("set_body_material")}, {QStringLiteral("uid"), uid},
+                                           {QStringLiteral("material"), id}});
         }
+        if (commands.empty()) {
+            return;
+        }
+        // One assignment, one step of Undo.
+        doc->document->command(command_json(commands.front()).toStdString());
+        into_last_step(*doc, [&] {
+            for (std::size_t i = 1; i < commands.size(); ++i) {
+                doc->document->command(command_json(commands[i]).toStdString());
+            }
+        });
     } catch (const KernelError &error) {
         report_error(QString::fromStdString(error.what()));
         return;
@@ -3875,7 +3884,10 @@ void NgShell::refresh_from_part_windows(Doc &assembly) {
 bool NgShell::limit_menu(QMenu *menu) {
     // The View and Window menus are wholly of viewing; the drawing submenu wholly of drawings.
     QStringList live = {tr("&Import..."), tr("Save &as..."), tr("Save A&ll"), tr("Save Mana&gement..."), tr("E&xit"), tr("&Drawing"), tr("&Options..."),
-                        tr("&Assembly"), tr("Insert &Part..."), tr("&Ground / Release"), tr("Rigid Grou&p"), tr("&Interference Check..."), tr("Degrees of &freedom..."), tr("&Coincidence..."), tr("Co&ntact..."), tr("&Offset..."), tr("An&gle..."), tr("&Delete\tDel"), tr("&Measure"), tr("Measure &Inertia..."), tr("Measure I&nertia..."), tr("&Axis System..."), tr("Sketch"), tr("Extrude"), tr("Extruded Cut"), tr("Revolve"), tr("Revolved Cut"), tr("Plane"), tr("Axis")};
+                        tr("&Assembly"), tr("Insert &Part..."), tr("&Ground / Release"), tr("Rigid Grou&p"), tr("&Interference Check..."), tr("Degrees of &freedom..."), tr("&Coincidence..."), tr("Co&ntact..."), tr("&Offset..."), tr("An&gle..."), tr("&Delete\tDel"), tr("&Measure"), tr("Measure &Inertia..."), tr("Measure I&nertia..."), tr("&Axis System..."), tr("Sketch"), tr("Extrude"), tr("Extruded Cut"), tr("Revolve"), tr("Revolved Cut"), tr("Plane"), tr("Axis"), tr("Hole"),
+                        tr("Edge Fillet..."), tr("Variable Radius Fillet..."), tr("Chordal Fillet..."), tr("Chamfer..."),
+                        tr("Mirror..."), tr("Rectangular Pattern..."), tr("Circular Pattern..."),
+                        tr("Draft Angle..."), tr("Shell...")};
     bool any = false;
     for (QAction *action : menu->actions()) {
         if (action->isSeparator()) {
@@ -3992,6 +4004,8 @@ void NgShell::update_part_bar() {
     }
     bar_fillet_->setEnabled(!sketching && has_body);
     bar_chamfer_->setEnabled(!sketching && has_body);
+    bar_mirror_->setEnabled(!sketching && has_body);
+    bar_pattern_->setEnabled(!sketching && has_body);
     bar_draft_->setEnabled(!sketching && has_body);
     bar_shell_->setEnabled(!sketching && has_body);
     bar_thickness_->setEnabled(!sketching && has_body);
@@ -4494,6 +4508,12 @@ void NgShell::on_activation(QMdiSubWindow *window) {
     }
     if (Doc *now = active_doc(); form_dock_ != nullptr && form_dock_->isVisible() && now != form_doc_) {
         close_form();
+    }
+    if (Doc *now = active_doc(); hole_ != nullptr && now != hole_doc()) {
+        close_hole();
+    }
+    if (Doc *now = active_doc(); dress_ != nullptr && now != dress_doc()) {
+        close_dress();
     }
     if (Doc *now = active_doc(); revolve_doc_ != nullptr && now != revolve_doc_) {
         close_revolve();
@@ -7014,6 +7034,20 @@ bool NgShell::save_document(bool as) {
 }
 
 bool NgShell::save_doc(Doc &doc, bool as) {
+    if (dress_ != nullptr && dress_doc() == &doc && !dress_accept()) {
+        return false;
+    }
+    if (QDialog *form = previewing_form(doc)) {
+        if (auto *ok = form->findChild<QPushButton *>(QStringLiteral("form_ok"))) {
+            ok->click();
+        }
+        if (previewing_form(doc) != nullptr) {
+            return false;   // the panel says why it could not finish
+        }
+    }
+    if (hole_ != nullptr && hole_doc() == &doc && !hole_accept()) {
+        return false;   // what is saved is what is seen
+    }
     if (doc.document->drawing_file()) {
         return save_drawing(doc, as);
     }
@@ -9295,9 +9329,9 @@ void NgShell::on_tree_double_click(Doc &doc, const QModelIndex &index) {
             } else if (feature.value(QStringLiteral("type")).toString() == QLatin1String("extrude")) {
                 pad_dialog(doc, uid);
             } else if (feature.value(QStringLiteral("type")).toString() == QLatin1String("fillet")) {
-                fillet_dialog(doc, uid);
+                dress_edit(uid);
             } else if (feature.value(QStringLiteral("type")).toString() == QLatin1String("chamfer")) {
-                chamfer_dialog(doc, uid);
+                dress_edit(uid);
             } else if (feature.value(QStringLiteral("type")).toString() == QLatin1String("draft")) {
                 draft_dialog(doc, uid);
             } else if (feature.value(QStringLiteral("type")).toString() == QLatin1String("combine")) {
@@ -9311,7 +9345,7 @@ void NgShell::on_tree_double_click(Doc &doc, const QModelIndex &index) {
             } else if (feature.value(QStringLiteral("type")).toString() == QLatin1String("revolve")) {
                 revolve_dialog(doc, uid, false);
             } else if (feature.value(QStringLiteral("type")).toString() == QLatin1String("hole")) {
-                hole_dialog(doc, uid, -1);
+                open_hole_panel(doc, uid);
             } else if (feature.value(QStringLiteral("type")).toString() == QLatin1String("sketch") && doc.sketcher != nullptr) {
                 start_sketch(doc, QString(), uid);   // a sketch is taken up again for editing
             }
@@ -10138,6 +10172,11 @@ void NgShell::add_uncut_entry(QMenu &menu, Doc &doc, const QModelIndex &at) {
     const QString kind = at.data(KindRole).toString();
     const QString uid = at.data(UidRole).toString();
     const bool assembly = doc.document->is_product();
+    // The part's material, from the part itself or a body of it: chosen in the mass properties, the one place for it.
+    if (!assembly && (kind == QLatin1String("root") || kind == QLatin1String("body") || kind == QLatin1String("part_body"))) {
+        menu.addSeparator();
+        menu.addAction(QCoreApplication::translate("cadcat", "Material..."), this, [this] { open_inertia_analysis(); });
+    }
     QStringList bodies;
     QSet<QString> uncut;
     try {
@@ -11195,6 +11234,18 @@ void NgShell::insert_existing_component() {
 void NgShell::undo_redo(bool redo) {
     Doc *doc = working_doc();
     if (doc == nullptr) {
+        return;
+    }
+    if (dress_ != nullptr && dress_doc() == doc) {
+        close_dress();
+        return;
+    }
+    if (previewing_form(*doc) != nullptr) {
+        close_form();   // its preview is a step of the document: Undo takes back what is being made, nothing more
+        return;
+    }
+    if (hole_ != nullptr && hole_doc() == doc) {
+        close_hole();   // Undo takes back what is being made first
         return;
     }
     if (doc->document->drawing_file()) {
@@ -13353,6 +13404,9 @@ void NgShell::warn_open_profile(Doc &doc_ref, const QString &sketch, const QStri
 
 void NgShell::pad_dialog(Doc &doc, const QString &edit_uid, bool pocket, const QString &wall_sketch,
                          const NgPadSettings *from_panel, bool preview) {
+    if (from_panel == nullptr) {
+        close_hole();   // its checkpoint would be in the way of the trial cuts
+    }
     // A preview says why there is nothing to show in the panel, not in a message.
     const auto fail = [this, preview](const QString &what) {
         if (preview) {
@@ -13780,7 +13834,17 @@ void NgShell::extrude_commit() {
     pad_dialog(*doc, edit_uid, pocket, QString(), &pad);
 }
 
+QDialog *NgShell::previewing_form(const Doc &doc) const {
+    if (form_dock_ == nullptr || form_dock_->isHidden() || form_doc_ != &doc) {
+        return nullptr;
+    }
+    auto *form = qobject_cast<QDialog *>(form_dock_->widget());
+    return form != nullptr && form->property("previews_in_document").toBool() && !form->isHidden() ? form : nullptr;
+}
+
 void NgShell::dock_form(QDialog *form) {
+    close_extrude();
+    close_hole();
     hold_pictures();
     if (measure_dock_ != nullptr && measure_dock_->isVisible()) {
         close_measure();
@@ -13814,8 +13878,8 @@ void NgShell::close_form() {
     if (form_dock_ == nullptr) {
         return;
     }
-    if (auto *form = qobject_cast<QDialog *>(form_dock_->widget()); form != nullptr && form_dock_->isVisible()) {
-        form->reject();
+    if (auto *form = qobject_cast<QDialog *>(form_dock_->widget()); form != nullptr && !form_dock_->isHidden()) {
+        form->reject();   // its preview goes even while the window is not on the screen
     }
     form_dock_->hide();
 }

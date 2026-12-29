@@ -1016,6 +1016,11 @@ impl ValueText {
         if !self.main.is_empty() {
             out.push((x, 0.0, self.main.clone(), h));
             x += text_width(&self.main, h) + 0.6;
+            // Words after the value ("B.C.") stand a word's space from it
+            // (Modeleta).
+            if self.upper.is_none() && self.after.starts_with(char::is_alphabetic) {
+                x += 0.4 * h;
+            }
         }
         if let (Some(upper), Some(lower)) = (&self.upper, &self.lower) {
             // mitcad#4100: the upper value above the lower one, the
@@ -1666,7 +1671,14 @@ pub fn lay_out(
                 radius,
                 end_on: true,
                 ..
-            } => center_mark(&mut g, frame.at(center), radius * frame.map.scale),
+            } => {
+                let arc = annotation.thread_arc.map(|d| d / 2.0);
+                let around = radius.max(arc.unwrap_or(radius));
+                center_mark(&mut g, frame.at(center), around * frame.map.scale);
+                if let Some(arc) = arc {
+                    thread_circle(&mut g, frame.at(center), arc * frame.map.scale);
+                }
+            }
             Seen::Axis { a, b, .. } => centerline(&mut g, frame.at(a), frame.at(b), 0.0, 0.0),
             _ => {
                 return Err(
@@ -1682,13 +1694,20 @@ pub fn lay_out(
                 radius,
                 end_on: true,
                 ..
-            } => center_mark_reaching(
-                &mut g,
-                frame.at(center),
-                radius * frame.map.scale,
-                &annotation.reach,
-                annotation.pattern,
-            )?,
+            } => {
+                let arc = annotation.thread_arc.map(|d| d / 2.0);
+                let around = radius.max(arc.unwrap_or(radius));
+                center_mark_reaching(
+                    &mut g,
+                    frame.at(center),
+                    around * frame.map.scale,
+                    &annotation.reach,
+                    annotation.pattern,
+                )?;
+                if let Some(arc) = arc {
+                    thread_circle(&mut g, frame.at(center), arc * frame.map.scale);
+                }
+            }
             Seen::Axis { a, b, .. } => centerline_reaching(
                 &mut g,
                 frame.at(a),
@@ -3186,6 +3205,18 @@ fn diameter_half_end_on(
 /// lines a [`crossing_chain`] that crosses the other on a short dash at
 /// the centre (mitcad#4238); thin and continuous for a small one, each
 /// arm from the centre out.
+/// A thread seen end on (ISO 6410, Modeleta): a thin circle open between
+/// 100 and 170 degrees.
+fn thread_circle(g: &mut Group, center: P2, radius: f64) {
+    g.items.push(Item::Arc {
+        pen: Pen::Thin,
+        center,
+        radius,
+        start: 170.0_f64.to_radians(),
+        end: 460.0_f64.to_radians(),
+    });
+}
+
 pub fn center_mark(g: &mut Group, center: P2, radius: f64) {
     let pen = if radius >= 4.0 { Pen::Chain } else { Pen::Thin };
     let reach = radius + CENTER_BEYOND;

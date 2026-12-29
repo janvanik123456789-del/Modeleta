@@ -93,6 +93,7 @@ void NgShell::pattern_dialog(Doc &doc_ref, const QString &edit_uid, bool circula
     Doc *doc = &doc_ref;
     const NgViewer::Preselection held_at_start = doc->viewer->preselection();   // before anything drops it
     NgViewer *viewer = doc->viewer;
+    close_form();   // a form before this one takes its preview back first
 
     struct State {
         std::vector<PatternObject> objects;
@@ -142,6 +143,10 @@ void NgShell::pattern_dialog(Doc &doc_ref, const QString &edit_uid, bool circula
                                          "QListWidget[active=\"true\"] { border: 2px solid #3b78d8; }"));
     dialog->setMinimumWidth(300);
     auto *layout = new QVBoxLayout(dialog);
+    dialog->setProperty("previews_in_document", true);
+    auto *heading = new QLabel(dialog->windowTitle(), dialog);
+    heading->setStyleSheet(QStringLiteral("font-weight: 600;"));
+    layout->addWidget(heading);
     const auto button = [dialog](const QString &text) {
         auto *made = new QPushButton(text, dialog);
         made->setAutoDefault(false);
@@ -251,6 +256,7 @@ void NgShell::pattern_dialog(Doc &doc_ref, const QString &edit_uid, bool circula
     auto *buttons = new QHBoxLayout;
     auto *ok = button(QCoreApplication::translate("cadcat", "OK"));
     ok->setDefault(true);
+    ok->setObjectName(QStringLiteral("form_ok"));
     auto *cancel = button(QCoreApplication::translate("cadcat", "Cancel"));
     auto *preview = button(QCoreApplication::translate("cadcat", "Preview"));
     buttons->addStretch();
@@ -258,6 +264,7 @@ void NgShell::pattern_dialog(Doc &doc_ref, const QString &edit_uid, bool circula
     buttons->addWidget(cancel);
     buttons->addWidget(preview);
     layout->addLayout(buttons);
+    layout->addStretch();   // in the panel on the right the form stays at the top
 
     // The body an object lives in (a feature's: the one it changed), for the marks and for where the pattern is shown.
     const auto body_of = [doc, state](const PatternObject &object) -> QString {
@@ -884,6 +891,8 @@ void NgShell::pattern_dialog(Doc &doc_ref, const QString &edit_uid, bool circula
             });
         }
         if (alive()) {
+            // what the program writes beside the design belongs to the command's Undo step
+            into_last_step(*doc, [this, doc] { save_part_state(*doc); });
             refresh_document(*doc, false);
             update_part_bar();
             hint_->setText(circular ? (edit_uid.isEmpty() ? QCoreApplication::translate("cadcat", "Circular pattern added") : QCoreApplication::translate("cadcat", "Circular pattern edited"))
@@ -892,10 +901,12 @@ void NgShell::pattern_dialog(Doc &doc_ref, const QString &edit_uid, bool circula
         dialog->accept();
     });
     connect(cancel, &QPushButton::clicked, dialog, &QDialog::reject);
-    connect(dialog, &QDialog::finished, this, [doc, state, viewer, alive, take_back] {
+    connect(dialog, &QDialog::finished, this, [dialog, doc, state, viewer, alive, take_back] {
         if (!alive()) {
             return;
         }
+        // A closed form hears no more clicks, even before it is deleted: its take-back would undo somebody else's step.
+        QObject::disconnect(viewer, nullptr, dialog, nullptr);
         doc->plane_listener = nullptr;
         doc->construction_listener = nullptr;
         doc->feature_listener = nullptr;
@@ -1028,7 +1039,7 @@ void NgShell::pattern_dialog(Doc &doc_ref, const QString &edit_uid, bool circula
             set_active(PATTERN_FIRST);
         }
     }
-    dialog->show();   // not modal: the object and the references are clicked meanwhile
+    dock_form(dialog);   // not modal: the object and the references are clicked meanwhile
     hint_->setText(circular ? QCoreApplication::translate("cadcat", "Circular Pattern: pick the axis; click a mark to leave that copy out")
                             : QCoreApplication::translate("cadcat", "Rectangular Pattern: pick the reference; click a mark to leave that copy out"));
 }

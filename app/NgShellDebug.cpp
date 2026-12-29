@@ -2133,7 +2133,7 @@ void NgShell::debug_measure() {
         doc->feature_body.insert(answer.value(QStringLiteral("uid")).toString(), bodies.value(0));
         refresh_document(*doc, false);
         rebuild_tree(*doc);
-        chamfer_dialog(*doc, answer.value(QStringLiteral("uid")).toString());
+        open_dress_panel(*doc, answer.value(QStringLiteral("uid")).toString(), 3);
         QEventLoop wait;
         QTimer::singleShot(400, &wait, &QEventLoop::quit);
         wait.exec();
@@ -2187,7 +2187,7 @@ void NgShell::debug_measure() {
             }
         };
         dump(QModelIndex());
-        fillet_dialog(*doc, answer.value(QStringLiteral("uid")).toString());
+        open_dress_panel(*doc, answer.value(QStringLiteral("uid")).toString(), 0);
         QEventLoop wait;
         QTimer::singleShot(400, &wait, &QEventLoop::quit);
         wait.exec();

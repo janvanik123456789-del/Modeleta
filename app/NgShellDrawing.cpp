@@ -67,6 +67,12 @@
 
 namespace cadcat {
 
+// The sheet template chosen in Options; the ISO title block is the Czech one when the program speaks Czech.
+static QString chosen_template(const QSettings &settings) {
+    const QString chosen = settings.value("drawing/template", "iso").toString();
+    return chosen == QLatin1String("iso") && qgetenv("MODELETA_DRAWING_LANG") == "cs" ? QStringLiteral("iso-cs") : chosen;
+}
+
 namespace {
 
 // A group of tools in one button that opens sideways (the classic flyout): the button shows the tool used last and a click runs it; the small
@@ -308,7 +314,7 @@ void NgShell::add_part_drawings() {
     const QSettings settings;
     QJsonObject add{{"projection", settings.value("drawing/projection", "first_angle").toString()},
                     {"dimension_style", current_dimension_style()}};
-    const QString sheet_template = settings.value("drawing/template", "iso").toString();
+    const QString sheet_template = chosen_template(settings);
     if (sheet_template != QLatin1String("simple")) {
         add.insert("template", sheet_template);
     }
@@ -795,7 +801,7 @@ void NgShell::new_drawing_in(Doc &target) {
                         {"orientation", settings.value("drawing/orientation", usual).toString()},
                         {"projection", settings.value("drawing/projection", "first_angle").toString()},
                         {"dimension_style", current_dimension_style()}};
-        const QString sheet_template = settings.value("drawing/template", "iso").toString();
+        const QString sheet_template = chosen_template(settings);
         if (sheet_template != QLatin1String("simple")) {
             add.insert("template", sheet_template);   // a built-in template of the kernel (iso, ansi, blank)
         }
@@ -1111,10 +1117,12 @@ void NgShell::build_drawing_bar() {
     tool(":drawing-model-items", QCoreApplication::translate("cadcat", "Model Items: the dimensions of the model's sketches"), "drawing.model_items");
     end_group();
     tool("drawing_center_mark", QCoreApplication::translate("cadcat", "Center Mark"), "drawing.center_mark");
+    tool("drawing_thread_mark", QCoreApplication::translate("cadcat", "Thread Mark: click a hole to draw its thread"), "drawing.thread_mark");
     tool("drawing_centerline", QCoreApplication::translate("cadcat", "Centerline"), "drawing.centerline");
     end_group();
     tool("drawing_text", QCoreApplication::translate("cadcat", "Text"), "drawing.text");
     tool("drawing_note", QCoreApplication::translate("cadcat", "Note"), "drawing.note");
+    tool("drawing_hole_callout", QCoreApplication::translate("cadcat", "Hole Callout: a hole's size, depth or thread on a leader to it"), "drawing.hole_callout");
     tool("drawing_datum", QCoreApplication::translate("cadcat", "Datum Label"), "drawing.datum");
     tool("drawing_frame", QCoreApplication::translate("cadcat", "Feature Control Frame"), "drawing.frame");
     tool("drawing_finish", QCoreApplication::translate("cadcat", "Surface Finish"), "drawing.finish");
@@ -1279,6 +1287,21 @@ void NgShell::update_drawing_bar() {
     build_sketcher_bar();
     sync_view_sketch_bar();
     sync_drawing_bars();
+    // The two bars of a drawing stand side by side: the Sketcher one left of the Drawing one. A sketcher bar made before the
+    // drawing one (a part was sketched first) would else hold it under itself, in one column too low for both.
+    if (!drawing_bar_->isFloating() && !sketcher_bar_->isFloating() && toolBarArea(drawing_bar_) == Qt::RightToolBarArea
+        && toolBarArea(sketcher_bar_) == Qt::RightToolBarArea) {
+        layout()->activate();
+        if (drawing_bar_->x() == sketcher_bar_->x()) {
+            removeToolBar(drawing_bar_);
+            removeToolBar(sketcher_bar_);
+            addToolBar(Qt::RightToolBarArea, drawing_bar_);
+            addToolBarBreak(Qt::RightToolBarArea);
+            addToolBar(Qt::RightToolBarArea, sketcher_bar_);
+            drawing_bar_->show();
+            sketcher_bar_->show();
+        }
+    }
 }
 
 void NgShell::sync_view_sketch_bar() {

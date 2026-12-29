@@ -47,11 +47,11 @@ qt_add_executable(cadcat WIN32
   NgSketchShape.hpp NgSketchShape.cpp
   NgPad.hpp NgPad.cpp
   NgShellRevolve.cpp
-  NgShellHole.cpp NgShellMeasurePlane.cpp
+  NgShellHole.cpp NgShellDress.cpp NgShellMeasurePlane.cpp
   NgThreadDatabase.hpp NgThreadDatabase.cpp NgThreadDefaults.cpp
   NgShellRevolveSurface.cpp
-  NgShellFillet.cpp
-  NgShellChamfer.cpp
+ 
+ 
   NgShellDraft.cpp
   NgShellHollow.cpp
   NgShellLine.cpp
@@ -106,7 +106,7 @@ qt_add_executable(cadcat WIN32
   NgSheetSurface.hpp NgSheetSurface.cpp NgViewSketch.hpp NgViewSketch.cpp
   NgPropertiesTabs.hpp NgPropertiesTabs.cpp
   NgPropertiesDialog.hpp NgPropertiesDialog.cpp
-  NgPadDialog.hpp NgPadDialog.cpp NgExtrudePanel.hpp NgExtrudePanel.cpp
+  NgPadDialog.hpp NgPadDialog.cpp NgExtrudePanel.hpp NgExtrudePanel.cpp NgHolePanel.hpp NgHolePanel.cpp NgDressPanel.hpp NgDressPanel.cpp
   NgOptionsDialog.hpp NgOptionsDialog.cpp
   NgDimensionStyles.hpp NgDimensionStyles.cpp
   NgAiPanel.hpp NgAiPanel.cpp
@@ -311,7 +311,8 @@ target_link_libraries(cadcat-graphics-tests PRIVATE Qt6::Gui mitcad_warnings)
 add_test(NAME graphics.model COMMAND cadcat-graphics-tests)
 
 # The drawing environment over a CADCAT part by real mouse events (NgDrawingStage.hpp): ctest `drawing.stage`.
-add_executable(cadcat-drawing-stage-tests NgDrawingStageTests.cpp NgDrawingStage.cpp NgDrawingStageExtras.cpp NgDrawing.cpp NgDocument.cpp NgStepNames.cpp)
+add_executable(cadcat-drawing-stage-tests NgDrawingStageTests.cpp NgDrawingStage.cpp NgDrawingStageExtras.cpp NgDrawing.cpp NgDocument.cpp NgStepNames.cpp NgThreadDatabase.cpp NgThreadDefaults.cpp   # the drawings' Thread Mark reads the thread tables
+                )
 target_include_directories(cadcat-drawing-stage-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(cadcat-drawing-stage-tests PRIVATE cadcat_drawings mitcad_ffi mitcad_geometry mitcad_geometry_io mitcad_warnings)
 add_test(NAME drawing.stage COMMAND cadcat-drawing-stage-tests)

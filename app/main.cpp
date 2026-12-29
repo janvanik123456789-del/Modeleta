@@ -307,7 +307,7 @@ int main(int argc, char *argv[]) {
     }
     QApplication::setApplicationName(window_tests ? QStringLiteral("ModeletaTest") : QStringLiteral("Modeleta"));
     QApplication::setOrganizationName(window_tests ? QStringLiteral("ModeletaTest") : QStringLiteral("Modeleta"));
-    QApplication::setApplicationVersion(QStringLiteral("0.3.0"));   // the program's version, shown in its titles
+    QApplication::setApplicationVersion(QStringLiteral("0.4.0"));   // the program's version, shown in its titles
     // Modeleta (2026-12-13): no icons in the menus either - the classic-pattern icons go; Modeleta's own come back one by one.
     QApplication::setAttribute(Qt::AA_DontShowIconsInMenus, true);
     {
@@ -361,6 +361,8 @@ int main(int argc, char *argv[]) {
         if (!language.isEmpty() && qt_texts.load(QStringLiteral("qtbase_%1").arg(language), QLibraryInfo::path(QLibraryInfo::TranslationsPath))) {
             QApplication::installTranslator(&qt_texts);
         }
+        // The words a drawing writes by itself ("SKRZ", "ŘEZ") follow it: the kernel reads this.
+        qputenv("MODELETA_DRAWING_LANG", language.toUtf8());
     }
 
     cadcat::NgShell shell;

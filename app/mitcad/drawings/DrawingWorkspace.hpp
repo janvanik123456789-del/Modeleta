@@ -350,6 +350,7 @@ private:
   // What an annotation tool asks before it is made: a note's text (#702's
   // dialog) when its Text option is empty, a frame's tolerance; false when
   // that was cancelled.
+  bool askThread(QHash<QString, QString>& options);
   bool askAnnotationFields(const DrawingToolDef& tool, QHash<QString, QString>& options);
   // The datum letters a feature control frame can refer to: the model's
   // and the drawings' labels (the `drawing` query's `datum_letters`).
@@ -534,6 +535,7 @@ private:
   void placingMenu(const QPoint& at);
   void withDimensionAlong(QJsonObject& command) const;
   QJsonArray m_pickItems;
+  double m_pickDiameter = 0.0;  // of the circle picked last (the Thread Mark)
   QVector<QPointF> m_pickPoints; // where the model found them, sheet mm
   int m_pickView = 0;
   // The hover's pick asked for last (mitcad#725): the view (-1 none) and

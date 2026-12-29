@@ -895,7 +895,7 @@ impl<K: Kernel> DrawingTemplatesLocal<K> for Document<K> {
             if source == mitcad_model::MaterialSource::Default {
                 continue;
             }
-            let name = material.name.clone();
+            let name = mitcad_model::drawing::words::material(&material.id, &material.name);
             if !names.contains(&name) {
                 names.push(name);
             }

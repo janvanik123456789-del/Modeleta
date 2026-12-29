@@ -1840,6 +1840,11 @@ pub struct ViewAnnotation {
     /// end. All zero (older files): where it always ended.
     #[serde(default, skip_serializing_if = "CenterReach::is_default")]
     pub reach: CenterReach,
+    /// A center mark that is also a thread's mark (Modeleta): the diameter
+    /// (model mm) of the thin three quarter circle of ISO 6410 drawn about
+    /// its circle. It needs no thread in the model (imported holes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_arc: Option<f64>,
     /// A center mark's or a centerline's pattern (mitcad#3466); None
     /// (Auto, older files): the drawing's, else long dash dotted (a small
     /// circle's cross continuous).
@@ -2365,6 +2370,7 @@ impl ViewAnnotation {
             color: None,
             text_color: None,
             reach: CenterReach::default(),
+            thread_arc: None,
             pattern: None,
             edge_break: None,
             arrows: None,
@@ -2556,6 +2562,11 @@ impl ViewAnnotation {
             );
         }
         self.reach.check()?;
+        if let Some(diameter) = self.thread_arc
+            && (kind != AnnotationType::CenterMark || !(diameter.is_finite() && diameter > 0.0))
+        {
+            return Err("only a center mark takes a thread's circle, of a diameter above zero".to_owned());
+        }
         let (least, most) = kind.picks();
         if !(least..=most).contains(&picks) {
             let plural_count = least;

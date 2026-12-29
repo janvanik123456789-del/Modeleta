@@ -34,6 +34,7 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QInputDialog>
+#include "../../NgThreadDatabase.hpp"
 #include <QLineEdit>
 #include <QLocale>
 #include <QListWidget>
@@ -3409,6 +3410,7 @@ void DrawingWorkspace::addPick(const QJsonObject& answer, int view, QPointF at) 
   const QJsonValue pick = answer.value(QStringLiteral("pick"));
   m_pickView = view;
   m_toolPicks.append(pick);
+  m_pickDiameter = answer.value(QStringLiteral("diameter")).toDouble();
   for (const QJsonValue& item : answer.value(QStringLiteral("items")).toArray()) {
     m_pickItems.append(item);
   }
@@ -3547,8 +3549,49 @@ void DrawingWorkspace::pickRequested(int view, QPointF at) {
   }
 }
 
+// The Thread Mark's size: the one the hole's diameter suggests, confirmed or chosen from the thread tables.
+bool DrawingWorkspace::askThread(QHash<QString, QString>& options) {
+  if (!(m_pickDiameter > 0.0)) {
+    setStatus(tr("Click a hole seen end on"), true);
+    return false;
+  }
+  const QVector<cadcat::NgThreadType> types = cadcat::load_thread_types();
+  const cadcat::NgThreadGuess guess = cadcat::guess_thread(types, m_pickDiameter);
+  QStringList items;
+  QVector<QPair<int, int>> rows;
+  int current = 0;
+  for (int t = 0; t < types.size(); ++t) {
+    for (int r = 0; r < types.at(t).rows.size(); ++r) {
+      if (t == guess.type && r == guess.row) {
+        current = static_cast<int>(items.size());
+      }
+      items << QStringLiteral("%1  (%2)").arg(types.at(t).rows.at(r).designation, types.at(t).name);
+      rows.append({t, r});
+    }
+  }
+  if (items.isEmpty()) {
+    return false;
+  }
+  bool chosen = false;
+  const QString item = QInputDialog::getItem(this->window(), tr("Thread Mark"),
+                                             tr("The hole is Ø%1. Thread:").arg(m_pickDiameter, 0, 'g', 5), items,
+                                             current, false, &chosen);
+  if (!chosen) {
+    return false;
+  }
+  const QPair<int, int> at = rows.at(qMax(0, static_cast<int>(items.indexOf(item))));
+  const cadcat::NgThreadRow& row = types.at(at.first).rows.at(at.second);
+  // A hole drawn at the nominal size takes its thin circle inside, at the minor diameter.
+  const double arc = m_pickDiameter >= row.major - 0.09 ? row.minor : row.major;
+  options.insert(QStringLiteral("thread_arc"), QString::number(arc, 'g', 8));
+  return true;
+}
+
 bool DrawingWorkspace::askAnnotationFields(const DrawingToolDef& tool, QHash<QString, QString>& options) {
   const QString what = m_pickView != 0 ? tr("View %1").arg(m_pickView) : tr("The sheet");
+  if (tool.id == QStringLiteral("drawing.thread_mark")) {
+    return askThread(options);
+  }
   if (tool.id == QStringLiteral("drawing.text") || tool.id == QStringLiteral("drawing.note")) {
     if (!optionValue(tool, options, QStringLiteral("text")).trimmed().isEmpty()) {
       return true;

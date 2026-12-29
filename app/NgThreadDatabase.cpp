@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MIT
+#include <algorithm>
+#include <cmath>
 #include "NgThreadDatabase.hpp"
 
 #include <QDir>
@@ -97,6 +99,47 @@ QVector<NgThreadType> load_thread_types() {
         }
     }
     return types;
+}
+
+NgThreadGuess guess_thread(const QVector<NgThreadType> &types, double diameter) {
+    // The metric coarse table first, the others in their order.
+    QVector<int> order;
+    for (int t = 0; t < types.size(); ++t) {
+        if (types.at(t).name == QLatin1String("ISO metric coarse")) {
+            order.prepend(t);
+        } else {
+            order.append(t);
+        }
+    }
+    constexpr double kNear = 0.09;   // a model's bore against a table's rounded tap drill
+    const auto rare = [](const QString &d) {
+        return d == QLatin1String("M5.5") || d == QLatin1String("M7") || d == QLatin1String("M9") || d == QLatin1String("M11");
+    };
+    NgThreadGuess bore, nominal, rare_bore;
+    double bore_off = kNear, nominal_off = kNear, rare_off = kNear;
+    for (const int t : order) {
+        for (int r = 0; r < types.at(t).rows.size(); ++r) {
+            const NgThreadRow &row = types.at(t).rows.at(r);
+            const double off = std::min(std::abs(diameter - row.tap_drill), std::abs(diameter - row.minor));
+            if (rare(row.designation)) {
+                if (off < rare_off) {
+                    rare_off = off;
+                    rare_bore = {t, r, false};
+                }
+            } else if (off < bore_off) {
+                bore_off = off;
+                bore = {t, r, false};
+            }
+            if (std::abs(diameter - row.major) < nominal_off) {
+                nominal_off = std::abs(diameter - row.major);
+                nominal = {t, r, true};
+            }
+        }
+        if (bore.type >= 0 || nominal.type >= 0 || rare_bore.type >= 0) {
+            break;   // the first table that knows the size
+        }
+    }
+    return bore.type >= 0 ? bore : nominal.type >= 0 ? nominal : rare_bore;
 }
 
 } // namespace cadcat

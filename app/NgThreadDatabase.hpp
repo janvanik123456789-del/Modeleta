@@ -37,4 +37,13 @@ QVector<QPair<QString, QString>> default_thread_files();
 // Reads the directory (and writes the default tables into it first when it holds no .csv file), the types sorted by name.
 QVector<NgThreadType> load_thread_types();
 
+// The thread of a hole drawn `diameter` wide (a drawing's Thread Mark). A hole is taken for the bore (tap drill or minor
+// diameter) before the nominal size; the rare sizes M5.5, M7, M9 and M11 give way to a nominal match. type -1: none.
+struct NgThreadGuess {
+    int type = -1;
+    int row = -1;
+    bool nominal = false;   // the hole is drawn at the thread's major diameter: the thin circle goes inside, at the minor
+};
+NgThreadGuess guess_thread(const QVector<NgThreadType> &types, double diameter);
+
 } // namespace cadcat

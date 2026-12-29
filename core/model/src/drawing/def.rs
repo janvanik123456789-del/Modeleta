@@ -3323,12 +3323,12 @@ impl DrawingSheet {
                 placement: SectionPlacement::Revolved,
                 ..
             } => None,
-            ViewKind::Section { letter, .. } => Some(format!("SECTION {letter}-{letter}")),
+            ViewKind::Section { letter, .. } => Some(format!("{} {letter}-{letter}", super::words::section())),
             ViewKind::Detail { letter, .. } => {
                 Some(format!("DETAIL {letter} ({})", self.scale_text(id)))
             }
             // Named by its viewing arrow's letter (mitcad#5184).
-            ViewKind::Auxiliary { letter, .. } => Some(format!("VIEW {letter}")),
+            ViewKind::Auxiliary { letter, .. } => Some(format!("{} {letter}", super::words::view())),
             _ => None,
         }
     }

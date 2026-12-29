@@ -507,6 +507,69 @@ int main() {
         file.remove();
     }
 
+    // A hole callout counts the copies a pattern made of its hole.
+    try {
+        auto plate = cadcat::NgDocument::new_part();
+        // Centred on the origin, so that all four copies about z stand on it.
+        const QString base = command(*plate, {{"cmd", "sketch.create"}, {"plane", "xy"}}).value("uid").toString();
+        QJsonArray low, high;
+        low.append(-50);
+        low.append(-50);
+        high.append(50);
+        high.append(50);
+        command(*plate, {{"cmd", "sketch.rectangle"}, {"sketch", base}, {"mode", "two_point"}, {"a", low}, {"b", high}});
+        const QString region = query(*plate, {{"query", "sketch"}, {"uid", base}}).value("regions").toArray().at(0).toObject().value("key").toString();
+        QJsonArray profiles;
+        profiles.append(QJsonObject{{"sketch", base}, {"region", region}});
+        command(*plate, {{"cmd", "add_feature"}, {"def", QJsonObject{{"type", "extrude"}, {"profiles", profiles},
+                                                                 {"extent", QJsonObject{{"type", "distance"}, {"distance", 10}}}, {"operation", "new_body"}}}});
+        const auto ask = [&plate](const QString &query) { return QJsonDocument::fromJson(QByteArray::fromStdString(plate->query(query.toStdString()))); };
+        const QString body = ask(QStringLiteral(R"({"query":"properties"})")).object().value("bodies").toArray().at(0).toObject().value("uid").toString();
+        QString top;
+        for (const QJsonValue &face : ask(QStringLiteral(R"({"query":"faces","body":"%1","geometry":true})").arg(body)).array()) {
+            const QString name = face.toObject().value("names").toArray().at(0).toString();
+            if (name.section(QLatin1Char(':'), 1).startsWith(QLatin1String("end("))) {
+                top = name;
+            }
+        }
+        QJsonArray points;   // appended: a brace list of one array would be that array
+        points.append(QJsonArray{30, 0, 10});
+        const QString hole = command(*plate, {{"cmd", "add_feature"}, {"def", QJsonObject{{"type", "hole"}, {"diameter", 6}, {"extent", QJsonObject{{"type", "through_all"}}},
+                                                                                {"placement", QJsonObject{{"type", "face"}, {"body", body}, {"face", top}, {"points", points}}}}}})
+                                 .value("uid").toString();
+        command(*plate, {{"cmd", "add_feature"}, {"def", QJsonObject{{"type", "circular_pattern"}, {"objects", QJsonObject{{"type", "features"}, {"features", QJsonArray{hole}}}},
+                                                                 {"axis", "z"}, {"quantity", 4}, {"angle", 6.283185307179586}}}});
+        command(*plate, {{"cmd", "add_drawing"}, {"size", "A4"}});
+        command(*plate, {{"cmd", "add_drawing_view"}, {"drawing", "D1"}, {"type", "base"}, {"scale", "1:1"}, {"at", QJsonArray{130, 100}}, {"subject", QJsonObject{{"type", "design"}}},
+                         {"direction", QJsonObject{{"toward_eye", QJsonArray{0, 0, 1}}, {"up", QJsonArray{0, 1, 0}}}}});
+        const QString occurrence = ask(QStringLiteral(R"({"query":"components"})")).object().value("occurrences").toArray().at(0).toObject().value("uid").toString();
+        command(*plate, {{"cmd", "add_drawing_annotation"}, {"drawing", "D1"}, {"view", 1}, {"type", "hole_callout"}, {"at", QJsonArray{180, 180}},
+                         {"picks", QJsonArray{QJsonObject{{"body", body}, {"occurrence", occurrence}, {"face", hole + QStringLiteral(":hole0.wall")}}}}});
+        const QString sheet = QString::fromStdString(plate->query(R"({"query":"drawing","drawing":"D1","sheet":0,"geometry":true})"));
+        check(sheet.contains(QStringLiteral("4x \u00d8")), "the callout counts the four holes of the pattern");
+        // In Czech the drawing writes its own words in Czech.
+        qputenv("MODELETA_DRAWING_LANG", "cs");
+        command(*plate, {{"cmd", "set_body_material"}, {"uid", body}, {"material", "steel"}});
+        command(*plate, {{"cmd", "add_drawing"}, {"size", "A4"}, {"template", "iso-cs"}});
+        check(QString::fromStdString(plate->query(R"({"query":"drawing","drawing":"D2"})")).contains(QStringLiteral("\"decimal_separator\":\"comma\"")),
+              "a drawing made in Czech writes a decimal comma");
+        command(*plate, {{"cmd", "add_drawing_view"}, {"drawing", "D2"}, {"type", "base"}, {"subject", QJsonObject{{"type", "design"}}}, {"scale", "1:1"},
+                         {"at", QJsonArray{130, 100}}});
+        const QString titled = QDir::tempPath() + QStringLiteral("/modeleta_drawing_czech.svg");
+        command(*plate, {{"cmd", "export_drawing"}, {"path", titled}, {"drawing", "D2"}});
+        QFile file(titled);
+        const QString block_text = file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()) : QString();
+        file.close();
+        file.remove();
+        check(block_text.contains(QStringLiteral("Ocel")) && block_text.contains(QStringLiteral("MATERIÁL")), "the title block is Czech, the material too");
+        const QString czech = QString::fromStdString(plate->query(R"({"query":"drawing","drawing":"D1","sheet":0,"geometry":true})"));
+        qunsetenv("MODELETA_DRAWING_LANG");
+        check(czech.contains(QStringLiteral("SKRZ")), "the callout says SKRZ in Czech");
+    } catch (const std::exception &error) {
+        std::fprintf(stderr, "%s\n", error.what());
+        check(false, "the callout of patterned holes");
+    }
+
     // An assembly of three components (two equal blocks and a different one): its parts list counts them, balloons number them.
     {
         const QString dir_a = QDir::tempPath() + QStringLiteral("/cadcat_asm_plate.mitpart");

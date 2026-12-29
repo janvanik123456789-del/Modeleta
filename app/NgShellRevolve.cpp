@@ -577,6 +577,7 @@ void NgShell::revolve_dialog(Doc &doc, const QString &edit_uid, bool groove) {
 }
 
 void NgShell::close_revolve(bool restore_picture) {
+    close_hole();   // one panel of a feature at a time
     Doc *doc = revolve_doc_;
     revolve_doc_ = nullptr;
     if (doc == nullptr) {

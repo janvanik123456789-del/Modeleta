@@ -330,6 +330,9 @@ pub(super) struct AddAnnotationCommand {
     /// Where a text box's lines break, paper mm.
     #[serde(default)]
     text_width: Option<f64>,
+    /// A center mark's thread circle (Modeleta): its diameter, model mm.
+    #[serde(default)]
+    thread_arc: Option<f64>,
     #[serde(default)]
     series: Option<Series>,
     /// A hole table's or a parts list's settings (`at`: its place).
@@ -501,6 +504,9 @@ pub(super) struct EditAnnotationCommand {
     /// A center mark's or a centerline's ends (mitcad#3466): each end
     /// given changes, the others stay; `null`: every end where it always
     /// ended (the drawing's reach), Link Ends off.
+    /// A center mark's thread circle (Modeleta); 0 takes it away.
+    #[serde(default)]
+    thread_arc: Option<f64>,
     #[serde(default, deserialize_with = "present")]
     reach: Option<Option<ReachEdit>>,
     /// A datum label's terminator (mitcad#1296); `null`: by its pick.
@@ -820,6 +826,7 @@ impl EditAnnotationCommand {
             && self.points.is_none()
             && !self.has_pen()
             && self.reach.is_none()
+            && self.thread_arc.is_none()
             && self.terminator.is_none()
             && !self.has_drawn_fields()
             && !self.add_missing_balloons
@@ -856,6 +863,7 @@ impl EditAnnotationCommand {
             && self.points.is_none()
             && !self.has_pen()
             && self.reach.is_none()
+            && self.thread_arc.is_none()
             && self.terminator.is_none()
             && self.hidden.is_none()
             && self.color.is_none()
@@ -3568,7 +3576,7 @@ fn default_format(kind: AnnotationType, picks: &[ViewPick]) -> AnnotationFormat 
             if matches!(pick.drawn, Some(Drawn::PatternCircle { .. })) =>
         {
             AnnotationFormat {
-                after: "B.C.".to_owned(),
+                after: mitcad_model::drawing::words::bolt_circle().to_owned(),
                 ..AnnotationFormat::default()
             }
         }
@@ -4348,6 +4356,7 @@ impl<K: Kernel> DrawingAnnotationsOps<K> for Document<K> {
             .unwrap_or_else(|| default_format(kind, &picks));
         template.tolerance = c.tolerance.clone();
         template.text = c.text.clone();
+        template.thread_arc = c.thread_arc;
         // A note's style (mitcad#5430); its check refuses one elsewhere.
         template.style = c.style.unwrap_or_default();
         template.frame = c.frame.clone();
@@ -4840,6 +4849,7 @@ impl<K: Kernel> DrawingAnnotationsOps<K> for Document<K> {
         let mut changed = old.clone();
         let only_moved = c.picks.is_none()
             && c.reach.is_none()
+            && c.thread_arc.is_none()
             && c.pattern.is_none()
             && c.along.is_none()
             && c.reference.is_none()
@@ -5303,6 +5313,9 @@ impl<K: Kernel> DrawingAnnotationsOps<K> for Document<K> {
                 let scale = old.defaults.text(annotation.height) / DIMENSION_TEXT;
                 check_fit(table, scale).map_err(ApiError)?;
             }
+        }
+        if let Some(diameter) = c.thread_arc {
+            annotation.thread_arc = (diameter != 0.0).then_some(diameter);
         }
         // A center mark's or a centerline's ends and pattern (mitcad#3466).
         if let Some(reach) = &c.reach {
@@ -5888,6 +5901,11 @@ impl<K: Kernel> DrawingAnnotationsOps<K> for Document<K> {
                 "at": map.at(seen.point()),
                 "items": items,
             });
+            // A circle seen end on says its diameter, model mm (Modeleta:
+            // the thread mark suggests a size from it).
+            if let Seen::Circle { radius, end_on: true, .. } = seen {
+                answer["diameter"] = json!(2.0 * radius);
+            }
             // A circle seen edge on, drawn as a straight line (mitcad#5416):
             // the words say so, as a centerline takes it as that line beside
             // a parallel one.

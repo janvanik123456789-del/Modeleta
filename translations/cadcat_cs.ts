@@ -962,6 +962,18 @@
         <source>Click where the table's upper left corner goes</source>
         <translation>Klikněte, kde bude levý horní roh tabulky</translation>
     </message>
+    <message>
+        <source>Thread Mark</source>
+        <translation>Značka závitu</translation>
+    </message>
+    <message>
+        <source>Marks a hole&apos;s thread: its axes and a thin three quarter circle</source>
+        <translation>Vyznačí závit díry: osy a tenký tříčtvrteční oblouk</translation>
+    </message>
+    <message>
+        <source>Click a hole seen end on</source>
+        <translation>Klikni na díru viděnou zepředu</translation>
+    </message>
 </context>
 <context>
     <name>QObject</name>
@@ -1154,6 +1166,10 @@
 </context>
 <context>
     <name>cadcat</name>
+    <message>
+        <source>Material...</source>
+        <translation>Materiál...</translation>
+    </message>
     <message>
         <source>Thin Revolve</source>
         <translation>Tenkostěnná rotace</translation>
@@ -12318,6 +12334,106 @@ Délka obrysu: %2 mm</translation>
         <source>axis datum</source>
         <translation>osa pomocná</translation>
     </message>
+    <message>
+        <source>Head diameter:</source>
+        <translation>Průměr zahloubení:</translation>
+    </message>
+    <message>
+        <source>Head depth:</source>
+        <translation>Hloubka zahloubení:</translation>
+    </message>
+    <message>
+        <source>Head angle:</source>
+        <translation>Úhel zahloubení:</translation>
+    </message>
+    <message>
+        <source>Through all</source>
+        <translation>Skrz vše</translation>
+    </message>
+    <message>
+        <source>Thread</source>
+        <translation>Závit</translation>
+    </message>
+    <message>
+        <source>Model the thread</source>
+        <translation>Modelovat závit</translation>
+    </message>
+    <message>
+        <source>Cut into the wall; the bore is then the thread&apos;s minor diameter</source>
+        <translation>Vyříznutý do stěny; vrtání má pak malý průměr závitu</translation>
+    </message>
+    <message>
+        <source>A thread shorter than the hole</source>
+        <translation>Závit kratší než díra</translation>
+    </message>
+    <message>
+        <source>Position</source>
+        <translation>Poloha</translation>
+    </message>
+    <message>
+        <source>The thread is cut into the wall; else it is only marked, as on a drawing</source>
+        <translation>Závit je vyříznutý do stěny; jinak je jen vyznačený, jako na výkresu</translation>
+    </message>
+    <message>
+        <source>Whole depth</source>
+        <translation>Celá hloubka</translation>
+    </message>
+    <message>
+        <source>Thread depth:</source>
+        <translation>Hloubka závitu:</translation>
+    </message>
+    <message>
+        <source>%1: major %2 mm, pitch %3 mm, bore %4 mm (tap drill %5 mm)</source>
+        <translation>%1: velký průměr %2 mm, stoupání %3 mm, vrtání %4 mm (vrták %5 mm)</translation>
+    </message>
+    <message>
+        <source>Hole Callout: a hole&apos;s size, depth or thread on a leader to it</source>
+        <translation>Popis díry: rozměr, hloubka nebo závit na odkazové čáře</translation>
+    </message>
+    <message>
+        <source>Edges and faces</source>
+        <translation>Hrany a plochy</translation>
+    </message>
+    <message>
+        <source>Click edges or faces in the view to add them; Delete takes the chosen one out</source>
+        <translation>Klikáním na hrany a plochy je přidáváte; Delete vybranou odebere</translation>
+    </message>
+    <message>
+        <source>Constant radius</source>
+        <translation>Stálý poloměr</translation>
+    </message>
+    <message>
+        <source>Variable radius</source>
+        <translation>Proměnný poloměr</translation>
+    </message>
+    <message>
+        <source>Chordal</source>
+        <translation>Tětivové</translation>
+    </message>
+    <message>
+        <source>The start and the end of the edge change places</source>
+        <translation>Začátek a konec hrany si vymění místo</translation>
+    </message>
+    <message>
+        <source>Click edges or faces in the view</source>
+        <translation>Klikněte na hrany nebo plochy</translation>
+    </message>
+    <message>
+        <source>That edge or face is made by this feature itself</source>
+        <translation>Tu hranu nebo plochu vytvořil tento prvek sám</translation>
+    </message>
+    <message>
+        <source>One body only: that element belongs to another one</source>
+        <translation>Jen jedno těleso: tento prvek patří jinému</translation>
+    </message>
+    <message>
+        <source>Pick the edges or the faces in the view first</source>
+        <translation>Nejdřív vyberte hrany nebo plochy</translation>
+    </message>
+    <message>
+        <source>Thread Mark: click a hole to draw its thread</source>
+        <translation>Značka závitu: kliknutím na díru nakreslíte závit</translation>
+    </message>
 </context>
 <context>
     <name>cadcat::NgShell</name>
@@ -14813,6 +14929,18 @@ Délka obrysu: %2 mm</translation>
     <message>
         <source>Balloon</source>
         <translation>Praporek</translation>
+    </message>
+    <message>
+        <source>Click a hole seen end on</source>
+        <translation>Klikni na díru viděnou zepředu</translation>
+    </message>
+    <message>
+        <source>Thread Mark</source>
+        <translation>Značka závitu</translation>
+    </message>
+    <message>
+        <source>The hole is Ø%1. Thread:</source>
+        <translation>Díra je Ø%1. Závit:</translation>
     </message>
 </context>
 <context>

@@ -46,6 +46,17 @@ int main() {
     extra.write("designation;major;pitch\nTr20x4;20;4\n");
     extra.close();
     expect(load_thread_types().size() == made.size() + 1, "a file added to the directory is one more type");
+    // The thread a drawing's Thread Mark suggests from a hole's diameter.
+    const QVector<NgThreadType> tables = load_thread_types();
+    const auto guessed = [&tables](double diameter) {
+        const NgThreadGuess g = guess_thread(tables, diameter);
+        return g.type < 0 ? QString() : tables.at(g.type).rows.at(g.row).designation + (g.nominal ? QStringLiteral(" nominal") : QString());
+    };
+    expect(guessed(5.0) == QLatin1String("M6"), "a 5 mm bore is M6");
+    expect(guessed(4.9175) == QLatin1String("M6"), "the minor diameter is M6");
+    expect(guessed(6.0) == QLatin1String("M6 nominal"), "6 mm is M6 drawn nominal, not a rare M7 bore");
+    expect(guessed(8.5) == QLatin1String("M10"), "an 8.5 mm bore is M10");
+    expect(guessed(123.4).isEmpty(), "a size no table knows");
     if (failures == 0) {
         std::printf("threads.csv: all rules hold\n");
     }

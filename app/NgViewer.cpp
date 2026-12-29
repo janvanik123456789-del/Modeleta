@@ -2115,6 +2115,9 @@ std::vector<TopoDS_Shape> NgViewer::picked_shapes() const {
 }
 
 void NgViewer::set_analysis(std::vector<Handle(AIS_InteractiveObject)> objects, bool cover) {
+    if (occt_->context.IsNull()) {
+        return;   // a view not drawn yet has nothing to add to
+    }
     for (const Handle(AIS_InteractiveObject) &object : occt_->analysis_objects) {
         occt_->context->Remove(object, false);
     }

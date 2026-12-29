@@ -441,3 +441,7 @@ Adds a drawing of the design and opens its sheet	Přidá výkres návrhu a otev�
 %1 (%2)	%1 (%2)
 %1: a cut sheet	%1: nářezový plán
 %1: %n sheet(s)	%1: počet listů: %n
+Thread Mark	Značka závitu
+Marks a hole's thread: its axes and a thin three quarter circle	Vyznačí závit díry: osy a tenký tříčtvrteční oblouk
+Click a hole seen end on	Klikni na díru viděnou zepředu
+The hole is Ø%1. Thread:	Díra je Ø%1. Závit:

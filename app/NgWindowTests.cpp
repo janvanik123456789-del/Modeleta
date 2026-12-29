@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "MeasurePanel.hpp"
 #include "NgDrawingStage.hpp"
 #include "NgSheetSurface.hpp"
 #include "NgChords.hpp"
@@ -22,6 +23,7 @@
 #include <optional>
 
 #include "NgOptionsDialog.hpp"
+#include <QMouseEvent>
 #include <QAbstractButton>
 #include <QMessageBox>
 #include <QDialogButtonBox>
@@ -31,6 +33,7 @@
 #include <QDialog>
 #include <QCheckBox>
 #include <QDockWidget>
+#include <QListWidget>
 #include <QDoubleSpinBox>
 #include <QGroupBox>
 #include <QFile>
@@ -1419,6 +1422,928 @@ void icon_set_tests(QMainWindow *window, Run &run) {
     }
 }
 
+// Edge Fillet and Chamfer on the right: a plate 80 x 50 x 20, the whole top face.
+void dress_tests(QMainWindow *window, Run &run) {
+    auto *shell = qobject_cast<NgShell *>(window);
+    auto *mdi = window->findChild<QMdiArea *>();
+    QAction *create = action_of(window, QStringLiteral("file.new"));
+    QAction *save = action_of(window, QStringLiteral("file.save"));
+    QAction *undo = action_of(window, QStringLiteral("edit.undo"));
+    QAction *fillet = action_of(window, QStringLiteral("solid.fillet"));
+    QAction *chamfer = action_of(window, QStringLiteral("solid.chamfer"));
+    QTemporaryDir folder;
+    if (shell == nullptr || mdi == nullptr || create == nullptr || save == nullptr || undo == nullptr || fillet == nullptr || chamfer == nullptr || !folder.isValid()) {
+        run.check(false, QStringLiteral("dress: no window to work in"));
+        return;
+    }
+    create->trigger();
+    settle();
+    QMdiSubWindow *part = mdi->activeSubWindow() != nullptr ? mdi->activeSubWindow() : mdi->subWindowList().last();
+    shell->sketch_on(QStringLiteral("xy"));
+    settle();
+    auto *sketcher = part->findChild<NgSketcher *>();
+    auto *viewer = sketcher != nullptr ? qobject_cast<NgViewer *>(sketcher->parent()) : nullptr;
+    if (viewer == nullptr || !sketcher->active()) {
+        run.check(false, QStringLiteral("dress: no sketch"));
+        return;
+    }
+    sketcher->set_tool(NgSketcher::Tool::RectCentered);
+    for (const QPointF &at : {QPointF(0, 0), QPointF(40, 25)}) {
+        viewer->sketch_moved(at.x(), at.y());
+        viewer->sketch_clicked(at.x(), at.y());
+        settle();
+    }
+    sketcher->set_tool(NgSketcher::Tool::Select);
+    if (QAction *leave = action_of(window, QStringLiteral("sketch.exit"))) {
+        leave->trigger();
+        settle();
+    }
+    const auto press = [window](const char *name) {
+        if (auto *button = window->findChild<QPushButton *>(QString::fromLatin1(name))) {
+            button->click();
+        }
+        settle();
+    };
+    if (QAction *extrude = action_of(window, QStringLiteral("solid.extrude"))) {
+        extrude->trigger();
+        settle();
+        if (auto *length = window->findChild<QDoubleSpinBox *>(QStringLiteral("extrude_length"))) {
+            length->setValue(20);
+            settle();
+        }
+        press("extrude_ok");
+    }
+    const QString path = folder.filePath(QStringLiteral("dressed.mlpart"));
+    qputenv("MODELETA_DEBUG_SAVE_AS", path.toUtf8());
+    save->trigger();
+    settle();
+    qunsetenv("MODELETA_DEBUG_SAVE_AS");
+
+    QString body, face, made;
+    int features = 0;
+    double volume = 0;
+    const auto read = [&]() {
+        save->trigger();
+        settle();
+        const std::unique_ptr<NgDocument> document = NgDocument::open(path.toStdString());
+        const auto ask = [&document](const QString &json) {
+            return QJsonDocument::fromJson(QByteArray::fromStdString(document->query(json.toStdString())));
+        };
+        const QJsonArray rows = ask(QStringLiteral(R"({"query":"timeline"})")).object().value(QStringLiteral("features")).toArray();
+        features = static_cast<int>(rows.size());
+        made = rows.isEmpty() ? QString() : rows.last().toObject().value(QStringLiteral("uid")).toString();
+        volume = 0;
+        for (const QJsonValue &row : ask(QStringLiteral(R"({"query":"properties"})")).object().value(QStringLiteral("bodies")).toArray()) {
+            volume += row.toObject().value(QStringLiteral("volume")).toDouble();
+            body = row.toObject().value(QStringLiteral("uid")).toString();
+        }
+        for (const QJsonValue &row : ask(QStringLiteral(R"({"query":"faces","body":"%1"})").arg(body)).array()) {
+            const QString name = row.toObject().value(QStringLiteral("names")).toArray().first().toString();
+            if (name.section(QLatin1Char(':'), 1).startsWith(QLatin1String("end("))) {
+                face = name;
+            }
+        }
+    };
+    const auto expect = [&](const char *what, double wanted) {
+        read();
+        run.check(std::abs(volume - wanted) < 0.5, QStringLiteral("dress: %1: volume %2, not %3").arg(QLatin1String(what)).arg(volume, 0, 'f', 2).arg(wanted, 0, 'f', 2));
+    };
+    const auto box = [window](const char *name) { return window->findChild<QDoubleSpinBox *>(QString::fromLatin1(name)); };
+    const auto note = [window] {
+        const auto *label = window->findChild<QLabel *>(QStringLiteral("dress_note"));
+        return label != nullptr ? label->text() : QString();
+    };
+
+    expect("the plate", 80000.0);
+    if (face.isEmpty()) {
+        run.check(false, QStringLiteral("dress: the top face was not found"));
+        return;
+    }
+    const int plain = features;
+
+    // The commands are there for the person: their buttons and their menu entries.
+    run.check(fillet->isVisible() && fillet->isEnabled() && chamfer->isVisible() && chamfer->isEnabled(), QStringLiteral("dress: the buttons are not offered"));
+    int offered = 0;
+    for (QMenu *menu : window->findChildren<QMenu *>()) {
+        for (QAction *entry : menu->actions()) {
+            const QString name = entry->text();
+            if (entry->isEnabled() && entry->isVisible() && (name.startsWith(QLatin1String("Edge Fillet...")) || name.startsWith(QLatin1String("Chamfer...")))) {
+                ++offered;
+            }
+        }
+    }
+    run.check(offered >= 2, QStringLiteral("dress: %1 entries in the menu").arg(offered));
+
+    // Cancel leaves nothing.
+    chamfer->trigger();
+    settle();
+    shell->dress_pick(body, face, false);
+    settle();
+    press("dress_cancel");
+    expect("cancel", 80000.0);
+    run.check(features == plain, QStringLiteral("dress: Cancel left a feature"));
+
+    // A 2 mm chamfer at 45 degrees; typed again it stays one feature and one Undo step.
+    chamfer->trigger();
+    settle();
+    shell->dress_pick(body, face, false);
+    if (auto *length = box("dress_length1")) {
+        length->setValue(3);
+        settle();
+        length->setValue(2);
+        settle();
+    }
+    press("dress_ok");
+    expect("a chamfer", 80000.0 - 509.33);
+    run.check(features == plain + 1, QStringLiteral("dress: the chamfer is %1 features").arg(features - plain));
+    const QString chamfered = made;
+    undo->trigger();
+    settle();
+    expect("one Undo", 80000.0);
+    if (QAction *redo = action_of(window, QStringLiteral("edit.redo"))) {
+        redo->trigger();
+        settle();
+    }
+    expect("Redo", 80000.0 - 509.33);
+
+    // Opened again: the values are there; two lengths, then Cancel puts the old one back.
+    shell->dress_edit(chamfered);
+    settle();
+    run.check(box("dress_length1") != nullptr && std::abs(box("dress_length1")->value() - 2) < 1e-9, QStringLiteral("dress: the length is not kept"));
+    if (auto *length = box("dress_length1")) {
+        length->setValue(5);
+        settle();
+    }
+    press("dress_cancel");
+    expect("cancelled edit", 80000.0 - 509.33);
+    undo->trigger();
+    settle();
+
+    // A fillet of 2 mm; a radius that cannot be keeps the panel open with the reason.
+    fillet->trigger();
+    settle();
+    shell->dress_pick(body, face, false);
+    if (auto *radius = box("dress_radius")) {
+        radius->setValue(40);
+        settle();
+        run.check(!note().isEmpty(), QStringLiteral("dress: a radius too big says nothing"));
+        press("dress_ok");
+        run.check(box("dress_radius") != nullptr && box("dress_radius")->isVisibleTo(window), QStringLiteral("dress: OK closed a failed fillet"));
+        radius->setValue(2);
+        settle();
+    }
+    press("dress_ok");
+    expect("a fillet", 80000.0 - 220.1);
+    const QString filleted = made;
+    shell->dress_edit(filleted);
+    settle();
+    if (auto *radius = box("dress_radius")) {
+        radius->setValue(3);
+        settle();
+        radius->setValue(2);
+        settle();
+    }
+    press("dress_ok");
+    expect("a radius changed and changed back", 80000.0 - 220.1);
+    part->close();
+    settle();
+}
+
+// Mirror and the rectangular pattern on a plate 80 x 50 x 20: their form on the right, Cancel, one Undo step, Undo and Save
+// while the preview stands.
+void pattern_tests(QMainWindow *window, Run &run) {
+    auto *shell = qobject_cast<NgShell *>(window);
+    auto *mdi = window->findChild<QMdiArea *>();
+    QAction *create = action_of(window, QStringLiteral("file.new"));
+    QAction *save = action_of(window, QStringLiteral("file.save"));
+    QAction *undo = action_of(window, QStringLiteral("edit.undo"));
+    QAction *mirror = action_of(window, QStringLiteral("pattern.mirror"));
+    QAction *repeat = action_of(window, QStringLiteral("pattern.repeat"));
+    QTemporaryDir folder;
+    if (shell == nullptr || mdi == nullptr || create == nullptr || save == nullptr || undo == nullptr || mirror == nullptr || repeat == nullptr || !folder.isValid()) {
+        run.check(false, QStringLiteral("pattern: the commands are not there"));
+        return;
+    }
+    create->trigger();
+    settle();
+    QMdiSubWindow *part = mdi->activeSubWindow() != nullptr ? mdi->activeSubWindow() : mdi->subWindowList().last();
+    shell->sketch_on(QStringLiteral("xy"));
+    settle();
+    auto *sketcher = part->findChild<NgSketcher *>();
+    auto *viewer = sketcher != nullptr ? qobject_cast<NgViewer *>(sketcher->parent()) : nullptr;
+    if (viewer == nullptr || !sketcher->active()) {
+        run.check(false, QStringLiteral("pattern: no sketch"));
+        return;
+    }
+    sketcher->set_tool(NgSketcher::Tool::RectCentered);
+    for (const QPointF &at : {QPointF(0, 0), QPointF(40, 25)}) {
+        viewer->sketch_moved(at.x(), at.y());
+        viewer->sketch_clicked(at.x(), at.y());
+        settle();
+    }
+    sketcher->set_tool(NgSketcher::Tool::Select);
+    if (QAction *leave = action_of(window, QStringLiteral("sketch.exit"))) {
+        leave->trigger();
+        settle();
+    }
+    if (QAction *extrude = action_of(window, QStringLiteral("solid.extrude"))) {
+        extrude->trigger();
+        settle();
+        if (auto *length = window->findChild<QDoubleSpinBox *>(QStringLiteral("extrude_length"))) {
+            length->setValue(20);
+            settle();
+        }
+        if (auto *button = window->findChild<QPushButton *>(QStringLiteral("extrude_ok"))) {
+            button->click();
+            settle();
+        }
+    }
+    const QString path = folder.filePath(QStringLiteral("repeated.mlpart"));
+    qputenv("MODELETA_DEBUG_SAVE_AS", path.toUtf8());
+    save->trigger();
+    settle();
+    qunsetenv("MODELETA_DEBUG_SAVE_AS");
+
+    QString body, face;
+    int features = 0;
+    double volume = 0;
+    const auto read = [&]() {
+        save->trigger();
+        settle();
+        const std::unique_ptr<NgDocument> document = NgDocument::open(path.toStdString());
+        const auto ask = [&document](const QString &json) {
+            return QJsonDocument::fromJson(QByteArray::fromStdString(document->query(json.toStdString())));
+        };
+        features = static_cast<int>(ask(QStringLiteral(R"({"query":"timeline"})")).object().value(QStringLiteral("features")).toArray().size());
+        volume = 0;
+        body.clear();
+        for (const QJsonValue &row : ask(QStringLiteral(R"({"query":"properties"})")).object().value(QStringLiteral("bodies")).toArray()) {
+            volume += row.toObject().value(QStringLiteral("volume")).toDouble();
+            body = row.toObject().value(QStringLiteral("uid")).toString();
+        }
+        for (const QJsonValue &row : body.isEmpty() ? QJsonArray() : ask(QStringLiteral(R"({"query":"faces","body":"%1"})").arg(body)).array()) {
+            const QString name = row.toObject().value(QStringLiteral("names")).toArray().first().toString();
+            if (face.isEmpty() && name.section(QLatin1Char(':'), 1).startsWith(QLatin1String("end("))) {
+                face = name;
+            }
+        }
+    };
+    const auto expect = [&](const char *what, double wanted) {
+        read();
+        run.check(std::abs(volume - wanted) < 0.5, QStringLiteral("pattern: %1: volume %2, not %3").arg(QLatin1String(what)).arg(volume, 0, 'f', 2).arg(wanted, 0, 'f', 2));
+    };
+    expect("the plate", 80000.0);
+    if (face.isEmpty()) {
+        run.check(false, QStringLiteral("pattern: the top face was not found"));
+        return;
+    }
+    const int plain = features;
+    run.check(mirror->isVisible() && mirror->isEnabled() && repeat->isVisible() && repeat->isEnabled(), QStringLiteral("pattern: the buttons are not offered"));
+    QStringList entries;
+    for (QMenu *menu : window->findChildren<QMenu *>()) {
+        for (QAction *entry : menu->actions()) {
+            const QString name = entry->text();
+            if (entry->isEnabled() && entry->isVisible()
+                && (name == QLatin1String("Mirror...") || name == QLatin1String("Rectangular Pattern...") || name == QLatin1String("Circular Pattern..."))
+                && !entries.contains(name)) {
+                entries << name;
+            }
+        }
+    }
+    const int offered = static_cast<int>(entries.size());
+    run.check(offered == 3, QStringLiteral("pattern: %1 entries in the menu").arg(offered));
+
+    const auto form = [window]() -> QDialog * {
+        const auto *dock = window->findChild<QDockWidget *>(QStringLiteral("form_panel"));
+        auto *held = dock != nullptr && !dock->isHidden() ? qobject_cast<QDialog *>(dock->widget()) : nullptr;
+        return held != nullptr && !held->isHidden() ? held : nullptr;
+    };
+    const auto press = [&form](const QString &text) {
+        if (QDialog *dialog = form()) {
+            for (QPushButton *button : dialog->findChildren<QPushButton *>()) {
+                if (button->objectName() == text || button->text() == text) {
+                    button->click();
+                    break;
+                }
+            }
+        }
+        settle();
+    };
+    const auto pick_top = [&]() {
+        NgViewer::PickedName pick;
+        pick.body = body;
+        pick.kind = QStringLiteral("face");
+        pick.name = face;
+        viewer->replay(pick);
+        settle();
+    };
+
+    // Mirror about the top face: the current solid joined to its image.
+    mirror->trigger();
+    settle();
+    run.check(form() != nullptr, QStringLiteral("pattern: Mirror has no form on the right"));
+    pick_top();
+    press(QStringLiteral("Preview"));
+    if (QDialog *dialog = form()) {
+        dialog->reject();
+    }
+    settle();
+    expect("a cancelled mirror", 80000.0);
+    mirror->trigger();
+    settle();
+    pick_top();
+    press(QStringLiteral("Preview"));
+    undo->trigger();
+    settle();
+    run.check(form() == nullptr, QStringLiteral("pattern: Undo left the form open"));
+    expect("Undo with a preview", 80000.0);
+    mirror->trigger();
+    settle();
+    pick_top();
+    press(QStringLiteral("Preview"));
+    expect("Save with a preview", 160000.0);
+    run.check(form() == nullptr && features == plain + 1, QStringLiteral("pattern: Save did not finish the mirror (%1 features)").arg(features - plain));
+    undo->trigger();
+    settle();
+    expect("one Undo of the mirror", 80000.0);
+
+    // Three plates one above another.
+    repeat->trigger();
+    settle();
+    if (QDialog *dialog = form()) {
+        if (auto *reference = dialog->findChild<QLineEdit *>(QStringLiteral("reference0"))) {
+            QMouseEvent down(QEvent::MouseButtonPress, QPointF(5, 5), reference->mapToGlobal(QPointF(5, 5)), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(reference, &down);
+        }
+        pick_top();
+        if (auto *count = dialog->findChild<QSpinBox *>(QStringLiteral("count0"))) {
+            count->setValue(3);
+        }
+        if (auto *spacing = dialog->findChild<QDoubleSpinBox *>(QStringLiteral("spacing0"))) {
+            spacing->setValue(20);
+        }
+        settle();
+    } else {
+        run.check(false, QStringLiteral("pattern: the pattern has no form on the right"));
+    }
+    press(QStringLiteral("form_ok"));
+    expect("a pattern of three", 240000.0);
+    run.check(features == plain + 1, QStringLiteral("pattern: the pattern is %1 features").arg(features - plain));
+    undo->trigger();
+    settle();
+    expect("one Undo of the pattern", 80000.0);
+    part->close();
+    settle();
+}
+
+void draft_shell_tests(QMainWindow *window, Run &run) {
+    auto *shell = qobject_cast<NgShell *>(window);
+    auto *mdi = window->findChild<QMdiArea *>();
+    QAction *create = action_of(window, QStringLiteral("file.new"));
+    QAction *save = action_of(window, QStringLiteral("file.save"));
+    QAction *undo = action_of(window, QStringLiteral("edit.undo"));
+    QAction *draft = action_of(window, QStringLiteral("solid.draft"));
+    QAction *hollow = action_of(window, QStringLiteral("solid.shell"));
+    QTemporaryDir folder;
+    if (shell == nullptr || mdi == nullptr || create == nullptr || save == nullptr || undo == nullptr || draft == nullptr || hollow == nullptr || !folder.isValid()) {
+        run.check(false, QStringLiteral("draft/shell: the commands are not there"));
+        return;
+    }
+    create->trigger();
+    settle();
+    QMdiSubWindow *part = mdi->activeSubWindow() != nullptr ? mdi->activeSubWindow() : mdi->subWindowList().last();
+    shell->sketch_on(QStringLiteral("xy"));
+    settle();
+    auto *sketcher = part->findChild<NgSketcher *>();
+    auto *viewer = sketcher != nullptr ? qobject_cast<NgViewer *>(sketcher->parent()) : nullptr;
+    if (viewer == nullptr || !sketcher->active()) {
+        run.check(false, QStringLiteral("draft/shell: no sketch"));
+        return;
+    }
+    sketcher->set_tool(NgSketcher::Tool::RectCentered);
+    for (const QPointF &at : {QPointF(0, 0), QPointF(40, 25)}) {
+        viewer->sketch_moved(at.x(), at.y());
+        viewer->sketch_clicked(at.x(), at.y());
+        settle();
+    }
+    sketcher->set_tool(NgSketcher::Tool::Select);
+    if (QAction *leave = action_of(window, QStringLiteral("sketch.exit"))) {
+        leave->trigger();
+        settle();
+    }
+    if (QAction *extrude = action_of(window, QStringLiteral("solid.extrude"))) {
+        extrude->trigger();
+        settle();
+        if (auto *length = window->findChild<QDoubleSpinBox *>(QStringLiteral("extrude_length"))) {
+            length->setValue(20);
+            settle();
+        }
+        if (auto *button = window->findChild<QPushButton *>(QStringLiteral("extrude_ok"))) {
+            button->click();
+            settle();
+        }
+    }
+    const QString path = folder.filePath(QStringLiteral("hollowed.mlpart"));
+    qputenv("MODELETA_DEBUG_SAVE_AS", path.toUtf8());
+    save->trigger();
+    settle();
+    qunsetenv("MODELETA_DEBUG_SAVE_AS");
+
+    QString body, face, bottom, side;
+    int features = 0;
+    double volume = 0;
+    const auto read = [&]() {
+        save->trigger();
+        settle();
+        const std::unique_ptr<NgDocument> document = NgDocument::open(path.toStdString());
+        const auto ask = [&document](const QString &json) {
+            return QJsonDocument::fromJson(QByteArray::fromStdString(document->query(json.toStdString())));
+        };
+        features = static_cast<int>(ask(QStringLiteral(R"({"query":"timeline"})")).object().value(QStringLiteral("features")).toArray().size());
+        volume = 0;
+        body.clear();
+        for (const QJsonValue &row : ask(QStringLiteral(R"({"query":"properties"})")).object().value(QStringLiteral("bodies")).toArray()) {
+            volume += row.toObject().value(QStringLiteral("volume")).toDouble();
+            body = row.toObject().value(QStringLiteral("uid")).toString();
+        }
+        for (const QJsonValue &row : body.isEmpty() ? QJsonArray() : ask(QStringLiteral(R"({"query":"faces","body":"%1"})").arg(body)).array()) {
+            const QString name = row.toObject().value(QStringLiteral("names")).toArray().first().toString();
+            if (face.isEmpty() && name.section(QLatin1Char(':'), 1).startsWith(QLatin1String("end("))) {
+                face = name;
+            }
+            if (bottom.isEmpty() && name.section(QLatin1Char(':'), 1).startsWith(QLatin1String("start("))) {
+                bottom = name;
+            }
+            if (side.isEmpty() && name.section(QLatin1Char(':'), 1).startsWith(QLatin1String("side"))) {
+                side = name;
+            }
+        }
+    };
+    const auto expect = [&](const char *what, double wanted) {
+        read();
+        run.check(std::abs(volume - wanted) < 0.5, QStringLiteral("draft/shell: %1: volume %2, not %3").arg(QLatin1String(what)).arg(volume, 0, 'f', 2).arg(wanted, 0, 'f', 2));
+    };
+    expect("the plate", 80000.0);
+    if (face.isEmpty()) {
+        run.check(false, QStringLiteral("draft/shell: the top face was not found"));
+        return;
+    }
+    const int plain = features;
+    run.check(!bottom.isEmpty() && !side.isEmpty(), QStringLiteral("draft/shell: the bottom or a side face was not found"));
+    run.check(draft->isVisible() && draft->isEnabled() && hollow->isVisible() && hollow->isEnabled(), QStringLiteral("draft/shell: the buttons are not offered"));
+    const auto form = [window]() -> QDialog * {
+        const auto *dock = window->findChild<QDockWidget *>(QStringLiteral("form_panel"));
+        auto *held = dock != nullptr && !dock->isHidden() ? qobject_cast<QDialog *>(dock->widget()) : nullptr;
+        return held != nullptr && !held->isHidden() ? held : nullptr;
+    };
+    const auto press = [&form](const QString &text) {
+        if (QDialog *dialog = form()) {
+            for (QPushButton *button : dialog->findChildren<QPushButton *>()) {
+                if (button->objectName() == text || button->text() == text) {
+                    button->click();
+                    break;
+                }
+            }
+        }
+        settle();
+    };
+    const auto pick = [&](const QString &name) {
+        NgViewer::PickedName picked;
+        picked.body = body;
+        picked.kind = QStringLiteral("face");
+        picked.name = name;
+        viewer->replay(picked);
+        settle();
+    };
+
+    // Shell: the top face away, walls 3 mm.
+    const double shelled = 80000.0 - 74.0 * 44.0 * 17.0;
+    hollow->trigger();
+    settle();
+    run.check(form() != nullptr, QStringLiteral("draft/shell: Shell has no form on the right"));
+    pick(face);
+    press(QStringLiteral("Preview"));
+    undo->trigger();
+    settle();
+    run.check(form() == nullptr, QStringLiteral("draft/shell: Undo left the form open"));
+    expect("shell, Undo with a preview", 80000.0);
+    hollow->trigger();
+    settle();
+    pick(face);
+    press(QStringLiteral("Preview"));
+    expect("shell, Save with a preview", shelled);
+    run.check(form() == nullptr && features == plain + 1, QStringLiteral("draft/shell: Save did not finish the shell"));
+    undo->trigger();
+    settle();
+    expect("one Undo of the shell", 80000.0);
+
+    // Draft: one side face by 5 degrees about the bottom face.
+    draft->trigger();
+    settle();
+    run.check(form() != nullptr, QStringLiteral("draft/shell: Draft has no form on the right"));
+    pick(side);
+    if (QDialog *dialog = form()) {
+        if (auto *neutral = dialog->findChild<QLineEdit *>(QStringLiteral("draft_neutral"))) {
+            QMouseEvent down(QEvent::MouseButtonPress, QPointF(5, 5), neutral->mapToGlobal(QPointF(5, 5)), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(neutral, &down);
+        }
+    }
+    pick(bottom);
+    press(QStringLiteral("form_ok"));
+    read();
+    const double moved = std::abs(volume - 80000.0);
+    const double wedge = 400.0 * std::tan(5.0 * 3.14159265358979323846 / 180.0) / 2.0;   // per mm of the edge
+    run.check(std::abs(moved - 80.0 * wedge) < 0.5 || std::abs(moved - 50.0 * wedge) < 0.5, QStringLiteral("draft/shell: a drafted side changes the volume by %1").arg(moved, 0, 'f', 2));
+    run.check(features == plain + 1, QStringLiteral("draft/shell: the draft is %1 features").arg(features - plain));
+    undo->trigger();
+    settle();
+    expect("one Undo of the draft", 80000.0);
+
+    // A shell's thin wall drafted through itself: one way of the angle grows the part, the other is refused.
+    hollow->trigger();
+    settle();
+    pick(face);
+    press(QStringLiteral("form_ok"));
+    expect("shell again", shelled);
+    int refused = 0;
+    for (const double angle : {20.0, -20.0}) {
+        draft->trigger();
+        settle();
+        pick(side);
+        if (QDialog *dialog = form()) {
+            if (auto *box = dialog->findChild<QDoubleSpinBox *>()) {
+                box->setValue(angle);
+            }
+            if (auto *neutral = dialog->findChild<QLineEdit *>(QStringLiteral("draft_neutral"))) {
+                QMouseEvent down(QEvent::MouseButtonPress, QPointF(5, 5), neutral->mapToGlobal(QPointF(5, 5)), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+                QCoreApplication::sendEvent(neutral, &down);
+            }
+        }
+        pick(bottom);
+        press(QStringLiteral("Preview"));
+        if (QDialog *dialog = form()) {
+            for (const QLabel *label : dialog->findChildren<QLabel *>()) {
+                if (label->text().contains(QLatin1String("passes through"))) {
+                    ++refused;
+                }
+            }
+            dialog->reject();
+        }
+        settle();
+    }
+    run.check(refused == 1, QStringLiteral("draft/shell: a draft through the wall was refused %1 times, not once").arg(refused));
+    expect("after the refused draft", shelled);
+
+    // The part's material: chosen in the mass properties, one step of Undo, and on the drawing's title block.
+    // Through the menu's entry, as a person opens it.
+    for (QAction *action : window->findChildren<QAction *>()) {
+        if (action->isVisible() && QString(action->text()).remove(QLatin1Char('&')).startsWith(QLatin1String("Measure Inertia..."))) {
+            action->trigger();
+            settle();
+            break;
+        }
+    }
+    auto *panel = window->findChild<modeleta::MeasurePanel *>();
+    if (panel == nullptr) {
+        run.check(false, QStringLiteral("material: no measure panel"));
+    } else {
+        const auto saved = [&]() {
+            save->trigger();
+            settle();
+            return NgDocument::open(path.toStdString());
+        };
+        const auto ask = [](NgDocument &document, const char *query) { return QString::fromStdString(document.query(query)); };
+        panel->set_material(QStringLiteral("modeleta_stainless"));
+        settle();
+        for (QPushButton *button : panel->findChildren<QPushButton *>()) {
+            if (button->text().contains(QLatin1String("part's material"))) {
+                button->click();
+                settle();
+            }
+        }
+        {
+            const std::unique_ptr<NgDocument> document = saved();
+            run.check(ask(*document, R"({"query":"properties"})").contains(QLatin1String("modeleta_stainless")), QStringLiteral("material: not assigned"));
+            document->command(R"({"cmd":"add_drawing","size":"A4","template":"iso"})");
+            document->command(R"({"cmd":"add_drawing_view","drawing":"D1","type":"base","subject":{"type":"design"},"scale":"1:1","at":[100,150]})");
+            const QString svg = folder.filePath(QStringLiteral("titled.svg"));
+            document->command(QStringLiteral(R"({"cmd":"export_drawing","drawing":"D1","path":"%1","format":"svg"})").arg(svg).toStdString());
+            QFile file(svg);
+            const QString drawn = file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()) : QString();
+            run.check(drawn.contains(QLatin1String("Stainless")), QStringLiteral("material: not in the title block (%1 characters of the sheet)").arg(drawn.size()));
+        }
+        undo->trigger();
+        settle();
+        run.check(!ask(*saved(), R"({"query":"properties"})").contains(QLatin1String("modeleta_stainless")), QStringLiteral("material: one Undo did not take it back"));
+    }
+    part->close();
+    settle();
+}
+
+// A hole in a plate 80 x 50 x 20: the panel on the right, Cancel, one Undo step, the head, a thread. Volumes are read
+// from the saved file.
+void hole_tests(QMainWindow *window, Run &run) {
+    auto *shell = qobject_cast<NgShell *>(window);
+    auto *mdi = window->findChild<QMdiArea *>();
+    QAction *create = action_of(window, QStringLiteral("file.new"));
+    QAction *save = action_of(window, QStringLiteral("file.save"));
+    QTemporaryDir folder;
+    if (shell == nullptr || mdi == nullptr || create == nullptr || save == nullptr || !folder.isValid()) {
+        run.check(false, QStringLiteral("hole: no window to work in"));
+        return;
+    }
+    qputenv("CADCAT_THREADS", folder.filePath(QStringLiteral("threads")).toUtf8());   // never the person's tables
+    create->trigger();
+    settle();
+    QMdiSubWindow *part = mdi->activeSubWindow() != nullptr ? mdi->activeSubWindow() : mdi->subWindowList().last();
+    shell->sketch_on(QStringLiteral("xy"));
+    settle();
+    auto *sketcher = part->findChild<NgSketcher *>();
+    auto *viewer = sketcher != nullptr ? qobject_cast<NgViewer *>(sketcher->parent()) : nullptr;
+    if (viewer == nullptr || !sketcher->active()) {
+        run.check(false, QStringLiteral("hole: no sketch"));
+        return;
+    }
+    sketcher->set_tool(NgSketcher::Tool::RectCentered);
+    for (const QPointF &at : {QPointF(0, 0), QPointF(40, 25)}) {
+        viewer->sketch_moved(at.x(), at.y());
+        viewer->sketch_clicked(at.x(), at.y());
+        settle();
+    }
+    sketcher->set_tool(NgSketcher::Tool::Select);
+    if (QAction *leave = action_of(window, QStringLiteral("sketch.exit"))) {
+        leave->trigger();
+        settle();
+    }
+    const auto press = [window](const char *name) {
+        if (auto *button = window->findChild<QPushButton *>(QString::fromLatin1(name))) {
+            button->click();
+        }
+        settle();
+    };
+    if (QAction *extrude = action_of(window, QStringLiteral("solid.extrude"))) {
+        extrude->trigger();
+        settle();
+        if (auto *length = window->findChild<QDoubleSpinBox *>(QStringLiteral("extrude_length"))) {
+            length->setValue(20);
+            settle();
+        }
+        press("extrude_ok");
+    }
+    const QString path = folder.filePath(QStringLiteral("holed.mlpart"));
+    qputenv("MODELETA_DEBUG_SAVE_AS", path.toUtf8());
+    save->trigger();
+    settle();
+    qunsetenv("MODELETA_DEBUG_SAVE_AS");
+
+    QString body, face, hole;
+    int features = 0;
+    const auto read = [&]() {
+        save->trigger();
+        settle();
+        const std::unique_ptr<NgDocument> document = NgDocument::open(path.toStdString());
+        const auto ask = [&document](const QString &json) {
+            return QJsonDocument::fromJson(QByteArray::fromStdString(document->query(json.toStdString())));
+        };
+        const QJsonArray rows = ask(QStringLiteral(R"({"query":"timeline"})")).object().value(QStringLiteral("features")).toArray();
+        features = static_cast<int>(rows.size());
+        for (const QJsonValue &row : rows) {
+            if (row.toObject().value(QStringLiteral("type")).toString() == QLatin1String("hole")) {
+                hole = row.toObject().value(QStringLiteral("uid")).toString();
+            }
+        }
+        double volume = 0;
+        for (const QJsonValue &row : ask(QStringLiteral(R"({"query":"properties"})")).object().value(QStringLiteral("bodies")).toArray()) {
+            volume += row.toObject().value(QStringLiteral("volume")).toDouble();
+            body = row.toObject().value(QStringLiteral("uid")).toString();
+        }
+        for (const QJsonValue &row : ask(QStringLiteral(R"({"query":"faces","body":"%1"})").arg(body)).array()) {
+            const QString name = row.toObject().value(QStringLiteral("names")).toArray().first().toString();
+            if (name.contains(QLatin1String(":end"))) {
+                face = name;
+            }
+        }
+        return volume;
+    };
+    const auto expect = [&](const char *what, double wanted) {
+        const double volume = read();
+        run.check(std::abs(volume - wanted) < 0.5, QStringLiteral("hole: %1: volume %2, not %3").arg(QLatin1String(what)).arg(volume, 0, 'f', 1).arg(wanted, 0, 'f', 1));
+    };
+    expect("the plate", 80000.0);
+    const int plain = features;
+    run.check(!face.isEmpty(), QStringLiteral("hole: the top face of the plate is not found"));
+    const auto box = [window](const char *name) { return window->findChild<QDoubleSpinBox *>(QString::fromLatin1(name)); };
+    const auto combo = [window](const char *name) { return window->findChild<QComboBox *>(QString::fromLatin1(name)); };
+    const auto new_hole = [&]() {
+        run.check(shell->hole_at(body, face, {10, 5, 20}), QStringLiteral("hole: not made"));
+        settle();
+        auto *diameter = box("hole_diameter");
+        run.check(diameter != nullptr && diameter->isVisibleTo(window), QStringLiteral("hole: the panel did not open"));
+        if (auto *bottom = combo("hole_bottom")) {
+            bottom->setCurrentIndex(0);
+            settle();
+        }
+    };
+    const double drilled = 80000.0 - 785.398;
+
+    // Placed from two edges of the face that meet: the distances stand in the panel and are changed there.
+    {
+        std::vector<std::pair<QString, QString>> edges;
+        {
+            const std::unique_ptr<NgDocument> document = NgDocument::open(path.toStdString());
+            const QJsonArray rows = QJsonDocument::fromJson(QByteArray::fromStdString(document->query(
+                                        QStringLiteral(R"({"query":"edges","body":"%1"})").arg(body).toStdString()))).array();
+            QMap<int, QString> sides;   // the sketch curve of a side -> its edge with the top face
+            static const QRegularExpression side(QStringLiteral(":side\\(c(\\d+)"));
+            for (const QJsonValue &row : rows) {
+                const QString name = row.toObject().value(QStringLiteral("name")).toString();
+                const QRegularExpressionMatch match = side.match(name);
+                if (match.hasMatch() && name.contains(QLatin1String(":end"))) {
+                    sides.insert(match.captured(1).toInt(), name);
+                }
+            }
+            for (const QString &name : sides.values().mid(0, 2)) {
+                edges.push_back({body, name});
+            }
+        }
+        run.check(edges.size() == 2, QStringLiteral("hole: the edges of the top face are not found"));
+        run.check(shell->hole_at(body, face, {10, 5, 20}, edges), QStringLiteral("hole: not made from two edges"));
+        settle();
+        auto *first = box("hole_position1");
+        auto *second = box("hole_position2");
+        run.check(first != nullptr && second != nullptr && first->value() > 1.0 && second->value() > 1.0,
+                  QStringLiteral("hole: the panel does not show two distances"));
+        if (first != nullptr && second != nullptr) {
+            first->setValue(12);
+            settle();
+            press("hole_ok");
+            read();
+            shell->hole_edit(hole);
+            settle();
+            first = box("hole_position1");
+            run.check(first != nullptr && std::abs(first->value() - 12) < 1e-6,
+                      QStringLiteral("hole: a changed distance is not kept (%1)").arg(first != nullptr ? first->value() : -1));
+            press("hole_cancel");
+        }
+        if (QAction *back = action_of(window, QStringLiteral("edit.undo"))) {
+            back->trigger();
+            settle();
+        }
+        expect("one Undo of a hole from edges", 80000.0);
+        run.check(features == plain, QStringLiteral("hole: one Undo leaves %1 features, not %2").arg(features).arg(plain));
+    }
+
+    new_hole();
+    press("hole_cancel");
+    expect("Cancel", 80000.0);
+    run.check(features == plain, QStringLiteral("hole: Cancel leaves %1 features, not %2").arg(features).arg(plain));
+
+    new_hole();
+    press("hole_ok");
+    expect("OK", drilled);
+    QAction *undo = action_of(window, QStringLiteral("edit.undo"));
+    QAction *redo = action_of(window, QStringLiteral("edit.redo"));
+    run.check(undo != nullptr && redo != nullptr, QStringLiteral("hole: no Undo or Redo command"));
+    if (undo != nullptr && redo != nullptr) {
+        undo->trigger();
+        settle();
+        expect("one Undo", 80000.0);
+        run.check(features == plain, QStringLiteral("hole: one Undo leaves %1 features, not %2").arg(features).arg(plain));
+        redo->trigger();
+        settle();
+        expect("Redo", drilled);
+    }
+
+    // Counterbore: 18 across, 6 deep.
+    shell->hole_edit(hole);
+    settle();
+    if (auto *type = combo("hole_type")) {
+        type->setCurrentIndex(2);
+        settle();
+    }
+    press("hole_ok");
+    expect("counterbore", drilled - 1055.575);
+    if (undo != nullptr) {
+        undo->trigger();
+        settle();
+        expect("Undo of the edit", drilled);
+    }
+
+    shell->hole_edit(hole);
+    settle();
+    if (auto *extent = combo("hole_extent")) {
+        extent->setCurrentIndex(1);
+        settle();
+    }
+    press("hole_cancel");
+    expect("Cancel of an edit", drilled);
+
+    // A marked M6: the bore is the thread's minor diameter, 4.9175 mm; its depth can be typed.
+    shell->hole_edit(hole);
+    settle();
+    auto *thread = window->findChild<QGroupBox *>(QStringLiteral("hole_thread"));
+    run.check(thread != nullptr && !thread->isChecked(), QStringLiteral("hole: a plain hole shows a thread"));
+    if (thread != nullptr) {
+        thread->setChecked(true);
+        settle();
+    }
+    press("hole_ok");
+    expect("a thread M6", 80000.0 - 189.925);
+    shell->hole_edit(hole);
+    settle();
+    thread = window->findChild<QGroupBox *>(QStringLiteral("hole_thread"));
+    auto *size = combo("hole_thread_size");
+    run.check(thread != nullptr && thread->isChecked() && size != nullptr && size->currentText() == QLatin1String("M6"),
+              QStringLiteral("hole: the thread is not found again"));
+    // The hole is 10 deep: an M6 thread is offered 6 mm shorter. It follows the hole's depth until it is typed.
+    auto *reach = box("hole_thread_length");
+    run.check(reach != nullptr && reach->isEnabled() && std::abs(reach->value() - 4) < 1e-9,
+              QStringLiteral("hole: the thread depth offered is %1, not 4").arg(reach != nullptr ? reach->value() : -1));
+    if (auto *deep = box("hole_depth"); deep != nullptr && reach != nullptr) {
+        deep->setValue(16);
+        settle();
+        run.check(std::abs(reach->value() - 10) < 1e-9, QStringLiteral("hole: the thread depth does not follow the hole"));
+        deep->setValue(10);
+        settle();
+        press("hole_ok");
+        expect("a depth changed and changed back", 80000.0 - 189.925);
+        shell->hole_edit(hole);
+        settle();
+        reach = box("hole_thread_length");
+    }
+    if (reach != nullptr) {
+        reach->setValue(8);
+        settle();
+        press("hole_ok");
+        shell->hole_edit(hole);
+        settle();
+        reach = box("hole_thread_length");
+        run.check(reach != nullptr && std::abs(reach->value() - 8) < 1e-9, QStringLiteral("hole: the thread depth is not kept"));
+    }
+    if (auto *modeled = window->findChild<QCheckBox *>(QStringLiteral("hole_modeled"))) {
+        modeled->setChecked(true);
+        settle();
+    }
+    auto *note = window->findChild<QLabel *>(QStringLiteral("hole_note"));
+    run.check(note != nullptr && note->text().isEmpty(), QStringLiteral("hole: a modelled thread: %1").arg(note != nullptr ? note->text() : QString()));
+    press("hole_ok");
+    const double threaded = read();
+    run.check(threaded < 80000.0 - 190.0 && threaded > 80000.0 - 290.0, QStringLiteral("hole: modelled thread: volume %1").arg(threaded, 0, 'f', 1));
+    // The marked thread reaches a drawing: the callout names it.
+    shell->hole_edit(hole);
+    settle();
+    if (auto *modeled = window->findChild<QCheckBox *>(QStringLiteral("hole_modeled"))) {
+        modeled->setChecked(false);
+        settle();
+    }
+    press("hole_ok");
+    read();
+    {
+        const std::unique_ptr<NgDocument> document = NgDocument::open(path.toStdString());
+        const auto send = [&document](const QJsonObject &json) {
+            return QJsonDocument::fromJson(QByteArray::fromStdString(document->command(QJsonDocument(json).toJson().toStdString()))).object();
+        };
+        QString told;
+        try {
+            const QString drawing = send({{QStringLiteral("cmd"), QStringLiteral("add_drawing")}, {QStringLiteral("size"), QStringLiteral("A4")}}).value(QStringLiteral("drawing")).toString();
+            const int view = send({{QStringLiteral("cmd"), QStringLiteral("add_drawing_view")}, {QStringLiteral("drawing"), drawing},
+                                   {QStringLiteral("type"), QStringLiteral("base")}, {QStringLiteral("direction"), QJsonObject{{QStringLiteral("toward_eye"), QJsonArray{0, 0, 1}}, {QStringLiteral("up"), QJsonArray{0, 1, 0}}}},
+                                   {QStringLiteral("scale"), QStringLiteral("1:1")}, {QStringLiteral("at"), QJsonArray{100, 150}},
+                                   {QStringLiteral("subject"), QJsonObject{{QStringLiteral("type"), QStringLiteral("design")}}}})
+                                 .value(QStringLiteral("view")).toInt();
+            const QString occurrence = QJsonDocument::fromJson(QByteArray::fromStdString(document->query(R"({"query":"components"})")))
+                                           .object().value(QStringLiteral("occurrences")).toArray().first().toObject().value(QStringLiteral("uid")).toString();
+            send({{QStringLiteral("cmd"), QStringLiteral("add_drawing_annotation")}, {QStringLiteral("drawing"), drawing},
+                  {QStringLiteral("view"), view}, {QStringLiteral("type"), QStringLiteral("hole_callout")},
+                  {QStringLiteral("picks"), QJsonArray{QJsonObject{{QStringLiteral("body"), body}, {QStringLiteral("occurrence"), occurrence}, {QStringLiteral("face"), hole + QStringLiteral(":hole0.wall")}}}},
+                  {QStringLiteral("at"), QJsonArray{140, 190}}});
+            told = QString::fromStdString(document->query(QStringLiteral(R"({"query":"drawing","drawing":"%1"})").arg(drawing).toStdString()));
+        } catch (const KernelError &error) {
+            told = QString::fromStdString(error.what());
+        }
+        // The thread mark: a center mark with a thin circle of its own.
+        QString marked;
+        try {
+            const QString drawing = QJsonDocument::fromJson(QByteArray::fromStdString(document->query(R"({"query":"drawings"})")))
+                                        .array().first().toObject().value(QStringLiteral("drawing")).toString();
+            const QString occurrence = QJsonDocument::fromJson(QByteArray::fromStdString(document->query(R"({"query":"components"})")))
+                                           .object().value(QStringLiteral("occurrences")).toArray().first().toObject().value(QStringLiteral("uid")).toString();
+            send({{QStringLiteral("cmd"), QStringLiteral("add_drawing_annotation")}, {QStringLiteral("drawing"), drawing},
+                  {QStringLiteral("view"), 1}, {QStringLiteral("type"), QStringLiteral("center_mark")}, {QStringLiteral("thread_arc"), 6.0},
+                  {QStringLiteral("picks"), QJsonArray{QJsonObject{{QStringLiteral("body"), body}, {QStringLiteral("occurrence"), occurrence},
+                                                                   {QStringLiteral("face"), hole + QStringLiteral(":hole0.wall")}}}}});
+            marked = QString::fromStdString(document->query(QStringLiteral(R"({"query":"drawing","drawing":"%1"})").arg(drawing).toStdString()));
+        } catch (const KernelError &error) {
+            run.check(false, QStringLiteral("hole: the thread mark is refused: %1").arg(QString::fromStdString(error.what())));
+        }
+        run.check(marked.contains(QLatin1String("\"thread_arc\":6.0")), QStringLiteral("hole: the thread mark is not on the drawing"));
+        run.check(told.contains(QLatin1String("M6")), QStringLiteral("hole: the callout on the drawing does not name the thread: %1").arg(told.left(300)));
+    }
+    qunsetenv("CADCAT_THREADS");
+    part->close();
+    settle();
+}
+
 void new_part_tests(QMainWindow *window, Run &run) {
     bool start_button = false;
     for (const QPushButton *button : window->findChildren<QPushButton *>()) {
@@ -1826,6 +2751,11 @@ void view_sketch_bar_tests(QMainWindow *window, Run &run) {
     }
     const auto *bar = window->findChild<QToolBar *>(QStringLiteral("SketcherBar"));
     run.check(bar != nullptr && !bar->isHidden(), QStringLiteral("view bar: the sketcher's toolbar must stand over the drawing"));
+    // Parts were sketched before this drawing: the two bars still stand in two columns, the Sketcher one on the left.
+    const auto *drafting = window->findChild<QToolBar *>(QStringLiteral("DraftingBar"));
+    run.check(bar != nullptr && drafting != nullptr && !drafting->isHidden() && bar->x() + bar->width() <= drafting->x(),
+              QStringLiteral("view bar: the Sketcher and Drawing toolbars do not stand side by side (%1, %2)")
+                  .arg(bar != nullptr ? bar->x() : -1).arg(drafting != nullptr ? drafting->x() : -1));
     if (bar != nullptr) {
         QAction *circle = nullptr;
         for (QToolButton *button : bar->findChildren<QToolButton *>()) {
@@ -1903,6 +2833,10 @@ bool ng_window_tests(QMainWindow *window, QStringList *problems) {
     view_edge_tests(run);
     view_sketch_bar_tests(window, run);
     new_part_tests(window, run);   // last: it opens and closes windows of its own
+    hole_tests(window, run);
+    dress_tests(window, run);
+    pattern_tests(window, run);
+    draft_shell_tests(window, run);
     found << QStringLiteral("window tests: %1 checks, %2 failed").arg(run.checks).arg(found.size());
     const bool ok = found.size() == 1;
     if (problems != nullptr) {

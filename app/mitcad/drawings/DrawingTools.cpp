@@ -313,6 +313,18 @@ QJsonObject centerMark(const QString& drawing, int /*sheet*/, const ToolPicks& p
   return picked(picks, 1, false) ? annotationOn(drawing, picks, QStringLiteral("center_mark")) : QJsonObject();
 }
 
+// The Thread Mark: a center mark with the thread's thin circle, its diameter asked for after the click.
+QJsonObject threadMark(const QString& drawing, int /*sheet*/, const ToolPicks& picks,
+                       const QHash<QString, QString>& options) {
+  const double arc = options.value(QStringLiteral("thread_arc")).toDouble();
+  if (!picked(picks, 1, false) || !(arc > 0.0)) {
+    return QJsonObject();
+  }
+  QJsonObject command = annotationOn(drawing, picks, QStringLiteral("center_mark"));
+  command.insert(QStringLiteral("thread_arc"), arc);
+  return command;
+}
+
 QJsonObject centerline(const QString& drawing, int /*sheet*/, const ToolPicks& picks,
                        const QHash<QString, QString>& /*options*/) {
   return picked(picks, 2, false) ? annotationOn(drawing, picks, QStringLiteral("centerline")) : QJsonObject();
@@ -741,6 +753,9 @@ void addAnnotationTools(QVector<DrawingToolDef>& tools) {
                 Text::tr("Marks a circle's center, or a round face's centerline"), SheetPick::Picks,
                 Text::tr("Click a circle, or a round face seen from the side"), {}, &centerMark, false, QString(),
                 &onePick, &centerMarkType, true});
+  tools.append({QStringLiteral("drawing.thread_mark"), Text::tr("Thread Mark"), QStringLiteral("drawing-center-mark"),
+                Text::tr("Marks a hole's thread: its axes and a thin three quarter circle"), SheetPick::Picks,
+                Text::tr("Click a hole seen end on"), {}, &threadMark, false, QString(), &onePick, &centerMarkType, true});
   tools.append({QStringLiteral("drawing.centerline"), Text::tr("Centerline"), QStringLiteral("centerline"),
                 Text::tr("Draws a centerline through two circles or between two edges"), SheetPick::Picks,
                 Text::tr("Click two circles, or two parallel edges"), {}, &centerline, false, QString(), &twoPicks,
@@ -921,6 +936,7 @@ const DrawingToolDef* drawingTool(const QString& id) {
 int toolGroup(const DrawingToolDef& tool) {
   const QString& id = tool.id;
   if (id == QStringLiteral("drawing.center_mark") || id == QStringLiteral("drawing.centerline") ||
+      id == QStringLiteral("drawing.thread_mark") ||
       id == QStringLiteral("drawing.line") || id == QStringLiteral("drawing.arc") ||
       id == QStringLiteral("drawing.center_pattern") || id == QStringLiteral("drawing.edge_extension")) {
     return 1;

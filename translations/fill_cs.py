@@ -2,6 +2,31 @@
 import html, re, sys, os
 
 CS = """
+Thread Mark: click a hole to draw its thread=Značka závitu: kliknutím na díru nakreslíte závit
+Edges and faces=Hrany a plochy
+Click edges or faces in the view to add them; Delete takes the chosen one out=Klikáním na hrany a plochy je přidáváte; Delete vybranou odebere
+Constant radius=Stálý poloměr
+Variable radius=Proměnný poloměr
+Chordal=Tětivové
+The start and the end of the edge change places=Začátek a konec hrany si vymění místo
+Click edges or faces in the view=Klikněte na hrany nebo plochy
+That edge or face is made by this feature itself=Tu hranu nebo plochu vytvořil tento prvek sám
+One body only: that element belongs to another one=Jen jedno těleso: tento prvek patří jinému
+Pick the edges or the faces in the view first=Nejdřív vyberte hrany nebo plochy
+The thread is cut into the wall; else it is only marked, as on a drawing=Závit je vyříznutý do stěny; jinak je jen vyznačený, jako na výkresu
+Whole depth=Celá hloubka
+Thread depth:=Hloubka závitu:
+%1: major %2 mm, pitch %3 mm, bore %4 mm (tap drill %5 mm)=%1: velký průměr %2 mm, stoupání %3 mm, vrtání %4 mm (vrták %5 mm)
+Hole Callout: a hole's size, depth or thread on a leader to it=Popis díry: rozměr, hloubka nebo závit na odkazové čáře
+Head diameter:=Průměr zahloubení:
+Head depth:=Hloubka zahloubení:
+Head angle:=Úhel zahloubení:
+Through all=Skrz vše
+Thread=Závit
+Model the thread=Modelovat závit
+Cut into the wall; the bore is then the thread's minor diameter=Vyříznutý do stěny; vrtání má pak malý průměr závitu
+A thread shorter than the hole=Závit kratší než díra
+Position=Poloha
 Show the selected=Zobrazit vybrané
 Show: pick the elements with Select first=Zobrazit: nejdřív vyberte prvky nástrojem Výběr
 Pasted=Vloženo

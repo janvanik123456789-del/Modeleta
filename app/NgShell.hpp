@@ -64,6 +64,10 @@ namespace cadcat {
 class NgAppearancePanel;
 class NgMovePanel;
 class NgExtrudePanel;
+class NgHolePanel;
+class NgDressPanel;
+struct NgDressSession;
+struct NgHoleSession;
 struct NgPadChoices;
 
 // A shown text (a window's title, a button's label) against its English source, in any language: the debug hooks find
@@ -90,6 +94,8 @@ class NgRibbon;
 
 class NgShell : public QMainWindow {
     Q_OBJECT
+    friend struct NgDressSession;   // the Fillet and Chamfer panel's state (NgShellDress.cpp)
+    friend struct NgHoleSession;   // the Hole panel's state (NgShellHole.cpp)
 
 public:
     explicit NgShell(QWidget *parent = nullptr);
@@ -103,6 +109,13 @@ public:
     void prepare_command_listing();
     // Starts a sketch on a plane ("xy") of the part in focus, as picking the plane does; for the window tests.
     bool sketch_on(const QString &plane);
+    // A hole on a face of the part in focus, as clicking the face does; for the window tests.
+    bool hole_at(const QString &body, const QString &face, const std::array<double, 3> &point,
+                 const std::vector<std::pair<QString, QString>> &edges = {});
+    void hole_edit(const QString &uid);   // as a double click on the hole in the tree does
+    // For the window tests: an edge or a face picked for the open Fillet or Chamfer panel, and a double click on one.
+    void dress_pick(const QString &body, const QString &name, bool edge);
+    void dress_edit(const QString &uid);
     // A new drawing with one empty view; its sketcher not yet opened. Null when it cannot be. For the window tests.
     NgViewSketch *view_sketch_trial();
 
@@ -272,8 +285,17 @@ private:
     void light_feature_faces(Doc &doc, const QString &uid);   // the faces a feature (a hole) made, lit in the view
     bool make_hole(Doc &doc, const QString &face_body, const QString &face_name, const std::array<double, 3> &click,
                    const std::vector<std::pair<QString, QString>> &edges, bool with_dialog = false);
-    // The classic Hole Definition (Extension and Type): a new hole's (rollback_to the timeline's size before it, to take it all back on Cancel) or an existing one's.
-    void hole_dialog(Doc &doc, const QString &uid, int rollback_to);
+    // The Hole panel on the right: a new hole's (token: the checkpoint it was made inside, depth: the Undo steps before it)
+    // or an existing one's (no token).
+    void open_hole_panel(Doc &doc, const QString &uid, QString token = QString(), int depth = -1);
+    void hole_apply();
+    bool hole_accept();                 // false: what stands in the way is written in the panel
+    void hole_marks();
+    void end_hole_panel();
+    void close_hole();                  // cancels the panel or the waiting command
+    Doc *hole_doc() const;              // what the panel works on, else null
+    void end_checkpoint(Doc &doc, const QString &token, bool restore);
+    void merge_steps(Doc &doc, int depth, const QString &label);
     void open_options();                     // Tools > Options
     void insert_pocket();                    // Insert > Sketch-Based Features > Pocket
     void build_part_bar();                   // the vertical Part Design toolbar
@@ -360,12 +382,20 @@ private:
     void close_extrude(bool restore_picture = true);
     void close_revolve(bool restore_picture = true);
     void dock_form(QDialog *form);   // a command's window shown in the panel on the right
+    QDialog *previewing_form(const Doc &doc) const;   // the docked form whose preview stands in `doc` (Mirror, patterns)
     void close_form();               // cancels it
     void revolve_dialog(Doc &doc, const QString &edit_uid, bool groove);   // the Shaft / Groove Definition
     void insert_fillet(int kind = 0);   // 0 Edge Fillet, 1 Variable Radius Fillet, 2 Chordal Fillet
-    void fillet_dialog(Doc &doc, const QString &edit_uid, int kind = 0);
+    // The Fillet and Chamfer panel on the right (NgShellDress.cpp); `kind` of NgDressSettings for a new one.
+    void open_dress_panel(Doc &doc, const QString &edit_uid, int kind);
+    void dress_take_picks();
+    void dress_apply();
+    void dress_marks();
+    bool dress_accept();               // false: what stands in the way is written in the panel
+    void end_dress_panel();
+    void close_dress();                // cancels the panel
+    Doc *dress_doc() const;            // what the panel works on, else null
     void insert_chamfer();
-    void chamfer_dialog(Doc &doc, const QString &edit_uid);
     void insert_draft();
     void draft_dialog(Doc &doc, const QString &edit_uid);
     void insert_shell();
@@ -775,6 +805,12 @@ private:
     QString extrude_edit_;         // the feature edited, "" for a new one
     bool extrude_cut_ = false;
     QDockWidget *revolve_dock_ = nullptr;
+    NgHolePanel *hole_panel_ = nullptr;
+    QDockWidget *hole_dock_ = nullptr;
+    NgDressPanel *dress_panel_ = nullptr;
+    QDockWidget *dress_dock_ = nullptr;
+    std::shared_ptr<NgDressSession> dress_;
+    std::shared_ptr<NgHoleSession> hole_;   // what the Hole panel works on, while it is shown
     QDockWidget *form_dock_ = nullptr;
     Doc *form_doc_ = nullptr;
     QAction *bar_plane_ = nullptr;
@@ -878,6 +914,8 @@ private:
     QAction *bar_pocket_ = nullptr;
     QAction *bar_fillet_ = nullptr;
     QAction *bar_chamfer_ = nullptr;
+    QAction *bar_mirror_ = nullptr;
+    QAction *bar_pattern_ = nullptr;
     QAction *bar_draft_ = nullptr;
     QAction *bar_shell_ = nullptr;
     QAction *bar_thickness_ = nullptr;

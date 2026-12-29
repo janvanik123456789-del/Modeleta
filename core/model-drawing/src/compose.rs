@@ -30,6 +30,7 @@ use super::{
     ViewSpline, scale_text,
 };
 use mitcad_model::datum::Vec3;
+use mitcad_model::drawing::words;
 use mitcad_model::internal::drawing::DIMENSION_TEXT;
 
 /// A view to lay out.
@@ -1718,12 +1719,15 @@ pub fn hole_text(h: &HoleInput, units: Units) -> HoleText {
     let hole = &h.hole;
     let extra = match (hole.counterbore, hole.countersink) {
         (Some((d, depth)), _) => Some(format!(
-            "CBORE Ø{} DEPTH {}",
+            "{} Ø{} {} {}",
+            words::counterbore(),
             units.length(d),
+            words::depth(),
             units.length(depth)
         )),
         (None, Some((d, angle))) => Some(format!(
-            "CSK Ø{} × {}°",
+            "{} Ø{} × {}°",
+            words::countersink(),
             units.length(d),
             units.number(angle.to_degrees(), 1)
         )),
@@ -1732,7 +1736,7 @@ pub fn hole_text(h: &HoleInput, units: Units) -> HoleText {
     HoleText {
         size: format!("Ø{}", units.length(hole.diameter)),
         depth: if hole.through {
-            "THRU".to_owned()
+            words::through().to_owned()
         } else {
             units.length(hole.depth)
         },
@@ -1776,7 +1780,7 @@ pub fn hole_callout(
         }
     };
     let through_or_depth = if hole.through {
-        "THRU".to_owned()
+        words::through().to_owned()
     } else {
         depth(hole.depth)
     };
@@ -1798,15 +1802,18 @@ pub fn hole_callout(
     }
     let extra = match (hole.counterbore, hole.countersink, symbols) {
         (Some((d, depth)), _, false) => Some(format!(
-            "CBORE Ø{} DEPTH {}",
+            "{} Ø{} {} {}",
+            words::counterbore(),
             units.length(d),
+            words::depth(),
             units.length(depth)
         )),
         (Some((d, depth)), _, true) => {
             Some(format!("⌴ Ø{} ↧ {}", units.length(d), units.length(depth)))
         }
         (None, Some((d, angle)), false) => Some(format!(
-            "CSK Ø{} × {}°",
+            "{} Ø{} × {}°",
+            words::countersink(),
             units.length(d),
             units.number(angle.to_degrees(), 1)
         )),
@@ -1988,7 +1995,7 @@ fn plan<'a>(
     } else {
         Vec::new()
     };
-    let header = ["TAG", "X", "Y", "SIZE", "DEPTH", "THREAD"].map(str::to_owned);
+    let header = words::hole_table_header().map(str::to_owned);
     let mut columns = [0.0f64; 6];
     for row in std::iter::once(&header).chain(table_rows.iter()) {
         for (i, cell) in row.iter().enumerate() {

@@ -56,6 +56,20 @@ fn hole_of(face: &FaceName) -> Option<(FeatureUid, usize)> {
     }
 }
 
+/// The hole wall of `uid` this face is, itself or as a pattern's or a
+/// mirror's copy of it: the copies it went through and its role, the same
+/// for every piece of one split wall (Modeleta).
+fn wall_copy(face: &FaceName, uid: FeatureUid) -> Option<String> {
+    if face.role.starts_with("inst") || face.role.starts_with("copy") {
+        let Some(RoleKey::Face(inner)) = &face.key else {
+            return None;
+        };
+        return wall_copy(inner, uid).map(|wall| format!("{}:{}({wall})", face.feature, face.role));
+    }
+    (face.feature == uid && face.role.starts_with("hole") && face.role.ends_with(".wall"))
+        .then(|| face.role.clone())
+}
+
 /// A thread's designation as a callout writes it: `M6x1 - 6H`, a
 /// left-handed one's `LH` after it, a multi-start one's starts
 /// (`10x3 2 STARTS`). A custom thread's designation is its own when it has
@@ -247,15 +261,28 @@ impl<K: Kernel> HoleCalloutsLocal<K> for Document<K> {
                 .map(|(t, data, starts)| thread_words(&t.size(), data, *starts)),
             thread_depth,
         };
+        // A hole on every point of its sketch (mitcad#4777): its points.
+        let placed = def.count_with(
+            |sketch| match self.feature(sketch).map(|entry| &entry.def) {
+                Some(FeatureDef::Sketch(def)) => Some(def),
+                _ => None,
+            },
+        );
+        // With the copies patterns and mirrors made of them on the body
+        // (Modeleta).
+        let walls: std::collections::BTreeSet<String> = pick
+            .body
+            .and_then(|body| self.body_shape(body))
+            .and_then(|shape| self.kernel().faces(shape).ok())
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|face| &face.names)
+            .filter_map(|name| name.parse::<FaceName>().ok())
+            .filter_map(|name| wall_copy(&name, uid))
+            .collect();
         Ok(hole_callout(
             &input,
-            // A hole on every point of its sketch (mitcad#4777): its points.
-            def.count_with(
-                |sketch| match self.feature(sketch).map(|entry| &entry.def) {
-                    Some(FeatureDef::Sketch(def)) => Some(def),
-                    _ => None,
-                },
-            ),
+            placed.max(walls.len()),
             input.thread_depth,
             units,
             CalloutStyle::Symbols,

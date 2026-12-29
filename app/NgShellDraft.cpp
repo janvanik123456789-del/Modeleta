@@ -72,6 +72,7 @@ void NgShell::insert_draft() {
 void NgShell::draft_dialog(Doc &doc_ref, const QString &edit_uid) {
     Doc *doc = &doc_ref;
     NgViewer *viewer = doc->viewer;
+    close_form();   // a form before this one takes its preview back first
     // An element of the neutral or the pulling field: a face of a body, or a plane (an origin plane "xy", "yz", "zx", or a plane feature's uid).
     struct Element {
         QString body;   // a face: its body and name
@@ -144,6 +145,10 @@ void NgShell::draft_dialog(Doc &doc_ref, const QString &edit_uid) {
     dialog->setWindowTitle(QCoreApplication::translate("cadcat", "Draft Definition"));
     dialog->setStyleSheet(QStringLiteral("QLineEdit[active=\"true\"] { background: #cfe3ff; border: 1px solid #3b78d8; }"));
     auto *layout = new QVBoxLayout(dialog);
+    dialog->setProperty("previews_in_document", true);
+    auto *heading = new QLabel(dialog->windowTitle(), dialog);
+    heading->setStyleSheet(QStringLiteral("font-weight: 600;"));
+    layout->addWidget(heading);
     auto *form = new QFormLayout;
     layout->addLayout(form);
 
@@ -170,6 +175,7 @@ void NgShell::draft_dialog(Doc &doc_ref, const QString &edit_uid) {
     form->addRow(QCoreApplication::translate("cadcat", "Face(s) to draft:"), faces_row);
 
     auto *neutral_edit = make_field(QCoreApplication::translate("cadcat", "click here, then a plane or a face"));
+    neutral_edit->setObjectName(QStringLiteral("draft_neutral"));
     form->addRow(QCoreApplication::translate("cadcat", "Neutral element:"), neutral_edit);
     auto *pulling_edit = make_field(QCoreApplication::translate("cadcat", "none: from the neutral element"));
     pulling_edit->setToolTip(QCoreApplication::translate("cadcat", "Click here, then a plane or a face: the direction the part is pulled in (a face's outward normal, a plane's normal)"));
@@ -201,6 +207,7 @@ void NgShell::draft_dialog(Doc &doc_ref, const QString &edit_uid) {
     auto *buttons = new QHBoxLayout;
     auto *ok = new QPushButton(QCoreApplication::translate("cadcat", "OK"), dialog);
     ok->setDefault(true);
+    ok->setObjectName(QStringLiteral("form_ok"));
     auto *cancel = new QPushButton(QCoreApplication::translate("cadcat", "Cancel"), dialog);
     auto *preview = new QPushButton(QCoreApplication::translate("cadcat", "Preview"), dialog);
     buttons->addStretch();
@@ -208,11 +215,18 @@ void NgShell::draft_dialog(Doc &doc_ref, const QString &edit_uid) {
     buttons->addWidget(cancel);
     buttons->addWidget(preview);
     layout->addLayout(buttons);
+    layout->addStretch();   // in the panel on the right the form stays at the top
 
     // What a field shows for an element.
     const auto describe = [doc, query](const Element &element) -> QString {
         if (!element.face.isEmpty()) {
-            return QCoreApplication::translate("cadcat", "Face %1").arg(element.face);
+            // by the feature that made the body ("Extrude.1\Face"), not by the kernel's name of the face
+            QString name = element.body;
+            try {
+                name = query(QStringLiteral(R"({"query":"feature","uid":"%1"})").arg(element.body.section(QLatin1Char('.'), 0, 0))).object().value(QStringLiteral("name")).toString(name);
+            } catch (const KernelError &) {
+            }
+            return QStringLiteral("%1\\Face").arg(name);
         }
         if (element.plane.isEmpty()) {
             return QString();
@@ -483,6 +497,8 @@ void NgShell::draft_dialog(Doc &doc_ref, const QString &edit_uid) {
             if (edit_uid.isEmpty() && !state->made.isEmpty()) {
                 doc->feature_body.insert(state->made, state->body);   // the body the tree files it under
             }
+            // what the program writes beside the design belongs to the command's Undo step
+            into_last_step(*doc, [this, doc] { save_part_state(*doc); });
             refresh_document(*doc, false);
             activate_workbench(doc);
             hint_->setText(edit_uid.isEmpty() ? QCoreApplication::translate("cadcat", "Draft added") : QCoreApplication::translate("cadcat", "Draft edited"));
@@ -490,8 +506,9 @@ void NgShell::draft_dialog(Doc &doc_ref, const QString &edit_uid) {
         dialog->accept();
     });
     connect(cancel, &QPushButton::clicked, dialog, &QDialog::reject);
-    connect(dialog, &QDialog::finished, this, [this, doc, state, viewer, alive, take_back] {
+    connect(dialog, &QDialog::finished, this, [this, dialog, doc, state, viewer, alive, take_back] {
         if (alive()) {
+            QObject::disconnect(viewer, nullptr, dialog, nullptr);   // a closed form hears no more clicks
             doc->plane_listener = nullptr;
             viewer->set_plane_hover(false);
             viewer->set_chain_picking(false);
@@ -508,7 +525,7 @@ void NgShell::draft_dialog(Doc &doc_ref, const QString &edit_uid) {
         set_active(state->faces.isEmpty() ? 0 : 1);   // with faces in hand the neutral element is next
     }
     viewer->set_chain_picking(true);   // every click adds: no Ctrl needed for the next face
-    dialog->show();
+    dock_form(dialog);   // not modal: the faces are picked meanwhile
 }
 
 } // namespace cadcat

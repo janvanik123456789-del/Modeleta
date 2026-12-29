@@ -41,6 +41,7 @@ void NgShell::insert_shell() {
 void NgShell::shell_dialog(Doc &doc_ref, const QString &edit_uid) {
     Doc *doc = &doc_ref;
     NgViewer *viewer = doc->viewer;
+    close_form();   // a form before this one takes its preview back first
     struct State {
         QStringList faces;           // the faces to remove
         QString body;
@@ -94,6 +95,10 @@ void NgShell::shell_dialog(Doc &doc_ref, const QString &edit_uid) {
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     dialog->setWindowTitle(QCoreApplication::translate("cadcat", "Shell Definition"));
     auto *layout = new QVBoxLayout(dialog);
+    dialog->setProperty("previews_in_document", true);
+    auto *heading = new QLabel(dialog->windowTitle(), dialog);
+    heading->setStyleSheet(QStringLiteral("font-weight: 600;"));
+    layout->addWidget(heading);
     auto *form = new QFormLayout;
     layout->addLayout(form);
 
@@ -132,6 +137,7 @@ void NgShell::shell_dialog(Doc &doc_ref, const QString &edit_uid) {
     auto *buttons = new QHBoxLayout;
     auto *ok = new QPushButton(QCoreApplication::translate("cadcat", "OK"), dialog);
     ok->setDefault(true);
+    ok->setObjectName(QStringLiteral("form_ok"));
     auto *cancel = new QPushButton(QCoreApplication::translate("cadcat", "Cancel"), dialog);
     auto *preview = new QPushButton(QCoreApplication::translate("cadcat", "Preview"), dialog);
     buttons->addStretch();
@@ -139,6 +145,7 @@ void NgShell::shell_dialog(Doc &doc_ref, const QString &edit_uid) {
     buttons->addWidget(cancel);
     buttons->addWidget(preview);
     layout->addLayout(buttons);
+    layout->addStretch();   // in the panel on the right the form stays at the top
 
     const auto show_faces = [state, faces_edit] {
         faces_edit->setText(state->faces.isEmpty() ? QString() : QCoreApplication::translate("cadcat", "%1 face(s)").arg(state->faces.size()));
@@ -295,6 +302,8 @@ void NgShell::shell_dialog(Doc &doc_ref, const QString &edit_uid) {
             if (edit_uid.isEmpty() && !state->made.isEmpty()) {
                 doc->feature_body.insert(state->made, state->body);   // the body the tree files it under
             }
+            // what the program writes beside the design belongs to the command's Undo step
+            into_last_step(*doc, [this, doc] { save_part_state(*doc); });
             refresh_document(*doc, false);
             activate_workbench(doc);
             hint_->setText(edit_uid.isEmpty() ? QCoreApplication::translate("cadcat", "Shell added") : QCoreApplication::translate("cadcat", "Shell edited"));
@@ -302,8 +311,9 @@ void NgShell::shell_dialog(Doc &doc_ref, const QString &edit_uid) {
         dialog->accept();
     });
     connect(cancel, &QPushButton::clicked, dialog, &QDialog::reject);
-    connect(dialog, &QDialog::finished, this, [this, state, viewer, alive, take_back] {
+    connect(dialog, &QDialog::finished, this, [this, dialog, state, viewer, alive, take_back] {
         if (alive()) {
+            QObject::disconnect(viewer, nullptr, dialog, nullptr);   // a closed form hears no more clicks
             viewer->set_chain_picking(false);
             viewer->drop_picks();
             viewer->set_places({});
@@ -317,7 +327,7 @@ void NgShell::shell_dialog(Doc &doc_ref, const QString &edit_uid) {
         take_picks();   // what is already picked when the command starts goes straight into the list
     }
     viewer->set_chain_picking(true);   // every click adds: no Ctrl needed for the next face
-    dialog->show();
+    dock_form(dialog);   // not modal: the faces are picked meanwhile
 }
 
 } // namespace cadcat

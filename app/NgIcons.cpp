@@ -1521,6 +1521,26 @@ const QHash<QString, Draw> &drawings() {
              p.drawLine(QPointF(12, 5), QPointF(20, 5));
              p.drawLine(QPointF(13, 7.5), QPointF(18, 7.5));
          }},
+        {"drawing_hole_callout", [](QPainter &p) {   // a hole with its centre lines, a leader and the text's line
+             line_pen(p, kInk, 1.2);
+             p.drawEllipse(QPointF(7, 16), 4.5, 4.5);
+             p.drawLine(QPointF(10.2, 12.8), QPointF(15, 6));
+             p.drawLine(QPointF(15, 6), QPointF(22, 6));
+             line_pen(p, kInk, 1.0);
+             p.drawLine(QPointF(16, 3), QPointF(21, 3));
+             p.setPen(QPen(kRed, 0.9, Qt::DashDotLine));
+             p.drawLine(QPointF(1, 16), QPointF(13, 16));
+             p.drawLine(QPointF(7, 10), QPointF(7, 22));
+         }},
+        {"drawing_thread_mark", [](QPainter &p) {   // a bore, the thread's three quarter circle and the axes
+             line_pen(p, kInk, 1.6);
+             p.drawEllipse(QPointF(12, 12), 5.5, 5.5);
+             line_pen(p, kInk, 0.9);
+             p.drawArc(QRectF(3.5, 3.5, 17, 17), 170 * 16, 290 * 16);
+             p.setPen(QPen(kRed, 0.9, Qt::DashDotLine));
+             p.drawLine(QPointF(1, 12), QPointF(23, 12));
+             p.drawLine(QPointF(12, 1), QPointF(12, 23));
+         }},
         {"drawing_datum", [](QPainter &p) {   // a datum label: a square with a letter on a triangle
              line_pen(p, kInk, 1.2);
              p.setBrush(kPaper);

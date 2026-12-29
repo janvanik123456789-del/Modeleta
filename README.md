@@ -4,15 +4,16 @@ A parametric 3D CAD based on the [Mitcad](https://github.com/mitcad/Mitcad) proj
 modelling philosophy: parts, assemblies and drawings in a Qt / OpenCASCADE desktop application (`app/`) on a
 Rust / C++ modelling kernel (`core/`, `geometry/`).
 
-**Version 0.3: sketch and basic part** (in progress). Open Modeleta files, import STEP, IGES, BREP, STL and designs of Fusion 360,
+**Version 0.4: machined part** (in progress). Open Modeleta files, import STEP, IGES, BREP, STL and designs of Fusion 360,
 Inventor, FreeCAD and SolidCraft. The interface is in English and Czech.
 
 - **Parts:** sketches with constraints and dimensions, extrude, extruded cut, revolve and revolved cut (solid or
-  thin-walled), planes and axes.
+  thin-walled), planes and axes; holes with threads, fillets, chamfers, draft, shell, rectangular and circular patterns, mirror,
+  material and mass.
 - **Assemblies:** insert parts, hold them with coincidence, contact, offset and angle constraints (faces, axes, points,
   origin planes), move them in their free directions, check interference and degrees of freedom.
 - **Drawings:** a document of its own (`.mldrw`) linked to the model, views, sections, dimensions, texts, tables and
-  balloons, a sheet for every part of an assembly; export to PDF, SVG, DXF and DWG.
+  balloons, hole callouts and thread marks, a sheet for every part of an assembly; export to PDF, SVG, DXF and DWG.
 - **Analysis:** measuring, section analysis with hatched cut faces, zebra, draft, curvature, minimum radius, mass
   properties.
 
