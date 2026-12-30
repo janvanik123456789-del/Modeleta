@@ -93,6 +93,7 @@ void NgShell::join_dialog(Doc &doc_ref, const QString &edit_uid) {
     };
 
     auto *dialog = new QDialog(this);
+    dialog->setObjectName(QStringLiteral("join_panel"));
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     dialog->setWindowTitle(QCoreApplication::translate("cadcat", "Join Definition"));
     dialog->setStyleSheet(QStringLiteral("QLabel, QListWidget, QCheckBox, QGroupBox, QPushButton, QDoubleSpinBox { font-size: 8pt; }"
@@ -152,6 +153,7 @@ void NgShell::join_dialog(Doc &doc_ref, const QString &edit_uid) {
     auto *ok = new QPushButton(QCoreApplication::translate("cadcat", "OK"), dialog);
     auto *cancel = new QPushButton(QCoreApplication::translate("cadcat", "Cancel"), dialog);
     auto *preview = new QPushButton(QCoreApplication::translate("cadcat", "Preview"), dialog);
+    ok->setObjectName(QStringLiteral("form_ok"));
     ok->setDefault(true);
     cancel->setAutoDefault(false);
     preview->setAutoDefault(false);
@@ -343,8 +345,12 @@ void NgShell::join_dialog(Doc &doc_ref, const QString &edit_uid) {
         }
     };
     connect(viewer, &NgViewer::element_picked, dialog, [take_picks](const QString &, const QString &, int, const QString &) { take_picks(); });
-    connect(doc->tree, &NgTreeOverlay::selection_changed, dialog, [doc, dialog, take_uid](const QModelIndex &) {
+    connect(doc->tree, &NgTreeOverlay::selection_changed, dialog, [doc, dialog, take_uid, toggle](const QModelIndex &) {
         // surfaces of the tree; the window's own handler, connected before, has noted what the row is
+        if (doc->sel_kind == QLatin1String("body") || doc->sel_kind == QLatin1String("part_body")) {
+            QTimer::singleShot(0, dialog, [toggle, uid = doc->sel_uid] { toggle(QJsonObject{{QStringLiteral("body"), uid}}, false); });
+            return;
+        }
         if (doc->sel_kind != QLatin1String("feature") || doc->sel_uid.isEmpty()) {
             return;
         }
@@ -394,10 +400,13 @@ void NgShell::join_dialog(Doc &doc_ref, const QString &edit_uid) {
         hint_->setText(edit_uid.isEmpty() ? QCoreApplication::translate("cadcat", "Join added") : QCoreApplication::translate("cadcat", "Join edited"));
         dialog->accept();
     });
-    connect(dialog, &QDialog::finished, this, [doc, viewer, state, alive, take_back] {
+    connect(dialog, &QDialog::finished, this, [doc, viewer, dialog, state, alive, take_back] {
         if (!alive()) {
             return;
         }
+        // A closed panel hears no more clicks: a pick would take its committed step back as if it were the preview.
+        QObject::disconnect(viewer, nullptr, dialog, nullptr);
+        QObject::disconnect(doc->tree, nullptr, dialog, nullptr);
         doc->construction_listener = nullptr;
         viewer->drop_picks();
         if (!state->committed) {
@@ -434,7 +443,7 @@ void NgShell::join_dialog(Doc &doc_ref, const QString &edit_uid) {
     if (edit_uid.isEmpty()) {
         replay_preselection(*doc, held_at_start);   // selected before the command
     }
-    dialog->show();   // not modal: the elements are picked meanwhile
+    dock_form(dialog);   // not modal: the elements are picked meanwhile
     hint_->setText(QCoreApplication::translate("cadcat", "Join: click faces, surfaces, curves or edges"));
 }
 

@@ -1994,6 +1994,98 @@ void draft_shell_tests(QMainWindow *window, Run &run) {
     run.check(refused == 1, QStringLiteral("draft/shell: a draft through the wall was refused %1 times, not once").arg(refused));
     expect("after the refused draft", shelled);
 
+    // Thickness and Move Face on the plate again: the right volume, one Undo, and a change that cannot be made leaves nothing.
+    undo->trigger();
+    settle();
+    expect("the shell undone", 80000.0);
+    const auto offer = [window](const char *text) -> QAction * {
+        for (QAction *action : window->findChildren<QAction *>()) {
+            if (action->isVisible() && action->isEnabled() && action->text() == QLatin1String(text)) {
+                return action;
+            }
+        }
+        return nullptr;
+    };
+    const auto change = [&](const char *command, const QString &on, double distance, const char *button) {
+        QAction *action = offer(command);
+        run.check(action != nullptr, QStringLiteral("faces: %1 is not offered").arg(QLatin1String(command)));
+        if (action == nullptr) {
+            return;
+        }
+        action->trigger();
+        settle();
+        pick(on);
+        if (QDialog *dialog = form()) {
+            if (auto *box = dialog->findChild<QDoubleSpinBox *>(QStringLiteral("face_distance"))) {
+                box->setValue(distance);
+            }
+        } else {
+            run.check(false, QStringLiteral("faces: %1 has no form on the right").arg(QLatin1String(command)));
+        }
+        press(QLatin1String(button));
+    };
+    change("Thickness", bottom, 2.0, "form_ok");
+    expect("thickness of the bottom", 88000.0);
+    run.check(features == plain + 1, QStringLiteral("faces: Thickness is %1 features").arg(features - plain));
+    undo->trigger();
+    settle();
+    expect("one Undo of the thickness", 80000.0);
+    change("Thickness", bottom, -25.0, "face_preview");
+    run.check(form() != nullptr, QStringLiteral("faces: a thickness through the plate closed the form"));
+    press(QStringLiteral("face_cancel"));
+    expect("a thickness through the plate", 80000.0);
+    run.check(features == plain, QStringLiteral("faces: a refused thickness left a feature"));
+    change("Move Face", side, 3.0, "form_ok");
+    read();
+    run.check(std::abs(volume - 83000.0) < 0.5 || std::abs(volume - 84800.0) < 0.5, QStringLiteral("faces: a moved side gives volume %1").arg(volume, 0, 'f', 2));
+    undo->trigger();
+    settle();
+    expect("one Undo of the move", 80000.0);
+    // Editing a move of a slanted face (no axis fits its normal) shows the distance it was made with.
+    draft->trigger();
+    settle();
+    pick(side);
+    if (QDialog *dialog = form()) {
+        if (auto *neutral = dialog->findChild<QLineEdit *>(QStringLiteral("draft_neutral"))) {
+            QMouseEvent down(QEvent::MouseButtonPress, QPointF(5, 5), neutral->mapToGlobal(QPointF(5, 5)), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(neutral, &down);
+        }
+    }
+    pick(bottom);
+    press(QStringLiteral("form_ok"));
+    change("Move Face", side, 3.0, "form_ok");
+    read();
+    const double slanted = volume;
+    const auto edit_move = [&]() {
+        const std::unique_ptr<NgDocument> document = NgDocument::open(path.toStdString());
+        const QJsonArray listed = QJsonDocument::fromJson(QByteArray::fromStdString(document->query(R"({"query":"timeline"})")))
+                                      .object().value(QStringLiteral("features")).toArray();
+        emit viewer->face_double_clicked(listed.last().toObject().value(QStringLiteral("uid")).toString());
+        settle();
+    };
+    edit_move();
+    double shown = 0.0;
+    if (QDialog *dialog = form()) {
+        if (auto *box = dialog->findChild<QDoubleSpinBox *>(QStringLiteral("face_distance"))) {
+            shown = box->value();
+        }
+    }
+    run.check(std::abs(shown - 3.0) < 0.001, QStringLiteral("faces: editing a move shows %1, not 3").arg(shown));
+    press(QStringLiteral("form_ok"));
+    expect("an edited move left as it was", slanted);
+    undo->trigger();   // the edit
+    undo->trigger();   // the move
+    undo->trigger();   // the draft
+    settle();
+    expect("the slanted face taken back", 80000.0);
+    // Save with a preview standing finishes the command, as in the other panels.
+    change("Thickness", bottom, 2.0, "face_preview");
+    expect("thickness, Save with a preview", 88000.0);
+    run.check(form() == nullptr && features == plain + 1, QStringLiteral("faces: Save did not finish the thickness"));
+    undo->trigger();
+    settle();
+    expect("one Undo after that Save", 80000.0);
+
     // The part's material: chosen in the mass properties, one step of Undo, and on the drawing's title block.
     // Through the menu's entry, as a person opens it.
     for (QAction *action : window->findChildren<QAction *>()) {
@@ -2421,6 +2513,691 @@ void new_part_tests(QMainWindow *window, Run &run) {
 }
 
 // The part's sketcher in a drawing's view: a line drawn by real mouse events goes into the view's layer.
+// Add on two overlapping bodies: the panel on the right, one Undo, Save with a preview standing.
+void boolean_tests(QMainWindow *window, Run &run) {
+    auto *shell = qobject_cast<NgShell *>(window);
+    auto *mdi = window->findChild<QMdiArea *>();
+    QAction *save = action_of(window, QStringLiteral("file.save"));
+    QAction *undo = action_of(window, QStringLiteral("edit.undo"));
+    QTemporaryDir folder;
+    if (shell == nullptr || mdi == nullptr || save == nullptr || undo == nullptr || !folder.isValid()) {
+        run.check(false, QStringLiteral("boolean: the commands are missing"));
+        return;
+    }
+    // Two pads of their own: 40x20x10 and 10x10x30, overlapping in 10x10x10.
+    const QString path = folder.filePath(QStringLiteral("bodies.mlpart"));
+    QString second;
+    QString second_face;
+    {
+        const std::unique_ptr<NgDocument> document = NgDocument::new_part();
+        const auto command = [&document](const QJsonObject &what) {
+            return QJsonDocument::fromJson(QByteArray::fromStdString(document->command(QJsonDocument(what).toJson(QJsonDocument::Compact).toStdString()))).object();
+        };
+        const auto pad = [&](double width, double height, double length) {
+            const QString sketch = command({{"cmd", "sketch.create"}, {"plane", "xy"}}).value(QStringLiteral("uid")).toString();
+            command({{"cmd", "sketch.rectangle"}, {"sketch", sketch}, {"mode", "two_point"}, {"a", QJsonArray{0, 0}}, {"b", QJsonArray{width, height}}});
+            const QString region = QJsonDocument::fromJson(QByteArray::fromStdString(document->query(
+                                       QStringLiteral(R"({"query":"sketch","uid":"%1"})").arg(sketch).toStdString())))
+                                       .object().value(QStringLiteral("regions")).toArray().at(0).toObject().value(QStringLiteral("key")).toString();
+            const QJsonObject def{{"type", "extrude"},
+                                  {"profiles", QJsonArray{QJsonObject{{"sketch", sketch}, {"region", region}}}},
+                                  {"extent", QJsonObject{{"type", "distance"}, {"distance", length}}},
+                                  {"operation", "new_body"}};
+            return command({{"cmd", "add_feature"}, {"def", def}}).value(QStringLiteral("uid")).toString();
+        };
+        pad(40, 20, 10);
+        second = pad(10, 10, 30) + QStringLiteral(".b0");
+        second_face = QJsonDocument::fromJson(QByteArray::fromStdString(document->query(
+                          QStringLiteral(R"({"query":"faces","body":"%1"})").arg(second).toStdString())))
+                          .array().at(0).toObject().value(QStringLiteral("names")).toArray().at(0).toString();
+        document->save_as(path.toStdString());
+    }
+    run.check(shell->openPath(path), QStringLiteral("boolean: the part does not open"));
+    settle();
+    QMdiSubWindow *part = mdi->activeSubWindow();
+    auto *viewer = part != nullptr ? part->findChild<NgViewer *>() : nullptr;
+    if (viewer == nullptr) {
+        run.check(false, QStringLiteral("boolean: no view"));
+        return;
+    }
+    const auto form = [window]() -> QDialog * {
+        const auto *dock = window->findChild<QDockWidget *>(QStringLiteral("form_panel"));
+        auto *held = dock != nullptr && !dock->isHidden() ? qobject_cast<QDialog *>(dock->widget()) : nullptr;
+        return held != nullptr && !held->isHidden() ? held : nullptr;
+    };
+    const auto bodies = [&](const char *what, qsizetype wanted, double volume) {
+        save->trigger();
+        settle();
+        const std::unique_ptr<NgDocument> document = NgDocument::open(path.toStdString());
+        const QJsonArray rows = QJsonDocument::fromJson(QByteArray::fromStdString(document->query(R"({"query":"properties"})")))
+                                    .object().value(QStringLiteral("bodies")).toArray();
+        double sum = 0.0;
+        for (const QJsonValue &row : rows) {
+            sum += row.toObject().value(QStringLiteral("volume")).toDouble();
+        }
+        run.check(rows.size() == wanted && std::abs(sum - volume) < 0.5,
+                  QStringLiteral("boolean: %1: %2 bodies of volume %3").arg(QLatin1String(what)).arg(rows.size()).arg(sum, 0, 'f', 2));
+    };
+    const auto add = [&](const char *button) {
+        QAction *action = action_of(window, QStringLiteral("solid.add"));
+        run.check(action != nullptr, QStringLiteral("boolean: the command solid.add is not there"));
+        if (action != nullptr) {
+            action->trigger();
+        }
+        settle();
+        NgViewer::PickedName picked;
+        picked.body = second;
+        picked.kind = QStringLiteral("face");
+        picked.name = second_face;
+        viewer->replay(picked);
+        settle();
+        QDialog *dialog = form();
+        run.check(dialog != nullptr, QStringLiteral("boolean: Add has no panel on the right"));
+        if (dialog != nullptr) {
+            if (auto *found = dialog->findChild<QPushButton *>(QLatin1String(button))) {
+                found->click();
+            }
+        }
+        settle();
+    };
+    bodies("two pads", 2, 11000.0);
+    // The way to it must be open to a person: the menu's entries and the bar's buttons (30. 12., they were not).
+    for (const char *id : {"body.new", "solid.add"}) {
+        const QAction *action = action_of(window, QLatin1String(id));
+        run.check(action != nullptr && action->isVisible() && action->isEnabled(), QStringLiteral("boolean: %1 is not offered").arg(QLatin1String(id)));
+    }
+    for (const char *text : {"&Body", "Add...", "Remove...", "Intersect..."}) {
+        bool offered = false;
+        for (const QAction *action : window->findChildren<QAction *>()) {
+            offered = offered || (action->text() == QLatin1String(text) && action->isEnabled());
+        }
+        run.check(offered, QStringLiteral("boolean: the menu entry %1 is greyed").arg(QLatin1String(text)));
+    }
+    // A new body: inserted, sketched in and extruded, it is a third one.
+    if (QAction *insert = action_of(window, QStringLiteral("body.new"))) {
+        insert->trigger();
+        settle();
+    }
+    shell->sketch_on(QStringLiteral("xy"));
+    settle();
+    auto *sketcher = part->findChild<NgSketcher *>();
+    if (sketcher != nullptr && sketcher->active()) {
+        sketcher->set_tool(NgSketcher::Tool::Circle2);
+        for (const QPointF &at : {QPointF(100, 100), QPointF(120, 100)}) {
+            viewer->sketch_moved(at.x(), at.y());
+            viewer->sketch_clicked(at.x(), at.y());
+            settle();
+        }
+        if (QAction *leave = action_of(window, QStringLiteral("sketch.exit"))) {
+            leave->trigger();
+            settle();
+        }
+        if (QAction *extrude = action_of(window, QStringLiteral("solid.extrude"))) {
+            extrude->trigger();
+            settle();
+        }
+        if (auto *ok = window->findChild<QPushButton *>(QStringLiteral("extrude_ok"))) {
+            ok->click();
+            settle();
+        }
+    } else {
+        run.check(false, QStringLiteral("boolean: no sketch in the new body"));
+    }
+    save->trigger();
+    settle();
+    const auto count = NgDocument::open(path.toStdString());
+    run.check(QJsonDocument::fromJson(QByteArray::fromStdString(count->query(R"({"query":"bodies"})"))).array().size() == 3,
+              QStringLiteral("boolean: the Pad in an inserted body did not make a body of its own"));
+    while (undo->isEnabled()) {   // back to the two pads
+        undo->trigger();
+        settle();
+        const QJsonArray rows = QJsonDocument::fromJson(QByteArray::fromStdString(
+                                    [&] { save->trigger(); settle(); return NgDocument::open(path.toStdString())->query(R"({"query":"timeline"})"); }()))
+                                    .object().value(QStringLiteral("features")).toArray();
+        if (rows.size() == 4) {
+            break;
+        }
+    }
+    bodies("the new body undone", 2, 11000.0);
+    add("form_ok");
+    bodies("added", 1, 10000.0);
+    run.check(form() == nullptr, QStringLiteral("boolean: OK left the panel open"));
+    undo->trigger();
+    settle();
+    bodies("one Undo", 2, 11000.0);
+    add("boolean_preview");
+    bodies("Save with a preview", 1, 10000.0);
+    run.check(form() == nullptr, QStringLiteral("boolean: Save did not finish the Add"));
+    undo->trigger();
+    settle();
+    bodies("one Undo after that Save", 2, 11000.0);
+    part->close();
+    settle();
+}
+
+// Split of a solid by a plane: offered, a panel on the right, half of the volume, one Undo, Save with a preview standing.
+void split_tests(QMainWindow *window, Run &run) {
+    auto *shell = qobject_cast<NgShell *>(window);
+    auto *mdi = window->findChild<QMdiArea *>();
+    QAction *save = action_of(window, QStringLiteral("file.save"));
+    QAction *undo = action_of(window, QStringLiteral("edit.undo"));
+    QTemporaryDir folder;
+    if (shell == nullptr || mdi == nullptr || save == nullptr || undo == nullptr || !folder.isValid()) {
+        run.check(false, QStringLiteral("split: the commands are missing"));
+        return;
+    }
+    // A pad of 40x20x10 lying over the yz plane, half on each side.
+    const QString path = folder.filePath(QStringLiteral("halves.mlpart"));
+    QString body;
+    QString face;
+    {
+        const std::unique_ptr<NgDocument> document = NgDocument::new_part();
+        const auto command = [&document](const QJsonObject &what) {
+            return QJsonDocument::fromJson(QByteArray::fromStdString(document->command(QJsonDocument(what).toJson(QJsonDocument::Compact).toStdString()))).object();
+        };
+        const QString sketch = command({{"cmd", "sketch.create"}, {"plane", "xy"}}).value(QStringLiteral("uid")).toString();
+        command({{"cmd", "sketch.rectangle"}, {"sketch", sketch}, {"mode", "two_point"}, {"a", QJsonArray{-20, 0}}, {"b", QJsonArray{20, 20}}});
+        const QString region = QJsonDocument::fromJson(QByteArray::fromStdString(document->query(
+                                   QStringLiteral(R"({"query":"sketch","uid":"%1"})").arg(sketch).toStdString())))
+                                   .object().value(QStringLiteral("regions")).toArray().at(0).toObject().value(QStringLiteral("key")).toString();
+        const QJsonObject def{{"type", "extrude"},
+                              {"profiles", QJsonArray{QJsonObject{{"sketch", sketch}, {"region", region}}}},
+                              {"extent", QJsonObject{{"type", "distance"}, {"distance", 10}}},
+                              {"operation", "new_body"}};
+        body = command({{"cmd", "add_feature"}, {"def", def}}).value(QStringLiteral("uid")).toString() + QStringLiteral(".b0");
+        face = QJsonDocument::fromJson(QByteArray::fromStdString(document->query(QStringLiteral(R"({"query":"faces","body":"%1"})").arg(body).toStdString())))
+                   .array().at(0).toObject().value(QStringLiteral("names")).toArray().at(0).toString();
+        document->save_as(path.toStdString());
+    }
+    run.check(shell->openPath(path), QStringLiteral("split: the part does not open"));
+    settle();
+    QMdiSubWindow *part = mdi->activeSubWindow();
+    auto *viewer = part != nullptr ? part->findChild<NgViewer *>() : nullptr;
+    if (viewer == nullptr) {
+        run.check(false, QStringLiteral("split: no view"));
+        return;
+    }
+    QAction *split = action_of(window, QStringLiteral("transform.split"));
+    run.check(split != nullptr && split->isVisible() && split->isEnabled(), QStringLiteral("split: transform.split is not offered"));
+    bool in_menu = false;
+    for (const QAction *action : window->findChildren<QAction *>()) {
+        in_menu = in_menu || (action->text() == QLatin1String("Split...") && action->isEnabled());
+    }
+    run.check(in_menu, QStringLiteral("split: the menu entry is greyed"));
+    if (split == nullptr) {
+        return;
+    }
+    const auto form = [window]() -> QDialog * {
+        const auto *dock = window->findChild<QDockWidget *>(QStringLiteral("form_panel"));
+        auto *held = dock != nullptr && !dock->isHidden() ? qobject_cast<QDialog *>(dock->widget()) : nullptr;
+        return held != nullptr && !held->isHidden() ? held : nullptr;
+    };
+    const auto volume = [&](const char *what, double wanted) {
+        save->trigger();
+        settle();
+        const std::unique_ptr<NgDocument> document = NgDocument::open(path.toStdString());
+        const QJsonArray rows = QJsonDocument::fromJson(QByteArray::fromStdString(document->query(R"({"query":"properties"})")))
+                                    .object().value(QStringLiteral("bodies")).toArray();
+        double sum = 0.0;
+        for (const QJsonValue &row : rows) {
+            sum += row.toObject().value(QStringLiteral("volume")).toDouble();
+        }
+        run.check(rows.size() == 1 && std::abs(sum - wanted) < 0.5,
+                  QStringLiteral("split: %1: %2 bodies of volume %3").arg(QLatin1String(what)).arg(rows.size()).arg(sum, 0, 'f', 2));
+    };
+    const auto cut = [&](const char *button) {
+        split->trigger();
+        settle();
+        NgViewer::PickedName picked;
+        picked.body = body;
+        picked.kind = QStringLiteral("face");
+        picked.name = face;
+        viewer->replay(picked);
+        settle();
+        emit viewer->body_picked(QStringLiteral("datum:yz"));
+        settle();
+        QDialog *dialog = form();
+        run.check(dialog != nullptr, QStringLiteral("split: no panel on the right"));
+        if (dialog != nullptr) {
+            if (auto *found = dialog->findChild<QPushButton *>(QLatin1String(button))) {
+                found->click();
+            }
+        }
+        settle();
+    };
+    volume("the pad", 8000.0);
+    cut("form_ok");
+    volume("cut in half", 4000.0);
+    run.check(form() == nullptr, QStringLiteral("split: OK left the panel open"));
+    undo->trigger();
+    settle();
+    volume("one Undo", 8000.0);
+    {   // The body is taken from its row of the tree as well, when the row is selected before and after the command.
+        auto *tree = part->findChild<NgTreeOverlay *>();
+        auto *model = tree != nullptr ? tree->findChild<QStandardItemModel *>() : nullptr;
+        // A person's click on a row: the row is selected and said.
+        const auto click = [tree, model](const QString &uid) {
+            if (tree == nullptr || model == nullptr) {
+                return;
+            }
+            const QModelIndexList rows = uid.isEmpty() ? QModelIndexList()
+                                                       : model->match(model->index(0, 0), Qt::UserRole + 1, uid, 1, Qt::MatchExactly | Qt::MatchRecursive);
+            tree->select_by_data(Qt::UserRole + 1, uid);
+            emit tree->selection_changed(rows.isEmpty() ? QModelIndex() : rows.first());
+            settle();
+        };
+        const auto element = [&form] {
+            QDialog *dialog = form();
+            const QList<QLineEdit *> fields = dialog != nullptr ? dialog->findChildren<QLineEdit *>() : QList<QLineEdit *>();
+            return fields.isEmpty() ? QString() : fields.first()->text();
+        };
+        for (const bool before : {true, false}) {
+            viewer->drop_picks();
+            click(before ? body : QString());
+            split->trigger();
+            settle();
+            if (!before) {
+                click(body);
+            }
+            run.check(!element().isEmpty(), QStringLiteral("split: the tree's body is not taken (%1)").arg(before ? QStringLiteral("selected before") : QStringLiteral("clicked after")));
+            if (QDialog *dialog = form()) {
+                dialog->reject();
+                settle();
+            }
+        }
+        click(QString());   // nothing selected for what follows
+        viewer->drop_picks();
+    }
+    cut("split_preview");
+    volume("Save with a preview", 4000.0);
+    run.check(form() == nullptr, QStringLiteral("split: Save did not finish the cut"));
+    undo->trigger();
+    settle();
+    volume("one Undo after that Save", 8000.0);
+    {   // Copy of the body and Paste at the top of the part, then Paste Special as a result: each a body of its own, one Undo.
+        auto *tree = part->findChild<NgTreeOverlay *>();
+        auto *model = tree != nullptr ? tree->findChild<QStandardItemModel *>() : nullptr;
+        const auto click = [tree, model](const QString &uid) {
+            const QModelIndexList rows = uid.isEmpty() || model == nullptr
+                                             ? QModelIndexList()
+                                             : model->match(model->index(0, 0), Qt::UserRole + 1, uid, 1, Qt::MatchExactly | Qt::MatchRecursive);
+            if (tree != nullptr) {
+                tree->select_by_data(Qt::UserRole + 1, uid);
+                emit tree->selection_changed(rows.isEmpty() ? QModelIndex() : rows.first());
+                settle();
+            }
+        };
+        const auto entry = [window](const char *text) -> QAction * {
+            for (QAction *action : window->findChildren<QAction *>()) {
+                if (action->text() == QLatin1String(text)) {
+                    return action;
+                }
+            }
+            return nullptr;
+        };
+        const auto bodies = [&](const char *what, int wanted) {
+            save->trigger();
+            settle();
+            const std::unique_ptr<NgDocument> document = NgDocument::open(path.toStdString());
+            const QJsonArray rows = QJsonDocument::fromJson(QByteArray::fromStdString(document->query(R"({"query":"properties"})")))
+                                        .object().value(QStringLiteral("bodies")).toArray();
+            bool same = rows.size() == wanted;
+            for (const QJsonValue &row : rows) {
+                same = same && std::abs(row.toObject().value(QStringLiteral("volume")).toDouble() - 8000.0) < 0.5;
+            }
+            run.check(same, QStringLiteral("copy: %1: %2 bodies").arg(QLatin1String(what)).arg(rows.size()));
+        };
+        QAction *copy = entry("&Copy");
+        QAction *paste = entry("&Paste");
+        QAction *special = entry("Paste &Special...");
+        run.check(copy != nullptr && copy->isEnabled() && paste != nullptr && paste->isEnabled() && special != nullptr && special->isEnabled(),
+                  QStringLiteral("copy: Copy, Paste or Paste Special is greyed in the menu"));
+        if (copy != nullptr && paste != nullptr && special != nullptr) {
+            click(body);
+            copy->trigger();
+            settle();
+            click(QString());
+            paste->trigger();
+            settle();
+            bodies("a plain Paste", 2);
+            undo->trigger();
+            settle();
+            bodies("one Undo of it", 1);
+            QTimer::singleShot(200, window, [] {
+                for (QWidget *top : QApplication::topLevelWidgets()) {
+                    if (auto *dialog = qobject_cast<QDialog *>(top); dialog != nullptr && dialog->objectName() == QLatin1String("paste_special")) {
+                        dialog->accept();   // as it opens: As Result
+                    }
+                }
+            });
+            special->trigger();
+            settle();
+            bodies("Paste Special as a result", 2);
+            undo->trigger();
+            settle();
+            bodies("one Undo of that", 1);
+        }
+    }
+    part->close();
+    settle();
+}
+
+// Check Geometry, Healing and Join: a surface with two open ends is listed with them, and the three panels open.
+void check_tests(QMainWindow *window, Run &run) {
+    auto *shell = qobject_cast<NgShell *>(window);
+    QTemporaryDir folder;
+    if (shell == nullptr || !folder.isValid()) {
+        run.check(false, QStringLiteral("check: the commands are missing"));
+        return;
+    }
+    const QString path = folder.filePath(QStringLiteral("open.mlpart"));
+    {
+        const std::unique_ptr<NgDocument> document = NgDocument::new_part();
+        const auto command = [&document](const QJsonObject &what) {
+            return QJsonDocument::fromJson(QByteArray::fromStdString(document->command(QJsonDocument(what).toJson(QJsonDocument::Compact).toStdString()))).object();
+        };
+        const QString sketch = command({{"cmd", "sketch.create"}, {"plane", "xy"}}).value(QStringLiteral("uid")).toString();
+        command({{"cmd", "sketch.rectangle"}, {"sketch", sketch}, {"mode", "two_point"}, {"a", QJsonArray{0, 0}}, {"b", QJsonArray{20, 10}}});
+        const QString region = QJsonDocument::fromJson(QByteArray::fromStdString(document->query(
+                                   QStringLiteral(R"({"query":"sketch","uid":"%1"})").arg(sketch).toStdString())))
+                                   .object().value(QStringLiteral("regions")).toArray().at(0).toObject().value(QStringLiteral("key")).toString();
+        const QJsonObject def{{"type", "extrude"},
+                              {"profiles", QJsonArray{QJsonObject{{"sketch", sketch}, {"region", region}}}},
+                              {"extent", QJsonObject{{"type", "distance"}, {"distance", 10}}},
+                              {"surface", true},
+                              {"operation", "new_body"}};
+        run.check(command({{"cmd", "add_feature"}, {"def", def}}).value(QStringLiteral("error")).toString().isEmpty(), QStringLiteral("check: no surface to check"));
+        document->save_as(path.toStdString());
+    }
+    run.check(shell->openPath(path), QStringLiteral("check: the part does not open"));
+    settle();
+    const auto form = [window](const char *name) -> QDialog * {
+        const auto *dock = window->findChild<QDockWidget *>(QStringLiteral("form_panel"));
+        auto *held = dock != nullptr && !dock->isHidden() ? qobject_cast<QDialog *>(dock->widget()) : nullptr;
+        return held != nullptr && !held->isHidden() && held->objectName() == QLatin1String(name) ? held : nullptr;
+    };
+    for (const char *id : {"surface.check", "surface.heal", "surface.join"}) {
+        QAction *action = action_of(window, QString::fromLatin1(id));
+        run.check(action != nullptr && action->isVisible() && action->isEnabled(), QStringLiteral("check: %1 is not offered").arg(QLatin1String(id)));
+    }
+    for (const char *text : {"Check &Geometry...", "Healing...", "Join..."}) {
+        bool in_menu = false;
+        for (const QAction *action : window->findChildren<QAction *>()) {
+            in_menu = in_menu || (action->text() == QLatin1String(text) && action->isEnabled());
+        }
+        run.check(in_menu, QStringLiteral("check: the menu entry %1 is greyed").arg(QLatin1String(text)));
+    }
+    const auto open = [&](const char *id, const char *name) -> QDialog * {
+        if (QAction *action = action_of(window, QString::fromLatin1(id))) {
+            action->trigger();
+        }
+        settle();
+        QDialog *panel = form(name);
+        run.check(panel != nullptr, QStringLiteral("check: %1 opens no panel").arg(QLatin1String(id)));
+        return panel;
+    };
+    const auto close = [](QDialog *panel) {
+        panel->reject();
+        settle();
+    };
+    if (QDialog *panel = open("surface.check", "check_panel")) {
+        const auto *list = panel->findChild<QListWidget *>(QStringLiteral("check_list"));
+        run.check(list != nullptr && list->count() == 3 && list->item(0)->text().contains(QLatin1String("surface")),
+                  QStringLiteral("check: an open surface is not listed with its two open edges"));
+        close(panel);
+    }
+    // The surface's row of the tree goes into the panel, OK makes the step, one Undo takes it back.
+    auto *mdi = window->findChild<QMdiArea *>();
+    QMdiSubWindow *part = mdi != nullptr ? mdi->activeSubWindow() : nullptr;
+    auto *tree = part != nullptr ? part->findChild<NgTreeOverlay *>() : nullptr;
+    auto *model = tree != nullptr ? tree->findChild<QStandardItemModel *>() : nullptr;
+    QAction *save = action_of(window, QStringLiteral("file.save"));
+    QAction *undo = action_of(window, QStringLiteral("edit.undo"));
+    if (model == nullptr || save == nullptr || undo == nullptr) {
+        run.check(false, QStringLiteral("check: no tree"));
+        return;
+    }
+    const auto count = [&] {
+        save->trigger();
+        settle();
+        const std::unique_ptr<NgDocument> document = NgDocument::open(path.toStdString());
+        return QJsonDocument::fromJson(QByteArray::fromStdString(document->query(R"({"query":"bodies"})"))).array().size();
+    };
+    const std::pair<const char *, const char *> panels[] = {{"surface.heal", "heal_panel"}, {"surface.join", "join_panel"}};
+    for (const auto &[id, name] : panels) {
+        QDialog *panel = open(id, name);
+        if (panel == nullptr) {
+            continue;
+        }
+        const QModelIndexList rows = model->match(model->index(0, 0), Qt::UserRole + 1, QStringLiteral("F2"), 1, Qt::MatchExactly | Qt::MatchRecursive);
+        run.check(!rows.isEmpty(), QStringLiteral("check: the surface has no row in the tree"));
+        const auto *list = panel->findChild<QListWidget *>();
+        if (list != nullptr && list->count() == 0) {   // else it was selected before the command and is in already
+            tree->select_by_data(Qt::UserRole + 1, QStringLiteral("F2"));
+            emit tree->selection_changed(rows.isEmpty() ? QModelIndex() : rows.first());
+            settle();
+        }
+        run.check(list != nullptr && list->count() == 1, QStringLiteral("check: the row of a surface does not go into %1").arg(QLatin1String(name)));
+        if (auto *ok = panel->findChild<QPushButton *>(QStringLiteral("form_ok"))) {
+            ok->click();
+        }
+        settle();
+        run.check(form(name) == nullptr && count() == 2, QStringLiteral("check: %1 makes no surface on OK").arg(QLatin1String(name)));
+        if (QDialog *still = form(name)) {
+            close(still);
+        }
+        undo->trigger();
+        settle();
+        run.check(count() == 1, QStringLiteral("check: one Undo does not take %1 back").arg(QLatin1String(name)));
+    }
+}
+
+// A body copied out of one part of an assembly and pasted into another, both edited in the assembly: it comes where the
+// assembly has it, with its history or as a result, one Undo each.
+void assembly_copy_tests(QMainWindow *window, Run &run) {
+    auto *shell = qobject_cast<NgShell *>(window);
+    auto *mdi = window->findChild<QMdiArea *>();
+    QAction *save = action_of(window, QStringLiteral("file.save"));
+    QAction *undo = action_of(window, QStringLiteral("edit.undo"));
+    QTemporaryDir folder;
+    if (shell == nullptr || mdi == nullptr || save == nullptr || undo == nullptr || !folder.isValid()) {
+        run.check(false, QStringLiteral("assembly copy: the commands are missing"));
+        return;
+    }
+    const QString alpha = folder.filePath(QStringLiteral("Alpha.mlpart"));
+    const QString beta = folder.filePath(QStringLiteral("Beta.mlpart"));
+    const QString whole = folder.filePath(QStringLiteral("Both.mlasm"));
+    const auto command = [](NgDocument &document, const QJsonObject &what) {
+        return QJsonDocument::fromJson(QByteArray::fromStdString(document.command(QJsonDocument(what).toJson(QJsonDocument::Compact).toStdString()))).object();
+    };
+    const auto block = [&](const QString &file, double side) {
+        const std::unique_ptr<NgDocument> document = NgDocument::new_part();
+        const QString sketch = command(*document, {{"cmd", "sketch.create"}, {"plane", "xy"}}).value(QStringLiteral("uid")).toString();
+        command(*document, {{"cmd", "sketch.rectangle"}, {"sketch", sketch}, {"mode", "two_point"}, {"a", QJsonArray{0, 0}}, {"b", QJsonArray{side, side}}});
+        const QString region = QJsonDocument::fromJson(QByteArray::fromStdString(document->query(
+                                   QStringLiteral(R"({"query":"sketch","uid":"%1"})").arg(sketch).toStdString())))
+                                   .object().value(QStringLiteral("regions")).toArray().at(0).toObject().value(QStringLiteral("key")).toString();
+        const QJsonObject def{{"type", "extrude"},
+                              {"profiles", QJsonArray{QJsonObject{{"sketch", sketch}, {"region", region}}}},
+                              {"extent", QJsonObject{{"type", "distance"}, {"distance", 10}}},
+                              {"operation", "new_body"}};
+        const QString uid = command(*document, {{"cmd", "add_feature"}, {"def", def}}).value(QStringLiteral("uid")).toString();
+        document->save_as(file.toStdString());
+        return uid + QStringLiteral(".b0");
+    };
+    const QString body = block(alpha, 20);
+    block(beta, 30);
+    {
+        const std::unique_ptr<NgDocument> product = NgDocument::new_product();
+        command(*product, {{"cmd", "insert_component"}, {"path", alpha}, {"link", true}, {"name", "Alpha"}});
+        command(*product, {{"cmd", "insert_component"}, {"path", beta}, {"link", true}, {"name", "Beta"},
+                           {"transform", QJsonObject{{"translation", QJsonArray{50, 50, -30}}}}});
+        product->save_as(whole.toStdString());
+    }
+    run.check(shell->openPath(whole), QStringLiteral("assembly copy: the assembly does not open"));
+    settle();
+    QMdiSubWindow *assembly = mdi->activeSubWindow();
+    auto *tree = assembly != nullptr ? assembly->findChild<NgTreeOverlay *>() : nullptr;
+    auto *model = tree != nullptr ? tree->findChild<QStandardItemModel *>() : nullptr;
+    if (model == nullptr) {
+        run.check(false, QStringLiteral("assembly copy: no tree"));
+        return;
+    }
+    const auto row = [model](int role, const QString &value, Qt::MatchFlags how) {
+        const QModelIndexList rows = model->match(model->index(0, 0), role, value, 1, how | Qt::MatchRecursive);
+        return rows.isEmpty() ? QModelIndex() : rows.first();
+    };
+    const auto edit = [&](const char *part) {
+        const QModelIndex found = row(Qt::DisplayRole, QLatin1String(part), Qt::MatchContains);
+        run.check(found.isValid(), QStringLiteral("assembly copy: no row of %1").arg(QLatin1String(part)));
+        if (found.isValid()) {
+            emit tree->activated(found);   // the double-click: the part is edited in the assembly
+            settle();
+        }
+    };
+    const auto click = [&](const QString &uid) {
+        const QModelIndex found = uid.isEmpty() ? QModelIndex() : row(Qt::UserRole + 1, uid, Qt::MatchExactly);
+        tree->select_by_data(Qt::UserRole + 1, uid);
+        emit tree->selection_changed(found);
+        settle();
+    };
+    const auto entry = [window](const char *text) -> QAction * {
+        for (QAction *action : window->findChildren<QAction *>()) {
+            if (action->text() == QLatin1String(text)) {
+                return action;
+            }
+        }
+        return nullptr;
+    };
+    // Beta as its file has it: how many bodies, and where the copied 20 x 20 x 10 block lies.
+    const auto check = [&](const char *what, bool pasted) {
+        save->trigger();
+        settle();
+        const std::unique_ptr<NgDocument> document = NgDocument::open(beta.toStdString());
+        const QJsonArray rows = QJsonDocument::fromJson(QByteArray::fromStdString(document->query(R"({"query":"properties"})")))
+                                    .object().value(QStringLiteral("bodies")).toArray();
+        QString seen;
+        bool placed = false;
+        for (const QJsonValue &one : rows) {
+            const double volume = one.toObject().value(QStringLiteral("volume")).toDouble();
+            const QJsonArray c = one.toObject().value(QStringLiteral("center_of_mass")).toArray();
+            seen += QStringLiteral(" %1 at %2,%3,%4").arg(volume, 0, 'f', 0).arg(c.at(0).toDouble()).arg(c.at(1).toDouble()).arg(c.at(2).toDouble());
+            placed = placed || (std::abs(volume - 4000.0) < 0.5 && std::abs(c.at(0).toDouble() + 40.0) < 1e-6
+                                && std::abs(c.at(1).toDouble() + 40.0) < 1e-6 && std::abs(c.at(2).toDouble() - 35.0) < 1e-6);
+        }
+        run.check(rows.size() == (pasted ? 2 : 1) && placed == pasted, QStringLiteral("assembly copy: %1:%2").arg(QLatin1String(what), seen));
+    };
+    QAction *copy = entry("&Copy");
+    QAction *paste = entry("&Paste");
+    QAction *special = entry("Paste &Special...");
+    if (copy == nullptr || paste == nullptr || special == nullptr) {
+        run.check(false, QStringLiteral("assembly copy: no Copy or Paste"));
+        return;
+    }
+    edit("Alpha");
+    click(body);
+    copy->trigger();
+    settle();
+    edit("Beta");
+    click(QString());
+    paste->trigger();
+    settle();
+    check("Paste into the other part", true);
+    undo->trigger();
+    settle();
+    check("one Undo of it", false);
+    QTimer::singleShot(200, window, [] {
+        for (QWidget *top : QApplication::topLevelWidgets()) {
+            if (auto *dialog = qobject_cast<QDialog *>(top); dialog != nullptr && dialog->objectName() == QLatin1String("paste_special")) {
+                dialog->accept();   // as it opens: As Result
+            }
+        }
+    });
+    special->trigger();
+    settle();
+    check("Paste Special as a result into the other part", true);
+    undo->trigger();
+    settle();
+    check("one Undo of that", false);
+    // With Link: the copy follows its source.
+    QTimer::singleShot(200, window, [] {
+        for (QWidget *top : QApplication::topLevelWidgets()) {
+            if (auto *dialog = qobject_cast<QDialog *>(top); dialog != nullptr && dialog->objectName() == QLatin1String("paste_special")) {
+                if (auto *list = dialog->findChild<QListWidget *>()) {
+                    list->setCurrentRow(1);   // As Result With Link
+                }
+                dialog->accept();
+            }
+        }
+    });
+    special->trigger();
+    settle();
+    check("Paste Special with link into the other part", true);
+    QTimer::singleShot(200, window, [] {
+        for (QWidget *top : QApplication::topLevelWidgets()) {
+            if (auto *box = qobject_cast<QMessageBox *>(top); box != nullptr && box->isVisible()) {
+                if (QAbstractButton *discard = box->button(QMessageBox::Discard)) {
+                    discard->click();   // "has changed. Save it?"
+                } else if (QAbstractButton *no = box->button(QMessageBox::No)) {
+                    no->click();
+                }
+            }
+        }
+    });
+    assembly->close();
+    settle();
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);   // the window really goes before its file is opened again
+    settle();
+    // The source made half as tall again while the assembly is closed; Update of the assembly brings the copy to it.
+    {
+        const std::unique_ptr<NgDocument> source = NgDocument::open(alpha.toStdString());
+        const QString uid = body.section(QLatin1Char('.'), 0, 0);
+        QJsonObject def = QJsonDocument::fromJson(QByteArray::fromStdString(source->query(QStringLiteral(R"({"query":"feature","uid":"%1"})").arg(uid).toStdString())))
+                              .object().value(QStringLiteral("def")).toObject();
+        def.insert(QStringLiteral("extent"), QJsonObject{{"type", "distance"}, {"distance", 15}});
+        command(*source, {{"cmd", "edit_feature"}, {"uid", uid}, {"def", def}});
+        source->save_as(alpha.toStdString());
+    }
+    QAction *update = entry("&Update");
+    QAction *links = entry("Lin&ks...");
+    run.check(update != nullptr && update->isEnabled() && links != nullptr && links->isEnabled(), QStringLiteral("assembly copy: Update or Links is greyed"));
+    run.check(shell->openPath(whole), QStringLiteral("assembly copy: the assembly does not open again"));
+    settle();
+    QMdiSubWindow *again = mdi->activeSubWindow();
+    if (update != nullptr) {
+        update->trigger();
+        settle();
+    }
+    {
+        const std::unique_ptr<NgDocument> document = NgDocument::open(beta.toStdString());
+        const QJsonArray rows = QJsonDocument::fromJson(QByteArray::fromStdString(document->query(R"({"query":"properties"})")))
+                                    .object().value(QStringLiteral("bodies")).toArray();
+        QString seen;
+        bool followed = false;
+        for (const QJsonValue &one : rows) {
+            const double volume = one.toObject().value(QStringLiteral("volume")).toDouble();
+            const QJsonArray c = one.toObject().value(QStringLiteral("center_of_mass")).toArray();
+            seen += QStringLiteral(" %1 at %2,%3,%4").arg(volume, 0, 'f', 0).arg(c.at(0).toDouble()).arg(c.at(1).toDouble()).arg(c.at(2).toDouble());
+            followed = followed || (std::abs(volume - 6000.0) < 0.5 && std::abs(c.at(0).toDouble() + 40.0) < 1e-6
+                                    && std::abs(c.at(1).toDouble() + 40.0) < 1e-6 && std::abs(c.at(2).toDouble() - 37.5) < 1e-6);
+        }
+        run.check(rows.size() == 2 && followed, QStringLiteral("assembly copy: Update after the source changed:%1").arg(seen));
+    }
+    if (again != nullptr) {
+        QTimer::singleShot(200, window, [] {
+            for (QWidget *top : QApplication::topLevelWidgets()) {
+                if (auto *box = qobject_cast<QMessageBox *>(top); box != nullptr && box->isVisible()) {
+                    if (QAbstractButton *discard = box->button(QMessageBox::Discard)) {
+                        discard->click();
+                    }
+                }
+            }
+        });
+        again->close();
+        settle();
+    }
+}
+
 void view_sketch_tests(Run &run) {
     const auto made = NgDocument::new_part();
     NgDocument &document = *made;
@@ -2837,6 +3614,10 @@ bool ng_window_tests(QMainWindow *window, QStringList *problems) {
     dress_tests(window, run);
     pattern_tests(window, run);
     draft_shell_tests(window, run);
+    boolean_tests(window, run);
+    split_tests(window, run);
+    assembly_copy_tests(window, run);
+    check_tests(window, run);
     found << QStringLiteral("window tests: %1 checks, %2 failed").arg(run.checks).arg(found.size());
     const bool ok = found.size() == 1;
     if (problems != nullptr) {

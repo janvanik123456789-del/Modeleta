@@ -6,10 +6,12 @@
 
 #include <QCoreApplication>
 #include <QHash>
+#include <QMap>
 #include <QRegularExpression>
 #include <QSet>
 
 #include <algorithm>
+#include <functional>
 
 namespace cadcat {
 
@@ -62,6 +64,7 @@ QString classic_kind(const QString &type, const QString &operation) {
         {"offset_face", "Thickness"},
         {"replace_face", "Replace Face"},
         {"delete_face", "Remove Face"},
+        {"move_face", "Move Face"},
         {"split_body", "Split"},
         {"mirror", "Mirror"},
         {"rectangular_pattern", "RectPattern"}, {"thicken", "ThickSurface"}, {"close_surface", "CloseSurface"},
@@ -181,7 +184,7 @@ QString icon_key(const QString &type, const QString &operation) {
     }
     static const QHash<QString, QString> keys = {
         {"sketch", "sketch"}, {"hole", "hole"}, {"thread", "hole"}, {"fillet", "fillet"},
-        {"chamfer", "chamfer"}, {"shell", "shell"}, {"offset_face", "shell"}, {"draft", "draft"},
+        {"chamfer", "chamfer"}, {"shell", "shell"}, {"offset_face", "thickness"}, {"move_face", "move_face"}, {"delete_face", "remove_face"}, {"draft", "draft"},
         {"mirror", "mirror"}, {"rectangular_pattern", "pattern"}, {"circular_pattern", "pattern"},
         {"pattern_at_points", "pattern"}, {"path_pattern", "pattern"}, {"rib", "rib"}, {"web", "rib"}, {"loft", "loft"},
         {"coordinate_system", "axis_system"}, {"construction_plane", "plane"},
@@ -768,6 +771,7 @@ NgTreeNode build_part_tree(const QString &title, const NgTreeAnswers &answers) {
     // the others over as bodies of their own: classic CAD lists each solid as a body beside the first.
     QHash<QString, QVector<QPair<QString, QString>>> more_bodies;   // birth feature uid -> (body uid, name)
     QHash<QString, QVector<QJsonObject>> meshes;   // birth feature uid -> its mesh bodies: shown in "Meshes"
+    QHash<QString, QMap<int, QPair<QString, QString>>> born_bodies;   // birth feature uid -> its bodies in order: (uid, name)
     for (const QJsonValue &value : answers.bodies) {
         const QJsonObject body = value.toObject();
         const QString body_uid = text(body, "uid");
@@ -776,10 +780,26 @@ NgTreeNode build_part_tree(const QString &title, const NgTreeAnswers &answers) {
             meshes[birth].append(body);
             continue;
         }
-        if (!body_names.contains(birth)) {
-            body_names.insert(birth, text(body, "name"));
-        } else {
-            more_bodies[birth].append({body_uid, text(body, "name")});
+        born_bodies[birth].insert(body_uid.section(QLatin1Char('.'), 1).mid(1).toInt(), {body_uid, text(body, "name")});
+    }
+    // A body a Boolean used up is no longer among the kernel's bodies; it keeps its row, to stand under that operation.
+    for (const QJsonObject &def : std::as_const(answers.combines)) {
+        for (const QJsonValue &tool : def.value(QStringLiteral("tools")).toArray()) {
+            const QString body_uid = tool.toString();
+            auto &of_birth = born_bodies[body_uid.section(QLatin1Char('.'), 0, 0)];
+            const int number = body_uid.section(QLatin1Char('.'), 1).mid(1).toInt();
+            if (!body_uid.isEmpty() && !of_birth.contains(number)) {
+                of_birth.insert(number, {body_uid, QString()});
+            }
+        }
+    }
+    for (auto it = born_bodies.cbegin(); it != born_bodies.cend(); ++it) {
+        for (const auto &body : std::as_const(it.value())) {
+            if (!body_names.contains(it.key())) {
+                body_names.insert(it.key(), body.second);
+            } else {
+                more_bodies[it.key()].append(body);
+            }
         }
     }
     struct Pending { int body; int child; QVector<int> tools; };
@@ -801,6 +821,7 @@ NgTreeNode build_part_tree(const QString &title, const NgTreeAnswers &answers) {
     mesh_set.label = QCoreApplication::translate("cadcat", "Meshes");
     mesh_set.uid = QStringLiteral("meshset");
     QHash<QString, int> body_of_feature;   // birth feature uid -> its body
+    QHash<QString, int> row_of_body;       // kernel body uid -> its row (a feature may bring several bodies)
     QVector<Pending> pending;
     bool any_birth = false;
     int active = 0;
@@ -911,11 +932,12 @@ NgTreeNode build_part_tree(const QString &title, const NgTreeAnswers &answers) {
                 active = bodies.size() - 1;
             }
             body_of_feature.insert(uid, active);
+            row_of_body.insert(uid + QStringLiteral(".b0"), active);
             for (const auto &more : more_bodies.value(uid)) {
                 NgTreeNode extra;
                 extra.kind = NgNodeKind::Body;
                 extra.icon = QStringLiteral("body");
-                extra.label = more.second;
+                extra.label = more.second.isEmpty() ? QStringLiteral("Body.%1").arg(bodies.size() + 1) : more.second;
                 extra.uid = more.first;
                 // The solid is the same imported feature's: the body shows it too, as a row without actions
                 // (the feature itself stands under the first body).
@@ -924,18 +946,21 @@ NgTreeNode build_part_tree(const QString &title, const NgTreeAnswers &answers) {
                 shown.current = false;
                 shown.children.clear();
                 extra.children.append(shown);
+                row_of_body.insert(more.first, int(bodies.size()));
                 bodies.append(extra);   // `active` stays on the body the feature was born in
             }
         }
         if (type == QLatin1String("combine")) {
             const QJsonObject def = answers.combines.value(uid);
-            const int target = body_of_feature.value(
-                def.value(QStringLiteral("target")).toString().section(QLatin1Char('.'), 0, 0), active);
+            const auto row_of = [&](const QString &body_uid, int otherwise) {
+                return row_of_body.value(body_uid, body_of_feature.value(body_uid.section(QLatin1Char('.'), 0, 0), otherwise));
+            };
+            const int target = row_of(def.value(QStringLiteral("target")).toString(), active);
             QVector<int> tools;
             for (const QJsonValue &tool : def.value(QStringLiteral("tools")).toArray()) {
-                const auto at = body_of_feature.constFind(tool.toString().section(QLatin1Char('.'), 0, 0));
-                if (at != body_of_feature.constEnd() && *at != target && *at != 0) {
-                    tools.append(*at);
+                const int at = row_of(tool.toString(), -1);
+                if (at > 0 && at != target) {
+                    tools.append(at);
                 }
             }
             bodies[target].children.append(feature_nodes.at(i));
@@ -968,19 +993,28 @@ NgTreeNode build_part_tree(const QString &title, const NgTreeAnswers &answers) {
             }
         }
     }
-    // A tool body moves under the Boolean feature that consumed it. Tools are born after their
-    // target, so working from the last body down finishes a tool before it is moved.
+    // A tool body moves under the Boolean feature that consumed it. A tool gets its own tools first, whatever the order
+    // the bodies were born in.
     QVector<bool> consumed(bodies.size(), false);
-    for (int b = bodies.size() - 1; b >= 0; --b) {
+    QVector<bool> filled(bodies.size(), false);
+    const std::function<void(int)> fill = [&](int b) {
+        if (filled.at(b)) {
+            return;
+        }
+        filled[b] = true;
         for (const Pending &p : pending) {
             if (p.body != b) {
                 continue;
             }
             for (const int tool : p.tools) {
+                fill(tool);
                 bodies[b].children[p.child].children.append(bodies.at(tool));
                 consumed[tool] = true;
             }
         }
+    };
+    for (int b = 0; b < bodies.size(); ++b) {
+        fill(b);
     }
     for (int b = 0; b < bodies.size(); ++b) {
         if (!consumed.at(b)) {

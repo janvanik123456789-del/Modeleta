@@ -226,6 +226,8 @@ public:
     // What an open command's form holds, told by the definition it sends to the kernel: its faces, edges, vertices and wireframe
     // stay lit until the form closes (drop_picks).
     void set_held(const QJsonValue &definition);
+    // A finding of Check Geometry lit as held: its faces and edges by name, else the free edges within its box.
+    void hold_finding(const QJsonObject &finding);
     // The faces a feature made (the kernel names them F<uid>:...) lit as held; false (nothing changed) when it made none.
     bool hold_feature_faces(const QString &uid);
     // The centre of the faces a feature made (weighted by their areas), in the kernel's place; false when it made none.
@@ -464,6 +466,7 @@ public:
         QString body;   // the kernel's body uid
         QString name;   // the persistent name
         std::array<double, 3> at{};   // a point's place (it belongs to no body)
+        bool blue = false;   // drawn blue: a face that stays (Remove Face's "heal into")
     };
     void set_places(const std::vector<Place> &places);
     // The tangent chain an edge belongs to (the edges that run on from it smoothly, as a fillet takes them): its two ends with the kernel's names

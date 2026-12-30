@@ -92,6 +92,7 @@ qt_add_executable(cadcat WIN32
   NgShellBlend.cpp
   NgShellBoundary.cpp
   NgShellHeal.cpp
+  NgShellCheck.cpp
   NgShellExtract.cpp
   NgShellExtrapolate.cpp
   NgShellLoft.cpp

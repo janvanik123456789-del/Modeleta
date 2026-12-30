@@ -246,6 +246,7 @@ QString ng_icon_counterpart(const QString &source, const QString &key) {
         {"thickness", "thicken"},
         {"thick_surface", "thicken"},
         {"remove_face", "face-edit"},
+        {"move_face", "move-face"},
         {"bool_add", "combine"},
         {"pattern", "rectangular-pattern"},
         {"mirror", "mirror"},

@@ -123,16 +123,13 @@ void NgShell::boolean_dialog(Doc &doc_ref, const QString &edit_uid, const QStrin
     auto *dialog = new QDialog(this);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     dialog->setWindowTitle(title);
-    dialog->setStyleSheet(QStringLiteral("QLabel, QLineEdit, QPushButton { font-size: 8pt; }"
-                                         "QLineEdit { min-height: 17px; max-height: 17px; }"
-                                         "QLineEdit[active=\"true\"] { background: #cfe3ff; border: 1px solid #3b78d8; }"
-                                         "QPushButton { padding: 2px 8px; min-width: 40px; }"));
-    dialog->setMinimumWidth(240);
+    dialog->setObjectName(QStringLiteral("boolean_panel"));
+    dialog->setProperty("previews_in_document", true);
+    dialog->setStyleSheet(QStringLiteral("QLineEdit[active=\"true\"] { background: #cfe3ff; border: 1px solid #3b78d8; }"));
     auto *layout = new QVBoxLayout(dialog);
-    layout->setContentsMargins(8, 8, 8, 8);
-    layout->setSpacing(4);
+    layout->addWidget(new QLabel(QStringLiteral("<b>%1</b>").arg(title), dialog));
     auto *form = new QFormLayout;
-    form->setVerticalSpacing(3);
+    form->setRowWrapPolicy(QFormLayout::WrapLongRows);
     layout->addLayout(form);
     auto *target_edit = new QLineEdit(dialog);
     target_edit->setReadOnly(true);
@@ -148,13 +145,16 @@ void NgShell::boolean_dialog(Doc &doc_ref, const QString &edit_uid, const QStrin
     layout->addWidget(status);
     auto *buttons = new QHBoxLayout;
     auto *ok = new QPushButton(QCoreApplication::translate("cadcat", "OK"), dialog);
+    ok->setObjectName(QStringLiteral("form_ok"));
     ok->setDefault(true);
     auto *cancel = new QPushButton(QCoreApplication::translate("cadcat", "Cancel"), dialog);
     auto *preview = new QPushButton(QCoreApplication::translate("cadcat", "Preview"), dialog);
+    preview->setObjectName(QStringLiteral("boolean_preview"));
+    layout->addStretch();
+    buttons->addWidget(preview);
     buttons->addStretch();
     buttons->addWidget(ok);
     buttons->addWidget(cancel);
-    buttons->addWidget(preview);
     layout->addLayout(buttons);
 
     const auto show_bodies = [state, target_edit, tool_edit, name_of] {
@@ -273,10 +273,13 @@ void NgShell::boolean_dialog(Doc &doc_ref, const QString &edit_uid, const QStrin
         dialog->accept();
     });
     connect(cancel, &QPushButton::clicked, dialog, &QDialog::reject);
-    connect(dialog, &QDialog::finished, this, [viewer, state, alive, take_back] {
+    connect(dialog, &QDialog::finished, this, [dialog, doc, viewer, state, alive, take_back] {
         if (!alive()) {
             return;
         }
+        // A closed panel hears no more clicks: a pick would take its committed step back as if it were the preview.
+        QObject::disconnect(viewer, nullptr, dialog, nullptr);
+        QObject::disconnect(doc->tree, nullptr, dialog, nullptr);
         viewer->drop_picks();
         if (!state->committed) {
             take_back();   // Cancel or the window's close: what Preview made goes
@@ -295,7 +298,7 @@ void NgShell::boolean_dialog(Doc &doc_ref, const QString &edit_uid, const QStrin
             take_body(doc->sel_uid);
         }
     }
-    dialog->show();
+    dock_form(dialog);
     hint_->setText(title + QCoreApplication::translate("cadcat", ": click the body to take part (the target is the work object)"));
 }
 

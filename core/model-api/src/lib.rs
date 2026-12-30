@@ -39,6 +39,7 @@ mod policy;
 // (mitcad#265).
 pub mod classes;
 // Tangent chains of edges and faces, for the hover (mitcad#290).
+mod hole_faces;
 mod tangent_chains;
 // The BUILD tab: profile assemblies (mitcad#375).
 mod build;
@@ -614,6 +615,7 @@ pub mod prelude {
     pub(crate) use super::seats::SeatsOps;
     pub use super::sketch::SketchApi;
     pub(crate) use super::sketch::SketchOps;
+    pub(crate) use super::hole_faces::HoleFacesOps;
     pub(crate) use super::tangent_chains::TangentChainsOps;
     pub(crate) use super::threads::ThreadsOps;
     pub(crate) use super::two_sides::TwoSidesOps;
@@ -1896,6 +1898,7 @@ named_enum! {
         },
         // Tangent chains of edges and faces (mitcad#290, `tangent_chains.rs`).
         "tangent_chains" => TangentChains(tangent_chains::TangentChainsQuery),
+        "hole_faces" => HoleFaces(hole_faces::HoleFacesQuery),
         // A thread's default end chamfer (mitcad#304, `threads.rs`).
         "thread_chamfer" => ThreadChamfer(threads::ThreadChamferQuery),
         // The BUILD tab (mitcad#375, `build.rs`): a preview of build_place's,
@@ -3387,6 +3390,7 @@ impl<K: Kernel> DocumentApi<K> for Document<K> {
             } => self.plane_geometry_json(sketch, out_of_plane, section)?,
             // Tangent chains of edges and faces (mitcad#290).
             Query::TangentChains(query) => self.tangent_chains_json(&query)?,
+            Query::HoleFaces(query) => self.hole_faces_json(&query)?,
             // A thread's default end chamfer (mitcad#304).
             Query::ThreadChamfer(query) => threads::thread_chamfer_json(&query)?,
             // The BUILD tab (mitcad#375).

@@ -1053,6 +1053,18 @@ pub trait Kernel: Send {
         Err(KernelError::Unsupported("tangent chains"))
     }
 
+    /// The faces of the hole the face `seed` is a wall, step or bottom of,
+    /// never one of `stop`, and the faces round them (each by its first
+    /// name). A seed that is no part of a hole stands alone.
+    fn hole_faces(
+        &self,
+        _shape: &Self::Shape,
+        _seed: &str,
+        _stop: &[String],
+    ) -> Result<(Vec<String>, Vec<String>), KernelError> {
+        Err(KernelError::Unsupported("hole faces"))
+    }
+
     // Bodies from their boundaries and from triangles (the IFC import's
     // breps and face sets, mitcad#273; the inputs in `crate::boundary`).
 

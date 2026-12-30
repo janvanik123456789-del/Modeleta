@@ -57,6 +57,9 @@
 #include <BinTools.hxx>
 #include <BRepTools_History.hxx>
 #include <BRep_Builder.hxx>
+#include <ShapeFix_Solid.hxx>
+#include <BRepBuilderAPI_Sewing.hxx>
+#include <TopTools_MapOfShape.hxx>
 #include <BRep_Tool.hxx>
 #include <GProp_GProps.hxx>
 #include <GeomAPI_ProjectPointOnCurve.hxx>
@@ -4811,14 +4814,6 @@ ShapePtr draft_faces(const Shape& body, const std::vector<int>& faces, const std
       throw std::invalid_argument(face_error(name, "draft failed on a face" + why, "draft failed on face " + name + why));
     }
   }
-  // A face tilted through another one of the body (a thin wall of a shell),
-  // unless the body came crossing itself already.
-  if (!faces.empty() && faces_cross(maker.Shape()) && !faces_cross(body.occt())) {
-    const std::string name = detail::primary_name(body, faces.front());
-    const std::string why = "; at this angle the face passes through another face of the body, as through a wall "
-                            "thinner than the draft needs";
-    throw std::invalid_argument(face_error(name, "draft failed on a face" + why, "draft failed on face " + name + why));
-  }
   // The modifier rebuilds every face it touches; ModifiedShape gives the image.
   detail::FaceNamer namer(maker.Shape());
   // Images that are no face of the result, with their names.
@@ -5269,7 +5264,8 @@ void refuse_free_form_neighbour(const Shape& body, const std::vector<int>& tilte
 
 } // namespace
 
-ShapePtr draft(const std::string& feature, const Shape& body, const DraftSpec& spec) {
+// The draft as asked, its result not yet checked for faces crossing.
+static ShapePtr draft_made(const std::string& feature, const Shape& body, const DraftSpec& spec) {
   for (const std::optional<double> angle : {std::optional<double>(spec.angle), spec.angle2}) {
     if (angle && !(std::abs(*angle) < kHalfPi && *angle != 0.0)) {
       throw std::invalid_argument("the draft angle must be between -90 and 90 degrees and not zero");
@@ -5605,6 +5601,43 @@ ShapePtr draft(const std::string& feature, const Shape& body, const DraftSpec& s
         }
         throw;
       }
+    }
+    return result;
+  });
+}
+
+ShapePtr draft(const std::string& feature, const Shape& body, const DraftSpec& spec) {
+  // The refusal of a face tilted through another one of the body (a thin wall
+  // of a shell), in words.
+  const auto through_wall = [&]() {
+    const std::string why = "; at this angle a face passes through another face of the body, as through a wall "
+                            "thinner than the draft needs";
+    const std::vector<int> faces = faces_in(body, spec.faces);
+    if (faces.empty()) {
+      return std::invalid_argument("draft failed" + why);
+    }
+    const std::string name = detail::primary_name(body, faces.front());
+    return std::invalid_argument(face_error(name, "draft failed on a face" + why, "draft failed on face " + name + why));
+  };
+  // A draft along a parting line is left as it is made: its surfaces may be
+  // reported as crossing (Modeleta).
+  const bool asked = spec.parting_edges.empty();
+  ShapePtr result;
+  try {
+    result = draft_made(feature, body, spec);
+  } catch (const std::runtime_error& error) {
+    // The same crossing found by the shape check, which only says "invalid".
+    const std::string what = error.what();
+    if (asked && what.rfind("the draft produced ", 0) == 0 && what.find("IntersectingWires") != std::string::npos) {
+      throw through_wall();
+    }
+    throw;
+  }
+  // Only the finished draft is asked: the steps on the way to it may cross.
+  // A body that came crossing itself already is not refused.
+  return detail::run("draft", [&] {
+    if (asked && faces_cross(result->occt()) && !faces_cross(body.occt())) {
+      throw through_wall();
     }
     return result;
   });
@@ -8060,6 +8093,178 @@ ShapePtr channel_filled(const Shape& body, const std::vector<int>& chosen) {
   return nullptr;
 }
 
+// Faces whose whole boundary against the rest of the body is made of inner
+// wires of the faces beside them (a hole's walls and floor, a boss): they are
+// taken out and those wires with them, so the faces beside close over the
+// place by their own surfaces. Null when the chosen faces are not such a set
+// or the result is not a valid solid.
+ShapePtr openings_closed(const Shape& body, const std::vector<int>& chosen) {
+  const std::set<int> removed(chosen.begin(), chosen.end());
+  std::set<int> beside;
+  for (const int f : chosen) {
+    for (TopExp_Explorer e(body.face(f), TopAbs_EDGE); e.More(); e.Next()) {
+      const int edge = body.edge_index(e.Current());
+      if (edge < 0) {
+        continue;
+      }
+      for (const int other : body.edge_faces(edge)) {
+        if (other >= 0 && removed.count(other) == 0) {
+          beside.insert(other);
+        }
+      }
+    }
+  }
+  if (beside.empty()) {
+    return nullptr;
+  }
+  const occ::handle<ShapeBuild_ReShape> reshape = new ShapeBuild_ReShape;
+  for (const int f : beside) {
+    const TopoDS_Face face = TopoDS::Face(body.face(f));
+    const TopoDS_Wire outer = BRepTools::OuterWire(face);
+    for (TopExp_Explorer w(face, TopAbs_WIRE); w.More(); w.Next()) {
+      int shared = 0;
+      int own = 0;
+      for (TopExp_Explorer e(w.Current(), TopAbs_EDGE); e.More(); e.Next()) {
+        const int edge = body.edge_index(e.Current());
+        bool touches = false;
+        if (edge >= 0) {
+          for (const int other : body.edge_faces(edge)) {
+            touches = touches || removed.count(other) > 0;
+          }
+        }
+        ++(touches ? shared : own);
+      }
+      if (shared == 0) {
+        continue;
+      }
+      if (own > 0 || w.Current().IsSame(outer)) {
+        return nullptr;
+      }
+      reshape->Remove(w.Current());
+    }
+  }
+  for (const int f : chosen) {
+    reshape->Remove(body.face(f));
+  }
+  const TopoDS_Shape result = reshape->Apply(body.occt());
+  if (result.IsNull() || !BRepCheck_Analyzer(result).IsValid()) {
+    return nullptr;
+  }
+  detail::FaceNamer namer(result);
+  namer.carry(*reshape->History(), body);
+  namer.finish();
+  return namer.shape();
+}
+
+// The faces taken out with the help of a copy of the body whose split faces
+// are joined (the two halves of a hole's wall as one face): the defeaturing of
+// an imported body with such halves can put the outline of a face it does not
+// even touch on the wrong side, and the body comes out invalid; on the joined
+// copy it does not. The joining only serves the computation: the result is
+// sewn of the body's own faces where the removal changed nothing, and of the
+// removal's faces where it did. Null when that is no valid closed solid or a
+// chosen face joins with one that stays.
+ShapePtr removed_after_joining(const Shape& body, const std::vector<int>& chosen) {
+  ShapeUpgrade_UnifySameDomain join(body.occt(), true, true, false);
+  join.Build();
+  const occ::handle<BRepTools_History> history = join.History();
+  const auto image = [&](int f) -> TopoDS_Shape {
+    const auto& images = history->Modified(body.face(f));
+    return images.IsEmpty() ? body.face(f) : images.First();
+  };
+  TopTools_MapOfShape gone;
+  for (const int f : chosen) {
+    gone.Add(image(f));
+  }
+  const std::set<int> taken(chosen.begin(), chosen.end());
+  for (int f = 0; f < body.face_count(); ++f) {
+    if (taken.count(f) == 0 && gone.Contains(image(f))) {
+      return nullptr;
+    }
+  }
+  detail::FaceNamer joined_names(join.Shape());
+  joined_names.carry(*history, body);
+  joined_names.finish();
+  const ShapePtr joined = joined_names.shape();
+  BRepAlgoAPI_Defeaturing maker;
+  maker.SetShape(joined->occt());
+  for (TopTools_MapOfShape::Iterator it(gone); it.More(); it.Next()) {
+    maker.AddFaceToRemove(it.Value());
+  }
+  maker.SetRunParallel(false);
+  maker.SetToFillHistory(true);
+  detail::build(maker);
+  if (!maker.IsDone() || maker.HasErrors() || maker.HasWarning(STANDARD_TYPE(BOPAlgo_AlertUnableToRemoveTheFeature))) {
+    return nullptr;
+  }
+  detail::FaceNamer removal_names(maker.Shape());
+  removal_names.carry(maker, *joined);
+  removal_names.finish();
+  const ShapePtr removal = removal_names.shape();
+
+  const auto measure = [](const TopoDS_Shape& face) {
+    GProp_GProps props;
+    BRepGProp::SurfaceProperties(face, props);
+    return props;
+  };
+  const auto same = [&](const TopoDS_Shape& a, const TopoDS_Shape& b) {
+    const GProp_GProps p = measure(a);
+    const GProp_GProps q = measure(b);
+    return std::abs(p.Mass() - q.Mass()) <= 1e-9 * std::abs(p.Mass()) + 1e-9 &&
+           p.CentreOfMass().Distance(q.CentreOfMass()) <= 1e-6;
+  };
+  // The faces of the result, each with the names it brings.
+  std::vector<std::pair<TopoDS_Shape, NameList>> faces;
+  TopTools_MapOfShape added;
+  for (int f = 0; f < body.face_count(); ++f) {
+    if (taken.count(f) > 0) {
+      continue;
+    }
+    const TopoDS_Shape whole = image(f);
+    const auto& changed = maker.Modified(whole);
+    if (changed.IsEmpty() ? !maker.IsDeleted(whole) : changed.Size() == 1 && same(whole, changed.First())) {
+      faces.emplace_back(body.face(f), body.face_names(f));
+      continue;
+    }
+    for (const TopoDS_Shape& piece : changed) {
+      if (!added.Add(piece)) {
+        continue;
+      }
+      for (int g = 0; g < removal->face_count(); ++g) {
+        if (removal->face(g).IsSame(piece)) {
+          faces.emplace_back(piece, removal->face_names(g));
+          break;
+        }
+      }
+    }
+  }
+  BRepBuilderAPI_Sewing sewing(1e-5);
+  for (const auto& face : faces) {
+    sewing.Add(face.first);
+  }
+  sewing.Perform();
+  TopoDS_Shell shell;
+  int shells = 0;
+  for (TopExp_Explorer it(sewing.SewedShape(), TopAbs_SHELL); it.More(); it.Next()) {
+    shell = TopoDS::Shell(it.Current());
+    ++shells;
+  }
+  if (shells != 1 || sewing.NbFreeEdges() > 0) {
+    return nullptr;
+  }
+  const TopoDS_Shape solid = ShapeFix_Solid().SolidFromShell(shell);
+  if (solid.IsNull() || !BRepCheck_Analyzer(solid).IsValid()) {
+    return nullptr;
+  }
+  detail::FaceNamer namer(solid);
+  for (const auto& face : faces) {
+    namer.add(sewing.IsModified(face.first) ? sewing.Modified(face.first) : sewing.ModifiedSubShape(face.first),
+              face.second, -1);
+  }
+  namer.finish();
+  return namer.shape();
+}
+
 } // namespace
 
 ShapePtr delete_faces(const std::string& feature, const Shape& body,
@@ -8067,6 +8272,18 @@ ShapePtr delete_faces(const std::string& feature, const Shape& body,
   (void)feature;
   detail::require_surfaces(body.occt(), "delete faces");
   const std::vector<int> chosen = detail::resolve_faces(body, faces, "faces to delete");
+  // The second way, when the defeaturing fails or breaks the body: the faces
+  // beside close by their own surfaces.
+  const auto closed = [&]() -> ShapePtr {
+    ShapePtr made = openings_closed(body, chosen);
+    if (!made) {
+      made = removed_after_joining(body, chosen);
+    }
+    if (made) {
+      check_result(made, "deleting faces");
+    }
+    return made;
+  };
   return detail::run("delete faces", [&] {
     BRepAlgoAPI_Defeaturing maker;
     maker.SetShape(body.occt());
@@ -8078,6 +8295,9 @@ ShapePtr delete_faces(const std::string& feature, const Shape& body,
     detail::build(maker);
     if (!maker.IsDone() || maker.HasErrors() ||
         maker.HasWarning(STANDARD_TYPE(BOPAlgo_AlertUnableToRemoveTheFeature))) {
+      if (ShapePtr made = closed()) {
+        return made;
+      }
       // A wall of a closed channel: the channel filled (mitcad#4226).
       if (ShapePtr filled = channel_filled(body, chosen)) {
         check_result(filled, "deleting faces");
@@ -8096,6 +8316,11 @@ ShapePtr delete_faces(const std::string& feature, const Shape& body,
     namer.carry(maker, body);
     namer.finish();
     ShapePtr result = namer.shape();
+    if (!BRepCheck_Analyzer(result->occt()).IsValid()) {
+      if (ShapePtr made = closed()) {
+        return made;
+      }
+    }
     check_result(result, "deleting faces");
     return result;
   });

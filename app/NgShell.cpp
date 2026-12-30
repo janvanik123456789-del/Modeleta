@@ -528,7 +528,12 @@ void NgShell::add_edit_actions() {
     edit->addSeparator();
     edit->addAction(tr("&Update"), QKeySequence(QStringLiteral("Ctrl+U")), this, [this] {
         if (Doc *doc = active_doc()) {
-            update_all(*doc);
+            if (doc->document->is_product()) {
+                update_assembly(*doc);   // every part's linked copies, then the assembly takes its parts again
+            }
+            if (!doc->document->is_product() || !doc->measures.isEmpty()) {
+                update_all(*doc);
+            }
         }
     });
     edit->addSeparator();
@@ -685,6 +690,7 @@ void NgShell::build_part_bar() {
     }
     bar_draft_ = add("draft", tr("Draft Angle"), [this] { insert_draft(); });
     bar_shell_ = add("shell", tr("Shell"), [this] { insert_shell(); });
+    bar_move_face_ = add("move_face", tr("Move Face"), [this] { insert_move_face(); });
     bar_thickness_ = add("thickness", tr("Thickness"), [this] { insert_thickness(); });
     bar_remove_face_ = add("remove_face", tr("Remove Face"), [this] { insert_remove_face(); });
     part_bar_->addSeparator();
@@ -750,12 +756,16 @@ void NgShell::build_part_bar() {
             button->setPopupMode(QToolButton::MenuButtonPopup);
         }
         bar_boolean_ = boolean;
+        bar_split_ = add("gs_split", tr("Split"), [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { split_dialog(*doc); } });
+        bar_check_ = add("gs_check", tr("Check Geometry"), [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { check_dialog(*doc); } });
+        bar_heal_ = add("gs_heal", tr("Healing"), [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { heal_dialog(*doc); } });
+        bar_join_ = add("gs_join", tr("Join"), [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { join_dialog(*doc); } });
     }
     // What this version has not made over yet is not shown (docs/DIL-0.3.md): the commands come back one by one.
     for (QAction *action : part_bar_->actions()) {
-        action->setVisible(action == bar_sketch_ || action == bar_pad_ || action == bar_pocket_ || action == bar_shaft_ || action == bar_groove_ || action == bar_hole_
+        action->setVisible(action == bar_body_ || action == bar_boolean_ || action == bar_split_ || action == bar_check_ || action == bar_heal_ || action == bar_join_ || action == bar_sketch_ || action == bar_pad_ || action == bar_pocket_ || action == bar_shaft_ || action == bar_groove_ || action == bar_hole_
                            || action == bar_fillet_ || action == bar_chamfer_ || action == bar_mirror_ || action == bar_pattern_
-                           || action == bar_draft_ || action == bar_shell_);
+                           || action == bar_draft_ || action == bar_shell_ || action == bar_remove_face_ || action == bar_thickness_ || action == bar_move_face_);
     }
     build_common_bar();   // under the solid bar, in its column
     build_geo_bar();
@@ -819,7 +829,6 @@ void NgShell::build_common_bar() {
     add("gs_scaling", tr("Scaling"), [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { translate_dialog(*doc, QString(), TRANSFORM_SCALING); } });
     add("gs_affinity", tr("Affinity"), [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { translate_dialog(*doc, QString(), TRANSFORM_AFFINITY); } });
     common_bar_->addSeparator();
-    add("gs_split", tr("Split"), [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { split_dialog(*doc); } });
 }
 
 void NgShell::build_tools_bar() {
@@ -3887,7 +3896,10 @@ bool NgShell::limit_menu(QMenu *menu) {
                         tr("&Assembly"), tr("Insert &Part..."), tr("&Ground / Release"), tr("Rigid Grou&p"), tr("&Interference Check..."), tr("Degrees of &freedom..."), tr("&Coincidence..."), tr("Co&ntact..."), tr("&Offset..."), tr("An&gle..."), tr("&Delete\tDel"), tr("&Measure"), tr("Measure &Inertia..."), tr("Measure I&nertia..."), tr("&Axis System..."), tr("Sketch"), tr("Extrude"), tr("Extruded Cut"), tr("Revolve"), tr("Revolved Cut"), tr("Plane"), tr("Axis"), tr("Hole"),
                         tr("Edge Fillet..."), tr("Variable Radius Fillet..."), tr("Chordal Fillet..."), tr("Chamfer..."),
                         tr("Mirror..."), tr("Rectangular Pattern..."), tr("Circular Pattern..."),
-                        tr("Draft Angle..."), tr("Shell...")};
+                        tr("Draft Angle..."), tr("Shell..."),
+                        tr("&Body"), tr("Add..."), tr("Remove..."), tr("Intersect..."), tr("Split..."),
+                        tr("&Copy"), tr("&Paste"), tr("Paste &Special..."),
+                        tr("&Update"), tr("Lin&ks..."), tr("Check &Geometry..."), tr("Healing..."), tr("Join...")};
     bool any = false;
     for (QAction *action : menu->actions()) {
         if (action->isSeparator()) {
@@ -4009,8 +4021,10 @@ void NgShell::update_part_bar() {
     bar_draft_->setEnabled(!sketching && has_body);
     bar_shell_->setEnabled(!sketching && has_body);
     bar_thickness_->setEnabled(!sketching && has_body);
+    bar_move_face_->setEnabled(!sketching && has_body);
     bar_remove_face_->setEnabled(!sketching && has_body);
     bar_boolean_->setEnabled(!sketching && has_body);
+    bar_split_->setEnabled(!sketching && has_body);
 }
 
 void NgShell::apply_icon_size() {
@@ -9338,6 +9352,8 @@ void NgShell::on_tree_double_click(Doc &doc, const QModelIndex &index) {
                 boolean_dialog(doc, uid);
             } else if (feature.value(QStringLiteral("type")).toString() == QLatin1String("delete_face")) {
                 remove_face_dialog(doc, uid);
+            } else if (feature.value(QStringLiteral("type")).toString() == QLatin1String("move_face")) {
+                move_face_dialog(doc, uid);
             } else if (feature.value(QStringLiteral("type")).toString() == QLatin1String("offset_face")) {
                 thickness_dialog(doc, uid);
             } else if (feature.value(QStringLiteral("type")).toString() == QLatin1String("shell")) {
@@ -9757,11 +9773,14 @@ void NgShell::set_workbench_menu(const QString &id) {
             dress_up->addAction(tr("Chamfer..."), this, [this] { insert_chamfer(); });
             dress_up->addAction(tr("Draft Angle..."), this, [this] { insert_draft(); });
             dress_up->addAction(tr("Shell..."), this, [this] { insert_shell(); });
+            dress_up->addAction(tr("Move Face..."), this, [this] { insert_move_face(); });
             dress_up->addAction(tr("Thickness..."), this, [this] { insert_thickness(); });
             dress_up->addAction(tr("Remove Face..."), this, [this] { insert_remove_face(); });
         }
         QMenu *surface_based = insert_menu_->addMenu(tr("Surface-Ba&sed Features"));
         surface_based->addAction(tr("Split..."), this, [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { split_dialog(*doc); } });
+        surface_based->addAction(tr("Healing..."), this, [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { heal_dialog(*doc); } });
+        surface_based->addAction(tr("Join..."), this, [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { join_dialog(*doc); } });
         surface_based->addAction(tr("Close Surface..."), this, [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { close_surface_dialog(*doc, QString()); } });
         surface_based->addAction(tr("Thick Surface..."), this, [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { thick_dialog(*doc, QString()); } });
         QMenu *transforms = insert_menu_->addMenu(tr("T&ransformation Features"));
@@ -9850,6 +9869,7 @@ void NgShell::set_workbench_menu(const QString &id) {
         analyze_menu_->addAction(tr("Measure &Item..."), this, [this] { open_measure_between(true); });
         analyze_menu_->addAction(tr("Measure &Between..."), this, [this] { open_measure_between(false); });
         analyze_menu_->addAction(tr("Measure &Inertia..."), this, [this] { open_inertia_analysis(); });
+        analyze_menu_->addAction(tr("Check &Geometry..."), this, [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { check_dialog(*doc); } });
         analyze_menu_->addSeparator();
         grey_all(analyze_menu_, {QT_TR_NOOP("&Sectioning..."), QT_TR_NOOP("&Distance"), QT_TR_NOOP("&Draft Analysis..."), QT_TR_NOOP("&Curvature Analysis...")});
     }
@@ -12363,28 +12383,18 @@ namespace {
 
 enum class PasteKind { None, History, Result, Link };
 
-// The classic Paste Special window: the way a copied body comes in. "As Result With Link" waits for its own step.
+// The classic Paste Special window: the way a copied body comes in.
 PasteKind ask_paste_special(QWidget *parent) {
     QDialog dialog(parent);
+    dialog.setObjectName(QStringLiteral("paste_special"));
     dialog.setWindowTitle(QCoreApplication::translate("cadcat", "Paste Special"));
     auto *layout = new QVBoxLayout(&dialog);
-    auto *row = new QHBoxLayout;
-    auto *radios = new QVBoxLayout;
-    auto *plain = new QRadioButton(QCoreApplication::translate("cadcat", "Paste"));
-    plain->setChecked(true);
-    auto *linked = new QRadioButton(QCoreApplication::translate("cadcat", "Paste with link"));
-    linked->setEnabled(false);
-    radios->addWidget(plain);
-    radios->addWidget(linked);
-    radios->addStretch();
     auto *list = new QListWidget;
     list->addItem(QCoreApplication::translate("cadcat", "As specified in Part document"));
     list->addItem(QCoreApplication::translate("cadcat", "As Result With Link"));
     list->addItem(QCoreApplication::translate("cadcat", "As Result"));
     list->setCurrentRow(2);
-    row->addLayout(radios);
-    row->addWidget(list, 1);
-    layout->addLayout(row);
+    layout->addWidget(list);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     layout->addWidget(buttons);
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
@@ -12506,9 +12516,10 @@ bool NgShell::synchronize_link(Doc &doc, int at) {
         return false;
     }
     if (body && !link.component.isEmpty() && doc.context != nullptr) {
-        // A solid that came out of the assembly lies where the assembly has it, also after it was brought up to date.
-        place_bodies(*doc.document, QStringList{result.body_uid},
-                     placement_between_files(doc, link.path, NgPartRef{link.component.toStdString(), "", to_std(body_names_of(*source))}));
+        // A solid that came out of the assembly lies where the assembly has it, also after it was brought up to date: the
+        // step that placed it is set anew, or made when the copy stood at its own origin so far.
+        move_to_placement(*doc.document, result.body_uid,
+                          placement_between_files(doc, link.path, NgPartRef{link.component.toStdString(), "", to_std(body_names_of(*source))}));
     }
     doc.ext_links[at].stamp = reference_stamp(*source, link.ref, link.kind);
     doc.ext_links[at].uid = result.features.first();   // a solid comes in again under a feature of its own

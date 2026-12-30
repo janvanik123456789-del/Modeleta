@@ -1635,6 +1635,64 @@ void NgViewer::set_held(const QJsonValue &definition) {
     show_held(shapes, wire);
 }
 
+void NgViewer::hold_finding(const QJsonObject &finding) {
+    if (!initialized_) {
+        return;
+    }
+    const auto corner = [&finding](const QString &key) {
+        const QJsonArray a = finding.value(key).toArray();
+        return gp_Pnt(a.at(0).toDouble(), a.at(1).toDouble(), a.at(2).toDouble());
+    };
+    Bnd_Box box;
+    box.Add(corner(QStringLiteral("min")));
+    box.Add(corner(QStringLiteral("max")));
+    box.Enlarge(0.01);
+    const QString uid = finding.value(QStringLiteral("body")).toString();
+    const QString other = finding.value(QStringLiteral("other")).toObject().value(QStringLiteral("body")).toString();
+    std::vector<TopoDS_Shape> shapes;
+    for (const NgBody &body : shown_) {
+        const QString mine = QString::fromStdString(body.uid);
+        if (mine != uid && mine != other) {
+            continue;
+        }
+        const mitcad::geometry::Shape &shape = *body.shape;
+        std::vector<TopoDS_Shape> found;
+        for (const QJsonValue &name : finding.value(QStringLiteral("faces")).toArray()) {
+            for (const int i : shape.find_faces(name.toString().toStdString())) {
+                found.push_back(shape.face(i));
+            }
+        }
+        for (const QJsonValue &name : finding.value(QStringLiteral("edges")).toArray()) {
+            for (const int i : shape.find_edges(name.toString().toStdString())) {
+                found.push_back(shape.edge(i));
+            }
+        }
+        if (found.empty()) {
+            // free edges have no names: those that lie in the finding's box
+            TopTools_IndexedDataMapOfShapeListOfShape faces_of;
+            TopExp::MapShapesAndAncestors(shape.occt(), TopAbs_EDGE, TopAbs_FACE, faces_of);
+            for (int i = 1; i <= faces_of.Extent(); ++i) {
+                const TopoDS_Edge edge = TopoDS::Edge(faces_of.FindKey(i));
+                if (faces_of(i).Size() != 1 || BRep_Tool::Degenerated(edge) || BRep_Tool::IsClosed(edge, TopoDS::Face(faces_of(i).First()))) {
+                    continue;
+                }
+                const BRepAdaptor_Curve curve(edge);
+                const gp_Pnt middle = curve.Value(0.5 * (curve.FirstParameter() + curve.LastParameter()));
+                if (!box.IsOut(middle)) {
+                    found.push_back(edge);
+                }
+            }
+        }
+        for (TopoDS_Shape &one : found) {
+            if (const std::optional<gp_Trsf> trsf = placement(body)) {
+                one.Move(TopLoc_Location(*trsf));
+            }
+            shapes.push_back(one);
+        }
+    }
+    show_held(shapes, QStringList());
+}
+
 QString NgViewer::feature_of_names(const QStringList &names) {
     static const QRegularExpression feature(QStringLiteral("^F([0-9]+):"));
     int best = -1;
@@ -1773,7 +1831,8 @@ int NgViewer::detected_datum() const {
 }
 
 bool NgViewer::under_datum() const {
-    return detected_datum() >= 0
+    // While a plane is awaited the plane wins: its square lies over the edges and corners of a body round the origin.
+    return !plane_hover_ && detected_datum() >= 0
            && (!owner_of_kind(occt_->context, TopAbs_VERTEX).IsNull() || !owner_of_kind(occt_->context, TopAbs_EDGE).IsNull());
 }
 
@@ -2884,13 +2943,14 @@ void NgViewer::set_places(const std::vector<Place> &places) {
             }
             return false;
         };
-        const auto show = [&](const TopoDS_Shape &shape, bool face) {
+        const Quantity_Color blue(0.10, 0.40, 0.95, Quantity_TOC_RGB);
+        const auto show = [&](const TopoDS_Shape &shape, bool face, bool stays = false) {
             TopoDS_Shape moved = shape;
             if (trsf) {
                 moved = moved.Moved(TopLoc_Location(*trsf));
             }
             const Handle(AIS_Shape) marker = new AIS_Shape(moved);
-            marker->SetColor(red);
+            marker->SetColor(stays ? blue : red);
             if (face) {
                 marker->SetDisplayMode(AIS_Shaded);
                 marker->SetTransparency(0.35);
@@ -2910,7 +2970,9 @@ void NgViewer::set_places(const std::vector<Place> &places) {
         for (TopExp_Explorer faces(whole, TopAbs_FACE); faces.More(); faces.Next()) {
             for (const std::string &name : body.shape->names_of_face(faces.Current())) {
                 if (named(QStringLiteral("face"), QString::fromStdString(name))) {
-                    show(faces.Current(), true);
+                    show(faces.Current(), true, std::any_of(places.begin(), places.end(), [&](const Place &place) {
+                        return place.blue && place.name == QString::fromStdString(name) && (place.body.isEmpty() || place.body == uid);
+                    }));
                     break;
                 }
             }

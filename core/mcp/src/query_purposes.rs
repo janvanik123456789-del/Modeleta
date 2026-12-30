@@ -250,6 +250,10 @@ pub const QUERY_PURPOSES: &[(&str, &str)] = &[
         "Lists the edges and vertices of the visible bodies that lie in a sketch's plane, in sketch coordinates: what the sketch tools snap to and pick.",
     ),
     (
+        "hole_faces",
+        "Lists the faces of a hole grown from one of them, and the faces around it: what Remove Face takes and closes into.",
+    ),
+    (
         "tangent_chains",
         "Lists the tangent chains of a body's edges at the timeline marker: what a pick takes with Tangent Chain on.",
     ),

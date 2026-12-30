@@ -3986,3 +3986,16 @@ failure).
 `cli.fillet_letter_pockets_reported` rounds the reported STEP model's
 third letter with 4 mm: built, or refused in these words or the tightest
 bend's with a radius that fits.
+
+## Hole faces
+
+```json
+{"query": "hole_faces", "body": "F1.b0", "face": "F1:import(4)"}
+{"query": "hole_faces", "body": "F1.b0", "face": "F1:import(4)", "stop": ["F1:import(6)"]}
+```
+
+From one face of a hole all of its faces, for a `delete_face` that removes
+the hole: the walls round one axis with the material outside them, the steps
+of a counterbore and the bottom. The mouth is not taken. `stop` lists faces
+never to take. The answer: `faces`, and `into`, the faces round them, which
+close the gap. A face that is no part of a hole comes back alone.

@@ -119,6 +119,8 @@ QStringList body_uids_in(NgDocument &document);
 // Moves the bodies by a placement (a row-major 4x4, a rotation and a translation): the kernel's `move` without a copy, so the
 // bodies keep their ids and the names of their faces. Does nothing for the identity.
 NgPasteResult place_bodies(NgDocument &document, const QStringList &bodies, const std::array<double, 16> &placement);
+// The placement of a copy the assembly placed before, set anew (or made).
+NgPasteResult move_to_placement(NgDocument &document, const QString &body, const std::array<double, 16> &placement);
 
 // The bodies a feature made (a surface's: what it is pasted as); empty for a wireframe element or a sketch.
 QStringList bodies_of_feature(NgDocument &document, const QString &uid);

@@ -69,10 +69,15 @@ Id příkazu se nikdy nemění. Druh říká, co spuštění udělá: pohled (m�
 | `pattern.repeat` | Obdélníkové pole | Rozmístí prvek do řad a sloupců |  | formulář |
 | `solid.draft` | Úkos | Nakloní plochy o úhel úkosu pro odlévání |  | formulář |
 | `solid.shell` | Skořepina | Vyduté těleso se stěnami dané tloušťky |  | formulář |
+| `solid.move_face` | Posunout plochu | Posune plochy nebo celý otvor o vzdálenost |  | formulář |
 | `solid.thickness` | Tloušťka | Změní tloušťku vybraných ploch |  | formulář |
 | `solid.remove_face` | Odstranit plochu | Odstraní plochy a těleso zacelí |  | formulář |
 | `surface.thicken` | Zesílená plocha | Dá ploše tloušťku z jedné nebo z obou stran |  | formulář |
 | `solid.add` | Sjednotit | Připojí vybrané těleso k pracovnímu objektu |  | formulář |
+| `transform.split` | Rozdělit | Rozdělí těleso, plochu nebo křivku jiným prvkem |  | formulář |
+| `surface.check` | Kontrola geometrie | Vypíše vady těles a ukáže, kde jsou |  | formulář |
+| `surface.heal` | Opravit plochy | Zavře mezery mezi plochami |  | formulář |
+| `surface.join` | Spojit | Spojí plochy nebo křivky v jednu |  | formulář |
 
 ## Transformace
 
@@ -83,7 +88,6 @@ Id příkazu se nikdy nemění. Druh říká, co spuštění udělá: pohled (m�
 | `transform.symmetry` | Symetrie | Zrcadlí těleso nebo plochu podle roviny, přímky nebo bodu |  | formulář |
 | `transform.scale` | Měřítko | Zvětší nebo zmenší prvek kolem bodu v poměru |  | formulář |
 | `transform.affinity` | Afinita | Natáhne prvek různými poměry ve třech osách |  | formulář |
-| `transform.split` | Rozdělit | Rozdělí těleso, plochu nebo křivku jiným prvkem |  | formulář |
 
 ## Dráty a plochy
 

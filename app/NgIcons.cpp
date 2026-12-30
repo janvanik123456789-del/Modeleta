@@ -437,6 +437,16 @@ const QHash<QString, Draw> &drawings() {
              p.drawLine(QPointF(4, 15), QPointF(4, 19));
              p.drawLine(QPointF(17, 15), QPointF(17, 19));
          }},
+        {"gs_check", [](QPainter &p) {   // Check Geometry: a surface with a hole under a glass
+             const QColor grey(90, 96, 120), orange(236, 124, 36);
+             p.setPen(QPen(grey, 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+             p.setBrush(QColor(214, 220, 236));
+             p.drawPolygon(QPolygonF() << QPointF(3, 7) << QPointF(14, 4) << QPointF(16, 15) << QPointF(5, 18));
+             p.setBrush(Qt::NoBrush);
+             p.setPen(QPen(orange, 2.0, Qt::SolidLine, Qt::RoundCap));
+             p.drawEllipse(QPointF(14, 13), 5.0, 5.0);
+             p.drawLine(QPointF(18, 17), QPointF(21, 20));
+         }},
         {"measure_inertia", [](QPainter &p) {   // Measure Inertia: a weight
              const QColor orange(236, 124, 36), grey(90, 96, 120);
              p.setPen(QPen(grey, 2.0, Qt::SolidLine, Qt::RoundCap));
@@ -1679,6 +1689,7 @@ const QHash<QString, Draw> &drawings() {
         {"thick_surface", sharp::thick_surface},
         {"thickness", sharp::thickness},
         {"remove_face", sharp::remove_face},
+        {"move_face", sharp::move_face},
         {"bool_add", sharp::bool_add},
         {"asm_coincidence", sharp::asm_coincidence},
         {"asm_contact", sharp::asm_contact},

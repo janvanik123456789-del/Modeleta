@@ -80,6 +80,7 @@ void NgShell::heal_dialog(Doc &doc_ref, const QString &edit_uid) {
     };
 
     auto *dialog = new QDialog(this);
+    dialog->setObjectName(QStringLiteral("heal_panel"));
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     dialog->setWindowTitle(QCoreApplication::translate("cadcat", "Healing Definition"));
     dialog->setStyleSheet(QStringLiteral("QLabel, QListWidget, QGroupBox, QPushButton, QDoubleSpinBox { font-size: 8pt; }"
@@ -126,6 +127,7 @@ void NgShell::heal_dialog(Doc &doc_ref, const QString &edit_uid) {
     auto *ok = new QPushButton(QCoreApplication::translate("cadcat", "OK"), dialog);
     auto *cancel = new QPushButton(QCoreApplication::translate("cadcat", "Cancel"), dialog);
     auto *preview = new QPushButton(QCoreApplication::translate("cadcat", "Preview"), dialog);
+    ok->setObjectName(QStringLiteral("form_ok"));
     ok->setDefault(true);
     cancel->setAutoDefault(false);
     preview->setAutoDefault(false);
@@ -274,7 +276,11 @@ void NgShell::heal_dialog(Doc &doc_ref, const QString &edit_uid) {
         toggle(held ? whole : QJsonObject{{QStringLiteral("body"), last.body}, {QStringLiteral("face"), last.name}});
     };
     connect(viewer, &NgViewer::element_picked, dialog, [take_picks](const QString &, const QString &, int, const QString &) { take_picks(); });
-    connect(doc->tree, &NgTreeOverlay::selection_changed, dialog, [doc, dialog, take_uid](const QModelIndex &) {
+    connect(doc->tree, &NgTreeOverlay::selection_changed, dialog, [doc, dialog, take_uid, toggle](const QModelIndex &) {
+        if (doc->sel_kind == QLatin1String("body") || doc->sel_kind == QLatin1String("part_body")) {
+            QTimer::singleShot(0, dialog, [toggle, uid = doc->sel_uid] { toggle(QJsonObject{{QStringLiteral("body"), uid}}); });
+            return;
+        }
         if (doc->sel_kind != QLatin1String("feature") || doc->sel_uid.isEmpty()) {
             return;
         }
@@ -354,7 +360,7 @@ void NgShell::heal_dialog(Doc &doc_ref, const QString &edit_uid) {
     if (edit_uid.isEmpty()) {
         replay_preselection(*doc, held_at_start);   // selected before the command
     }
-    dialog->show();   // not modal: the elements are picked meanwhile
+    dock_form(dialog);   // not modal: the elements are picked meanwhile
     hint_->setText(QCoreApplication::translate("cadcat", "Healing: click faces or surfaces"));
 }
 

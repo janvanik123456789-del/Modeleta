@@ -90,6 +90,8 @@ corrosion_add_cxxbridge(mitcad_bridge CRATE mitcad_ffi_bridges_sources FILES
   kernel/face_copy.rs
   # The tangent chains of a body's edges and faces, for the hover (mitcad#290).
   kernel/tangent_chain.rs
+  # The faces of a hole (Modeleta).
+  kernel/hole_faces.rs
   # Contacts of a new Extrude's tool (mitcad#289).
   kernel/contact.rs
   # BUILD: the face names of derived parts (mitcad#375).
@@ -279,6 +281,10 @@ target_sources(mitcad_bridge PRIVATE
 target_sources(mitcad_bridge PRIVATE
   cpp/bridge/tangent_chain.cpp
   cpp/bridge/tangent_chain.hpp)
+# The faces of a hole (Modeleta).
+target_sources(mitcad_bridge PRIVATE
+  cpp/bridge/hole_faces.cpp
+  cpp/bridge/hole_faces.hpp)
 # Contacts of a new Extrude's tool (mitcad#289).
 target_sources(mitcad_bridge PRIVATE
   cpp/bridge/contact.cpp

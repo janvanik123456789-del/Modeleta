@@ -331,6 +331,16 @@ inline void thickness(QPainter &p) {
     wire(p, "M 21 9 L 21 14");
 }
 
+// Move Face: a block with one side face (cyan) standing off it, an arrow the way it goes.
+inline void move_face(QPainter &p) {
+    begin(p);
+    face(p, "M 2 9 L 9 12 L 9 21 L 2 18 Z", teal);
+    face(p, "M 9 12 L 14 9 L 14 18 L 9 21 Z", blue);
+    face(p, "M 2 9 L 7 6 L 14 9 L 9 12 Z", yellow);
+    face(p, "M 18 7 L 22 5 L 22 15 L 18 17 Z", cyan);
+    stroke(p, "M 11 13 L 18 11 M 15 9 L 18 11 L 16 14", brick, 1.6);
+}
+
 // ThickSurface: a surface (cyan) given a wall (yellow), the solid it makes.
 inline void thick_surface(QPainter &p) {
     begin(p);

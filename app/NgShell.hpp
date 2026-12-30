@@ -400,6 +400,7 @@ private:
     void draft_dialog(Doc &doc, const QString &edit_uid);
     void insert_shell();
     void insert_thickness();
+    void insert_move_face();
     void insert_axis();
     void debug_axis();
     void debug_workobj();
@@ -454,6 +455,8 @@ private:
     void remove_face_dialog(Doc &doc, const QString &edit_uid);   // the classic Remove Face: faces deleted, neighbours extended
     void debug_thickness();
     void thickness_dialog(Doc &doc, const QString &edit_uid);   // the classic Thickness: material added to / taken from faces
+    void move_face_dialog(Doc &doc, const QString &edit_uid);
+    void face_change_dialog(Doc &doc, const QString &edit_uid, bool moving);   // the panel of the two above
     void shell_dialog(Doc &doc, const QString &edit_uid);
     void follow_point_frames(Doc &doc);   // the points made by coordinates in an axis system (or from a reference point) follow it when it moves
     void insert_surface_extrude();
@@ -503,6 +506,7 @@ private:
     void replay_preselection(Doc &doc, const NgViewer::Preselection &held);
     void surfaces_into_set(Doc &doc);   // an imported file's surfaces: into a Geometrical Set
     void extrapolate_dialog(Doc &doc, const QString &edit_uid = QString());   // the classic Extrapolate Definition
+    void check_dialog(Doc &doc);   // Check Geometry, a panel that only reads
     void heal_dialog(Doc &doc, const QString &edit_uid = QString());   // the classic Healing Definition
     void blend_dialog(Doc &doc, const QString &edit_uid = QString());   // the classic Blend Definition
     void boundary_dialog(Doc &doc, const QString &edit_uid = QString());   // the classic Boundary Definition
@@ -909,6 +913,10 @@ private:
     void plane_dialog(const QString &edit_uid = QString(), int initial_type = 0);   // a uid: that plane is edited
     QAction *bar_sketch_ = nullptr;
     QAction *bar_body_ = nullptr;
+    QAction *bar_split_ = nullptr;
+    QAction *bar_check_ = nullptr;
+    QAction *bar_heal_ = nullptr;
+    QAction *bar_join_ = nullptr;
     QAction *bar_pad_ = nullptr;
     QAction *bar_hole_ = nullptr;
     QAction *bar_pocket_ = nullptr;
@@ -919,6 +927,7 @@ private:
     QAction *bar_draft_ = nullptr;
     QAction *bar_shell_ = nullptr;
     QAction *bar_thickness_ = nullptr;
+    QAction *bar_move_face_ = nullptr;
     QAction *bar_remove_face_ = nullptr;
     QAction *bar_boolean_ = nullptr;
     QToolBar *assembly_bar_ = nullptr;   // the Constraints toolbar of an assembly window

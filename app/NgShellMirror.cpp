@@ -11,6 +11,7 @@
 #include "NgBodyCopy.hpp"
 #include "NgDocument.hpp"
 #include "NgTreeModel.hpp"
+#include "NgTreeOverlay.hpp"
 #include "NgViewer.hpp"
 
 #include <QCoreApplication>
@@ -26,6 +27,7 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QPushButton>
+#include <QTimer>
 #include <QShortcut>
 #include <QStandardItemModel>
 #include <QStyle>
@@ -186,8 +188,9 @@ void NgShell::mirror_dialog(Doc &doc_ref, const QString &edit_uid) {
         status->setStyleSheet(QStringLiteral("color: #b00020;"));
         status->setText(text);
     };
-    const auto set_active = [state, plane, objects](bool object_field) {
+    const auto set_active = [state, plane, objects, viewer](bool object_field) {
         state->object_field = object_field;
+        viewer->set_plane_hover(!object_field);   // a base plane is taken over the edges of the body
         const auto mark = [](QWidget *widget, bool active) {
             widget->setProperty("active", active);
             widget->style()->unpolish(widget);
@@ -407,6 +410,22 @@ void NgShell::mirror_dialog(Doc &doc_ref, const QString &edit_uid) {
     });
     doc->plane_listener = take_uid;
     doc->construction_listener = take_uid;
+    // A body's row of the tree (PartBody, Body.2): the whole solid is mirrored.
+    const auto take_row_body = [solids, take_object, name_of] {
+        return [solids, take_object, name_of](const QString &uid) {
+            try {
+                if (solids().contains(uid)) {
+                    take_object(false, uid, name_of(uid));
+                }
+            } catch (const KernelError &) {
+            }
+        };
+    }();
+    connect(doc->tree, &NgTreeOverlay::selection_changed, dialog, [doc, dialog, take_row_body](const QModelIndex &) {
+        if (doc->sel_kind == QLatin1String("body") || doc->sel_kind == QLatin1String("part_body")) {
+            QTimer::singleShot(0, dialog, [take_row_body, uid = doc->sel_uid] { take_row_body(uid); });
+        }
+    });
     doc->feature_listener = [type_of, take_uid](const QString &uid) {
         if (mirrors(type_of(uid))) {
             take_uid(uid);   // a feature's row of the tree; planes come through the other listeners
@@ -473,6 +492,8 @@ void NgShell::mirror_dialog(Doc &doc_ref, const QString &edit_uid) {
         }
         // A closed form hears no more clicks, even before it is deleted: its take-back would undo somebody else's step.
         QObject::disconnect(viewer, nullptr, dialog, nullptr);
+        QObject::disconnect(doc->tree, nullptr, dialog, nullptr);
+        viewer->set_plane_hover(false);
         doc->plane_listener = nullptr;
         doc->construction_listener = nullptr;
         doc->feature_listener = nullptr;

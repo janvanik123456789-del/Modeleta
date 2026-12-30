@@ -172,6 +172,10 @@ target_sources(mitcad_geometry PRIVATE
 target_sources(mitcad_geometry PRIVATE
   src/tangent_chain.cpp
   include/mitcad/geometry/tangent_chain.hpp)
+# The faces of a hole, grown from one of them (Modeleta, Remove Face).
+target_sources(mitcad_geometry PRIVATE
+  src/hole_faces.cpp
+  include/mitcad/geometry/hole_faces.hpp)
 # How a new feature's tool lies against bodies: Extrude's automatic
 # operation (mitcad#289).
 target_sources(mitcad_geometry PRIVATE
@@ -579,6 +583,8 @@ if(BUILD_TESTING)
   target_sources(test_geometry PRIVATE tests/test_fillet_chains.cpp)
   # The tangent chains of a body's edges and faces (mitcad#290).
   target_sources(test_geometry PRIVATE tests/test_tangent_chain.cpp)
+  # The faces of a hole (Modeleta).
+  target_sources(test_geometry PRIVATE tests/test_hole_faces.cpp)
   # Roundings that run over cut-outs of their faces (mitcad#311).
   target_sources(test_geometry PRIVATE tests/test_fillet_cutouts.cpp)
   # Section curves of sketches (mitcad#389).
@@ -668,6 +674,7 @@ if(BUILD_TESTING)
     fillet_results
     fillet_chains
     tangent_chain
+    hole_faces
     fillet_cutouts
     section_curves
     fillet_pierced

@@ -881,6 +881,37 @@ void drawings_have_a_folder_at_the_end() {
                 "the drawings are listed in a folder after the part");
 }
 
+// An imported body a Boolean used up is gone from the kernel's bodies: its row stays, under the operation.
+void a_used_up_imported_body_stays_under_the_operation() {
+    NgTreeAnswers answers;
+    answers.timeline = object(R"json({"features":[
+        {"uid":"F1","name":"Base1","type":"base","status":"ok"},
+        {"uid":"F2","name":"Combine1","type":"combine","status":"ok"}]})json");
+    // two solids came in; the second was added to the first
+    answers.bodies = array(R"json([{"uid":"F1.b0","name":"Body1","visible":true}])json");
+    answers.combines.insert(QStringLiteral("F2"), object(R"json({"target":"F1.b0","tools":["F1.b1"],"operation":"join"})json"));
+    const NgTreeNode tree = build_part_tree(QStringLiteral("P"), answers);
+    const NgTreeNode &first = tree.children.last();
+    expect_true(first.kind == NgNodeKind::PartBody, "used up: only the target stays at the top, the tool is not a row of its own there");
+    const NgTreeNode &operation = first.children.last();
+    expect_true(operation.uid == QLatin1String("F2") && operation.children.size() == 1
+                    && operation.children.first().uid == QLatin1String("F1.b1") && operation.children.first().label == QLatin1String("Body.2"),
+                "used up: the tool body stands under the operation");
+
+    // A body of a later import used up whole.
+    answers.timeline = object(R"json({"features":[
+        {"uid":"F1","name":"Base1","type":"base","status":"ok"},
+        {"uid":"F2","name":"Base2","type":"base","status":"ok"},
+        {"uid":"F3","name":"Combine1","type":"combine","status":"ok"}]})json");
+    answers.combines.clear();
+    answers.combines.insert(QStringLiteral("F3"), object(R"json({"target":"F1.b0","tools":["F2.b0"],"operation":"cut"})json"));
+    const NgTreeNode second = build_part_tree(QStringLiteral("P"), answers);
+    const NgTreeNode &cut = second.children.last().children.last();
+    expect_true(second.children.last().kind == NgNodeKind::PartBody && cut.uid == QLatin1String("F3") && cut.children.size() == 1
+                    && cut.children.first().uid == QLatin1String("F2.b0"),
+                "used up: a whole imported body stands under the operation");
+}
+
 int main() {
     drawings_have_a_folder_at_the_end();
     part_with_one_box();
@@ -931,6 +962,7 @@ int main() {
     part_rows_have_icon_keys();
     boolean_rows_and_bodies_have_icon_keys();
     product_rows_have_icon_keys();
+    a_used_up_imported_body_stays_under_the_operation();
     if (failures == 0) {
         std::printf("tree.model: all rules hold\n");
     }

@@ -569,6 +569,42 @@ NgPasteResult place_bodies(NgDocument &document, const QStringList &bodies, cons
     return result;
 }
 
+NgPasteResult move_to_placement(NgDocument &document, const QString &body, const std::array<double, 16> &placement) {
+    NgPasteResult result;
+    try {
+        const QJsonArray features = object_of(document.query(R"({"query":"timeline"})")).value(QStringLiteral("features")).toArray();
+        for (const QJsonValue &row : features) {
+            if (row.toObject().value(QStringLiteral("type")).toString() != QLatin1String("move")) {
+                continue;
+            }
+            const QString uid = row.toObject().value(QStringLiteral("uid")).toString();
+            QJsonObject def = object_of(document.query(QStringLiteral(R"({"query":"feature","uid":"%1"})").arg(uid).toStdString()))
+                                  .value(QStringLiteral("def")).toObject();
+            QJsonObject transform = def.value(QStringLiteral("transform")).toObject();
+            if (def.value(QStringLiteral("bodies")).toArray() != QJsonArray{body} || def.value(QStringLiteral("copy")).toBool()
+                || transform.value(QStringLiteral("type")).toString() != QLatin1String("free")) {
+                continue;
+            }
+            QJsonArray rows;
+            for (int r = 0; r < 3; ++r) {
+                rows.append(QJsonArray{placement[size_t(r) * 4], placement[size_t(r) * 4 + 1], placement[size_t(r) * 4 + 2], placement[size_t(r) * 4 + 3]});
+            }
+            transform.insert(QStringLiteral("matrix"), rows);
+            def.insert(QStringLiteral("transform"), transform);
+            result.error = object_of(document.command(compact(QJsonObject{{QStringLiteral("cmd"), QStringLiteral("edit_feature")},
+                                                                          {QStringLiteral("uid"), uid},
+                                                                          {QStringLiteral("def"), def}})))
+                               .value(QStringLiteral("error")).toString();
+            result.features.append(uid);
+            return result;
+        }
+    } catch (const KernelError &error) {
+        result.error = QString::fromStdString(error.what());
+        return result;
+    }
+    return place_bodies(document, QStringList{body}, placement);
+}
+
 NgPasteResult paste_element_as_result(NgDocument &target, NgDocument &source, const QString &uid, bool same_part,
                                       const std::array<double, 16> *placement) {
     try {
@@ -659,17 +695,26 @@ NgPasteResult update_linked_datum(NgDocument &target, NgDocument &source, const 
 }
 
 NgPasteResult update_linked_body(NgDocument &target, NgDocument &source, const QString &target_uid, const QString &ref) {
-    // The new solid comes in first, so that a source that cannot be read leaves the old one as it was.
-    NgPasteResult result = paste_as_result_from(target, source, ref);
-    if (!result.error.isEmpty()) {
+    // The new solid is read into a part of its own first (a source that cannot be read leaves the old one as it was), then
+    // takes the old one's place under the same feature: what was done with the copy since (its placement in the assembly,
+    // a Boolean operation) stays on it.
+    const std::unique_ptr<NgDocument> scratch = NgDocument::new_part();
+    NgPasteResult result = paste_as_result_from(*scratch, source, ref);
+    if (!result.error.isEmpty() || result.features.isEmpty()) {
         return result;
     }
     try {
-        target.command(compact(QJsonObject{{QStringLiteral("cmd"), QStringLiteral("delete_feature")},
-                                           {QStringLiteral("uid"), target_uid}}));
+        const QJsonObject def = object_of(scratch->query(QStringLiteral(R"({"query":"feature","uid":"%1"})").arg(result.features.first()).toStdString()))
+                                    .value(QStringLiteral("def")).toObject();
+        const QJsonObject done = object_of(target.command(compact(QJsonObject{{QStringLiteral("cmd"), QStringLiteral("edit_feature")},
+                                                                              {QStringLiteral("uid"), target_uid},
+                                                                              {QStringLiteral("def"), def}})));
+        result.error = done.value(QStringLiteral("error")).toString();
     } catch (const KernelError &error) {
         result.error = QString::fromStdString(error.what());
     }
+    result.features = QStringList{target_uid};
+    result.body_uid = target_uid + QStringLiteral(".b0");
     return result;
 }
 

@@ -12434,6 +12434,234 @@ Délka obrysu: %2 mm</translation>
         <source>Thread Mark: click a hole to draw its thread</source>
         <translation>Značka závitu: kliknutím na díru nakreslíte závit</translation>
     </message>
+    <message>
+        <source>Remove Face</source>
+        <translation>Odstranit plochu</translation>
+    </message>
+    <message>
+        <source>Remove (red)</source>
+        <translation>Odstranit (červeně)</translation>
+    </message>
+    <message>
+        <source>Heal into (blue)</source>
+        <translation>Zacelit do (modře)</translation>
+    </message>
+    <message>
+        <source>click a face in the view</source>
+        <translation>klikněte na plochu</translation>
+    </message>
+    <message>
+        <source>left to the program</source>
+        <translation>určí program</translation>
+    </message>
+    <message>
+        <source>estimated: %1 face(s)</source>
+        <translation>odhad programu, ploch: %1</translation>
+    </message>
+    <message>
+        <source>Nothing would change: the body keeps its volume. Pick all the faces of what is to go.</source>
+        <translation>Nic by se nezměnilo: těleso by mělo stejný objem. Vyberte všechny plochy toho, co má zmizet.</translation>
+    </message>
+    <message>
+        <source>The result is wrong: removing a hole must add material, this would take it away.</source>
+        <translation>Výsledek je špatně: po odstranění otvoru musí materiálu přibýt, tady by ubyl.</translation>
+    </message>
+    <message>
+        <source>Move Face</source>
+        <translation>Posunout plochu</translation>
+    </message>
+    <message>
+        <source>Move Face...</source>
+        <translation>Posunout plochu...</translation>
+    </message>
+    <message>
+        <source>Faces:</source>
+        <translation>Plochy:</translation>
+    </message>
+    <message>
+        <source>Thickness:</source>
+        <translation>Tloušťka:</translation>
+    </message>
+    <message>
+        <source>Normal of the first face</source>
+        <translation>Kolmo na první plochu</translation>
+    </message>
+    <message>
+        <source>X axis</source>
+        <translation>Osa X</translation>
+    </message>
+    <message>
+        <source>Y axis</source>
+        <translation>Osa Y</translation>
+    </message>
+    <message>
+        <source>Z axis</source>
+        <translation>Osa Z</translation>
+    </message>
+    <message>
+        <source>As set</source>
+        <translation>Jak je nastaveno</translation>
+    </message>
+    <message>
+        <source>A negative distance moves the other way</source>
+        <translation>Záporná vzdálenost posune na opačnou stranu</translation>
+    </message>
+    <message>
+        <source>The distance must not be zero</source>
+        <translation>Vzdálenost nesmí být nulová</translation>
+    </message>
+    <message>
+        <source>The first face is not flat: pick one of the axes as the direction</source>
+        <translation>První plocha není rovinná: zvolte jako směr některou osu</translation>
+    </message>
+    <message>
+        <source>Nothing would change: the body keeps its volume.</source>
+        <translation>Nic by se nezměnilo: těleso by mělo stejný objem.</translation>
+    </message>
+    <message>
+        <source>The cutting element does not cut the element in two.</source>
+        <translation>Dělicí prvek nerozdělí prvek na dvě části.</translation>
+    </message>
+    <message>
+        <source>The feature cannot be edited: it cannot be switched off</source>
+        <translation>Prvek nelze upravit: nejde dočasně vypnout</translation>
+    </message>
+    <message>
+        <source>The result is wrong: the volume does not fit the change of the faces. It was not kept.</source>
+        <translation>Výsledek je špatně: objem neodpovídá změně ploch. Nebyl zachován.</translation>
+    </message>
+    <message>
+        <source>Faces of one body only: that face belongs to another one</source>
+        <translation>Jen plochy jednoho tělesa: tato patří jinému</translation>
+    </message>
+    <message>
+        <source>Preview: the body as it would be</source>
+        <translation>Náhled: tak bude těleso vypadat</translation>
+    </message>
+    <message>
+        <source>Faces moved</source>
+        <translation>Plochy posunuty</translation>
+    </message>
+    <message>
+        <source>Move Face edited</source>
+        <translation>Posunutí ploch upraveno</translation>
+    </message>
+    <message>
+        <source>Moves faces or a whole hole by a distance</source>
+        <translation>Posune plochy nebo celý otvor o vzdálenost</translation>
+    </message>
+    <message>
+        <source>shift face hole wall</source>
+        <translation>posun plocha otvor díra stěna</translation>
+    </message>
+    <message>
+        <source>The result is wrong: the body would be gone. It was not kept.</source>
+        <translation>Výsledek je špatně: těleso by zmizelo. Nebyl zachován.</translation>
+    </message>
+    <message>
+        <source>Check Geometry</source>
+        <translation>Kontrola geometrie</translation>
+    </message>
+    <message>
+        <source>Check Geometry: click a line of the list</source>
+        <translation>Kontrola geometrie: klikněte na řádek seznamu</translation>
+    </message>
+    <message>
+        <source>Look for gaps up to:</source>
+        <translation>Hledat mezery do:</translation>
+    </message>
+    <message>
+        <source>The part has no body or surface to check</source>
+        <translation>Díl nemá těleso ani plochu ke kontrole</translation>
+    </message>
+    <message>
+        <source>solid</source>
+        <translation>těleso</translation>
+    </message>
+    <message>
+        <source>surface, not a solid</source>
+        <translation>plocha, není to těleso</translation>
+    </message>
+    <message>
+        <source>no faults</source>
+        <translation>bez vad</translation>
+    </message>
+    <message>
+        <source>faults: %1</source>
+        <translation>vad: %1</translation>
+    </message>
+    <message>
+        <source>No faults found</source>
+        <translation>Žádné vady</translation>
+    </message>
+    <message>
+        <source>Click a line to see the place</source>
+        <translation>Kliknutím na řádek se ukáže místo</translation>
+    </message>
+    <message>
+        <source>Open edge, length %1 mm</source>
+        <translation>Otevřená hrana, délka %1 mm</translation>
+    </message>
+    <message>
+        <source>Gap %1 mm</source>
+        <translation>Mezera %1 mm</translation>
+    </message>
+    <message>
+        <source>Tiny edge %1 mm</source>
+        <translation>Drobná hrana %1 mm</translation>
+    </message>
+    <message>
+        <source>Narrow face %1 mm</source>
+        <translation>Úzká ploška %1 mm</translation>
+    </message>
+    <message>
+        <source>A face crosses itself</source>
+        <translation>Plocha protíná sama sebe</translation>
+    </message>
+    <message>
+        <source>Faces cross each other</source>
+        <translation>Plochy se protínají</translation>
+    </message>
+    <message>
+        <source>A face is turned the wrong way</source>
+        <translation>Plocha je otočená naopak</translation>
+    </message>
+    <message>
+        <source>The solid is inside out</source>
+        <translation>Těleso je naruby</translation>
+    </message>
+    <message>
+        <source>Faces meet where a solid cannot</source>
+        <translation>Plochy se stýkají způsobem, který těleso nedovoluje</translation>
+    </message>
+    <message>
+        <source>Invalid geometry (%1)</source>
+        <translation>Vadná geometrie (%1)</translation>
+    </message>
+    <message>
+        <source>Lists what is wrong with the bodies and shows where</source>
+        <translation>Vypíše vady těles a ukáže, kde jsou</translation>
+    </message>
+    <message>
+        <source>faults gaps import analysis</source>
+        <translation>vady mezery import analýza</translation>
+    </message>
+    <message>
+        <source>Closes the gaps between surfaces</source>
+        <translation>Zavře mezery mezi plochami</translation>
+    </message>
+    <message>
+        <source>repair sew gaps</source>
+        <translation>oprava sešít mezery</translation>
+    </message>
+    <message>
+        <source>Joins surfaces or curves into one</source>
+        <translation>Spojí plochy nebo křivky v jednu</translation>
+    </message>
+    <message>
+        <source>sew merge</source>
+        <translation>sešít sloučit</translation>
+    </message>
 </context>
 <context>
     <name>cadcat::NgShell</name>
@@ -13548,6 +13776,38 @@ Délka obrysu: %2 mm</translation>
     <message>
         <source>Axis</source>
         <translation>Osa</translation>
+    </message>
+    <message>
+        <source>Move Face</source>
+        <translation>Posunout plochu</translation>
+    </message>
+    <message>
+        <source>Move Face...</source>
+        <translation>Posunout plochu...</translation>
+    </message>
+    <message>
+        <source>Check Geometry</source>
+        <translation>Kontrola geometrie</translation>
+    </message>
+    <message>
+        <source>Healing</source>
+        <translation>Opravit plochy</translation>
+    </message>
+    <message>
+        <source>Join</source>
+        <translation>Spojit</translation>
+    </message>
+    <message>
+        <source>Check &amp;Geometry...</source>
+        <translation>Kontrola &amp;geometrie...</translation>
+    </message>
+    <message>
+        <source>Healing...</source>
+        <translation>Opravit plochy...</translation>
+    </message>
+    <message>
+        <source>Join...</source>
+        <translation>Spojit...</translation>
     </message>
 </context>
 <context>

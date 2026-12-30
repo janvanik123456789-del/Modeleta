@@ -227,6 +227,7 @@ const Part kParts[] = {
     {"fillet_chains", test::fillet_chain_tests},
     // The tangent chains of a body's edges and faces (mitcad#290).
     {"tangent_chain", test::tangent_chain_tests},
+    {"hole_faces", test::hole_faces_tests},
     // Roundings that run over cut-outs of their faces (mitcad#311).
     {"fillet_cutouts", test::fillet_cutout_tests},
     // Section curves of sketches (mitcad#389).

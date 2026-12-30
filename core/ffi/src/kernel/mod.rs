@@ -38,6 +38,7 @@ pub mod sheet;
 // The faces a run of features made, copied by a pattern.
 pub mod face_copy;
 // Tangent chains of edges and faces, for the hover (mitcad#290).
+pub mod hole_faces;
 pub mod tangent_chain;
 // Bodies from their boundaries and from triangles (the IFC import,
 // mitcad#273).
@@ -1786,6 +1787,16 @@ impl Kernel for OcctKernel {
     ) -> Result<Vec<Vec<String>>, KernelError> {
         let chains = tangent_chain::ffi::tangent_chains(occt(shape)?, faces).map_err(failed)?;
         Ok(chains.into_iter().map(|chain| chain.names).collect())
+    }
+
+    fn hole_faces(
+        &self,
+        shape: &Self::Shape,
+        seed: &str,
+        stop: &[String],
+    ) -> Result<(Vec<String>, Vec<String>), KernelError> {
+        let found = hole_faces::ffi::hole_faces(occt(shape)?, seed, &stop.to_vec()).map_err(failed)?;
+        Ok((found.faces, found.into))
     }
 
     // Bodies from their boundaries and from triangles (the IFC import,

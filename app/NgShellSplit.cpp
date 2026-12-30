@@ -72,6 +72,10 @@ void NgShell::split_dialog(Doc &doc_ref, const QString &edit_uid) {
     Doc *doc = &doc_ref;
     const NgViewer::Preselection held_at_start = doc->viewer->preselection();   // before anything drops it
     NgViewer *viewer = doc->viewer;
+    // The body's row selected before the command; noted now, the panel's opening clears the selection.
+    const bool held_body_row = doc->sel_kind == QLatin1String("body") || doc->sel_kind == QLatin1String("part_body");
+    const QString held_body = held_body_row ? doc->sel_uid : QString();
+    const QString held_body_label = doc->sel_label;
 
     struct State {
         QString element_kind;      // "solid", "surface", "curve"; empty: nothing yet
@@ -114,14 +118,11 @@ void NgShell::split_dialog(Doc &doc_ref, const QString &edit_uid) {
     auto *dialog = new QDialog(this);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     dialog->setWindowTitle(QCoreApplication::translate("cadcat", "Split Definition"));
-    dialog->setStyleSheet(QStringLiteral("QLineEdit[active=\"true\"], QListWidget[active=\"true\"] { background: #cfe3ff; border: 1px solid #3b78d8; }"
-                                         "QLabel, QLineEdit, QListWidget, QCheckBox, QGroupBox, QPushButton { font-size: 8pt; }"
-                                         "QLineEdit { min-height: 17px; max-height: 17px; }"
-                                         "QPushButton { padding: 2px 8px; min-width: 40px; }"));
-    dialog->setMinimumWidth(250);
+    dialog->setObjectName(QStringLiteral("split_panel"));
+    dialog->setProperty("previews_in_document", true);
+    dialog->setStyleSheet(QStringLiteral("QLineEdit[active=\"true\"], QListWidget[active=\"true\"] { background: #cfe3ff; border: 1px solid #3b78d8; }"));
     auto *layout = new QVBoxLayout(dialog);
-    layout->setContentsMargins(8, 8, 8, 8);
-    layout->setSpacing(4);
+    layout->addWidget(new QLabel(QStringLiteral("<b>%1</b>").arg(QCoreApplication::translate("cadcat", "Split")), dialog));
     auto *says = new QLabel(QCoreApplication::translate("cadcat", "Pick the element to cut"), dialog);
     says->setStyleSheet(QStringLiteral("font-weight: bold;"));
     says->setWordWrap(true);
@@ -152,40 +153,30 @@ void NgShell::split_dialog(Doc &doc_ref, const QString &edit_uid) {
     inside->addWidget(other);
     layout->addWidget(group);
 
-    // What comes later stands grey.
-    auto *later = new QFormLayout;
-    later->setVerticalSpacing(3);
-    for (const QString &title : {QCoreApplication::translate("cadcat", "Support:"), QCoreApplication::translate("cadcat", "Elements to remove:"), QCoreApplication::translate("cadcat", "Elements to keep:")}) {
-        auto *field = new QLineEdit(QCoreApplication::translate("cadcat", "Default (None)"), dialog);
-        field->setReadOnly(true);
-        field->setEnabled(false);
-        later->addRow(title, field);
-    }
-    layout->addLayout(later);
-    for (const QString &title : {QCoreApplication::translate("cadcat", "Ignore no intersecting elements"), QCoreApplication::translate("cadcat", "Keep elements in half space")}) {
-        auto *box = new QCheckBox(title, dialog);
-        box->setEnabled(false);
-        layout->addWidget(box);
-    }
     auto *status = new QLabel(dialog);
     status->setWordWrap(true);
+    status->setObjectName(QStringLiteral("split_status"));
     layout->addWidget(status);
     auto *buttons = new QHBoxLayout;
     auto *ok = new QPushButton(QCoreApplication::translate("cadcat", "OK"), dialog);
     auto *cancel = new QPushButton(QCoreApplication::translate("cadcat", "Cancel"), dialog);
     auto *preview = new QPushButton(QCoreApplication::translate("cadcat", "Preview"), dialog);
     ok->setDefault(true);
+    preview->setObjectName(QStringLiteral("split_preview"));
+    ok->setObjectName(QStringLiteral("form_ok"));
+    layout->addStretch();
+    buttons->addWidget(preview);
     buttons->addStretch();
     buttons->addWidget(ok);
     buttons->addWidget(cancel);
-    buttons->addWidget(preview);
     layout->addLayout(buttons);
     for (QPushButton *button : {remove, replace, other, cancel, preview}) {
         button->setAutoDefault(false);
     }
 
-    const auto set_active = [state, element, list](bool cutting) {
+    const auto set_active = [state, element, list, viewer](bool cutting) {
         state->cutting = cutting;
+        viewer->set_plane_hover(cutting);   // a base plane is taken over the edges of the body
         element->setProperty("active", !cutting);
         list->setProperty("active", cutting);
         for (QWidget *widget : {static_cast<QWidget *>(element), static_cast<QWidget *>(list)}) {
@@ -257,18 +248,23 @@ void NgShell::split_dialog(Doc &doc_ref, const QString &edit_uid) {
         }
         return def;
     };
-    // One command; the kernel's refusal as a text.
-    const auto send = [doc](const QJsonObject &command, QString &uid) -> QString {
+    // One command; the kernel's refusal as a text, the usual one in the person's words.
+    const auto worded = [](const QString &error) {
+        return error.contains(QLatin1String("does not cut the element apart"))
+                   ? QCoreApplication::translate("cadcat", "The cutting element does not cut the element in two.")
+                   : error;
+    };
+    const auto send = [doc, worded](const QJsonObject &command, QString &uid) -> QString {
         try {
             const QJsonObject answer = QJsonDocument::fromJson(QByteArray::fromStdString(
                                            doc->document->command(QJsonDocument(command).toJson(QJsonDocument::Compact).toStdString())))
                                            .object();
             uid = answer.value(QStringLiteral("uid")).toString();
-            return answer.value(QStringLiteral("error")).toString();
+            return worded(answer.value(QStringLiteral("error")).toString());
         } catch (const KernelError &error) {
             const QString text = QString::fromStdString(error.what());
             const int placed = text.indexOf(QLatin1String("\n[placed:"));
-            return placed >= 0 ? text.left(placed) : text;
+            return worded(placed >= 0 ? text.left(placed) : text);
         }
     };
     // The source of a surface or a curve goes out of the picture.
@@ -449,8 +445,29 @@ void NgShell::split_dialog(Doc &doc_ref, const QString &edit_uid) {
         }
     };
     connect(viewer, &NgViewer::element_picked, dialog, [take_picks](const QString &, const QString &, int, const QString &) { take_picks(); });
-    connect(doc->tree, &NgTreeOverlay::selection_changed, dialog, [doc, dialog, take_uid](const QModelIndex &) {
+    // A body's row (PartBody, Body.2): the solid to cut, or a surface to cut with.
+    const auto take_row_body = [state, take_element, take_cutter, is_solid, own](const QString &uid, const QString &label) {
+        if (!uid.startsWith(QLatin1Char('F')) || own(uid)) {
+            return;
+        }
+        try {
+            const bool solid = is_solid(uid);
+            if (!state->cutting) {
+                if (uid != state->element.toString()) {
+                    take_element(solid ? QStringLiteral("solid") : QStringLiteral("surface"), uid, label);
+                }
+            } else if (!solid) {
+                take_cutter(SplitCutter{QStringLiteral("body"), uid, label});
+            }
+        } catch (const KernelError &) {
+        }
+    };
+    connect(doc->tree, &NgTreeOverlay::selection_changed, dialog, [doc, dialog, take_uid, take_row_body](const QModelIndex &) {
         // surfaces and solids of the tree; the window's own handler, connected before, has noted what the row is
+        if (doc->sel_kind == QLatin1String("body") || doc->sel_kind == QLatin1String("part_body")) {
+            QTimer::singleShot(0, dialog, [take_row_body, uid = doc->sel_uid, label = doc->sel_label] { take_row_body(uid, label); });
+            return;
+        }
         if (doc->sel_kind != QLatin1String("feature") || doc->sel_uid.isEmpty()) {
             return;
         }
@@ -518,18 +535,26 @@ void NgShell::split_dialog(Doc &doc_ref, const QString &edit_uid) {
                 } catch (const KernelError &) {
                 }
                 state->committed = true;
+                if (edit_uid.isEmpty() && state->element_kind == QLatin1String("solid")) {
+                    doc->feature_body.insert(uid, state->element.toString());   // the row stands under the body it cuts
+                    into_last_step(*doc, [this, doc] { save_part_state(*doc); });
+                }
                 rebuild_tree(*doc);
                 refresh_document(*doc, false);
                 update_part_bar();
                 hint_->setText(edit_uid.isEmpty() ? QCoreApplication::translate("cadcat", "Split added") : QCoreApplication::translate("cadcat", "Split edited"));
                 dialog->accept();
             });
-    connect(dialog, &QDialog::finished, this, [doc, viewer, state, alive, take_back] {
+    connect(dialog, &QDialog::finished, this, [dialog, doc, viewer, state, alive, take_back] {
         if (!alive()) {
             return;
         }
+        // A closed panel hears no more clicks: a pick would take its committed step back as if it were the preview.
+        QObject::disconnect(viewer, nullptr, dialog, nullptr);
+        QObject::disconnect(doc->tree, nullptr, dialog, nullptr);
         doc->plane_listener = nullptr;
         doc->construction_listener = nullptr;
+        viewer->set_plane_hover(false);
         viewer->drop_picks();
         if (!state->committed) {
             take_back();
@@ -576,8 +601,11 @@ void NgShell::split_dialog(Doc &doc_ref, const QString &edit_uid) {
     show(-1);
     if (edit_uid.isEmpty()) {
         replay_preselection(*doc, held_at_start);   // selected before the command
+        if (state->element_kind.isEmpty() && !held_body.isEmpty()) {
+            take_row_body(held_body, held_body_label);
+        }
     }
-    dialog->show();   // not modal: the elements are picked meanwhile
+    dock_form(dialog);
     hint_->setText(QCoreApplication::translate("cadcat", "Split: pick the element to cut, then the cutting elements"));
 }
 
