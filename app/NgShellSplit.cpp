@@ -11,6 +11,7 @@
 
 #include "NgBodyCopy.hpp"
 #include "NgDocument.hpp"
+#include "NgPanel.hpp"
 #include "NgNames.hpp"
 #include "NgGraphics.hpp"
 #include "NgTreeOverlay.hpp"
@@ -69,6 +70,7 @@ struct SplitCutter {
 } // namespace
 
 void NgShell::split_dialog(Doc &doc_ref, const QString &edit_uid) {
+    close_form();   // a form before this one takes its preview back first
     Doc *doc = &doc_ref;
     const NgViewer::Preselection held_at_start = doc->viewer->preselection();   // before anything drops it
     NgViewer *viewer = doc->viewer;
@@ -414,7 +416,7 @@ void NgShell::split_dialog(Doc &doc_ref, const QString &edit_uid) {
         } catch (const KernelError &) {
         }
     };
-    const auto take_picks = [viewer, state, name_of, is_solid, flip, take_element, take_cutter, own] {
+    const auto take_picks = [doc, viewer, state, name_of, is_solid, flip, take_element, take_cutter, own] {
         const std::vector<NgViewer::PickedName> names = viewer->picked_names();
         if (names.empty()) {
             return;
@@ -430,7 +432,7 @@ void NgShell::split_dialog(Doc &doc_ref, const QString &edit_uid) {
             }
             const QString label = name_of(last.body.section(QLatin1Char('.'), 0, 0));
             if (last.kind == QLatin1String("vertex") && state->cutting) {
-                take_cutter(SplitCutter{QStringLiteral("point"), QJsonObject{{QStringLiteral("body"), last.body}, {last.kind, last.name}}, QCoreApplication::translate("cadcat", "Vertex %1").arg(short_name(last.name))});
+                take_cutter(SplitCutter{QStringLiteral("point"), QJsonObject{{QStringLiteral("body"), last.body}, {last.kind, last.name}}, vertex_label(*doc, last.body, last.name)});
             } else if (last.kind == QLatin1String("face")) {
                 const bool solid = is_solid(last.body);
                 if (!state->cutting) {
@@ -605,6 +607,7 @@ void NgShell::split_dialog(Doc &doc_ref, const QString &edit_uid) {
             take_row_body(held_body, held_body_label);
         }
     }
+    fit_panel(dialog);
     dock_form(dialog);
     hint_->setText(QCoreApplication::translate("cadcat", "Split: pick the element to cut, then the cutting elements"));
 }

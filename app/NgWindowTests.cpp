@@ -34,6 +34,8 @@
 #include <QCheckBox>
 #include <QDockWidget>
 #include <QListWidget>
+#include <QTableWidget>
+#include <QRegularExpression>
 #include <QDoubleSpinBox>
 #include <QGroupBox>
 #include <QFile>
@@ -2992,6 +2994,753 @@ void check_tests(QMainWindow *window, Run &run) {
     }
 }
 
+// Point, Line, Polyline and Circle: each opens as the panel on the right, OK makes one step, one Undo takes it back, and a
+// made one opens again with what it was made of.
+// File > Export: the menu entry can be used and writes STEP and IGES, wireframe and curves beside the body.
+void export_tests(QMainWindow *window, Run &run) {
+    auto *shell = qobject_cast<NgShell *>(window);
+    QTemporaryDir folder;
+    if (shell == nullptr || !folder.isValid()) {
+        run.check(false, QStringLiteral("export: no shell"));
+        return;
+    }
+    const QString path = folder.filePath(QStringLiteral("export.mlpart"));
+    {
+        const std::unique_ptr<NgDocument> document = NgDocument::new_part();
+        document->command(R"({"cmd":"add_feature","def":{"type":"construction_point","definition":{"type":"fixed","point":[0,0,0]}}})");
+        document->command(R"({"cmd":"add_feature","def":{"type":"helix_curve","axis":"z","radius":20,"pitch":5,"revolutions":3}})");
+        const QString sketch = QJsonDocument::fromJson(QByteArray::fromStdString(document->command(R"({"cmd":"sketch.create","plane":"xy"})"))).object().value(QStringLiteral("uid")).toString();
+        document->command(QStringLiteral(R"({"cmd":"sketch.rectangle","sketch":"%1","mode":"two_point","a":[0,0],"b":[40,30]})").arg(sketch).toStdString());
+        const QString region = QJsonDocument::fromJson(QByteArray::fromStdString(document->query(QStringLiteral(R"({"query":"sketch","uid":"%1"})").arg(sketch).toStdString())))
+                                   .object().value(QStringLiteral("regions")).toArray().at(0).toObject().value(QStringLiteral("key")).toString();
+        const QJsonObject box{{"type", "extrude"}, {"profiles", QJsonArray{QJsonObject{{"sketch", sketch}, {"region", region}}}},
+                              {"extent", QJsonObject{{"type", "distance"}, {"distance", 10}}}, {"operation", "new_body"}};
+        document->command(QJsonDocument(QJsonObject{{"cmd", "add_feature"}, {"def", box}}).toJson(QJsonDocument::Compact).toStdString());
+        document->save_as(path.toStdString());
+    }
+    run.check(shell->openPath(path), QStringLiteral("export: the part does not open"));
+    settle();
+    QAction *entry = nullptr;
+    for (QAction *action : window->findChildren<QAction *>()) {
+        if (action->text() == QLatin1String("E&xport...")) {
+            entry = action;
+        }
+    }
+    run.check(entry != nullptr && entry->isEnabled(), QStringLiteral("export: the menu entry is missing or greyed"));
+    if (entry == nullptr) {
+        return;
+    }
+    for (int format = 0; format < 2; ++format) {
+        entry->trigger();
+        settle();
+        QDialog *dialog = nullptr;
+        for (QDialog *each : window->findChildren<QDialog *>(QStringLiteral("export_dialog"))) {
+            if (each->isVisible()) {
+                dialog = each;
+            }
+        }
+        run.check(dialog != nullptr, QStringLiteral("export: no window"));
+        if (dialog == nullptr) {
+            return;
+        }
+        const QString out = folder.filePath(format == 0 ? QStringLiteral("out.stp") : QStringLiteral("out.igs"));
+        dialog->findChildren<QComboBox *>().at(0)->setCurrentIndex(format);
+        dialog->findChild<QLineEdit *>()->setText(out);
+        dialog->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Ok)->click();
+        settle();
+        run.check(QFileInfo(out).size() > 1000, QStringLiteral("export: %1 is not written").arg(QFileInfo(out).fileName()));
+        if (format == 0) {
+            QFile file(out);
+            run.check(file.open(QIODevice::ReadOnly) && file.readAll().contains("MANIFOLD_SOLID_BREP"), QStringLiteral("export: the STEP file holds no solid"));
+        }
+    }
+    if (auto *mdi = window->findChild<QMdiArea *>(); mdi != nullptr && mdi->activeSubWindow() != nullptr) {
+        mdi->activeSubWindow()->close();
+    }
+    settle();
+}
+
+// Trim in the kernel: two crossing walls, and two crossing lines, in every choice of sides.
+void trim_kernel_tests(Run &run) {
+    const std::unique_ptr<NgDocument> document = NgDocument::new_part();
+    const auto command = [&document](const QJsonObject &what) {
+        try {
+            return QJsonDocument::fromJson(QByteArray::fromStdString(document->command(QJsonDocument(what).toJson(QJsonDocument::Compact).toStdString()))).object();
+        } catch (const KernelError &error) {
+            return QJsonObject{{"error", QString::fromStdString(error.what())}};
+        }
+    };
+    const auto add = [&command](const QJsonObject &def) { return command({{"cmd", "add_feature"}, {"def", def}}); };
+    const auto made = [&add](const QJsonObject &def) { return add(def).value(QStringLiteral("uid")).toString(); };
+    const auto line = [&made](double x1, double y1, double x2, double y2) {
+        return made({{"type", "line"}, {"definition", QJsonObject{{"type", "two_points"}, {"point1", QJsonObject{{"point", QJsonArray{x1, y1, 0}}}},
+                                                                 {"point2", QJsonObject{{"point", QJsonArray{x2, y2, 0}}}}}}});
+    };
+    const auto wall = [&made](const QString &curve) {
+        return made({{"type", "curve_extrude"}, {"curve", curve}, {"direction", QJsonObject{{"origin", QJsonArray{0, 0, 0}}, {"direction", QJsonArray{0, 0, 1}}}}, {"distance", 10}});
+    };
+    const auto bodies = [&document] {
+        QHash<QString, double> areas;
+        for (const QJsonValue &body : QJsonDocument::fromJson(QByteArray::fromStdString(document->query(R"({"query":"properties"})"))).object().value(QStringLiteral("bodies")).toArray()) {
+            const QJsonObject o = body.toObject();
+            areas.insert(o.value(QStringLiteral("uid")).toString(o.value(QStringLiteral("body")).toString()), o.value(QStringLiteral("area")).toDouble());
+        }
+        return areas;
+    };
+    const QString across = line(0, 10, 40, 10), along = line(20, 0, 20, 30), short_one = line(20, 10, 20, 30), away = line(60, 0, 60, 30);
+    wall(across);
+    wall(along);
+    wall(short_one);
+    const QStringList walls = bodies().keys();
+    QString a, b, stub;
+    const QHash<QString, double> three = bodies();
+    for (auto it = three.constBegin(); it != three.constEnd(); ++it) {
+        if (std::abs(it.value() - 400) < 0.01) {
+            a = it.key();
+        } else if (std::abs(it.value() - 300) < 0.01) {
+            b = it.key();
+        } else if (std::abs(it.value() - 200) < 0.01) {
+            stub = it.key();
+        }
+    }
+    run.check(!a.isEmpty() && !b.isEmpty() && !stub.isEmpty(), QStringLiteral("trim: the walls are not made (%1)").arg(walls.size()));
+    // The areas of the four choices: 20 mm of the first wall either side, 10 or 20 mm of the second.
+    const auto check_four = [&](const char *type, const QString &first, const QString &second, const std::function<double(const QJsonObject &)> &size, const QString &what) {
+        QList<double> sizes;
+        for (int sides = 0; sides < 4; ++sides) {
+            const QJsonObject def{{"type", type}, {"first", first}, {"second", second}, {"first_other", (sides & 1) != 0}, {"second_other", (sides & 2) != 0}};
+            const QJsonObject answer = add(def);
+            run.check(answer.value(QStringLiteral("error")).toString().isEmpty(), QStringLiteral("trim: %1 %2: %3").arg(what).arg(sides).arg(answer.value(QStringLiteral("error")).toString()));
+            sizes << size(answer);
+            command({{"cmd", "undo"}});
+        }
+        std::sort(sizes.begin(), sizes.end());
+        run.check(sizes.size() == 4 && std::abs(sizes[0] - 300) < 0.1 && std::abs(sizes[1] - 300) < 0.1 && std::abs(sizes[2] - 400) < 0.1 && std::abs(sizes[3] - 400) < 0.1,
+                  QStringLiteral("trim: %1 sizes %2 %3 %4 %5").arg(what).arg(sizes.value(0)).arg(sizes.value(1)).arg(sizes.value(2)).arg(sizes.value(3)));
+    };
+    const auto new_area = [&](const QJsonObject &) {
+        const QHash<QString, double> now = bodies();
+        double area = 0;
+        for (auto it = now.constBegin(); it != now.constEnd(); ++it) {
+            area += walls.contains(it.key()) ? 0 : it.value();
+        }
+        return area;
+    };
+    check_four("trim", a, b, new_area, QStringLiteral("walls"));
+    // The curves' length, read from a wall pulled from the trimmed curve.
+    const auto new_length = [&](const QJsonObject &answer) {
+        wall(answer.value(QStringLiteral("uid")).toString());
+        const double length = new_area({}) / 10 * 10;
+        command({{"cmd", "undo"}});
+        return length;
+    };
+    check_four("trim_curve", across, along, new_length, QStringLiteral("lines"));
+    // A flat strip narrower than the wavy surface it crosses is continued for the cut: the strip is pulled 8 mm, the wave 20 mm.
+    {
+        const auto ids = [&bodies] {
+            const QStringList keys = bodies().keys();
+            return QSet<QString>(keys.constBegin(), keys.constEnd());
+        };
+        const auto added = [&ids](const QSet<QString> &before) {
+            const QSet<QString> fresh = ids() - before;
+            return fresh.isEmpty() ? QString() : *fresh.constBegin();
+        };
+        const QString wave = made({{"type", "spline"}, {"points", QJsonArray{QJsonObject{{"point", QJsonObject{{"point", QJsonArray{100, 0, 0}}}}}, QJsonObject{{"point", QJsonObject{{"point", QJsonArray{112, 12, 0}}}}},
+                                                                           QJsonObject{{"point", QJsonObject{{"point", QJsonArray{100, 24, 0}}}}}, QJsonObject{{"point", QJsonObject{{"point", QJsonArray{96, 36, 0}}}}}}}});
+        const QString flat = line(80, 12, 140, 12);
+        QSet<QString> before = ids();
+        made({{"type", "curve_extrude"}, {"curve", wave}, {"direction", QJsonObject{{"origin", QJsonArray{0, 0, 0}}, {"direction", QJsonArray{0, 0, 1}}}}, {"distance", 20}});
+        const QString curved = added(before);
+        before = ids();
+        made({{"type", "curve_extrude"}, {"curve", flat}, {"direction", QJsonObject{{"origin", QJsonArray{0, 0, 0}}, {"direction", QJsonArray{0, 0, 1}}}}, {"distance", 8}});
+        const QString strip = added(before);
+        for (int sides = 0; sides < 4; ++sides) {
+            const QJsonObject answer = add({{"type", "trim"}, {"first", curved}, {"second", strip}, {"first_other", (sides & 1) != 0}, {"second_other", (sides & 2) != 0}});
+            run.check(!wave.isEmpty() && !curved.isEmpty() && !strip.isEmpty() && answer.value(QStringLiteral("error")).toString().isEmpty(),
+                      QStringLiteral("trim: a narrow strip across a wave, sides %1: %2 (%3 %4 %5)").arg(sides).arg(answer.value(QStringLiteral("error")).toString(), wave, curved, strip));
+            command({{"cmd", "undo"}});
+        }
+    }
+    // A surface curved both ways (a spline turned by 90 degrees about a line), crossed by a flat one: wide, so the curved one is
+    // continued for the cut, and narrow, so that it cuts and the flat one does the rest.
+    {
+        const auto ids = [&bodies] {
+            const QStringList keys = bodies().keys();
+            return QSet<QString>(keys.constBegin(), keys.constEnd());
+        };
+        const auto pulled = [&](const QString &curve, double height, double z) {
+            const QSet<QString> before = ids();
+            made({{"type", "curve_extrude"}, {"curve", curve}, {"direction", QJsonObject{{"origin", QJsonArray{0, 0, z}}, {"direction", QJsonArray{0, 0, 1}}}}, {"distance", height}});
+            const QSet<QString> fresh = ids() - before;
+            return fresh.isEmpty() ? QString() : *fresh.constBegin();
+        };
+        const auto at = [](double x, double y, double z) { return QJsonObject{{"point", QJsonObject{{"point", QJsonArray{x, y, z}}}}}; };
+        const QString profile = made({{"type", "spline"}, {"points", QJsonArray{at(220, 0, 0), at(230, 0, 12), at(222, 0, 24), at(228, 0, 36)}}});
+        const QString axis = made({{"type", "line"}, {"definition", QJsonObject{{"type", "two_points"}, {"point1", QJsonObject{{"point", QJsonArray{200, 0, 0}}}},
+                                                                               {"point2", QJsonObject{{"point", QJsonArray{200, 0, 40}}}}}}});
+        const QSet<QString> before = ids();
+        const QJsonObject turned = add({{"type", "curve_revolve"}, {"curve", profile}, {"axis", axis}, {"angle1", "90 deg"}});
+        const QSet<QString> fresh = ids() - before;
+        const QString dome = fresh.isEmpty() ? QString() : *fresh.constBegin();
+        run.check(!dome.isEmpty(), QStringLiteral("trim: the doubly curved surface is not made: %1").arg(turned.value(QStringLiteral("error")).toString()));
+        // Upright flat walls along x through the turned surface, pulled along z.
+        const QString inner = line(195, 15, 250, 15), outer = line(195, 12, 250, 12);
+        const QString wide = pulled(inner, 60, -10), narrow = pulled(outer, 20, 8);
+        for (const QString &flat : {wide, narrow}) {
+            for (int sides = 0; sides < 4; ++sides) {
+                const QJsonObject answer = add({{"type", "trim"}, {"first", dome}, {"second", flat}, {"first_other", (sides & 1) != 0}, {"second_other", (sides & 2) != 0}});
+                run.check(answer.value(QStringLiteral("error")).toString().isEmpty(),
+                          QStringLiteral("trim: a doubly curved surface and a %1 wall, sides %2: %3").arg(flat == wide ? QStringLiteral("wide") : QStringLiteral("narrow")).arg(sides)
+                              .arg(answer.value(QStringLiteral("error")).toString()));
+                command({{"cmd", "undo"}});
+            }
+        }
+    }
+    // Four lines of a 20 mm square pulled 10 mm, joined and made a solid.
+    {
+        const auto ids = [&bodies] {
+            const QStringList keys = bodies().keys();
+            return QSet<QString>(keys.constBegin(), keys.constEnd());
+        };
+        const QString sides[] = {line(300, 0, 320, 0), line(320, 0, 320, 20), line(320, 20, 300, 20), line(300, 20, 300, 0)};
+        QJsonArray elements;
+        for (const QString &side : sides) {
+            const QSet<QString> before = ids();
+            wall(side);
+            const QSet<QString> fresh = ids() - before;
+            elements.append(QJsonObject{{"body", fresh.isEmpty() ? QString() : *fresh.constBegin()}});
+        }
+        QSet<QString> before = ids();
+        const QJsonObject joined = add({{"type", "join"}, {"elements", elements}});
+        QSet<QString> fresh = ids() - before;
+        const QString tube = fresh.isEmpty() ? QString() : *fresh.constBegin();
+        before = ids();
+        const QJsonObject closed = add({{"type", "close_surface"}, {"body", tube}});
+        fresh = ids() - before;
+        double volume = 0;
+        for (const QJsonValue &body : QJsonDocument::fromJson(QByteArray::fromStdString(document->query(R"({"query":"properties"})"))).object().value(QStringLiteral("bodies")).toArray()) {
+            const QJsonObject o = body.toObject();
+            if (!fresh.isEmpty() && o.value(QStringLiteral("uid")).toString(o.value(QStringLiteral("body")).toString()) == *fresh.constBegin()) {
+                volume = o.value(QStringLiteral("volume")).toDouble();
+            }
+        }
+        run.check(std::abs(volume - 4000) < 0.01, QStringLiteral("solid from surfaces: four joined walls give %1 mm3 (%2 %3)").arg(volume)
+                      .arg(joined.value(QStringLiteral("error")).toString(), closed.value(QStringLiteral("error")).toString()));
+    }
+    // Neither a wall that only reaches the other nor one away from it is trimmed.
+    run.check(!add({{"type", "trim"}, {"first", a}, {"second", stub}}).value(QStringLiteral("error")).toString().isEmpty(),
+              QStringLiteral("trim: a wall that only reaches the other is taken"));
+    run.check(!add({{"type", "trim_curve"}, {"first", across}, {"second", away}}).value(QStringLiteral("error")).toString().isEmpty(),
+              QStringLiteral("trim: lines that do not meet are taken"));
+}
+
+// Projection, intersection, boundary and extract (docs/PLAN-0.6.md, step 5): each opens as a panel, makes its feature from
+// clicked elements, opens again to edit and goes back by one Undo.
+void surface_curve_tests(QMainWindow *window, Run &run) {
+    auto *shell = qobject_cast<NgShell *>(window);
+    QTemporaryDir folder;
+    if (shell == nullptr || !folder.isValid()) {
+        run.check(false, QStringLiteral("surface curves: no shell"));
+        return;
+    }
+    const QString path = folder.filePath(QStringLiteral("surfaces.mlpart"));
+    QString box, line, plane, body, top, sheet, sheet_face, axis, circle, outline, joined, cutter, tube;
+    {
+        const std::unique_ptr<NgDocument> document = NgDocument::new_part();
+        const auto command = [&document](const QJsonObject &what) {
+            return QJsonDocument::fromJson(QByteArray::fromStdString(document->command(QJsonDocument(what).toJson(QJsonDocument::Compact).toStdString()))).object();
+        };
+        const auto ask = [&document](const QString &what) { return QJsonDocument::fromJson(QByteArray::fromStdString(document->query(what.toStdString()))); };
+        const QString sketch = command({{"cmd", "sketch.create"}, {"plane", "xy"}}).value(QStringLiteral("uid")).toString();
+        command({{"cmd", "sketch.rectangle"}, {"sketch", sketch}, {"mode", "two_point"}, {"a", QJsonArray{0, 0}}, {"b", QJsonArray{40, 30}}});
+        const QString region = ask(QStringLiteral(R"({"query":"sketch","uid":"%1"})").arg(sketch)).object().value(QStringLiteral("regions")).toArray().at(0).toObject().value(QStringLiteral("key")).toString();
+        box = command({{"cmd", "add_feature"}, {"def", QJsonObject{{"type", "extrude"}, {"profiles", QJsonArray{QJsonObject{{"sketch", sketch}, {"region", region}}}},
+                                                                  {"extent", QJsonObject{{"type", "distance"}, {"distance", 10}}}, {"operation", "new_body"}}}})
+                  .value(QStringLiteral("uid")).toString();
+        const auto point = [&command](double x, double y) {
+            return command({{"cmd", "add_feature"}, {"def", QJsonObject{{"type", "construction_point"}, {"definition", QJsonObject{{"type", "fixed"}, {"point", QJsonArray{x, y, 30}}}}}}})
+                .value(QStringLiteral("uid")).toString();
+        };
+        const QString a = point(5, 5), b = point(30, 20);
+        line = command({{"cmd", "add_feature"}, {"def", QJsonObject{{"type", "line"}, {"definition", QJsonObject{{"type", "two_points"}, {"point1", a}, {"point2", b}}}}}}).value(QStringLiteral("uid")).toString();
+        plane = command({{"cmd", "add_feature"}, {"def", QJsonObject{{"type", "construction_plane"}, {"definition", QJsonObject{{"type", "offset"}, {"plane", "xy"}, {"distance", 5}}}}}})
+                    .value(QStringLiteral("uid")).toString();
+        body = ask(QStringLiteral(R"({"query":"bodies"})")).array().at(0).toObject().value(QStringLiteral("uid")).toString();
+        const QJsonDocument faces = ask(QStringLiteral(R"({"query":"faces","body":"%1"})").arg(body));
+        for (const QJsonValue &face : faces.isArray() ? faces.array() : faces.object().value(QStringLiteral("faces")).toArray()) {
+            const QJsonArray names = face.toObject().value(QStringLiteral("names")).toArray();
+            const QString name = names.isEmpty() ? face.toObject().value(QStringLiteral("name")).toString() : names.at(0).toString();
+            if (top.isEmpty() || name.contains(QLatin1String("top"))) {
+                top = name;
+            }
+        }
+        if (top.isEmpty()) {
+            run.check(false, QStringLiteral("faces: %1").arg(QString::fromUtf8(faces.toJson(QJsonDocument::Compact).left(300))));
+        }
+        run.check(!box.isEmpty() && !line.isEmpty() && !plane.isEmpty() && !top.isEmpty(), QStringLiteral("surface curves: the part is not made (%1 %2 %3 %4)").arg(box, line, plane, top));
+        const QString profile = command({{"cmd", "sketch.create"}, {"plane", "xy"}}).value(QStringLiteral("uid")).toString();
+        command({{"cmd", "sketch.rectangle"}, {"sketch", profile}, {"mode", "two_point"}, {"a", QJsonArray{60, 0}}, {"b", QJsonArray{90, 20}}});
+        const QString wall = command({{"cmd", "add_feature"}, {"def", QJsonObject{{"type", "extrude"}, {"surface", true}, {"operation", "new_body"},
+                                                                                 {"curves", QJsonObject{{"sketch", profile}, {"curves", QJsonArray{"c1"}}}},
+                                                                                 {"extent", QJsonObject{{"type", "distance"}, {"distance", 10}}}}}})
+                                 .value(QStringLiteral("uid")).toString();
+        sheet = wall + QStringLiteral(".b0");
+        const QJsonDocument walls = ask(QStringLiteral(R"({"query":"faces","body":"%1"})").arg(sheet));
+        for (const QJsonValue &face : walls.isArray() ? walls.array() : walls.object().value(QStringLiteral("faces")).toArray()) {
+            const QJsonArray names = face.toObject().value(QStringLiteral("names")).toArray();
+            sheet_face = names.isEmpty() ? face.toObject().value(QStringLiteral("name")).toString() : names.at(0).toString();
+        }
+        const QString c = point(0, 60), d = point(40, 60);
+        axis = command({{"cmd", "add_feature"}, {"def", QJsonObject{{"type", "line"}, {"definition", QJsonObject{{"type", "two_points"}, {"point1", c}, {"point2", d}}}}}}).value(QStringLiteral("uid")).toString();
+        circle = command({{"cmd", "add_feature"}, {"def", QJsonObject{{"type", "circle"}, {"mode", "three_points"},
+                                                                     {"points", QJsonArray{QJsonObject{{"point", QJsonArray{100, 0, 0}}}, QJsonObject{{"point", QJsonArray{120, 0, 0}}},
+                                                                                           QJsonObject{{"point", QJsonArray{110, 10, 0}}}}}}}})
+                     .value(QStringLiteral("uid")).toString();
+        const auto segment = [&command, &point](double x1, double y1, double x2, double y2) {
+            const QString from = point(x1, y1), to = point(x2, y2);
+            return command({{"cmd", "add_feature"}, {"def", QJsonObject{{"type", "line"}, {"definition", QJsonObject{{"type", "two_points"}, {"point1", from}, {"point2", to}}}}}}).value(QStringLiteral("uid")).toString();
+        };
+        joined = segment(30, 20, 50, 20);
+        cutter = segment(5, 20, 30, 5);
+        const QString ring = command({{"cmd", "add_feature"}, {"def", QJsonObject{{"type", "circle"}, {"mode", "three_points"},
+                                                                                  {"points", QJsonArray{QJsonObject{{"point", QJsonArray{300, 0, 0}}}, QJsonObject{{"point", QJsonArray{320, 0, 0}}},
+                                                                                                        QJsonObject{{"point", QJsonArray{310, 10, 0}}}}}}}})
+                                 .value(QStringLiteral("uid")).toString();
+        tube = command({{"cmd", "add_feature"}, {"def", QJsonObject{{"type", "curve_extrude"}, {"curve", ring}, {"direction", QJsonObject{{"origin", QJsonArray{0, 0, 0}}, {"direction", QJsonArray{0, 0, 1}}}}, {"distance", 10}}}})
+                   .value(QStringLiteral("uid")).toString();
+        outline = command({{"cmd", "sketch.create"}, {"plane", "xy"}}).value(QStringLiteral("uid")).toString();
+        command({{"cmd", "sketch.rectangle"}, {"sketch", outline}, {"mode", "two_point"}, {"a", QJsonArray{200, 0}}, {"b", QJsonArray{230, 20}}});
+        document->save_as(path.toStdString());
+    }
+    run.check(shell->openPath(path), QStringLiteral("surface curves: the part does not open"));
+    settle();
+    auto *mdi = window->findChild<QMdiArea *>();
+    QMdiSubWindow *part = mdi != nullptr ? mdi->activeSubWindow() : nullptr;
+    auto *tree = part != nullptr ? part->findChild<NgTreeOverlay *>() : nullptr;
+    auto *model = tree != nullptr ? tree->findChild<QStandardItemModel *>() : nullptr;
+    auto *viewer = part != nullptr ? part->findChild<NgViewer *>() : nullptr;
+    QAction *save = action_of(window, QStringLiteral("file.save"));
+    QAction *undo = action_of(window, QStringLiteral("edit.undo"));
+    if (model == nullptr || viewer == nullptr || save == nullptr || undo == nullptr) {
+        run.check(false, QStringLiteral("surface curves: no view"));
+        return;
+    }
+    const auto form = [window](const char *name) -> QDialog * {
+        const auto *dock = window->findChild<QDockWidget *>(QStringLiteral("form_panel"));
+        auto *held = dock != nullptr && !dock->isHidden() ? qobject_cast<QDialog *>(dock->widget()) : nullptr;
+        return held != nullptr && !held->isHidden() && held->objectName() == QLatin1String(name) ? held : nullptr;
+    };
+    const auto features = [&]() -> qsizetype {
+        save->trigger();
+        settle();
+        const std::unique_ptr<NgDocument> document = NgDocument::open(path.toStdString());
+        return QJsonDocument::fromJson(QByteArray::fromStdString(document->query(R"({"query":"timeline"})"))).object().value(QStringLiteral("features")).toArray().size();
+    };
+    const auto row_of = [model](const QString &uid) {
+        const QModelIndexList rows = model->match(model->index(0, 0), UidRole, uid, 1, Qt::MatchExactly | Qt::MatchRecursive);
+        return rows.isEmpty() ? QModelIndex() : rows.first();
+    };
+    const auto pick = [&](const QString &uid) {
+        if (uid.startsWith(QLatin1String("plane:"))) {   // the origin planes carry their own role in the tree
+            tree->select_by_data(PlaneRole, uid.mid(6));
+            const QModelIndexList rows = model->match(model->index(0, 0), PlaneRole, uid.mid(6), 1, Qt::MatchExactly | Qt::MatchRecursive);
+            emit tree->selection_changed(rows.isEmpty() ? QModelIndex() : rows.first());
+        } else {
+            tree->select_by_data(UidRole, uid);
+        }
+        emit tree->selection_changed(row_of(uid));
+        settle();
+    };
+    const auto face = [&](const QString &of, const QString &name) {
+        NgViewer::PickedName picked;
+        picked.body = of;
+        picked.kind = QStringLiteral("face");
+        picked.name = name;
+        viewer->replay(picked);
+        settle();
+    };
+    // A field of the open panel clicked, so that the next pick goes into it.
+    const auto click_field = [window](int which) {
+        const auto *dock = window->findChild<QDockWidget *>(QStringLiteral("form_panel"));
+        const QList<QLineEdit *> fields = dock != nullptr && dock->widget() != nullptr ? dock->widget()->findChildren<QLineEdit *>(Qt::FindDirectChildrenOnly) : QList<QLineEdit *>();
+        if (which < fields.size()) {
+            QMouseEvent press(QEvent::MouseButtonPress, QPointF(2, 2), fields[which]->mapToGlobal(QPointF(2, 2)), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(fields[which], &press);
+        }
+        settle();
+    };
+    const auto menu_entry = [window](const char *text) -> QAction * {
+        for (QAction *action : window->findChildren<QAction *>()) {
+            if (action->text() == QLatin1String(text)) {
+                return action;
+            }
+        }
+        return nullptr;
+    };
+    for (const char *id : {"surface.project", "surface.intersect", "curve.boundary", "surface.extrude", "surface.revolve", "surface.fill", "surface.solid", "surface.join", "transform.split", "surface.trim"}) {
+        QAction *action = action_of(window, QString::fromLatin1(id));
+        run.check(action != nullptr && action->isVisible() && action->isEnabled(), QStringLiteral("surface curves: %1 is not offered").arg(QLatin1String(id)));
+    }
+    struct Case {
+        const char *menu;
+        const char *panel;
+        std::function<void()> picks;
+    };
+    const std::vector<Case> cases{
+        {"Pro&jection...", "project_panel", [&] { pick(line); pick(box); pick(plane); }},
+        {"&Intersection...", "intersect_panel", [&] { pick(box); pick(plane); }},
+        {"&Boundary...", "boundary_panel", [&] { face(sheet, sheet_face); }},
+        {"E&xtract...", "extract_panel", [&] { face(body, top); }},
+        {"Extruded S&urface...", "extrude_panel", [&] { emit tree->activated(QModelIndex()); click_field(0); pick(line); click_field(1); pick(QStringLiteral("plane:xy")); }},
+        {"Revol&ved Surface...", "revolve_panel", [&] { pick(line); click_field(1); pick(axis); }},
+        {"&Fill...", "fill_panel", [&] { pick(circle); }},
+        {"&Fill...", "fill_panel", [&] { emit tree->activated(QModelIndex()); pick(outline); }},
+        {"&Join...", "join_panel", [&] { pick(line); pick(joined); }},
+        {"S&plit...", "split_panel", [&] { pick(line); pick(cutter); }},
+        {"&Trim...", "trim_panel", [&] { pick(line); pick(cutter); }},
+        {"Solid from Surfaces...", "solid_panel", [&] { pick(tube); }},
+    };
+    const qsizetype before = features();
+    for (const Case &one : cases) {
+        const QString label = QLatin1String(one.panel);
+        emit tree->selection_changed(QModelIndex());
+        viewer->drop_picks();
+        settle();
+        QAction *entry = menu_entry(one.menu);
+        run.check(entry != nullptr && entry->isEnabled(), QStringLiteral("surface curves: the menu entry for %1 is missing or greyed").arg(label));
+        if (entry != nullptr) {
+            entry->trigger();
+        }
+        settle();
+        QDialog *panel = form(one.panel);
+        run.check(panel != nullptr, QStringLiteral("surface curves: %1 does not open").arg(label));
+        if (panel == nullptr) {
+            continue;
+        }
+        one.picks();
+        if (const QString shots = qEnvironmentVariable("MODELETA_SHOTS"); !shots.isEmpty()) {
+            window->grab().save(shots + QLatin1Char('/') + label + QStringLiteral(".png"));
+        }
+        panel->findChild<QPushButton *>(QStringLiteral("form_ok"))->click();
+        settle();
+        QString said;
+        for (const QLabel *text : panel->findChildren<QLabel *>()) {
+            said += text->styleSheet().isEmpty() ? QString() : text->text();
+        }
+        run.check(form(one.panel) == nullptr && features() == before + 1, QStringLiteral("surface curves: %1 makes nothing on OK: %2").arg(label, said));
+        if (QDialog *still = form(one.panel)) {
+            still->reject();
+            settle();
+        }
+        if (features() != before + 1) {
+            continue;
+        }
+        const std::unique_ptr<NgDocument> document = NgDocument::open(path.toStdString());
+        const QJsonArray rows = QJsonDocument::fromJson(QByteArray::fromStdString(document->query(R"({"query":"timeline"})"))).object().value(QStringLiteral("features")).toArray();
+        const QModelIndex made = row_of(rows.last().toObject().value(QStringLiteral("uid")).toString());
+        run.check(made.isValid(), QStringLiteral("surface curves: what %1 made has no row in the tree").arg(label));
+        if (made.isValid()) {
+            emit tree->activated(made);
+            settle();
+            QDialog *again = form(one.panel);
+            run.check(again != nullptr, QStringLiteral("surface curves: %1 does not open to edit").arg(label));
+            if (again != nullptr) {
+                again->reject();
+                settle();
+            }
+        }
+        run.check(features() == before + 1, QStringLiteral("surface curves: a cancelled edit of %1 changes the part").arg(label));
+        undo->trigger();
+        settle();
+        run.check(features() == before, QStringLiteral("surface curves: one Undo does not take %1 back").arg(label));
+    }
+    part->close();
+    settle();
+}
+
+void curve_tests(QMainWindow *window, Run &run) {
+    auto *shell = qobject_cast<NgShell *>(window);
+    QTemporaryDir folder;
+    if (shell == nullptr || !folder.isValid()) {
+        run.check(false, QStringLiteral("curves: the commands are missing"));
+        return;
+    }
+    const QString path = folder.filePath(QStringLiteral("curves.mlpart"));
+    {
+        const std::unique_ptr<NgDocument> document = NgDocument::new_part();
+        for (const QJsonArray &at : {QJsonArray{0, 0, 0}, QJsonArray{30, 0, 0}, QJsonArray{30, 20, 0}}) {
+            const QJsonObject def{{"type", "construction_point"}, {"definition", QJsonObject{{"type", "fixed"}, {"point", at}}}};
+            document->command(QJsonDocument(QJsonObject{{"cmd", "add_feature"}, {"def", def}}).toJson(QJsonDocument::Compact).toStdString());
+        }
+        document->command(R"({"cmd":"add_feature","def":{"type":"line","definition":{"type":"two_points","point1":"F1","point2":"F2"}}})");   // F4: an axis
+        document->save_as(path.toStdString());
+    }
+    run.check(shell->openPath(path), QStringLiteral("curves: the part does not open"));
+    settle();
+    auto *mdi = window->findChild<QMdiArea *>();
+    QMdiSubWindow *part = mdi != nullptr ? mdi->activeSubWindow() : nullptr;
+    auto *tree = part != nullptr ? part->findChild<NgTreeOverlay *>() : nullptr;
+    auto *model = tree != nullptr ? tree->findChild<QStandardItemModel *>() : nullptr;
+    QAction *save = action_of(window, QStringLiteral("file.save"));
+    QAction *undo = action_of(window, QStringLiteral("edit.undo"));
+    if (model == nullptr || save == nullptr || undo == nullptr) {
+        run.check(false, QStringLiteral("curves: no tree"));
+        return;
+    }
+    const auto form = [window](const char *name) -> QDialog * {
+        const auto *dock = window->findChild<QDockWidget *>(QStringLiteral("form_panel"));
+        auto *held = dock != nullptr && !dock->isHidden() ? qobject_cast<QDialog *>(dock->widget()) : nullptr;
+        return held != nullptr && !held->isHidden() && held->objectName() == QLatin1String(name) ? held : nullptr;
+    };
+    const auto features = [&]() -> qsizetype {
+        save->trigger();
+        settle();
+        const std::unique_ptr<NgDocument> document = NgDocument::open(path.toStdString());
+        return QJsonDocument::fromJson(QByteArray::fromStdString(document->query(R"({"query":"timeline"})"))).object().value(QStringLiteral("features")).toArray().size();
+    };
+    const auto row_of = [model](const QString &uid) {
+        const QModelIndexList rows = model->match(model->index(0, 0), Qt::UserRole + 1, uid, 1, Qt::MatchExactly | Qt::MatchRecursive);
+        return rows.isEmpty() ? QModelIndex() : rows.first();
+    };
+    const auto pick = [&](const QString &uid) {
+        if (uid.startsWith(QLatin1String("plane:"))) {   // a row of the origin's planes
+            const QModelIndexList rows = model->match(model->index(0, 0), PlaneRole, uid.mid(6), 1, Qt::MatchExactly | Qt::MatchRecursive);
+            tree->select_by_data(PlaneRole, uid.mid(6));
+            emit tree->selection_changed(rows.isEmpty() ? QModelIndex() : rows.first());
+            settle();
+            return;
+        }
+        tree->select_by_data(Qt::UserRole + 1, uid);
+        emit tree->selection_changed(row_of(uid));
+        settle();
+    };
+    const auto menu_entry = [window](const char *text) -> QAction * {
+        for (QAction *action : window->findChildren<QAction *>()) {
+            if (action->text() == QLatin1String(text)) {
+                return action;
+            }
+        }
+        return nullptr;
+    };
+    for (const char *id : {"curve.point", "curve.line", "curve.circle", "curve.spline", "curve.helix"}) {
+        QAction *action = action_of(window, QString::fromLatin1(id));
+        run.check(action != nullptr && action->isVisible() && action->isEnabled(), QStringLiteral("curves: %1 is not offered").arg(QLatin1String(id)));
+    }
+    for (const char *text : {"&Point...", "&Line...", "Pol&yline...", "&Circle...", "&Spline...", "&Helix...", "Spi&ral..."}) {
+        const QAction *entry = menu_entry(text);
+        run.check(entry != nullptr && entry->isEnabled(), QStringLiteral("curves: the menu entry %1 is missing or greyed").arg(QLatin1String(text)));
+    }
+    struct Case {
+        const char *menu;
+        const char *panel;
+        int type;                // the row of the panel's type list, -1: none
+        QStringList picks;
+    };
+    const std::vector<Case> cases{{"&Point...", "point_panel", -1, {}},
+                                  {"&Line...", "line_panel", -1, {QStringLiteral("F1"), QStringLiteral("F2")}},
+                                  {"Pol&yline...", "polyline_panel", -1, {QStringLiteral("F1"), QStringLiteral("F2"), QStringLiteral("F3")}},
+                                  {"&Circle...", "circle_panel", 3, {QStringLiteral("F1"), QStringLiteral("F2"), QStringLiteral("F3")}},
+                                  {"&Spline...", "spline_panel", -1, {QStringLiteral("F1"), QStringLiteral("F2"), QStringLiteral("F3")}},
+                                  {"&Helix...", "helix_panel", -1, {QStringLiteral("F3"), QStringLiteral("F4")}},
+                                  {"Spi&ral...", "spiral_panel", -1, {QStringLiteral("plane:xy")}}};
+    for (const Case &one : cases) {
+        const QString label = QLatin1String(one.panel);
+        // Nothing selected before the command: a selected element would go into the panel's first field.
+        emit tree->selection_changed(QModelIndex());
+        if (auto *viewer = part->findChild<NgViewer *>()) {
+            viewer->drop_picks();
+        }
+        settle();
+        if (QAction *entry = menu_entry(one.menu)) {
+            entry->trigger();
+        }
+        settle();
+        QDialog *panel = form(one.panel);
+        run.check(panel != nullptr, QStringLiteral("curves: %1 does not open").arg(label));
+        if (panel == nullptr) {
+            continue;
+        }
+        if (one.type >= 0) {
+            if (auto *type = panel->findChild<QComboBox *>()) {
+                type->setCurrentIndex(one.type);
+                settle();
+            }
+        }
+        for (const QString &uid : one.picks) {
+            pick(uid);
+        }
+        if (const QString shots = qEnvironmentVariable("MODELETA_SHOTS"); !shots.isEmpty()) {
+            window->grab().save(shots + QLatin1Char('/') + label + QStringLiteral(".png"));
+        }
+        if (auto *ok = panel->findChild<QPushButton *>(QStringLiteral("form_ok"))) {
+            ok->click();
+        }
+        settle();
+        run.check(form(one.panel) == nullptr && features() == 5, QStringLiteral("curves: %1 makes nothing on OK").arg(label));
+        if (QDialog *still = form(one.panel)) {
+            still->reject();
+            settle();
+        }
+        // The made one opens again in its panel.
+        const QModelIndex made = row_of(QStringLiteral("F5"));
+        run.check(made.isValid(), QStringLiteral("curves: what %1 made has no row in the tree").arg(label));
+        if (made.isValid()) {
+            emit tree->activated(made);
+            settle();
+            QDialog *again = form(one.panel);
+            run.check(again != nullptr, QStringLiteral("curves: %1 does not open to edit").arg(label));
+            if (again != nullptr) {
+                again->reject();
+                settle();
+            }
+        }
+        run.check(features() == 5, QStringLiteral("curves: a cancelled edit of %1 changes the part").arg(label));
+        undo->trigger();
+        settle();
+        run.check(features() == 4, QStringLiteral("curves: one Undo does not take %1 back").arg(label));
+    }
+    part->close();
+    settle();
+}
+
+// A circle drawn through the corners of a body: a click on a corner takes the corner, not the circle. It needs a 3D view
+// that renders, so it is left out where there is none (the offscreen run).
+void corner_over_curve_tests(QMainWindow *window, Run &run) {
+    auto *shell = qobject_cast<NgShell *>(window);
+    QTemporaryDir folder;
+    if (shell == nullptr || !folder.isValid() || QGuiApplication::platformName() == QLatin1String("offscreen")) {
+        return;
+    }
+    const QString path = folder.filePath(QStringLiteral("corner.mlpart"));
+    {
+        const std::unique_ptr<NgDocument> document = NgDocument::new_part();
+        const auto command = [&document](const QJsonObject &what) {
+            return QJsonDocument::fromJson(QByteArray::fromStdString(document->command(QJsonDocument(what).toJson(QJsonDocument::Compact).toStdString()))).object();
+        };
+        const QString sketch = command({{"cmd", "sketch.create"}, {"plane", "xy"}}).value(QStringLiteral("uid")).toString();
+        command({{"cmd", "sketch.rectangle"}, {"sketch", sketch}, {"mode", "two_point"}, {"a", QJsonArray{0, 0}}, {"b", QJsonArray{40, 30}}});
+        const QString region = QJsonDocument::fromJson(QByteArray::fromStdString(document->query(
+                                   QStringLiteral(R"({"query":"sketch","uid":"%1"})").arg(sketch).toStdString())))
+                                   .object().value(QStringLiteral("regions")).toArray().at(0).toObject().value(QStringLiteral("key")).toString();
+        command({{"cmd", "add_feature"}, {"def", QJsonObject{{"type", "extrude"},
+                                                            {"profiles", QJsonArray{QJsonObject{{"sketch", sketch}, {"region", region}}}},
+                                                            {"extent", QJsonObject{{"type", "distance"}, {"distance", 10}}},
+                                                            {"operation", "new_body"}}}});
+        const QJsonArray corners{QJsonObject{{"point", QJsonArray{0, 0, 10}}}, QJsonObject{{"point", QJsonArray{40, 0, 10}}},
+                                 QJsonObject{{"point", QJsonArray{40, 30, 10}}}};
+        run.check(command({{"cmd", "add_feature"}, {"def", QJsonObject{{"type", "circle"}, {"mode", "three_points"}, {"points", corners}}}})
+                          .value(QStringLiteral("error")).toString().isEmpty(),
+                  QStringLiteral("corner: no circle through the corners"));
+        const QString outline = command({{"cmd", "sketch.create"}, {"plane", "xy"}}).value(QStringLiteral("uid")).toString();
+        command({{"cmd", "sketch.rectangle"}, {"sketch", outline}, {"mode", "two_point"}, {"a", QJsonArray{70, 0}}, {"b", QJsonArray{100, 20}}});
+        document->save_as(path.toStdString());
+    }
+    window->show();   // the 3D view comes to life only in a window on the screen
+    settle();
+    run.check(shell->openPath(path), QStringLiteral("corner: the part does not open"));
+    settle();
+    auto *mdi = window->findChild<QMdiArea *>();
+    QMdiSubWindow *part = mdi != nullptr ? mdi->activeSubWindow() : nullptr;
+    auto *viewer = part != nullptr ? part->findChild<NgViewer *>() : nullptr;
+    QAction *line = action_of(window, QStringLiteral("curve.line"));
+    if (viewer == nullptr || line == nullptr) {
+        run.check(false, QStringLiteral("corner: no view"));
+        return;
+    }
+    line->trigger();
+    settle();
+    viewer->fit_all();
+    settle();
+    const auto send = [viewer](QEvent::Type type, const QPoint &at, Qt::MouseButton button, Qt::MouseButtons buttons) {
+        QMouseEvent event(type, QPointF(at), QPointF(viewer->mapToGlobal(at)), button, buttons, Qt::NoModifier);
+        QApplication::sendEvent(viewer, &event);
+        settle();
+    };
+    const auto *dock = window->findChild<QDockWidget *>(QStringLiteral("form_panel"));
+    for (const std::array<double, 3> &corner : {std::array<double, 3>{0, 0, 10}, std::array<double, 3>{40, 0, 10}}) {
+        const QPoint at = viewer->window_of(corner[0], corner[1], corner[2]);
+        send(QEvent::MouseMove, at, Qt::NoButton, Qt::NoButton);
+        send(QEvent::MouseButtonPress, at, Qt::LeftButton, Qt::LeftButton);
+        send(QEvent::MouseButtonRelease, at, Qt::LeftButton, Qt::NoButton);
+    }
+    int corners = 0;
+    QStringList held{QStringLiteral("view %1x%2, corner at %3,%4").arg(viewer->width()).arg(viewer->height()).arg(viewer->window_of(0, 0, 10).x()).arg(viewer->window_of(0, 0, 10).y())};
+    if (dock != nullptr && dock->widget() != nullptr) {
+        for (const QLineEdit *edit : dock->widget()->findChildren<QLineEdit *>()) {
+            corners += QRegularExpression(QStringLiteral("^Vertex \\d+$")).match(edit->text()).hasMatch() ? 1 : 0;
+            if (!edit->text().isEmpty()) {
+                held << edit->text();
+            }
+        }
+    }
+    run.check(corners == 2, QStringLiteral("corner: the corners under a circle are not picked: %1").arg(held.join(QLatin1String(" | "))));
+    if (auto *form = dock != nullptr ? qobject_cast<QDialog *>(dock->widget()) : nullptr) {
+        form->reject();
+    }
+    settle();
+    // A sketch is taken by a click on one of its curves, not only in the tree.
+    for (QAction *action : window->findChildren<QAction *>()) {
+        if (action->text() == QLatin1String("&Fill...")) {
+            action->trigger();
+            settle();
+            const QPoint at = viewer->window_of(85, 0, 0);
+            send(QEvent::MouseMove, at, Qt::NoButton, Qt::NoButton);
+            send(QEvent::MouseButtonPress, at, Qt::LeftButton, Qt::LeftButton);
+            send(QEvent::MouseButtonRelease, at, Qt::LeftButton, Qt::NoButton);
+            const auto *table = dock != nullptr && dock->widget() != nullptr ? dock->widget()->findChild<QTableWidget *>() : nullptr;
+            run.check(table != nullptr && table->rowCount() == 1 && table->item(0, 1)->text().startsWith(QLatin1String("Sketch")),
+                      QStringLiteral("fill: a click on a sketch's curve does not take the sketch"));
+            if (auto *form = dock != nullptr ? qobject_cast<QDialog *>(dock->widget()) : nullptr) {
+                form->reject();
+            }
+            settle();
+            break;
+        }
+    }
+    // The same corner in a polyline's list: its place, short enough for the panel.
+    if (QAction *polyline = [window]() -> QAction * {
+            for (QAction *action : window->findChildren<QAction *>()) {
+                if (action->text() == QLatin1String("Pol&yline...")) {
+                    return action;
+                }
+            }
+            return nullptr;
+        }()) {
+        polyline->trigger();
+        settle();
+        const QPoint at = viewer->window_of(0, 0, 10);
+        send(QEvent::MouseMove, at, Qt::NoButton, Qt::NoButton);
+        send(QEvent::MouseButtonPress, at, Qt::LeftButton, Qt::LeftButton);
+        send(QEvent::MouseButtonRelease, at, Qt::LeftButton, Qt::NoButton);
+        auto *form = dock != nullptr ? qobject_cast<QDialog *>(dock->widget()) : nullptr;
+        const auto *table = form != nullptr ? form->findChild<QTableWidget *>() : nullptr;
+        const QString listed = table != nullptr && table->rowCount() > 0 ? table->item(0, 1)->text() : QString();
+        run.check(QRegularExpression(QStringLiteral("^Vertex \\d+$")).match(listed).hasMatch(), QStringLiteral("corner: the polyline lists the corner as '%1'").arg(listed));
+        // A click on the row marks its point in the view.
+        if (auto *rows = form != nullptr ? form->findChild<QTableWidget *>() : nullptr; rows != nullptr && rows->rowCount() > 0) {
+            rows->selectRow(0);
+            settle();
+            QEventLoop blinked;   // the mark blinks first, then stays
+            QTimer::singleShot(1300, &blinked, &QEventLoop::quit);
+            blinked.exec();
+            run.check(viewer->end_mark_count() == 1, QStringLiteral("corner: the marked row of the polyline lights no point"));
+        }
+        if (const QString shots = qEnvironmentVariable("MODELETA_SHOTS"); !shots.isEmpty()) {
+            window->grab().save(shots + QStringLiteral("/polyline_corner.png"));
+        }
+        if (form != nullptr) {
+            form->reject();
+        }
+        settle();
+    }
+    if (QAction *save = action_of(window, QStringLiteral("file.save"))) {
+        save->trigger();   // else closing asks whether to save, and the test would stand there
+        settle();
+    }
+    part->close();
+    settle();
+}
+
 // A body copied out of one part of an assembly and pasted into another, both edited in the assembly: it comes where the
 // assembly has it, with its history or as a result, one Undo each.
 void assembly_copy_tests(QMainWindow *window, Run &run) {
@@ -3618,6 +4367,11 @@ bool ng_window_tests(QMainWindow *window, QStringList *problems) {
     split_tests(window, run);
     assembly_copy_tests(window, run);
     check_tests(window, run);
+    export_tests(window, run);
+    surface_curve_tests(window, run);
+    trim_kernel_tests(run);
+    curve_tests(window, run);
+    corner_over_curve_tests(window, run);
     found << QStringLiteral("window tests: %1 checks, %2 failed").arg(run.checks).arg(found.size());
     const bool ok = found.size() == 1;
     if (problems != nullptr) {

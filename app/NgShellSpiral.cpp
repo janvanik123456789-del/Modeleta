@@ -9,6 +9,7 @@
 
 #include "NgDocument.hpp"
 #include "NgNames.hpp"
+#include "NgPanel.hpp"
 #include "NgTreeOverlay.hpp"
 #include "NgViewer.hpp"
 
@@ -60,6 +61,7 @@ private:
 } // namespace
 
 void NgShell::spiral_dialog(Doc &doc_ref, const QString &edit_uid) {
+    close_form();   // a form before this one takes its preview back first
     Doc *doc = &doc_ref;
     const NgViewer::Preselection held_at_start = doc->viewer->preselection();   // before anything drops it
     NgViewer *viewer = doc->viewer;
@@ -93,9 +95,9 @@ void NgShell::spiral_dialog(Doc &doc_ref, const QString &edit_uid) {
 
     auto *dialog = new QDialog(this);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setObjectName(QStringLiteral("spiral_panel"));
     dialog->setWindowTitle(QCoreApplication::translate("cadcat", "Spiral Curve Definition"));
     dialog->setStyleSheet(QStringLiteral("QLineEdit[active=\"true\"] { background: #cfe3ff; border: 1px solid #3b78d8; }"));
-    dialog->setMinimumWidth(380);
     auto *layout = new QVBoxLayout(dialog);
     auto *form = new QFormLayout;
     layout->addLayout(form);
@@ -149,6 +151,7 @@ void NgShell::spiral_dialog(Doc &doc_ref, const QString &edit_uid) {
     layout->addWidget(status);
     auto *buttons = new QHBoxLayout;
     auto *ok = new QPushButton(QCoreApplication::translate("cadcat", "OK"), dialog);
+    ok->setObjectName(QStringLiteral("form_ok"));
     ok->setDefault(true);
     auto *cancel = new QPushButton(QCoreApplication::translate("cadcat", "Cancel"), dialog);
     auto *preview = new QPushButton(QCoreApplication::translate("cadcat", "Preview"), dialog);
@@ -191,7 +194,6 @@ void NgShell::spiral_dialog(Doc &doc_ref, const QString &edit_uid) {
             number_labels[i]->setVisible(uses(i));
             numbers[i]->setVisible(uses(i));
         }
-        dialog->adjustSize();
     };
 
     // ---- The spiral as the dialog stands
@@ -338,13 +340,13 @@ void NgShell::spiral_dialog(Doc &doc_ref, const QString &edit_uid) {
         }
         const NgViewer::PickedName &last = names.back();
         if (last.kind == QLatin1String("vertex")) {
-            put(CENTER, Element{QJsonObject{{QStringLiteral("body"), last.body}, {last.kind, last.name}}, QCoreApplication::translate("cadcat", "Vertex %1").arg(short_name(last.name))});
+            put(CENTER, Element{QJsonObject{{QStringLiteral("body"), last.body}, {last.kind, last.name}}, vertex_label(*doc, last.body, last.name)});
         } else if (last.kind == QLatin1String("edge")) {
             put(REFERENCE, Element{doc->document->edge_reference(last.body, last.name, last.ends), QCoreApplication::translate("cadcat", "Edge %1").arg(short_name(last.name))});
         } else if (last.kind == QLatin1String("face") && (edits[SURFACE]->property("active").toBool() || !last.planar)) {
-            put(SURFACE, Element{QJsonObject{{QStringLiteral("body"), last.body}, {QStringLiteral("faces"), QJsonArray{last.name}}}, QCoreApplication::translate("cadcat", "Face %1").arg(last.name)});
+            put(SURFACE, Element{QJsonObject{{QStringLiteral("body"), last.body}, {QStringLiteral("faces"), QJsonArray{last.name}}}, QCoreApplication::translate("cadcat", "Face %1").arg(short_name(last.name))});
         } else if (last.kind == QLatin1String("face")) {
-            put(SUPPORT, Element{QJsonObject{{QStringLiteral("body"), last.body}, {last.kind, last.name}}, QCoreApplication::translate("cadcat", "Face %1").arg(last.name)});
+            put(SUPPORT, Element{QJsonObject{{QStringLiteral("body"), last.body}, {last.kind, last.name}}, QCoreApplication::translate("cadcat", "Face %1").arg(short_name(last.name))});
         }
     };
     connect(viewer, &NgViewer::element_picked, dialog, [take_picks](const QString &, const QString &, int, const QString &) { take_picks(); });
@@ -406,12 +408,13 @@ void NgShell::spiral_dialog(Doc &doc_ref, const QString &edit_uid) {
         dialog->accept();
     });
     connect(cancel, &QPushButton::clicked, dialog, &QDialog::reject);
-    connect(dialog, &QDialog::finished, this, [doc, state, viewer, alive, take_back] {
+    connect(dialog, &QDialog::finished, this, [doc, state, viewer, dialog, alive, take_back] {
         if (!alive()) {
             return;
         }
         doc->plane_listener = nullptr;
         doc->construction_listener = nullptr;
+        QObject::disconnect(viewer, nullptr, dialog, nullptr);
         viewer->drop_picks();
         if (!state->committed) {
             take_back();   // Cancel or the window's close: what the preview made goes
@@ -423,7 +426,7 @@ void NgShell::spiral_dialog(Doc &doc_ref, const QString &edit_uid) {
     if (!edit_uid.isEmpty()) {
         try {
             const QJsonObject def = feature_of(edit_uid).value(QStringLiteral("def")).toObject();
-            const auto element = [query, feature_of](const QJsonValue &value) {
+            const auto element = [doc, query, feature_of](const QJsonValue &value) {
                 if (value.isNull() || value.isUndefined()) {
                     return Element();
                 }
@@ -439,9 +442,9 @@ void NgShell::spiral_dialog(Doc &doc_ref, const QString &edit_uid) {
                     } catch (const KernelError &) {
                     }
                 } else if (object.contains(QStringLiteral("face"))) {
-                    held.label = QCoreApplication::translate("cadcat", "Face %1").arg(object.value(QStringLiteral("face")).toString());
+                    held.label = QCoreApplication::translate("cadcat", "Face %1").arg(short_name(object.value(QStringLiteral("face")).toString()));
                 } else if (object.contains(QStringLiteral("vertex"))) {
-                    held.label = QCoreApplication::translate("cadcat", "Vertex %1").arg(short_name(object.value(QStringLiteral("vertex")).toString()));
+                    held.label = vertex_label(*doc, object.value(QStringLiteral("body")).toString(), object.value(QStringLiteral("vertex")).toString());
                 } else if (object.contains(QStringLiteral("edges"))) {
                     held.label = QCoreApplication::translate("cadcat", "Edge %1").arg(short_name(object.value(QStringLiteral("edges")).toArray().at(0).toString()));
                 }
@@ -503,7 +506,8 @@ void NgShell::spiral_dialog(Doc &doc_ref, const QString &edit_uid) {
         status->setText(missing());
         replay_preselection(*doc, held_at_start);   // selected before the command
     }
-    dialog->show();   // not modal: the elements are picked meanwhile
+    fit_panel(dialog);
+    dock_form(dialog);   // not modal: the elements are picked meanwhile
     hint_->setText(QCoreApplication::translate("cadcat", "Spiral Curve Definition: click the support, then the center point if it is not the origin"));
 }
 

@@ -22,6 +22,8 @@
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepGProp.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
+#include <BRepPrimAPI_MakeCylinder.hxx>
+#include <Geom_CylindricalSurface.hxx>
 #include <BRep_Tool.hxx>
 #include <Bnd_Box.hxx>
 #include <BRepBndLib.hxx>
@@ -374,6 +376,22 @@ void test_a_surface_of_unjoined_parts_is_thickened_part_by_part() {
   }
 }
 
+// One face with a seam: its two round openings are found and capped.
+void test_a_cylinder_is_closed_into_a_solid() {
+  const TopoDS_Shape cylinder = BRepPrimAPI_MakeCylinder(10, 30).Shape();
+  TopoDS_Face wall;
+  for (TopExp_Explorer it(cylinder, TopAbs_FACE); it.More(); it.Next()) {
+    if (BRep_Tool::Surface(TopoDS::Face(it.Current()))->IsKind(STANDARD_TYPE(Geom_CylindricalSurface))) {
+      wall = TopoDS::Face(it.Current());
+    }
+  }
+  const g::Shape sheet(wall);
+  const g::ShapePtr closed = g::close_surface("F1", sheet, 1e-3);
+  CHECK(solid(*closed));
+  CHECK(closed->face_count() == 3);
+  CHECK(std::abs(shape_volume(*closed) - 3000.0 * 3.14159265358979323846) < 1e-3);
+}
+
 } // namespace
 } // namespace test
 
@@ -385,6 +403,7 @@ MITCAD_BUNDLED_TEST(surfaces) {
   test::guarded("test_a_fill_passes_through_its_points", test::test_a_fill_passes_through_its_points);
   test::guarded("test_faces_are_sewn_within_the_tolerance", test::test_faces_are_sewn_within_the_tolerance);
   test::guarded("test_solids_are_not_stitched", test::test_solids_are_not_stitched);
+  test::guarded("test_a_cylinder_is_closed_into_a_solid", test::test_a_cylinder_is_closed_into_a_solid);
   test::guarded("test_surfaces_are_thickened", test::test_surfaces_are_thickened);
   test::guarded("test_a_surface_of_unjoined_parts_is_thickened_part_by_part",
                 test::test_a_surface_of_unjoined_parts_is_thickened_part_by_part);

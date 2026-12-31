@@ -158,6 +158,12 @@ public:
         hover_sketch_.clear();
         light_sketch_elements();
     }
+    // A form that takes a whole sketch: the sketch whose curve is under the cursor lights up, a click names it.
+    void set_sketch_picking(bool on) {
+        sketch_picking_ = on;
+        hover_sketch_.clear();
+        light_sketch_elements();
+    }
     // An element of another sketch picked for a projection is "sketch:<sketch uid>:<c3 or p7>" among picked_wires();
     // without the entity it is the whole sketch (picked in the tree). A second pick of the same takes it out.
     void pick_wire(const QString &key, bool add);
@@ -369,6 +375,7 @@ public:
     // end_mark_picked with its place in the list. {} takes them off.
     // `hollow`: the marks (by place in the list) drawn as grey rings, e.g. a place left out of a pattern.
     void set_end_marks(std::vector<std::array<double, 3>> places, std::vector<bool> hollow = {});
+    size_t end_mark_count() const { return end_marks_.size(); }   // for the window tests
     // The marks of the measures Keep measure kept (the visible ones): drawn whenever the part is, beside the window's own.
     void set_kept_marks(std::vector<MeasureMark> marks);
     // What a picked element is as geometry, for the infinite measure: a point, a straight line (a line edge) or a plane (a planar face).
@@ -624,6 +631,7 @@ signals:
     // The click landed on a face or an edge of a body: its body uid, the kind ("face" or "edge"),
     // its number among the body's faces/edges (from 1) and a line a person can read.
     void element_picked(const QString &body_uid, const QString &kind, int number, const QString &text);
+    void sketch_picked(const QString &uid);   // set_sketch_picking: a curve of that sketch clicked
 
     // While sketching: a click of the left button, and the cursor's moves, in sketch coordinates.
     void sketch_clicked(double u, double v);
@@ -681,6 +689,14 @@ private:
     // the solids, so they are chosen by their picture, not by their depth.
     mutable QString construction_occurrence_;
     QString construction_at(const QPoint &pos) const;
+    // A vertex of a body seen under the cursor (no face in front of it): it is taken rather than a curve, an axis or a plane
+    // drawn over it.
+    bool vertex_at(const QPoint &pos) const;
+public:
+    // The number a vertex of a shown body has in the picture ("Vertex 42", as the status bar says it), found by its place;
+    // 0 when the body is not shown or has no vertex there.
+    int vertex_number(const QString &body, const std::array<double, 3> &at) const;
+private:
     mutable QString frame_picked_;   // the axis system the last pick landed on, and which of its axes
     mutable int frame_axis_ = -1;
     std::vector<ConstructionItem> construction_;
@@ -761,6 +777,7 @@ private:
     std::vector<NgBody> pending_;   // bodies before the first show
     std::vector<NgBody> shown_;     // the bodies on show (their shapes carry the names of faces, edges, vertices)
     bool project_picking_ = false;
+    bool sketch_picking_ = false;
     void light_sketch_elements();   // the picked and the pointed at elements of the shown sketches
     struct SketchElement {
         QString key;

@@ -362,6 +362,8 @@ pub mod join;
 pub use join::{JoinCurveDef, JoinDef};
 pub mod split;
 pub use split::{SplitCurveDef, SplitDef, SplitTool};
+pub mod mutual_trim;
+pub use mutual_trim::{TrimCurveDef, TrimDef};
 pub mod curve_copy;
 pub use curve_copy::CurveCopyDef;
 pub mod circle;
@@ -782,6 +784,9 @@ feature_types! {
     // Split: the classic Split of a solid, a surface or a curve (CADCAT).
     Split(SplitDef),
     SplitCurve(SplitCurveDef),
+    // Trim: two surfaces or two curves cut by each other and joined.
+    Trim(TrimDef),
+    TrimCurve(TrimCurveDef),
     // Join: surfaces or curves made one, the classic Join (CADCAT).
     Join(JoinDef),
     // Healing: surfaces with their gaps closed, the classic Healing (CADCAT).
@@ -1052,6 +1057,7 @@ impl FeatureDef {
                     | FeatureDef::Circle(_)
                     | FeatureDef::CurveCopy(_)
                     | FeatureDef::SplitCurve(_)
+                    | FeatureDef::TrimCurve(_)
                     | FeatureDef::JoinCurve(_)
                     | FeatureDef::Boundary(_)
                     | FeatureDef::Intersect(_)

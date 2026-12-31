@@ -7,6 +7,7 @@
 // without the neighbour lists and the nested closures - `F2:end & F2:side(c2) & F2:side(c5)` - and the full name stays in the
 // document. Display only: never parse the short form back.
 
+#include <QRegularExpression>
 #include <QString>
 #include <QStringList>
 
@@ -14,7 +15,8 @@ namespace cadcat {
 
 namespace names_detail {
 
-// The text of one face token without its bracketed neighbour lists `[...]` and its braced closures (`r{...}`, `b{...}`).
+// The text of one face token without its bracketed neighbour lists `[...]` and its braced closures (`r{...}`, `b{...}`);
+// a face of an imported body (`F1:import(26)`) is its number alone (`F1:26`).
 inline QString trim_face(const QString &token) {
     QString out;
     int i = 0;
@@ -44,6 +46,8 @@ inline QString trim_face(const QString &token) {
         }
     }
     out.replace(QStringLiteral("()"), QString());   // a closure that held only lists
+    static const QRegularExpression imported(QStringLiteral(":import\\((\\d+)\\)"));
+    out.replace(imported, QStringLiteral(":\\1"));
     return out;
 }
 
@@ -76,7 +80,7 @@ inline QString short_name(const QString &name) {
     const bool vertex = name.startsWith(QLatin1String("V{")) && name.endsWith(QLatin1Char('}'));
     const bool edge = name.startsWith(QLatin1String("E{"));
     if (!vertex && !edge) {
-        return name.contains(QLatin1Char('[')) || name.contains(QLatin1Char('{')) ? names_detail::trim_face(name) : name;
+        return name.contains(QLatin1Char('[')) || name.contains(QLatin1Char('{')) || name.contains(QLatin1String(":import(")) ? names_detail::trim_face(name) : name;
     }
     const int close = static_cast<int>(name.lastIndexOf(QLatin1Char('}')));
     if (close < 2) {

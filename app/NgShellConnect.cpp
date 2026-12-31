@@ -421,7 +421,7 @@ void NgShell::connect_curve_dialog(Doc &doc_ref, const QString &edit_uid) {
             say(QString::fromStdString(error.what()));
         }
     };
-    const auto take_picks = [viewer, give_curve, give_point] {
+    const auto take_picks = [doc, viewer, give_curve, give_point] {
         const std::vector<NgViewer::PickedName> names = viewer->picked_names();
         if (names.empty()) {
             return;
@@ -429,7 +429,7 @@ void NgShell::connect_curve_dialog(Doc &doc_ref, const QString &edit_uid) {
         const NgViewer::PickedName &last = names.back();
         if (last.kind == QLatin1String("vertex")) {
             give_point(QJsonObject{{QStringLiteral("body"), last.body}, {QStringLiteral("vertex"), last.name}},
-                       QCoreApplication::translate("cadcat", "Vertex %1").arg(short_name(last.name)), nullptr);
+                       vertex_label(*doc, last.body, last.name), nullptr);
         } else if (last.kind == QLatin1String("edge")) {
             const NgViewer::PickInfo pick = viewer->last_pick();
             std::vector<Place> ends;

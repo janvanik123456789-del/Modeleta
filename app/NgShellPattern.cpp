@@ -375,7 +375,7 @@ void NgShell::pattern_dialog(Doc &doc_ref, const QString &edit_uid, bool circula
             into->addItem(set.value(QStringLiteral("name")).toString(), last);
         }
         if (into->count() == 0) {
-            into->addItem(QCoreApplication::translate("cadcat", "Geometrical Set.1 (new)"), QString());
+            into->addItem(QCoreApplication::translate("cadcat", "Geometry Folder.1 (new)"), QString());
             return;
         }
         const QString active = sets.value(QStringLiteral("active")).toString();

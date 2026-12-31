@@ -45,7 +45,7 @@ QString newest_feature_uid(const NgDocument &document) {
 QJsonObject with_import_set(QJsonObject sets) {
     QJsonArray list = sets.value(QStringLiteral("sets")).toArray();
     if (list.isEmpty()) {
-        list.append(QJsonObject{{QStringLiteral("id"), QStringLiteral("GS1")}, {QStringLiteral("name"), QStringLiteral("Geometrical Set.1")},
+        list.append(QJsonObject{{QStringLiteral("id"), QStringLiteral("GS1")}, {QStringLiteral("name"), QStringLiteral("Geometry Folder.1")},
                                 {QStringLiteral("parent"), QStringLiteral("root")}, {QStringLiteral("members"), QJsonArray()}});
         sets.insert(QStringLiteral("sets"), list);
         sets.insert(QStringLiteral("counter"), 1);

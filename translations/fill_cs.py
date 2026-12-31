@@ -575,8 +575,8 @@ Construction Element=Konstrukční prvek
 Automatic=Automaticky
 More Colors...=Další barvy...
 &Body=&Těleso
-&Geometrical Set=&Geometrická skupina
-&Ordered Geometrical Set=&Uspořádaná geometrická skupina
+&Geometry Folder=&Složka geometrie
+&Ordered Geometry Folder=&Uspořádaná složka geometrie
 &Constraints=&Vazby
 Constraint=Vazba
 Constraint Defined in Dialog Box...=Vazba z dialogu...
@@ -682,7 +682,7 @@ Delete (the elements stay)=Smazat (prvky zůstanou)
 Center graph=Vystředit strom
 Reframe On=Přiblížit na
 Hide/Show=Skrýt / zobrazit
-Move to Geometrical Set=Přesunout do geometrické skupiny
+Move to Geometry Folder=Přesunout do složky geometrie
 Out of the sets=Mimo skupiny
 Synchronize=Synchronizovat
 Open Pointed Document=Otevřít odkazovaný dokument
@@ -771,6 +771,22 @@ Modeleta designs (*.mlpart *.mlasm *.mitpart *.mitproduct *.mitcad);;All files (
 Imported %1=Importováno: %1
 %1 was imported, but not everything came in as it was made:=%1 se naimportoval, ale ne všechno přišlo tak, jak bylo vytvořeno:
 Meshes=Sítě
+&Point...=&Bod...
+&Line...=&Přímka...
+Pol&yline...=&Lomená čára...
+&Circle...=&Kružnice...
+Cur&ves and Surfaces=&Křivky a plochy
+Curves and Surfaces=Křivky a plochy
+Makes a point by coordinates, on a curve or between two points=Vytvoří bod ze souřadnic, na křivce nebo mezi dvěma body
+Makes a line between points, along a direction or at an angle=Vytvoří přímku mezi body, ve směru nebo pod úhlem
+Makes a circle by its centre, points or tangent=Vytvoří kružnici ze středu, bodů nebo tečny
+point vertex coordinates=bod vrchol souřadnice
+line segment direction=přímka úsečka směr
+circle radius curve=kružnice poloměr křivka
+Point=Bod
+Line=Přímka
+Polyline=Lomená čára
+Circle=Kružnice
 """
 
 table = dict(line.split('=', 1) for line in CS.strip('\n').split('\n'))

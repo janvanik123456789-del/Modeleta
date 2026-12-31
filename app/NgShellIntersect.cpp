@@ -9,6 +9,7 @@
 
 #include "NgBodyCopy.hpp"
 #include "NgDocument.hpp"
+#include "NgPanel.hpp"
 #include "NgTreeOverlay.hpp"
 #include "NgViewer.hpp"
 
@@ -59,6 +60,7 @@ private:
 } // namespace
 
 void NgShell::intersect_dialog(Doc &doc_ref, const QString &edit_uid) {
+    close_form();   // a form before this one takes its preview back first
     Doc *doc = &doc_ref;
     const NgViewer::Preselection held_at_start = doc->viewer->preselection();   // before anything drops it
     const QStringList rows_at_start = edit_uid.isEmpty() ? tree_features(*doc) : QStringList();
@@ -94,12 +96,12 @@ void NgShell::intersect_dialog(Doc &doc_ref, const QString &edit_uid) {
 
     auto *dialog = new QDialog(this);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setObjectName(QStringLiteral("intersect_panel"));
     dialog->setWindowTitle(QCoreApplication::translate("cadcat", "Intersection Definition"));
     dialog->setStyleSheet(QStringLiteral("QLabel, QLineEdit, QCheckBox, QPushButton { font-size: 8pt; }"
                                          "QLineEdit { min-height: 17px; max-height: 17px; }"
                                          "QLineEdit[active=\"true\"] { background: #cfe3ff; border: 1px solid #3b78d8; }"
                                          "QPushButton { padding: 2px 8px; min-width: 40px; }"));
-    dialog->setMinimumWidth(260);
     auto *layout = new QVBoxLayout(dialog);
     layout->setContentsMargins(8, 8, 8, 8);
     layout->setSpacing(3);
@@ -115,6 +117,7 @@ void NgShell::intersect_dialog(Doc &doc_ref, const QString &edit_uid) {
         layout->addLayout(form);
         auto *linear = new QCheckBox(QCoreApplication::translate("cadcat", "Extend linear supports for intersection"), dialog);
         linear->setEnabled(false);
+        linear->setProperty(kUnmadeProperty, true);
         layout->addWidget(linear);
     };
     add_field(0, QCoreApplication::translate("cadcat", "First Element:"));
@@ -127,6 +130,7 @@ void NgShell::intersect_dialog(Doc &doc_ref, const QString &edit_uid) {
     layout->addWidget(status);
     auto *buttons = new QHBoxLayout;
     auto *ok = new QPushButton(QCoreApplication::translate("cadcat", "OK"), dialog);
+    ok->setObjectName(QStringLiteral("form_ok"));
     ok->setDefault(true);
     auto *cancel = new QPushButton(QCoreApplication::translate("cadcat", "Cancel"), dialog);
     auto *preview = new QPushButton(QCoreApplication::translate("cadcat", "Preview"), dialog);
@@ -307,12 +311,14 @@ void NgShell::intersect_dialog(Doc &doc_ref, const QString &edit_uid) {
         dialog->accept();
     });
     connect(cancel, &QPushButton::clicked, dialog, &QDialog::reject);
-    connect(dialog, &QDialog::finished, this, [doc, viewer, state, alive, take_back] {
+    connect(dialog, &QDialog::finished, this, [doc, viewer, state, alive, take_back, dialog] {
         if (!alive()) {
             return;
         }
         doc->plane_listener = nullptr;
         doc->construction_listener = nullptr;
+        QObject::disconnect(viewer, nullptr, dialog, nullptr);
+        QObject::disconnect(doc->tree, nullptr, dialog, nullptr);
         viewer->drop_picks();
         if (!state->committed) {
             take_back();   // Cancel or the window's close: what Preview made goes
@@ -368,7 +374,8 @@ void NgShell::intersect_dialog(Doc &doc_ref, const QString &edit_uid) {
             }
         }
     }
-    dialog->show();   // not modal: the elements are picked meanwhile
+    fit_panel(dialog);
+    dock_form(dialog);   // not modal: the elements are picked meanwhile
     hint_->setText(QCoreApplication::translate("cadcat", "Intersection: click the first element, then the second"));
 }
 

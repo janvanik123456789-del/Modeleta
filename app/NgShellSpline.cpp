@@ -10,6 +10,7 @@
 
 #include "NgDocument.hpp"
 #include "NgNames.hpp"
+#include "NgPanel.hpp"
 #include "NgViewer.hpp"
 
 #include <QCoreApplication>
@@ -18,6 +19,7 @@
 #include <QDialog>
 #include <QDoubleSpinBox>
 #include <QFormLayout>
+#include <QGridLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -30,7 +32,6 @@
 #include <QRadioButton>
 #include <QSignalBlocker>
 #include <QTableWidget>
-#include <QTimer>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -65,6 +66,7 @@ struct SplineRow {
 } // namespace
 
 void NgShell::spline_dialog(Doc &doc_ref, const QString &edit_uid) {
+    close_form();   // a form before this one takes its preview back first
     Doc *doc = &doc_ref;
     const NgViewer::Preselection held_at_start = doc->viewer->preselection();   // before anything drops it
     if (edit_uid.isEmpty()) {
@@ -91,21 +93,25 @@ void NgShell::spline_dialog(Doc &doc_ref, const QString &edit_uid) {
     // ---- The dialog, as classic CAD lays it out
     auto *dialog = new QDialog(this);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setObjectName(QStringLiteral("spline_panel"));
     dialog->setWindowTitle(QCoreApplication::translate("cadcat", "Spline Definition"));
     auto *layout = new QVBoxLayout(dialog);
 
     auto *table = new QTableWidget(0, 6, dialog);
-    table->setHorizontalHeaderLabels({QCoreApplication::translate("cadcat", "No."), QCoreApplication::translate("cadcat", "Points"), QCoreApplication::translate("cadcat", "Tangents Direction"), QCoreApplication::translate("cadcat", "Tensions"),
+    table->setHorizontalHeaderLabels({QCoreApplication::translate("cadcat", "No."), QCoreApplication::translate("cadcat", "Point"), QCoreApplication::translate("cadcat", "Tangent"), QCoreApplication::translate("cadcat", "Tension"),
                                       QCoreApplication::translate("cadcat", "Curvature Direction"), QCoreApplication::translate("cadcat", "Curvature Radius")});
     table->verticalHeader()->setVisible(false);
     table->setSelectionBehavior(QAbstractItemView::SelectRows);
     table->setSelectionMode(QAbstractItemView::SingleSelection);
     table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
-    table->setMinimumSize(560, 180);
+    table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);   // the tangent takes what is left
+    table->setColumnHidden(4, true);   // curvature: comes later
+    table->setColumnHidden(5, true);
+    table->setMinimumSize(150, 200);
     layout->addWidget(table, 1);
 
-    auto *modes = new QHBoxLayout;
+    auto *modes = new QVBoxLayout;
     auto *after = new QRadioButton(QCoreApplication::translate("cadcat", "Add Point After"), dialog);
     auto *before = new QRadioButton(QCoreApplication::translate("cadcat", "Add Point Before"), dialog);
     auto *replace = new QRadioButton(QCoreApplication::translate("cadcat", "Replace Point"), dialog);
@@ -113,15 +119,16 @@ void NgShell::spline_dialog(Doc &doc_ref, const QString &edit_uid) {
     modes->addWidget(after);
     modes->addWidget(before);
     modes->addWidget(replace);
-    modes->addStretch();
     layout->addLayout(modes);
 
     auto *support_row = new QHBoxLayout;
     auto *on_support = new QCheckBox(QCoreApplication::translate("cadcat", "Geometry on support"), dialog);
     on_support->setEnabled(false);
+    on_support->setProperty(kUnmadeProperty, true);
     on_support->setToolTip(QCoreApplication::translate("cadcat", "Comes later"));
     auto *support = new QLineEdit(QCoreApplication::translate("cadcat", "No selection"), dialog);
     support->setEnabled(false);
+    support->setProperty(kUnmadeProperty, true);
     support_row->addWidget(on_support);
     support_row->addWidget(support);
     support_row->addStretch();
@@ -145,11 +152,12 @@ void NgShell::spline_dialog(Doc &doc_ref, const QString &edit_uid) {
     form->addRow(QCoreApplication::translate("cadcat", "Tangent Tension:"), tension);
     auto *continuity = new QComboBox(parameters);
     continuity->addItem(QCoreApplication::translate("cadcat", "Tangency"));
+    continuity->setProperty(kUnmadeProperty, true);
     continuity->setToolTip(QCoreApplication::translate("cadcat", "Curvature continuity comes later"));
     form->addRow(QCoreApplication::translate("cadcat", "Continuity:"), continuity);
     layout->addWidget(parameters);
 
-    auto *removes = new QHBoxLayout;
+    auto *removes = new QGridLayout;
     const auto button = [dialog](const QString &text) {
         auto *made = new QPushButton(text, dialog);
         made->setAutoDefault(false);
@@ -160,14 +168,12 @@ void NgShell::spline_dialog(Doc &doc_ref, const QString &edit_uid) {
     auto *reverse_tangent = button(QCoreApplication::translate("cadcat", "Reverse Tgt."));
     auto *remove_curvature = button(QCoreApplication::translate("cadcat", "Remove Cur."));
     remove_curvature->setEnabled(false);
+    remove_curvature->setProperty(kUnmadeProperty, true);
     remove_curvature->setToolTip(QCoreApplication::translate("cadcat", "Comes later"));
-    auto *hide = button(QCoreApplication::translate("cadcat", "Hide parameters <<"));
-    removes->addWidget(remove_point);
-    removes->addWidget(remove_tangent);
-    removes->addWidget(reverse_tangent);
-    removes->addWidget(remove_curvature);
-    removes->addWidget(hide);
-    removes->addStretch();
+    remove_curvature->hide();
+    removes->addWidget(remove_point, 0, 0, 1, 2);
+    removes->addWidget(remove_tangent, 1, 0);
+    removes->addWidget(reverse_tangent, 1, 1);
     layout->addLayout(removes);
 
     auto *status = new QLabel(dialog);
@@ -175,6 +181,7 @@ void NgShell::spline_dialog(Doc &doc_ref, const QString &edit_uid) {
     layout->addWidget(status);
     auto *buttons = new QHBoxLayout;
     auto *ok = button(QCoreApplication::translate("cadcat", "OK"));
+    ok->setObjectName(QStringLiteral("form_ok"));
     ok->setDefault(true);
     auto *cancel = button(QCoreApplication::translate("cadcat", "Cancel"));
     auto *preview = button(QCoreApplication::translate("cadcat", "Preview"));
@@ -184,22 +191,23 @@ void NgShell::spline_dialog(Doc &doc_ref, const QString &edit_uid) {
     buttons->addWidget(preview);
     layout->addLayout(buttons);
 
-    connect(hide, &QPushButton::clicked, dialog, [parameters, hide, dialog] {
-        const bool show = parameters->isHidden();
-        parameters->setVisible(show);
-        hide->setText(show ? QCoreApplication::translate("cadcat", "Hide parameters <<") : QCoreApplication::translate("cadcat", "Show parameters >>"));
-        QTimer::singleShot(0, dialog, [dialog] { dialog->adjustSize(); });
-    });
-
     // ---- The list and the marked row
     const auto current = [state, table] {
         const int row = table->currentRow();
         return row >= 0 && row < static_cast<int>(state->rows.size()) ? row : -1;
     };
-    const auto show_row = [state, current, element, tension, constraint, remove_point, remove_tangent, reverse_tangent, parameters] {
+    const auto mark = point_marker(dialog, viewer);   // the point of the marked row shows in the view
+    const auto show_row = [doc, mark, state, current, element, tension, constraint, remove_point, remove_tangent, reverse_tangent, parameters] {
         const int row = current();
         const QSignalBlocker one(tension), two(constraint);
         const SplineRow held = row >= 0 ? state->rows[row] : SplineRow();
+        std::vector<std::array<double, 3>> places;
+        if (row >= 0) {
+            if (const auto at = point_of_reference(*doc->document, held.point)) {
+                places.push_back(*at);
+            }
+        }
+        mark(std::move(places));
         element->setText(held.tangent.label);
         tension->setValue(held.tension);
         constraint->setCurrentIndex(held.from_curve ? 1 : 0);
@@ -400,7 +408,7 @@ void NgShell::spline_dialog(Doc &doc_ref, const QString &edit_uid) {
             status->setText(QString::fromStdString(error.what()));
         }
     };
-    const auto take_picks = [viewer, add_point, set_tangent] {
+    const auto take_picks = [doc, viewer, add_point, set_tangent] {
         const std::vector<NgViewer::PickedName> names = viewer->picked_names();
         if (names.empty()) {
             return;
@@ -408,12 +416,12 @@ void NgShell::spline_dialog(Doc &doc_ref, const QString &edit_uid) {
         const NgViewer::PickedName &last = names.back();
         const QJsonObject reference{{QStringLiteral("body"), last.body}, {last.kind, last.name}};
         if (last.kind == QLatin1String("vertex")) {
-            add_point(reference, QCoreApplication::translate("cadcat", "Vertex %1").arg(short_name(last.name)));
+            add_point(reference, vertex_label(*doc, last.body, last.name));
         } else if (last.kind == QLatin1String("edge")) {
             set_tangent(Direction{reference, QJsonObject{{QStringLiteral("body"), last.body}, {QStringLiteral("edges"), QJsonArray{last.name}}},
                                   QCoreApplication::translate("cadcat", "Edge %1").arg(short_name(last.name))});
         } else if (last.kind == QLatin1String("face")) {
-            set_tangent(Direction{reference, QJsonValue(), QCoreApplication::translate("cadcat", "Face %1").arg(last.name)});
+            set_tangent(Direction{reference, QJsonValue(), QCoreApplication::translate("cadcat", "Face %1").arg(short_name(last.name))});
         }
     };
     connect(viewer, &NgViewer::element_picked, dialog, [take_picks](const QString &, const QString &, int, const QString &) { take_picks(); });
@@ -496,12 +504,14 @@ void NgShell::spline_dialog(Doc &doc_ref, const QString &edit_uid) {
         dialog->accept();
     });
     connect(cancel, &QPushButton::clicked, dialog, &QDialog::reject);
-    connect(dialog, &QDialog::finished, this, [doc, state, viewer, alive, take_back] {
+    connect(dialog, &QDialog::finished, this, [doc, state, viewer, dialog, alive, take_back, mark] {
         if (!alive()) {
             return;
         }
         doc->plane_listener = nullptr;
         doc->construction_listener = nullptr;
+        mark({});
+        QObject::disconnect(viewer, nullptr, dialog, nullptr);
         viewer->drop_picks();
         if (!state->committed) {
             take_back();   // Cancel or the window's close: what the preview made goes
@@ -525,13 +535,16 @@ void NgShell::spline_dialog(Doc &doc_ref, const QString &edit_uid) {
                 return value.toDouble(1.0);
             };
             // How a reference reads in the list.
-            const auto label_of = [query, feature_of](const QJsonValue &value) -> QString {
+            const auto label_of = [doc, query, feature_of](const QJsonValue &value) -> QString {
                 const QJsonObject object = value.toObject();
-                for (const char *kind : {"vertex", "edge", "face"}) {
-                    if (object.contains(QLatin1String(kind))) {
-                        const QString word = QLatin1String(kind);
-                        return word.left(1).toUpper() + word.mid(1) + QLatin1Char(' ') + object.value(word).toString();
-                    }
+                if (object.contains(QStringLiteral("vertex"))) {
+                    return vertex_label(*doc, object.value(QStringLiteral("body")).toString(), object.value(QStringLiteral("vertex")).toString());
+                }
+                if (object.contains(QStringLiteral("edge"))) {
+                    return QCoreApplication::translate("cadcat", "Edge %1").arg(short_name(object.value(QStringLiteral("edge")).toString()));
+                }
+                if (object.contains(QStringLiteral("face"))) {
+                    return QCoreApplication::translate("cadcat", "Face %1").arg(short_name(object.value(QStringLiteral("face")).toString()));
                 }
                 if (object.contains(QStringLiteral("edges"))) {
                     return QCoreApplication::translate("cadcat", "Edge %1").arg(short_name(object.value(QStringLiteral("edges")).toArray().at(0).toString()));
@@ -583,7 +596,8 @@ void NgShell::spline_dialog(Doc &doc_ref, const QString &edit_uid) {
         status->setText(QCoreApplication::translate("cadcat", "Click the points the spline goes through"));
         replay_preselection(*doc, held_at_start);   // selected before the command
     }
-    dialog->show();   // not modal: the points are clicked in the view and the tree meanwhile
+    fit_panel(dialog);
+    dock_form(dialog);   // not modal: the points are clicked in the view and the tree meanwhile
     hint_->setText(QCoreApplication::translate("cadcat", "Spline Definition: click points; a line, plane or curve gives the marked point's tangent"));
 }
 

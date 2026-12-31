@@ -2036,6 +2036,14 @@
         <translation>Zesílená plocha</translation>
     </message>
     <message>
+        <source>Common</source>
+        <translation>Společné</translation>
+    </message>
+    <message>
+        <source>Solid from Surfaces</source>
+        <translation>Těleso z ploch</translation>
+    </message>
+    <message>
         <source>Close Surface</source>
         <translation>Uzavřít plochu</translation>
     </message>
@@ -2160,8 +2168,8 @@
         <translation>Zobrazit: nejdřív vyber skrytý prvek</translation>
     </message>
     <message>
-        <source>Hide: pick a body, an element or a Geometrical Set first</source>
-        <translation>Skrýt: nejdřív vyber těleso, prvek nebo geometrickou skupinu</translation>
+        <source>Hide: pick a body, an element or a Geometry Folder first</source>
+        <translation>Skrýt: nejdřív vyber těleso, prvek nebo složku geometrie</translation>
     </message>
     <message>
         <source>%1 body(ies) hidden</source>
@@ -2424,8 +2432,8 @@
         <translation>Extrapolovat</translation>
     </message>
     <message>
-        <source>A new Geometrical Set is the one the next point or plane is made in</source>
-        <translation>Nová geometrická skupina je ta, do které se vytvoří další bod nebo rovina</translation>
+        <source>A new Geometry Folder is the one the next point or plane is made in</source>
+        <translation>Nová složka geometrie je ta, do které se vytvoří další bod nebo rovina</translation>
     </message>
     <message>
         <source>&amp;Small</source>
@@ -4170,8 +4178,8 @@ a projeví se od dalšího zobrazení.</translation>
         <translation>Kopírovat: tento prvek zkopírovat nelze</translation>
     </message>
     <message>
-        <source>Element copied: Paste into a Geometrical Set, or Paste Special</source>
-        <translation>Prvek zkopírován: Vložit do geometrické skupiny, nebo Vložit jinak</translation>
+        <source>Element copied: Paste into a Geometry Folder, or Paste Special</source>
+        <translation>Prvek zkopírován: Vložit do složky geometrie, nebo Vložit jinak</translation>
     </message>
     <message>
         <source>Copy: these elements cannot be copied</source>
@@ -4182,16 +4190,16 @@ a projeví se od dalšího zobrazení.</translation>
         <translation>Zkopírováno prvků: %1; %2 vybraných řádků nejsou prvky a zůstávají</translation>
     </message>
     <message>
-        <source>%1 element(s) copied: Paste into a Geometrical Set, or Paste Special</source>
-        <translation>Zkopírováno prvků: %1: Vložit do geometrické skupiny, nebo Vložit jinak</translation>
+        <source>%1 element(s) copied: Paste into a Geometry Folder, or Paste Special</source>
+        <translation>Zkopírováno prvků: %1: Vložit do složky geometrie, nebo Vložit jinak</translation>
     </message>
     <message>
-        <source>Copy: this Geometrical Set holds nothing yet</source>
-        <translation>Kopírovat: tato geometrická skupina zatím nic neobsahuje</translation>
+        <source>Copy: this Geometry Folder holds nothing yet</source>
+        <translation>Kopírovat: tato složka geometrie zatím nic neobsahuje</translation>
     </message>
     <message>
-        <source>%1 copied: Paste into a Geometrical Set, or Paste Special</source>
-        <translation>%1 zkopírováno: Vložit do geometrické skupiny, nebo Vložit jinak</translation>
+        <source>%1 copied: Paste into a Geometry Folder, or Paste Special</source>
+        <translation>%1 zkopírováno: Vložit do složky geometrie, nebo Vložit jinak</translation>
     </message>
     <message>
         <source>Paste: nothing copied (pick a body or an element, then Copy)</source>
@@ -4202,8 +4210,8 @@ a projeví se od dalšího zobrazení.</translation>
         <translation>Chyba při vkládání</translation>
     </message>
     <message>
-        <source>Paste is forbidden : Pasting an ordered geometrical set under a mechanical body is forbidden.</source>
-        <translation>Vložení není dovoleno: uspořádanou geometrickou skupinu nelze vložit pod mechanické těleso.</translation>
+        <source>Paste is forbidden : Pasting an ordered geometry folder under a mechanical body is forbidden.</source>
+        <translation>Vložení není dovoleno: uspořádanou složku geometrie nelze vložit pod mechanické těleso.</translation>
     </message>
     <message>
         <source>Paste is forbidden : Pasting a body below the part is forbidden. Use Paste Special.</source>
@@ -5577,12 +5585,20 @@ Zkus menší délky, nebo jiné šíření (Tečné nebo Minimální).</translat
         <translation>Definice kružnice: klikni na body a podporu</translation>
     </message>
     <message>
+        <source>Solid from Surfaces</source>
+        <translation>Těleso z ploch</translation>
+    </message>
+    <message>
         <source>CloseSurface Definition</source>
         <translation>Definice uzavření plochy</translation>
     </message>
     <message>
         <source>click a surface</source>
         <translation>klikni na plochu</translation>
+    </message>
+    <message>
+        <source>Surface to close:</source>
+        <translation>Plocha k uzavření:</translation>
     </message>
     <message>
         <source>Object to close:</source>
@@ -5597,12 +5613,24 @@ Zkus menší délky, nebo jiné šíření (Tečné nebo Minimální).</translat
         <translation>Těleso, jak by vypadalo</translation>
     </message>
     <message>
+        <source>Solid from Surfaces added</source>
+        <translation>Těleso z ploch přidáno</translation>
+    </message>
+    <message>
         <source>CloseSurface added</source>
         <translation>Uzavření plochy přidáno</translation>
     </message>
     <message>
+        <source>Solid from Surfaces edited</source>
+        <translation>Těleso z ploch upraveno</translation>
+    </message>
+    <message>
         <source>CloseSurface edited</source>
         <translation>Uzavření plochy upraveno</translation>
+    </message>
+    <message>
+        <source>Solid from Surfaces: click the surface to close</source>
+        <translation>Těleso z ploch: klikni na plochu</translation>
     </message>
     <message>
         <source>CloseSurface: click the surface to close</source>
@@ -6267,10 +6295,6 @@ Zkus menší délky, nebo jiné šíření (Tečné nebo Minimální).</translat
     <message>
         <source>Canonical portion detection</source>
         <translation>Rozpoznat kanonické části</translation>
-    </message>
-    <message>
-        <source>Click the edges or curves around the opening</source>
-        <translation>Klikni na hrany nebo křivky kolem otvoru</translation>
     </message>
     <message>
         <source>Closed contour</source>
@@ -7459,8 +7483,8 @@ Zkus tenčí stěnu, nebo odstranit jiné plochy.</translation>
         <translation>Do:</translation>
     </message>
     <message>
-        <source>Geometrical Set.1 (new)</source>
-        <translation>Geometrical Set.1 (nová)</translation>
+        <source>Geometry Folder.1 (new)</source>
+        <translation>Geometry Folder.1 (nová)</translation>
     </message>
     <message>
         <source>At most %1 elements for now</source>
@@ -8556,8 +8580,8 @@ Zkus tenčí stěnu, nebo odstranit jiné plochy.</translation>
         <translation>Výsledek:</translation>
     </message>
     <message>
-        <source>The Geometrical Set the copy goes into</source>
-        <translation>Geometrická skupina, do které jde kopie</translation>
+        <source>The Geometry Folder the copy goes into</source>
+        <translation>Složka geometrie, do které jde kopie</translation>
     </message>
     <message>
         <source>Hide initial element</source>
@@ -9258,8 +9282,8 @@ Bod 2 %2</translation>
         <translation>Hlavní momenty:</translation>
     </message>
     <message>
-        <source>A point at the center of gravity, in a Geometrical Set of the part</source>
-        <translation>Bod v těžišti v geometrické skupině dílu</translation>
+        <source>A point at the center of gravity, in a Geometry Folder of the part</source>
+        <translation>Bod v těžišti v složce geometrie dílu</translation>
     </message>
     <message>
         <source>(no material)</source>
@@ -12662,6 +12686,190 @@ Délka obrysu: %2 mm</translation>
         <source>sew merge</source>
         <translation>sešít sloučit</translation>
     </message>
+    <message>
+        <source>Curves and Surfaces</source>
+        <translation>Křivky a plochy</translation>
+    </message>
+    <message>
+        <source>Makes a point by coordinates, on a curve or between two points</source>
+        <translation>Vytvoří bod ze souřadnic, na křivce nebo mezi dvěma body</translation>
+    </message>
+    <message>
+        <source>Makes a line between points, along a direction or at an angle</source>
+        <translation>Vytvoří přímku mezi body, ve směru nebo pod úhlem</translation>
+    </message>
+    <message>
+        <source>Makes a circle by its centre, points or tangent</source>
+        <translation>Vytvoří kružnici ze středu, bodů nebo tečny</translation>
+    </message>
+    <message>
+        <source>point vertex coordinates</source>
+        <translation>bod vrchol souřadnice</translation>
+    </message>
+    <message>
+        <source>line segment direction</source>
+        <translation>přímka úsečka směr</translation>
+    </message>
+    <message>
+        <source>circle radius curve</source>
+        <translation>kružnice poloměr křivka</translation>
+    </message>
+    <message>
+        <source>&amp;Spline...</source>
+        <translation>&amp;Spline...</translation>
+    </message>
+    <message>
+        <source>Makes a smooth curve through points, with tangents where wanted</source>
+        <translation>Vytvoří hladkou křivku body, popřípadě s tečnami</translation>
+    </message>
+    <message>
+        <source>spline curve points tangent</source>
+        <translation>spline křivka body tečna</translation>
+    </message>
+    <message>
+        <source>&amp;Helix...</source>
+        <translation>Šroubo&amp;vice...</translation>
+    </message>
+    <message>
+        <source>Spi&amp;ral...</source>
+        <translation>Spi&amp;rála...</translation>
+    </message>
+    <message>
+        <source>Makes a helix about an axis; its menu has a spiral in a plane or on a surface</source>
+        <translation>Vytvoří šroubovici kolem osy; v nabídce tlačítka je spirála v rovině nebo na ploše</translation>
+    </message>
+    <message>
+        <source>helix spiral coil thread curve</source>
+        <translation>šroubovice spirála pružina závit křivka</translation>
+    </message>
+    <message>
+        <source>Pro&amp;jection...</source>
+        <translation>Prů&amp;mět...</translation>
+    </message>
+    <message>
+        <source>&amp;Intersection...</source>
+        <translation>Prů&amp;nik...</translation>
+    </message>
+    <message>
+        <source>&amp;Boundary...</source>
+        <translation>&amp;Hranice...</translation>
+    </message>
+    <message>
+        <source>E&amp;xtract...</source>
+        <translation>&amp;Vyjmout plochu...</translation>
+    </message>
+    <message>
+        <source>Takes the edge of a surface as a curve; its menu copies faces as a surface</source>
+        <translation>Vezme okraj plochy jako křivku; v nabídce tlačítka je vyjmutí ploch</translation>
+    </message>
+    <message>
+        <source>boundary extract edge face surface</source>
+        <translation>hranice okraj hrana vyjmout plochu</translation>
+    </message>
+    <message>
+        <source>Extruded S&amp;urface...</source>
+        <translation>Vytažená p&amp;locha...</translation>
+    </message>
+    <message>
+        <source>Revol&amp;ved Surface...</source>
+        <translation>Ro&amp;tační plocha...</translation>
+    </message>
+    <message>
+        <source>&amp;Fill...</source>
+        <translation>&amp;Výplň...</translation>
+    </message>
+    <message>
+        <source>Closes an opening with a surface through its edges and curves</source>
+        <translation>Uzavře otvor plochou přes jeho hrany a křivky</translation>
+    </message>
+    <message>
+        <source>fill patch surface</source>
+        <translation>výplň záplata plocha</translation>
+    </message>
+    <message>
+        <source>Click a sketch, or the edges and curves around the opening</source>
+        <translation>Klikněte na náčrt, nebo na hrany a křivky kolem otvoru</translation>
+    </message>
+    <message>
+        <source>&amp;Join...</source>
+        <translation>&amp;Spojit...</translation>
+    </message>
+    <message>
+        <source>S&amp;plit...</source>
+        <translation>&amp;Rozdělit...</translation>
+    </message>
+    <message>
+        <source>&amp;Trim...</source>
+        <translation>&amp;Ořezat...</translation>
+    </message>
+    <message>
+        <source>Trim...</source>
+        <translation>Ořezat...</translation>
+    </message>
+    <message>
+        <source>Trim Definition</source>
+        <translation>Definice ořezu</translation>
+    </message>
+    <message>
+        <source>Element 1:</source>
+        <translation>Prvek 1:</translation>
+    </message>
+    <message>
+        <source>a surface or a curve</source>
+        <translation>plocha nebo křivka</translation>
+    </message>
+    <message>
+        <source>Pick two surfaces or two curves</source>
+        <translation>Vyberte dvě plochy nebo dvě křivky</translation>
+    </message>
+    <message>
+        <source>The elements must cross each other, each cutting the other in two.</source>
+        <translation>Prvky se musí křížit a každý musí druhý přeříznout na dvě části.</translation>
+    </message>
+    <message>
+        <source>The kept parts do not meet: try the other side.</source>
+        <translation>Ponechané části se nestýkají: zkuste druhou stranu.</translation>
+    </message>
+    <message>
+        <source>An element cannot trim itself</source>
+        <translation>Prvek nelze ořezat jím samým</translation>
+    </message>
+    <message>
+        <source>Trim takes two surfaces or two curves; for one of each use Split</source>
+        <translation>Ořez bere dvě plochy nebo dvě křivky; pro plochu s křivkou použijte Rozdělit</translation>
+    </message>
+    <message>
+        <source>Trim takes surfaces and curves, not solids</source>
+        <translation>Ořez bere plochy a křivky, ne tělesa</translation>
+    </message>
+    <message>
+        <source>Trim added</source>
+        <translation>Ořez přidán</translation>
+    </message>
+    <message>
+        <source>Trim edited</source>
+        <translation>Ořez upraven</translation>
+    </message>
+    <message>
+        <source>Trim: pick two surfaces or two curves that cross</source>
+        <translation>Ořez: vyberte dvě plochy nebo dvě křivky, které se kříží</translation>
+    </message>
+    <message>
+        <source>Makes a solid from a surface, closing its flat openings</source>
+        <translation>Udělá z plochy těleso a uzavře její rovinné otvory</translation>
+    </message>
+    <message>
+        <source>Cuts two surfaces or two curves by each other and joins what stays</source>
+        <translation>Ořízne dvě plochy nebo dvě křivky navzájem a zbylé části spojí</translation>
+    </message>
+    <message>
+        <source>close solid volume</source>
+        <translation>uzavřít těleso objem</translation>
+    </message>
+    <message>
+        <source>trim cut corner</source>
+        <translation>ořez ořezat roh</translation>
+    </message>
 </context>
 <context>
     <name>cadcat::NgShell</name>
@@ -13102,8 +13310,8 @@ Délka obrysu: %2 mm</translation>
         <translation>Další barvy...</translation>
     </message>
     <message>
-        <source>Geometrical Set</source>
-        <translation>Geometrická skupina</translation>
+        <source>Geometry Folder</source>
+        <translation>Složka geometrie</translation>
     </message>
     <message>
         <source>&amp;Insert</source>
@@ -13122,12 +13330,12 @@ Délka obrysu: %2 mm</translation>
         <translation>&amp;Těleso</translation>
     </message>
     <message>
-        <source>&amp;Geometrical Set</source>
-        <translation>&amp;Geometrická skupina</translation>
+        <source>&amp;Geometry Folder</source>
+        <translation>&amp;Složka geometrie</translation>
     </message>
     <message>
-        <source>&amp;Ordered Geometrical Set</source>
-        <translation>&amp;Uspořádaná geometrická skupina</translation>
+        <source>&amp;Ordered Geometry Folder</source>
+        <translation>&amp;Uspořádaná složka geometrie</translation>
     </message>
     <message>
         <source>&amp;Constraints</source>
@@ -13200,6 +13408,14 @@ Délka obrysu: %2 mm</translation>
     <message>
         <source>Split...</source>
         <translation>Rozdělit...</translation>
+    </message>
+    <message>
+        <source>Solid from Surfaces</source>
+        <translation>Těleso z ploch</translation>
+    </message>
+    <message>
+        <source>Solid from Surfaces...</source>
+        <translation>Těleso z ploch...</translation>
     </message>
     <message>
         <source>Close Surface...</source>
@@ -13550,8 +13766,8 @@ Délka obrysu: %2 mm</translation>
         <translation>Skrýt / zobrazit</translation>
     </message>
     <message>
-        <source>Move to Geometrical Set</source>
-        <translation>Přesunout do geometrické skupiny</translation>
+        <source>Move to Geometry Folder</source>
+        <translation>Přesunout do složky geometrie</translation>
     </message>
     <message>
         <source>Out of the sets</source>
@@ -13808,6 +14024,130 @@ Délka obrysu: %2 mm</translation>
     <message>
         <source>Join...</source>
         <translation>Spojit...</translation>
+    </message>
+    <message>
+        <source>&amp;Point...</source>
+        <translation>&amp;Bod...</translation>
+    </message>
+    <message>
+        <source>&amp;Line...</source>
+        <translation>&amp;Přímka...</translation>
+    </message>
+    <message>
+        <source>Pol&amp;yline...</source>
+        <translation>&amp;Lomená čára...</translation>
+    </message>
+    <message>
+        <source>&amp;Circle...</source>
+        <translation>&amp;Kružnice...</translation>
+    </message>
+    <message>
+        <source>Cur&amp;ves and Surfaces</source>
+        <translation>&amp;Křivky a plochy</translation>
+    </message>
+    <message>
+        <source>Point</source>
+        <translation>Bod</translation>
+    </message>
+    <message>
+        <source>Line</source>
+        <translation>Přímka</translation>
+    </message>
+    <message>
+        <source>Polyline</source>
+        <translation>Lomená čára</translation>
+    </message>
+    <message>
+        <source>Circle</source>
+        <translation>Kružnice</translation>
+    </message>
+    <message>
+        <source>&amp;Spline...</source>
+        <translation>&amp;Spline...</translation>
+    </message>
+    <message>
+        <source>&amp;Helix...</source>
+        <translation>Šroubo&amp;vice...</translation>
+    </message>
+    <message>
+        <source>Spi&amp;ral...</source>
+        <translation>Spi&amp;rála...</translation>
+    </message>
+    <message>
+        <source>Helix</source>
+        <translation>Šroubovice</translation>
+    </message>
+    <message>
+        <source>Spiral</source>
+        <translation>Spirála</translation>
+    </message>
+    <message>
+        <source>Pro&amp;jection...</source>
+        <translation>Prů&amp;mět...</translation>
+    </message>
+    <message>
+        <source>&amp;Intersection...</source>
+        <translation>Prů&amp;nik...</translation>
+    </message>
+    <message>
+        <source>&amp;Boundary...</source>
+        <translation>&amp;Hranice...</translation>
+    </message>
+    <message>
+        <source>E&amp;xtract...</source>
+        <translation>&amp;Vyjmout plochu...</translation>
+    </message>
+    <message>
+        <source>Projection</source>
+        <translation>Průmět</translation>
+    </message>
+    <message>
+        <source>Intersection</source>
+        <translation>Průnik</translation>
+    </message>
+    <message>
+        <source>Boundary</source>
+        <translation>Hranice</translation>
+    </message>
+    <message>
+        <source>Extract</source>
+        <translation>Vyjmout plochu</translation>
+    </message>
+    <message>
+        <source>Extruded S&amp;urface...</source>
+        <translation>Vytažená p&amp;locha...</translation>
+    </message>
+    <message>
+        <source>Revol&amp;ved Surface...</source>
+        <translation>Ro&amp;tační plocha...</translation>
+    </message>
+    <message>
+        <source>&amp;Fill...</source>
+        <translation>&amp;Výplň...</translation>
+    </message>
+    <message>
+        <source>Fill</source>
+        <translation>Výplň</translation>
+    </message>
+    <message>
+        <source>&amp;Join...</source>
+        <translation>&amp;Spojit...</translation>
+    </message>
+    <message>
+        <source>S&amp;plit...</source>
+        <translation>&amp;Rozdělit...</translation>
+    </message>
+    <message>
+        <source>&amp;Trim...</source>
+        <translation>&amp;Ořezat...</translation>
+    </message>
+    <message>
+        <source>Trim...</source>
+        <translation>Ořezat...</translation>
+    </message>
+    <message>
+        <source>Trim</source>
+        <translation>Ořez</translation>
     </message>
 </context>
 <context>

@@ -10,6 +10,7 @@
 
 #include "NgDocument.hpp"
 #include "NgNames.hpp"
+#include "NgPanel.hpp"
 #include "NgViewer.hpp"
 
 #include <QCoreApplication>
@@ -58,6 +59,7 @@ enum class PolylineMode { add, add_after, add_before, replace };
 } // namespace
 
 void NgShell::polyline_dialog(Doc &doc_ref, const QString &edit_uid) {
+    close_form();   // a form before this one takes its preview back first
     Doc *doc = &doc_ref;
     const NgViewer::Preselection held_at_start = doc->viewer->preselection();   // before anything drops it
     if (edit_uid.isEmpty()) {
@@ -85,6 +87,7 @@ void NgShell::polyline_dialog(Doc &doc_ref, const QString &edit_uid) {
     // ---- The dialog, as classic CAD lays it out
     auto *dialog = new QDialog(this);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setObjectName(QStringLiteral("polyline_panel"));
     dialog->setWindowTitle(QCoreApplication::translate("cadcat", "Polyline Definition"));
     auto *layout = new QVBoxLayout(dialog);
     const auto button = [dialog](const QString &text) {
@@ -101,8 +104,8 @@ void NgShell::polyline_dialog(Doc &doc_ref, const QString &edit_uid) {
     table->setSelectionMode(QAbstractItemView::SingleSelection);
     table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
-    table->horizontalHeader()->setStretchLastSection(true);
-    table->setMinimumSize(280, 220);
+    table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);   // the radius takes what is left
+    table->setMinimumSize(150, 200);
     list_row->addWidget(table, 1);
     auto *side = new QVBoxLayout;
     auto *replace = button(QCoreApplication::translate("cadcat", "Replace"));
@@ -138,6 +141,7 @@ void NgShell::polyline_dialog(Doc &doc_ref, const QString &edit_uid) {
     layout->addWidget(status);
     auto *buttons = new QHBoxLayout;
     auto *ok = button(QCoreApplication::translate("cadcat", "OK"));
+    ok->setObjectName(QStringLiteral("form_ok"));
     ok->setDefault(true);
     auto *cancel = button(QCoreApplication::translate("cadcat", "Cancel"));
     auto *preview = button(QCoreApplication::translate("cadcat", "Preview"));
@@ -156,11 +160,23 @@ void NgShell::polyline_dialog(Doc &doc_ref, const QString &edit_uid) {
     const auto corner = [state, close_polyline](int row) {
         return row >= 0 && (close_polyline->isChecked() || (row > 0 && row + 1 < static_cast<int>(state->rows.size())));
     };
-    const auto show_controls = [state, current, corner, same, radius, replace, remove, add, add_after, add_before] {
+    // The point of the marked row shows in the view (point_marker).
+    const auto mark = point_marker(dialog, viewer);
+    const auto mark_point = [doc, state, mark](int row) {
+        std::vector<std::array<double, 3>> places;
+        if (row >= 0) {
+            if (const auto at = point_of_reference(*doc->document, state->rows[row].point)) {
+                places.push_back(*at);
+            }
+        }
+        mark(std::move(places));
+    };
+    const auto show_controls = [mark_point, state, current, corner, same, radius, replace, remove, add, add_after, add_before] {
         const int row = current();
         if (row < 0) {
             state->mode = PolylineMode::add;
         }
+        mark_point(row);
         replace->setEnabled(row >= 0);
         remove->setEnabled(row >= 0);
         add_after->setEnabled(row >= 0);
@@ -324,13 +340,13 @@ void NgShell::polyline_dialog(Doc &doc_ref, const QString &edit_uid) {
         status->setStyleSheet(QString());
         status->setText(QCoreApplication::translate("cadcat", "A polyline goes through points: click a point or an end"));
     };
-    const auto take_picks = [viewer, add_point] {
+    const auto take_picks = [doc, viewer, add_point] {
         const std::vector<NgViewer::PickedName> names = viewer->picked_names();
         if (names.empty() || names.back().kind != QLatin1String("vertex")) {
             return;
         }
         const NgViewer::PickedName &last = names.back();
-        add_point(QJsonObject{{QStringLiteral("body"), last.body}, {last.kind, last.name}}, QCoreApplication::translate("cadcat", "Vertex %1").arg(short_name(last.name)));
+        add_point(QJsonObject{{QStringLiteral("body"), last.body}, {last.kind, last.name}}, vertex_label(*doc, last.body, last.name));
     };
     connect(viewer, &NgViewer::element_picked, dialog, [take_picks](const QString &, const QString &, int, const QString &) { take_picks(); });
     doc->plane_listener = take_datum;
@@ -417,12 +433,14 @@ void NgShell::polyline_dialog(Doc &doc_ref, const QString &edit_uid) {
         dialog->accept();
     });
     connect(cancel, &QPushButton::clicked, dialog, &QDialog::reject);
-    connect(dialog, &QDialog::finished, this, [doc, state, viewer, alive, take_back] {
+    connect(dialog, &QDialog::finished, this, [doc, state, viewer, dialog, alive, take_back, mark] {
         if (!alive()) {
             return;
         }
         doc->plane_listener = nullptr;
         doc->construction_listener = nullptr;
+        mark({});
+        QObject::disconnect(viewer, nullptr, dialog, nullptr);
         viewer->drop_picks();
         if (!state->committed) {
             take_back();   // Cancel or the window's close: what the preview made goes
@@ -458,7 +476,7 @@ void NgShell::polyline_dialog(Doc &doc_ref, const QString &edit_uid) {
                 row.point = point.value(QStringLiteral("point"));
                 const QJsonObject reference = row.point.toObject();
                 if (reference.contains(QStringLiteral("vertex"))) {
-                    row.label = QCoreApplication::translate("cadcat", "Vertex %1").arg(short_name(reference.value(QStringLiteral("vertex")).toString()));
+                    row.label = vertex_label(*doc, reference.value(QStringLiteral("body")).toString(), reference.value(QStringLiteral("vertex")).toString());
                 } else if (row.point.isString()) {
                     row.label = query(QStringLiteral(R"({"query":"datum","uid":"%1"})").arg(row.point.toString()))
                                     .object()
@@ -487,7 +505,8 @@ void NgShell::polyline_dialog(Doc &doc_ref, const QString &edit_uid) {
         status->setText(QCoreApplication::translate("cadcat", "Click the points the polyline goes through"));
         replay_preselection(*doc, held_at_start);   // selected before the command
     }
-    dialog->show();   // not modal: the points are clicked in the view and the tree meanwhile
+    fit_panel(dialog);
+    dock_form(dialog);   // not modal: the points are clicked in the view and the tree meanwhile
     hint_->setText(QCoreApplication::translate("cadcat", "Polyline Definition: click points; mark a corner in the list to give it a radius"));
 }
 

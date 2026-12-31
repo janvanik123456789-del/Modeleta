@@ -87,6 +87,7 @@ qt_add_executable(cadcat WIN32
   NgShellSpiral.cpp
   NgShellRib.cpp
   NgShellSplit.cpp
+  NgShellTrim.cpp
   NgShellJoin.cpp
   NgShellFill.cpp
   NgShellBlend.cpp

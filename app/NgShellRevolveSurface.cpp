@@ -9,6 +9,7 @@
 
 #include "NgBodyCopy.hpp"
 #include "NgDocument.hpp"
+#include "NgPanel.hpp"
 #include "NgNames.hpp"
 #include "NgSketcher.hpp"
 #include "NgTreeOverlay.hpp"
@@ -62,6 +63,7 @@ private:
 } // namespace
 
 void NgShell::revolve_surface_dialog(Doc &doc_ref, const QString &edit_uid) {
+    close_form();   // a form before this one takes its preview back first
     Doc *doc = &doc_ref;
     const NgViewer::Preselection held_at_start = doc->viewer->preselection();   // before anything drops it
     const QStringList rows_at_start = edit_uid.isEmpty() ? tree_features(*doc) : QStringList();
@@ -104,12 +106,12 @@ void NgShell::revolve_surface_dialog(Doc &doc_ref, const QString &edit_uid) {
 
     auto *dialog = new QDialog(this);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setObjectName(QStringLiteral("revolve_panel"));
     dialog->setWindowTitle(QCoreApplication::translate("cadcat", "Revolution Surface Definition"));
     dialog->setStyleSheet(QStringLiteral("QLineEdit[active=\"true\"] { background: #cfe3ff; border: 1px solid #3b78d8; }"
                                          "QLabel, QLineEdit, QAbstractSpinBox, QGroupBox, QPushButton { font-size: 8pt; }"
                                          "QLineEdit, QAbstractSpinBox { min-height: 17px; max-height: 17px; }"
                                          "QPushButton { padding: 2px 8px; min-width: 40px; }"));
-    dialog->setMinimumWidth(230);
     auto *layout = new QVBoxLayout(dialog);
     layout->setContentsMargins(8, 8, 8, 8);
     layout->setSpacing(4);
@@ -161,6 +163,7 @@ void NgShell::revolve_surface_dialog(Doc &doc_ref, const QString &edit_uid) {
     layout->addWidget(status);
     auto *buttons = new QHBoxLayout;
     auto *ok = new QPushButton(QCoreApplication::translate("cadcat", "OK"), dialog);
+    ok->setObjectName(QStringLiteral("form_ok"));
     ok->setDefault(true);
     auto *cancel = new QPushButton(QCoreApplication::translate("cadcat", "Cancel"), dialog);
     auto *preview = new QPushButton(QCoreApplication::translate("cadcat", "Preview"), dialog);
@@ -383,18 +386,26 @@ void NgShell::revolve_surface_dialog(Doc &doc_ref, const QString &edit_uid) {
         dialog->accept();
     });
     connect(cancel, &QPushButton::clicked, dialog, &QDialog::reject);
-    connect(dialog, &QDialog::finished, this, [doc, viewer, state, alive, take_back] {
+    connect(dialog, &QDialog::finished, this, [doc, viewer, state, alive, take_back, dialog] {
         if (!alive()) {
             return;
         }
         doc->plane_listener = nullptr;
         doc->construction_listener = nullptr;
         doc->sketch_listener = nullptr;
+        QObject::disconnect(viewer, nullptr, dialog, nullptr);
+        viewer->set_sketch_picking(false);
         viewer->drop_picks();
         if (!state->committed) {
             take_back();   // Cancel or the window's close: what Preview made goes
         }
     });
+    connect(viewer, &NgViewer::sketch_picked, dialog, [doc](const QString &uid) {
+        if (doc->sketch_listener) {
+            doc->sketch_listener(uid);
+        }
+    });
+    viewer->set_sketch_picking(true);
     viewer->set_chain_picking(false);
 
     if (!edit_uid.isEmpty()) {
@@ -482,7 +493,8 @@ void NgShell::revolve_surface_dialog(Doc &doc_ref, const QString &edit_uid) {
             }
         }
     }
-    dialog->show();   // not modal: the elements are picked meanwhile
+    fit_panel(dialog);
+    dock_form(dialog);   // not modal: the elements are picked meanwhile
     hint_->setText(QCoreApplication::translate("cadcat", "Revolve: click the profile (a sketch or a curve), then the axis"));
 }
 

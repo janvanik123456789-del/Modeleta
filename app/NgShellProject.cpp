@@ -9,6 +9,7 @@
 
 #include "NgBodyCopy.hpp"
 #include "NgDocument.hpp"
+#include "NgPanel.hpp"
 #include "NgTreeOverlay.hpp"
 #include "NgViewer.hpp"
 
@@ -59,6 +60,7 @@ private:
 } // namespace
 
 void NgShell::project_dialog(Doc &doc_ref, const QString &edit_uid) {
+    close_form();   // a form before this one takes its preview back first
     Doc *doc = &doc_ref;
     const NgViewer::Preselection held_at_start = doc->viewer->preselection();   // before anything drops it
     const QStringList rows_at_start = edit_uid.isEmpty() ? tree_features(*doc) : QStringList();
@@ -101,12 +103,12 @@ void NgShell::project_dialog(Doc &doc_ref, const QString &edit_uid) {
 
     auto *dialog = new QDialog(this);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setObjectName(QStringLiteral("project_panel"));
     dialog->setWindowTitle(QCoreApplication::translate("cadcat", "Projection Definition"));
     dialog->setStyleSheet(QStringLiteral("QLabel, QLineEdit, QComboBox, QPushButton { font-size: 8pt; }"
                                          "QLineEdit, QComboBox { min-height: 17px; max-height: 17px; }"
                                          "QLineEdit[active=\"true\"] { background: #cfe3ff; border: 1px solid #3b78d8; }"
                                          "QPushButton { padding: 2px 8px; min-width: 24px; }"));
-    dialog->setMinimumWidth(240);
     auto *layout = new QVBoxLayout(dialog);
     layout->setContentsMargins(8, 8, 8, 8);
     layout->setSpacing(4);
@@ -119,6 +121,7 @@ void NgShell::project_dialog(Doc &doc_ref, const QString &edit_uid) {
         model->item(1)->setEnabled(false);
     }
     form->addRow(QCoreApplication::translate("cadcat", "Projection type:"), type);
+    type->setProperty(kUnmadeProperty, true);   // only along a direction is made
     std::array<QLineEdit *, FieldCount> edits{};
     const auto make_field = [dialog, &edits, form](Field which, const QString &name, const QString &placeholder) {
         auto *edit = new QLineEdit(dialog);
@@ -147,6 +150,7 @@ void NgShell::project_dialog(Doc &doc_ref, const QString &edit_uid) {
     layout->addWidget(status);
     auto *buttons = new QHBoxLayout;
     auto *ok = new QPushButton(QCoreApplication::translate("cadcat", "OK"), dialog);
+    ok->setObjectName(QStringLiteral("form_ok"));
     ok->setDefault(true);
     auto *cancel = new QPushButton(QCoreApplication::translate("cadcat", "Cancel"), dialog);
     auto *preview = new QPushButton(QCoreApplication::translate("cadcat", "Preview"), dialog);
@@ -410,13 +414,15 @@ void NgShell::project_dialog(Doc &doc_ref, const QString &edit_uid) {
         dialog->accept();
     });
     connect(cancel, &QPushButton::clicked, dialog, &QDialog::reject);
-    connect(dialog, &QDialog::finished, this, [doc, viewer, state, alive, take_back] {
+    connect(dialog, &QDialog::finished, this, [doc, viewer, state, alive, take_back, dialog] {
         if (!alive()) {
             return;
         }
         doc->plane_listener = nullptr;
         doc->construction_listener = nullptr;
         doc->sketch_listener = nullptr;
+        QObject::disconnect(viewer, nullptr, dialog, nullptr);
+        QObject::disconnect(doc->tree, nullptr, dialog, nullptr);
         viewer->drop_picks();
         if (!state->committed) {
             take_back();   // Cancel or the window's close: what Preview made goes
@@ -496,7 +502,8 @@ void NgShell::project_dialog(Doc &doc_ref, const QString &edit_uid) {
             take_pick(pick);
         }
     }
-    dialog->show();   // not modal: the elements are picked meanwhile
+    fit_panel(dialog);
+    dock_form(dialog);   // not modal: the elements are picked meanwhile
     hint_->setText(QCoreApplication::translate("cadcat", "Projection: click what is projected, the support, then the direction"));
 }
 

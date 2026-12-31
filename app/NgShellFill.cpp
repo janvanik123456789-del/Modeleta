@@ -11,6 +11,7 @@
 
 #include "NgBodyCopy.hpp"
 #include "NgDocument.hpp"
+#include "NgPanel.hpp"
 #include "NgTreeOverlay.hpp"
 #include "NgViewer.hpp"
 
@@ -43,6 +44,7 @@ namespace cadcat {
 namespace {
 
 struct FillRow {
+    QString sketch;   // a sketch as a whole, else empty
     QString body;        // an edge of this body, or
     QString edge;        // (empty for an edge without a name)
     std::array<double, 3> near{};
@@ -65,6 +67,7 @@ double apart(const std::array<double, 3> &a, const std::array<double, 3> &b) {
 } // namespace
 
 void NgShell::fill_dialog(Doc &doc_ref, const QString &edit_uid) {
+    close_form();   // a form before this one takes its preview back first
     Doc *doc = &doc_ref;
     const NgViewer::Preselection held_at_start = doc->viewer->preselection();   // before anything drops it
     NgViewer *viewer = doc->viewer;
@@ -100,11 +103,11 @@ void NgShell::fill_dialog(Doc &doc_ref, const QString &edit_uid) {
 
     auto *dialog = new QDialog(this);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setObjectName(QStringLiteral("fill_panel"));
     dialog->setWindowTitle(QCoreApplication::translate("cadcat", "Fill Surface Definition"));
     dialog->setStyleSheet(QStringLiteral("QLabel, QListWidget, QTableWidget, QHeaderView, QCheckBox, QComboBox, QPushButton, QTabBar { font-size: 8pt; }"
                                          "QComboBox { min-height: 17px; max-height: 17px; }"
                                          "QPushButton { padding: 2px 6px; min-width: 40px; }"));
-    dialog->setMinimumWidth(290);
     auto *layout = new QVBoxLayout(dialog);
     layout->setContentsMargins(8, 8, 8, 8);
     layout->setSpacing(4);
@@ -156,6 +159,7 @@ void NgShell::fill_dialog(Doc &doc_ref, const QString &edit_uid) {
     tabs->addTab(outer, QCoreApplication::translate("cadcat", "Outer Boundaries"));
     tabs->addTab(new QWidget(tabs), QCoreApplication::translate("cadcat", "Inner Boundaries"));
     tabs->setTabEnabled(1, false);
+    tabs->setTabVisible(1, false);   // inner boundaries are not made
     layout->addWidget(tabs);
 
     auto *continuity_row = new QHBoxLayout;
@@ -179,6 +183,7 @@ void NgShell::fill_dialog(Doc &doc_ref, const QString &edit_uid) {
         auto *made = new QCheckBox(text, dialog);
         made->setChecked(checked);
         made->setEnabled(false);
+        made->setProperty(kUnmadeProperty, true);
         layout->addWidget(made);
     };
     greyed(QCoreApplication::translate("cadcat", "Planar Boundary Only"), false);
@@ -192,6 +197,7 @@ void NgShell::fill_dialog(Doc &doc_ref, const QString &edit_uid) {
     auto *ok = new QPushButton(QCoreApplication::translate("cadcat", "OK"), dialog);
     auto *cancel = new QPushButton(QCoreApplication::translate("cadcat", "Cancel"), dialog);
     auto *preview = new QPushButton(QCoreApplication::translate("cadcat", "Preview"), dialog);
+    ok->setObjectName(QStringLiteral("form_ok"));
     ok->setDefault(true);
     cancel->setAutoDefault(false);
     preview->setAutoDefault(false);
@@ -259,7 +265,9 @@ void NgShell::fill_dialog(Doc &doc_ref, const QString &edit_uid) {
         QJsonArray boundary;
         for (const FillRow &row : state->rows) {
             QJsonObject side;
-            if (!row.feature.isEmpty()) {
+            if (!row.sketch.isEmpty()) {
+                side.insert(QStringLiteral("sketch"), row.sketch);
+            } else if (!row.feature.isEmpty()) {
                 side.insert(QStringLiteral("feature"), row.feature);
             } else {
                 side.insert(QStringLiteral("body"), row.body);
@@ -306,7 +314,7 @@ void NgShell::fill_dialog(Doc &doc_ref, const QString &edit_uid) {
         }
         take_back();
         if (state->rows.empty()) {
-            return QCoreApplication::translate("cadcat", "Click the edges or curves around the opening");
+            return QCoreApplication::translate("cadcat", "Click a sketch, or the edges and curves around the opening");
         }
         const int depth = depth_now();
         const QJsonObject command = edit_uid.isEmpty()
@@ -348,7 +356,7 @@ void NgShell::fill_dialog(Doc &doc_ref, const QString &edit_uid) {
     const auto draw = [state, make, say] {
         const QString error = make(false);
         if (state->rows.empty()) {
-            say(QCoreApplication::translate("cadcat", "Click the edges or curves around the opening"), false);
+            say(QCoreApplication::translate("cadcat", "Click a sketch, or the edges and curves around the opening"), false);
         } else if (error.isEmpty()) {
             say(QCoreApplication::translate("cadcat", "Closed contour"), false);
         } else if (error.contains(QLatin1String("do not close up"))) {
@@ -364,7 +372,7 @@ void NgShell::fill_dialog(Doc &doc_ref, const QString &edit_uid) {
     // An edge or a curve clicked: out of the list when it is there, else into it.
     const auto toggle = [state, marked, show, draw, add_after, add_before, replace](const FillRow &row) {
         const auto held = std::find_if(state->rows.begin(), state->rows.end(), [&row](const FillRow &other) {
-            return row.feature.isEmpty() ? other.feature.isEmpty() && other.body == row.body && (row.edge.isEmpty() ? apart(other.near, row.near) < 1e-4 : other.edge == row.edge)
+            return row.feature.isEmpty() ? other.sketch == row.sketch && other.feature.isEmpty() && other.body == row.body && (row.edge.isEmpty() ? apart(other.near, row.near) < 1e-4 : other.edge == row.edge)
                                          : other.feature == row.feature;
         });
         std::vector<int> select;
@@ -441,7 +449,7 @@ void NgShell::fill_dialog(Doc &doc_ref, const QString &edit_uid) {
         } catch (const KernelError &) {
         }
     };
-    const auto take_picks = [viewer, state, own, toggle, support, add_point, owner_of, draw, show, take_points] {
+    const auto take_picks = [doc, viewer, state, own, toggle, support, add_point, owner_of, draw, show, take_points] {
         const std::vector<NgViewer::PickedName> names = viewer->picked_names(true);
         if (names.empty()) {
             return;
@@ -470,7 +478,7 @@ void NgShell::fill_dialog(Doc &doc_ref, const QString &edit_uid) {
         } else if (last.kind == QLatin1String("face")) {
             support(last.body, last.name);
         } else if (last.kind == QLatin1String("vertex") && take_points->isChecked()) {
-            add_point(QJsonObject{{QStringLiteral("body"), last.body}, {QStringLiteral("vertex"), last.name}}, owner_of(last.body) + QStringLiteral("\\Vertex"));
+            add_point(QJsonObject{{QStringLiteral("body"), last.body}, {QStringLiteral("vertex"), last.name}}, vertex_label(*doc, last.body, last.name));
         }
     };
     connect(viewer, &NgViewer::element_picked, dialog, [take_picks](const QString &, const QString &, int, const QString &) { take_picks(); });
@@ -489,6 +497,13 @@ void NgShell::fill_dialog(Doc &doc_ref, const QString &edit_uid) {
     });
     doc->plane_listener = take_uid;
     doc->construction_listener = take_uid;
+    // A sketch, clicked in the tree or by one of its curves: all of it is the boundary.
+    doc->sketch_listener = [toggle, name_of](const QString &uid) {
+        FillRow row;
+        row.sketch = uid;
+        row.label = name_of(uid);
+        toggle(row);
+    };
 
     connect(table, &QTableWidget::itemSelectionChanged, dialog, show_continuity);
     const auto drop_rows = [state, marked, show, draw] {
@@ -565,11 +580,19 @@ void NgShell::fill_dialog(Doc &doc_ref, const QString &edit_uid) {
         QObject::disconnect(doc->tree, nullptr, dialog, nullptr);
         doc->plane_listener = nullptr;
         doc->construction_listener = nullptr;
+        doc->sketch_listener = nullptr;
+        viewer->set_sketch_picking(false);
         viewer->drop_picks();
         if (!state->committed) {
             take_back();
         }
     });
+    connect(viewer, &NgViewer::sketch_picked, dialog, [doc](const QString &uid) {
+        if (doc->sketch_listener) {
+            doc->sketch_listener(uid);
+        }
+    });
+    viewer->set_sketch_picking(true);
     viewer->set_chain_picking(false);
 
     if (!edit_uid.isEmpty()) {
@@ -579,6 +602,7 @@ void NgShell::fill_dialog(Doc &doc_ref, const QString &edit_uid) {
             for (const QJsonValue &value : def.value(QStringLiteral("boundary")).toArray()) {
                 const QJsonObject side = value.toObject();
                 FillRow row;
+                row.sketch = side.value(QStringLiteral("sketch")).toString();
                 row.feature = side.value(QStringLiteral("feature")).toString();
                 row.body = side.value(QStringLiteral("body")).toString();
                 row.edge = side.value(QStringLiteral("edge")).toString();
@@ -588,14 +612,15 @@ void NgShell::fill_dialog(Doc &doc_ref, const QString &edit_uid) {
                 }
                 row.tangent = side.value(QStringLiteral("tangent")).toBool(false);
                 row.face = side.value(QStringLiteral("face")).toString();
-                row.label = row.feature.isEmpty() ? owner_of(row.body) + QStringLiteral("\\Edge") : name_of(row.feature);
+                row.label = !row.sketch.isEmpty() ? name_of(row.sketch) : row.feature.isEmpty() ? owner_of(row.body) + QStringLiteral("\\Edge") : name_of(row.feature);
                 if (row.tangent) {
                     row.support = owner_of(row.body);
                 }
                 state->rows.push_back(row);
             }
             for (const QJsonValue &value : def.value(QStringLiteral("points")).toArray()) {
-                state->points.push_back(FillPoint{value, value.isString() ? name_of(value.toString()) : QCoreApplication::translate("cadcat", "Vertex")});
+                state->points.push_back(FillPoint{value, value.isString() ? name_of(value.toString())
+                                                               : vertex_label(*doc, value.toObject().value(QStringLiteral("body")).toString(), value.toObject().value(QStringLiteral("vertex")).toString())});
             }
         } catch (const KernelError &error) {
             report_error(QString::fromStdString(error.what()));
@@ -605,11 +630,12 @@ void NgShell::fill_dialog(Doc &doc_ref, const QString &edit_uid) {
         }
     }
     show({});
-    say(QCoreApplication::translate("cadcat", "Click the edges or curves around the opening"), false);
+    say(QCoreApplication::translate("cadcat", "Click a sketch, or the edges and curves around the opening"), false);
     if (edit_uid.isEmpty()) {
         replay_preselection(*doc, held_at_start);   // selected before the command
     }
-    dialog->show();   // not modal: the elements are picked meanwhile
+    fit_panel(dialog);
+    dock_form(dialog);   // not modal: the elements are picked meanwhile
     hint_->setText(QCoreApplication::translate("cadcat", "Fill: click edges or curves; for tangency mark rows and click their surface"));
 }
 

@@ -29,6 +29,8 @@ int main() {
     expect("F4:hole0.wall", "F4:hole0.wall");
     expect("F2:side(c2[c5,c3])", "F2:side(c2)");
     expect("", "");
+    expect("V{F1:import(26)|F1:import(29)|F1:import(27)}", "F1:26 & F1:29 & F1:27");
+    expect("F1:import(26)", "F1:26");
     {
         const QString got = cadcat::short_text(QStringLiteral("a vertex V{F1:bottom|F1:side0(c1[c2,c3])|F1:top} is gone, E{F1:a|F1:b}#2 too; DEV{x}"));
         const QString want = QStringLiteral("a vertex F1:bottom & F1:side0(c1) & F1:top is gone, F1:a & F1:b #2 too; DEV{x}");

@@ -237,12 +237,12 @@ void NgShell::plane_dialog(const QString &edit_uid, int initial_type) {
         }
         return element;
     };
-    const auto body_element = [](const QString &kind, const QString &body, const QString &name, bool planar, const QStringList &ends = QStringList()) -> Element {
+    const auto body_element = [doc](const QString &kind, const QString &body, const QString &name, bool planar, const QStringList &ends = QStringList()) -> Element {
         Element element;
         element.reference = QJsonObject{{QStringLiteral("body"), body}, {kind, name}};
         if (kind == QLatin1String("vertex")) {
             element.point = true;
-            element.label = QCoreApplication::translate("cadcat", "Vertex %1").arg(short_name(name));
+            element.label = vertex_label(*doc, body, name);
         } else if (kind == QLatin1String("edge")) {
             element.line = element.curve = true;   // whether it is straight (or has a plane) the kernel says
             element.path = element.support = QJsonObject{{QStringLiteral("body"), body}, {QStringLiteral("edges"), QJsonArray{name}}};

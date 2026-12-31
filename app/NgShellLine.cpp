@@ -15,6 +15,8 @@
 #include "NgShell.hpp"
 
 #include "NgDocument.hpp"
+#include "NgNames.hpp"
+#include "NgPanel.hpp"
 #include "NgViewer.hpp"
 
 #include <QCoreApplication>
@@ -31,6 +33,7 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListView>
 #include <QPushButton>
 #include <QRadioButton>
 #include <QSet>
@@ -87,6 +90,17 @@ void NgShell::insert_line() {
     if (doc != nullptr && !doc->document->is_product()) {
         line_dialog(*doc);
     }
+}
+
+QString NgShell::vertex_label(Doc &doc, const QString &body, const QString &vertex) {
+    const auto at = point_of_reference(*doc.document, QJsonObject{{QStringLiteral("body"), body}, {QStringLiteral("vertex"), vertex}});
+    if (!at) {
+        return QCoreApplication::translate("cadcat", "Vertex %1").arg(short_name(vertex));
+    }
+    if (const int number = doc.viewer->vertex_number(body, *at); number > 0) {
+        return QCoreApplication::translate("cadcat", "Vertex %1").arg(number);
+    }
+    return QCoreApplication::translate("cadcat", "Vertex (%1, %2, %3)").arg((*at)[0], 0, 'f', 2).arg((*at)[1], 0, 'f', 2).arg((*at)[2], 0, 'f', 2);
 }
 
 // A point as a reference gives its place: a datum point (its uid), a vertex ({body, vertex}) or a fixed point ({point}).
@@ -161,6 +175,7 @@ std::optional<std::pair<std::array<double, 3>, std::array<double, 3>>> NgShell::
 }
 
 void NgShell::line_dialog(Doc &doc_ref, const QString &edit_uid) {
+    close_form();   // a form before this one takes its preview back first
     Doc *doc = &doc_ref;
     const NgViewer::Preselection held_at_start = doc->viewer->preselection();   // before anything drops it
     NgViewer *viewer = doc->viewer;
@@ -205,6 +220,7 @@ void NgShell::line_dialog(Doc &doc_ref, const QString &edit_uid) {
 
     auto *dialog = new QDialog(this);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setObjectName(QStringLiteral("line_panel"));
     dialog->setWindowTitle(QCoreApplication::translate("cadcat", "Line Definition"));
     dialog->setStyleSheet(QStringLiteral("QLineEdit[active=\"true\"] { background: #cfe3ff; border: 1px solid #3b78d8; }"));
     dialog->setMinimumWidth(380);
@@ -236,6 +252,7 @@ void NgShell::line_dialog(Doc &doc_ref, const QString &edit_uid) {
         edit->setReadOnly(true);
         edit->setEnabled(false);
         edit->setToolTip(later);
+        edit->setProperty(kUnmadeProperty, true);
         return edit;
     };
     const auto grey_length = [dialog, infinite_only](double value) {
@@ -246,6 +263,7 @@ void NgShell::line_dialog(Doc &doc_ref, const QString &edit_uid) {
         box->setValue(value);
         box->setEnabled(false);
         box->setToolTip(infinite_only);
+        box->setProperty(kUnmadeProperty, true);
         return box;
     };
     // The part of the form every type has: Start and End (how far the line runs beyond its points: 0 by default), Up-to 1 and 2, Length Type and
@@ -265,6 +283,7 @@ void NgShell::line_dialog(Doc &doc_ref, const QString &edit_uid) {
                 connect(box, &QDoubleSpinBox::valueChanged, dialog, [state] { state->dirty = true; });
             } else {
                 box->setToolTip(infinite_only);
+                box->setProperty(kUnmadeProperty, true);
             }
             return box;
         };
@@ -290,6 +309,7 @@ void NgShell::line_dialog(Doc &doc_ref, const QString &edit_uid) {
             button->setEnabled(functional && works);
             if (!(functional && works)) {
                 button->setToolTip(infinite_only);
+                button->setProperty(kUnmadeProperty, true);
             } else {
                 connect(button, &QRadioButton::toggled, dialog, [state] { state->dirty = true; });
             }
@@ -311,12 +331,14 @@ void NgShell::line_dialog(Doc &doc_ref, const QString &edit_uid) {
         auto *mirrored = new QCheckBox(QCoreApplication::translate("cadcat", "Mirrored extent"), page);
         mirrored->setEnabled(false);
         mirrored->setToolTip(infinite_only);
+        mirrored->setProperty(kUnmadeProperty, true);
         form->addRow(mirrored);
     };
     const auto grey_button = [dialog, later](const QString &text) {
         auto *button = new QPushButton(text, dialog);
         button->setEnabled(false);
         button->setToolTip(later);
+        button->setProperty(kUnmadeProperty, true);
         return button;
     };
     // The buttons of a page that turn the line: Reverse Direction (stays pressed) and Next solution (the other of the two lines there are).
@@ -384,6 +406,7 @@ void NgShell::line_dialog(Doc &doc_ref, const QString &edit_uid) {
     extent_rows(form_an, page_an, 2, true);
     form_an->addRow(new QCheckBox(QCoreApplication::translate("cadcat", "Geometry on support"), page_an));
     page_an->findChildren<QCheckBox *>().last()->setEnabled(false);
+    page_an->findChildren<QCheckBox *>().last()->setProperty(kUnmadeProperty, true);
     auto *normal_button = new QPushButton(QCoreApplication::translate("cadcat", "Normal to Curve"), page_an);
     normal_button->setToolTip(QCoreApplication::translate("cadcat", "The angle becomes 90 degrees"));
     connect(normal_button, &QPushButton::clicked, dialog, [angle_box] { angle_box->setValue(90.0); });
@@ -394,6 +417,7 @@ void NgShell::line_dialog(Doc &doc_ref, const QString &edit_uid) {
     form_an->addRow(next[2]);
     form_an->addRow(new QCheckBox(QCoreApplication::translate("cadcat", "Repeat object after OK"), page_an));
     page_an->findChildren<QCheckBox *>().last()->setEnabled(false);
+    page_an->findChildren<QCheckBox *>().last()->setProperty(kUnmadeProperty, true);
     pages->addWidget(page_an);
 
     // ---- Tangent to curve (comes later: the form as classic CAD has it, grey)
@@ -438,6 +462,9 @@ void NgShell::line_dialog(Doc &doc_ref, const QString &edit_uid) {
     next[5] = turn_button(QCoreApplication::translate("cadcat", "Next solution"), QCoreApplication::translate("cadcat", "The other bisector of the two lines"));
     form_bi->addRow(next[5]);
     pages->addWidget(page_bi);
+    if (auto *list = qobject_cast<QListView *>(type->view())) {
+        list->setRowHidden(3, true);   // Tangent to curve is not made yet; the rows stay: a line's page is its row
+    }
     connect(type, &QComboBox::currentIndexChanged, pages, &QStackedWidget::setCurrentIndex);
     // The form is as large as the page it shows: the pages that are not shown do not count in its size.
     const auto fit_to_page = [pages, dialog](int index) {
@@ -455,6 +482,7 @@ void NgShell::line_dialog(Doc &doc_ref, const QString &edit_uid) {
     layout->addWidget(status);
     auto *buttons = new QHBoxLayout;
     auto *ok = new QPushButton(QCoreApplication::translate("cadcat", "OK"), dialog);
+    ok->setObjectName(QStringLiteral("form_ok"));
     ok->setDefault(true);
     auto *cancel = new QPushButton(QCoreApplication::translate("cadcat", "Cancel"), dialog);
     auto *preview = new QPushButton(QCoreApplication::translate("cadcat", "Preview"), dialog);
@@ -465,7 +493,7 @@ void NgShell::line_dialog(Doc &doc_ref, const QString &edit_uid) {
     layout->addLayout(buttons);
 
     // What a field shows for an element.
-    const auto describe = [query](const Element &element) -> QString {
+    const auto describe = [doc, query](const Element &element) -> QString {
         if (element.empty()) {
             return QString();
         }
@@ -473,6 +501,9 @@ void NgShell::line_dialog(Doc &doc_ref, const QString &edit_uid) {
             return element.name;
         }
         if (element.kind == QLatin1String("vertex")) {
+            if (!element.name.isEmpty()) {
+                return vertex_label(*doc, element.body, element.name);
+            }
             return QCoreApplication::translate("cadcat", "Vertex (%1, %2, %3)").arg(element.at[0], 0, 'f', 2).arg(element.at[1], 0, 'f', 2).arg(element.at[2], 0, 'f', 2);
         }
         if (element.kind == QLatin1String("datum")) {
@@ -1116,11 +1147,12 @@ void NgShell::line_dialog(Doc &doc_ref, const QString &edit_uid) {
         dialog->accept();
     });
     connect(cancel, &QPushButton::clicked, dialog, &QDialog::reject);
-    connect(dialog, &QDialog::finished, this, [this, doc, state, viewer, alive, take_back] {
+    connect(dialog, &QDialog::finished, this, [this, doc, state, viewer, dialog, alive, take_back] {
         if (alive()) {
             doc->plane_listener = nullptr;
             doc->construction_listener = nullptr;
             viewer->set_chain_picking(false);
+            QObject::disconnect(viewer, nullptr, dialog, nullptr);
             viewer->drop_picks();
             if (!state->committed) {
                 take_back();   // Cancel or the window's close: what Preview made goes
@@ -1194,7 +1226,8 @@ void NgShell::line_dialog(Doc &doc_ref, const QString &edit_uid) {
     if (edit_uid.isEmpty()) {
         replay_preselection(*doc, held_at_start);   // selected before the command
     }
-    dialog->show();
+    fit_panel(dialog);
+    dock_form(dialog);
 }
 
 } // namespace cadcat

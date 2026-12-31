@@ -757,18 +757,41 @@ void NgShell::build_part_bar() {
         }
         bar_boolean_ = boolean;
         bar_split_ = add("gs_split", tr("Split"), [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { split_dialog(*doc); } });
+        bar_trim_ = add("gs_trim", tr("Trim"), [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { trim_dialog(*doc); } });
         bar_check_ = add("gs_check", tr("Check Geometry"), [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { check_dialog(*doc); } });
         bar_heal_ = add("gs_heal", tr("Healing"), [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { heal_dialog(*doc); } });
         bar_join_ = add("gs_join", tr("Join"), [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { join_dialog(*doc); } });
+        bar_solid_ = add("close_surface", tr("Solid from Surfaces"), [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { close_surface_dialog(*doc, QString()); } });
     }
     // What this version has not made over yet is not shown (docs/DIL-0.3.md): the commands come back one by one.
     for (QAction *action : part_bar_->actions()) {
-        action->setVisible(action == bar_body_ || action == bar_boolean_ || action == bar_split_ || action == bar_check_ || action == bar_heal_ || action == bar_join_ || action == bar_sketch_ || action == bar_pad_ || action == bar_pocket_ || action == bar_shaft_ || action == bar_groove_ || action == bar_hole_
+        action->setVisible(action == bar_body_ || action == bar_boolean_ || action == bar_split_ || action == bar_trim_ || action == bar_check_ || action == bar_heal_ || action == bar_join_ || action == bar_solid_ || action == bar_sketch_ || action == bar_pad_ || action == bar_pocket_ || action == bar_shaft_ || action == bar_groove_ || action == bar_hole_
                            || action == bar_fillet_ || action == bar_chamfer_ || action == bar_mirror_ || action == bar_pattern_
                            || action == bar_draft_ || action == bar_shell_ || action == bar_remove_face_ || action == bar_thickness_ || action == bar_move_face_);
     }
     build_common_bar();   // under the solid bar, in its column
     build_geo_bar();
+    // Three bars by subject: what joins and heals surfaces goes to the curves and surfaces, what serves solids and surfaces alike to
+    // the common bar. A button moved keeps its drop-down.
+    const auto move = [this](QAction *action, QToolBar *to) {
+        QMenu *menu = nullptr;
+        if (auto *button = qobject_cast<QToolButton *>(part_bar_->widgetForAction(action)); button != nullptr && button->menu() != nullptr) {
+            menu = button->menu();
+            menu->setParent(to, menu->windowFlags());
+        }
+        part_bar_->removeAction(action);
+        to->addAction(action);
+        if (auto *button = qobject_cast<QToolButton *>(to->widgetForAction(action)); button != nullptr && menu != nullptr) {
+            button->setMenu(menu);
+            button->setPopupMode(QToolButton::MenuButtonPopup);
+        }
+    };
+    geo_bar_->addSeparator();
+    move(bar_join_, geo_bar_);
+    move(bar_heal_, geo_bar_);
+    for (QAction *action : {bar_split_, bar_trim_, bar_mirror_, bar_pattern_, bar_check_}) {
+        move(action, common_bar_);
+    }
     build_tools_bar();
     {
         // The assembly's bar, on the right: Insert Part, the four constraints, Ground and Rigid Group.
@@ -808,8 +831,7 @@ void NgShell::build_part_bar() {
 void NgShell::build_common_bar() {
     // The commands that serve solids, surfaces and curves alike (the classic Transformations and Operations): one bar for both
     // worlds, below the solid bar. The patterns join it here.
-    common_bar_ = new QToolBar(QCoreApplication::translate("cadcat", "Transformations"), this);
-    retire_bar(common_bar_);
+    common_bar_ = new QToolBar(QCoreApplication::translate("cadcat", "Common"), this);
     common_bar_->setObjectName(QStringLiteral("TransformationsBar"));
     common_bar_->setToolButtonStyle(Qt::ToolButtonIconOnly);
     common_bar_->setMovable(true);
@@ -828,7 +850,10 @@ void NgShell::build_common_bar() {
     add("gs_symmetry", tr("Symmetry"), [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { translate_dialog(*doc, QString(), TRANSFORM_SYMMETRY); } });
     add("gs_scaling", tr("Scaling"), [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { translate_dialog(*doc, QString(), TRANSFORM_SCALING); } });
     add("gs_affinity", tr("Affinity"), [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { translate_dialog(*doc, QString(), TRANSFORM_AFFINITY); } });
-    common_bar_->addSeparator();
+    // What this version has not made over yet is not shown.
+    for (QAction *action : common_bar_->actions()) {
+        action->setVisible(false);
+    }
 }
 
 void NgShell::build_tools_bar() {
@@ -928,7 +953,7 @@ void NgShell::surfaces_into_set(Doc &doc) {
         const QJsonObject sets{{QStringLiteral("active"), QString()},
                                {QStringLiteral("counter"), 1},
                                {QStringLiteral("sets"), QJsonArray{QJsonObject{{QStringLiteral("id"), QStringLiteral("GS1")},
-                                                                               {QStringLiteral("name"), QStringLiteral("Geometrical Set.1")},
+                                                                               {QStringLiteral("name"), QStringLiteral("Geometry Folder.1")},
                                                                                {QStringLiteral("parent"), QStringLiteral("root")},
                                                                                {QStringLiteral("members"), members}}}}};
         into_last_step(doc, [this, &doc, &sets] { write_geo_sets(doc, sets); });
@@ -1526,7 +1551,7 @@ void NgShell::hide_selected(Doc &doc) {
         }
     }
     if (uids.isEmpty()) {
-        hint_->setText(QCoreApplication::translate("cadcat", "Hide: pick a body, an element or a Geometrical Set first"));
+        hint_->setText(QCoreApplication::translate("cadcat", "Hide: pick a body, an element or a Geometry Folder first"));
         return;
     }
     try {
@@ -3231,7 +3256,7 @@ void NgShell::build_geo_bar() {
     // Wireframe and Surface (the classic Generative Shape Design) kept inside Part Design: reference elements, curves,
     // surfaces and their operations, in one more vertical bar. What the kernel can do and the dialogs do not yet reach
     // stands grey; points and planes work.
-    geo_bar_ = new QToolBar(QCoreApplication::translate("cadcat", "Wireframe and Surface"), this);
+    geo_bar_ = new QToolBar(QCoreApplication::translate("cadcat", "Curves and Surfaces"), this);
     geo_bar_->setObjectName(QStringLiteral("GeometryBar"));
     geo_bar_->setToolButtonStyle(Qt::ToolButtonIconOnly);
     geo_bar_->setMovable(true);
@@ -3301,28 +3326,6 @@ void NgShell::build_geo_bar() {
             {QT_TRANSLATE_NOOP("cadcat", "Plane (through three points)"), "plane", none}, {QT_TRANSLATE_NOOP("cadcat", "Plane (through two lines)"), "plane", none},
             {QT_TRANSLATE_NOOP("cadcat", "Plane (through a point and a line)"), "plane", none}, {QT_TRANSLATE_NOOP("cadcat", "Plane (tangent to a surface)"), "plane", none}});
     geo_bar_->addSeparator();
-    {
-        QAction *project = geo_bar_->addAction(toolbar_icon(QStringLiteral("gs_project")), QCoreApplication::translate("cadcat", "Projection"));
-        project->setToolTip(QCoreApplication::translate("cadcat", "Projection: a curve onto a surface along a direction"));
-        connect(project, &QAction::triggered, this, [this] {
-            if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) {
-                project_dialog(*doc);
-            } else {
-                hint_->setText(QCoreApplication::translate("cadcat", "Projection: open the part the curve belongs to"));
-            }
-        });
-    }
-    {
-        QAction *intersect = geo_bar_->addAction(toolbar_icon(QStringLiteral("gs_intersect")), QCoreApplication::translate("cadcat", "Intersection"));
-        intersect->setToolTip(QCoreApplication::translate("cadcat", "Intersection: the curve where two surfaces or planes meet"));
-        connect(intersect, &QAction::triggered, this, [this] {
-            if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) {
-                intersect_dialog(*doc);
-            } else {
-                hint_->setText(QCoreApplication::translate("cadcat", "Intersection: open the part the surfaces belong to"));
-            }
-        });
-    }
     flyout({{QT_TRANSLATE_NOOP("cadcat", "Boundary"), "gs_boundary", [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { boundary_dialog(*doc); } }}});
     flyout({{QT_TRANSLATE_NOOP("cadcat", "Extract"), "gs_extract", [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { extract_dialog(*doc); } }}});
     geo_bar_->addSeparator();
@@ -3334,9 +3337,11 @@ void NgShell::build_geo_bar() {
         QAction *extrude = geo_bar_->addAction(toolbar_icon(QStringLiteral("gs_extrude")), QCoreApplication::translate("cadcat", "Extrude Surface"));
         extrude->setToolTip(QCoreApplication::translate("cadcat", "Extrude: a surface from a sketch or an edge"));
         connect(extrude, &QAction::triggered, this, [this] { insert_surface_extrude(); });
+        bar_surface_extrude_ = extrude;
     }
     {
         QAction *revolve = geo_bar_->addAction(toolbar_icon(QStringLiteral("gs_revolve")), QCoreApplication::translate("cadcat", "Revolve Surface"));
+        bar_surface_revolve_ = revolve;
         revolve->setToolTip(QCoreApplication::translate("cadcat", "Revolve: a surface from a sketch or a curve turned about an axis"));
         connect(revolve, &QAction::triggered, this, [this] {
             if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) {
@@ -3388,10 +3393,67 @@ void NgShell::build_geo_bar() {
     flyout({{QT_TRANSLATE_NOOP("cadcat", "Trim"), "gs_trim", none}});
     flyout({{QT_TRANSLATE_NOOP("cadcat", "Shape fillet"), "gs_fillet", none}, {QT_TRANSLATE_NOOP("cadcat", "Edge fillet"), "gs_edge_fillet", none}, {QT_TRANSLATE_NOOP("cadcat", "Variable fillet"), "gs_var_fillet", none}});
     flyout({{QT_TRANSLATE_NOOP("cadcat", "Extrapolate"), "gs_extrapolate", [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { extrapolate_dialog(*doc); } }}});
-    // Only what this version has made over shows here (docs/DIL-0.3.md): planes and the axis.
+    // Only what this version has made over shows here (docs/DIL-0.3.md, docs/PLAN-0.6.md): points, lines, circles, planes and the axis.
     for (QAction *action : geo_bar_->actions()) {
         action->setVisible(false);
     }
+    const auto part_doc = [this]() -> Doc * {
+        Doc *doc = active_doc();
+        return doc != nullptr && !doc->document->is_product() ? doc : nullptr;
+    };
+    bar_point_ = geo_bar_->addAction(toolbar_icon(QStringLiteral("gs_point")), tr("Point"), this, [this] { point_dialog(); });
+    bar_line_ = geo_bar_->addAction(toolbar_icon(QStringLiteral("gs_line")), tr("Line"), this, [this] { insert_line(); });
+    if (auto *button = qobject_cast<QToolButton *>(geo_bar_->widgetForAction(bar_line_))) {
+        auto *menu = new QMenu(button);
+        menu->addAction(toolbar_icon(QStringLiteral("gs_line")), tr("Line"), this, [this] { insert_line(); });
+        menu->addAction(toolbar_icon(QStringLiteral("gs_polyline")), tr("Polyline"), this, [this, part_doc] { if (Doc *doc = part_doc()) { polyline_dialog(*doc, QString()); } });
+        button->setMenu(menu);
+        button->setPopupMode(QToolButton::MenuButtonPopup);
+    }
+    bar_circle_ = geo_bar_->addAction(toolbar_icon(QStringLiteral("gs_circle")), tr("Circle"), this, [this, part_doc] { if (Doc *doc = part_doc()) { circle_dialog(*doc, QString()); } });
+    bar_spline_ = geo_bar_->addAction(toolbar_icon(QStringLiteral("gs_spline")), tr("Spline"), this, [this, part_doc] { if (Doc *doc = part_doc()) { spline_dialog(*doc, QString()); } });
+    const auto make_helix = [this, part_doc] { if (Doc *doc = part_doc()) { helix_dialog(*doc, QString()); } };
+    bar_helix_ = geo_bar_->addAction(toolbar_icon(QStringLiteral("gs_helix")), tr("Helix"), this, make_helix);
+    if (auto *button = qobject_cast<QToolButton *>(geo_bar_->widgetForAction(bar_helix_))) {
+        auto *menu = new QMenu(button);
+        menu->addAction(toolbar_icon(QStringLiteral("gs_helix")), tr("Helix"), this, make_helix);
+        menu->addAction(toolbar_icon(QStringLiteral("gs_spiral")), tr("Spiral"), this, [this, part_doc] { if (Doc *doc = part_doc()) { spiral_dialog(*doc, QString()); } });
+        button->setMenu(menu);
+        button->setPopupMode(QToolButton::MenuButtonPopup);
+    }
+    const auto two = [this, part_doc](const char *icon, const QString &name, void (NgShell::*first)(Doc &, const QString &), const char *icon2, const QString &name2,
+                                      void (NgShell::*second)(Doc &, const QString &)) {
+        const auto run = [this, part_doc](void (NgShell::*form)(Doc &, const QString &)) {
+            return [this, part_doc, form] { if (Doc *doc = part_doc()) { (this->*form)(*doc, QString()); } };
+        };
+        QAction *made = geo_bar_->addAction(toolbar_icon(QString::fromLatin1(icon)), name, this, run(first));
+        if (auto *button = qobject_cast<QToolButton *>(geo_bar_->widgetForAction(made))) {
+            auto *menu = new QMenu(button);
+            menu->addAction(toolbar_icon(QString::fromLatin1(icon)), name, this, run(first));
+            menu->addAction(toolbar_icon(QString::fromLatin1(icon2)), name2, this, run(second));
+            button->setMenu(menu);
+            button->setPopupMode(QToolButton::MenuButtonPopup);
+        }
+        return made;
+    };
+    const auto form_button = [this, part_doc](const char *icon, const QString &name, void (NgShell::*form)(Doc &, const QString &)) {
+        return geo_bar_->addAction(toolbar_icon(QString::fromLatin1(icon)), name, this, [this, part_doc, form] { if (Doc *doc = part_doc()) { (this->*form)(*doc, QString()); } });
+    };
+    bar_projection_ = form_button("gs_project", tr("Projection"), &NgShell::project_dialog);
+    bar_intersect_ = form_button("gs_intersect", tr("Intersection"), &NgShell::intersect_dialog);
+    bar_boundary_ = two("gs_boundary", tr("Boundary"), &NgShell::boundary_dialog, "gs_extract", tr("Extract"), &NgShell::extract_dialog);
+    bar_fill_ = form_button("gs_fill", tr("Fill"), &NgShell::fill_dialog);
+    geo_bar_->addSeparator();
+    // The surfaces pulled and turned are from the older bar: moved behind the curves and shown.
+    for (QAction *surface : {bar_surface_extrude_, bar_surface_revolve_, bar_fill_}) {
+        geo_bar_->removeAction(surface);
+        geo_bar_->addAction(surface);
+        surface->setVisible(true);
+    }
+    for (QAction *action : {bar_point_, bar_line_, bar_circle_, bar_spline_, bar_helix_, bar_projection_, bar_intersect_, bar_boundary_, bar_surface_extrude_, bar_surface_revolve_, bar_fill_}) {
+        action->setToolTip(action->text());
+    }
+    geo_bar_->addSeparator();
     bar_plane_ = geo_bar_->addAction(toolbar_icon(QStringLiteral("plane")), tr("Plane"), this, [this] { plane_dialog(QString(), 0); });
     if (auto *button = qobject_cast<QToolButton *>(geo_bar_->widgetForAction(bar_plane_))) {
         auto *menu = new QMenu(button);
@@ -3502,7 +3564,7 @@ void NgShell::ensure_geo_set(Doc &doc) {
         return;
     }
     QJsonObject sets;
-    sets.insert(QStringLiteral("sets"), QJsonArray{QJsonObject{{QStringLiteral("id"), QStringLiteral("GS1")}, {QStringLiteral("name"), QStringLiteral("Geometrical Set.1")},
+    sets.insert(QStringLiteral("sets"), QJsonArray{QJsonObject{{QStringLiteral("id"), QStringLiteral("GS1")}, {QStringLiteral("name"), QStringLiteral("Geometry Folder.1")},
                                                               {QStringLiteral("parent"), QStringLiteral("root")}, {QStringLiteral("members"), QJsonArray()}}});
     sets.insert(QStringLiteral("counter"), 1);
     sets.insert(QStringLiteral("active"), QStringLiteral("GS1"));
@@ -3524,7 +3586,7 @@ void NgShell::insert_geo_set() {
     const int counter = sets.value(QStringLiteral("counter")).toInt(0) + 1;
     const QString id = QStringLiteral("GS%1").arg(counter);
     const bool in_body = doc->sel_kind == QLatin1String("part_body") || doc->sel_kind == QLatin1String("body");
-    list.append(QJsonObject{{QStringLiteral("id"), id}, {QStringLiteral("name"), QStringLiteral("Geometrical Set.%1").arg(list.size() + 1)},
+    list.append(QJsonObject{{QStringLiteral("id"), id}, {QStringLiteral("name"), QStringLiteral("Geometry Folder.%1").arg(list.size() + 1)},
                             {QStringLiteral("parent"), in_body ? QStringLiteral("body") : QStringLiteral("root")},
                             {QStringLiteral("members"), QJsonArray()}});
     sets.insert(QStringLiteral("sets"), list);
@@ -3533,7 +3595,7 @@ void NgShell::insert_geo_set() {
     try {
         write_geo_sets(*doc, sets);
         refresh_document(*doc, false);
-        hint_->setText(QCoreApplication::translate("cadcat", "A new Geometrical Set is the one the next point or plane is made in"));
+        hint_->setText(QCoreApplication::translate("cadcat", "A new Geometry Folder is the one the next point or plane is made in"));
     } catch (const KernelError &error) {
         report_error(QString::fromStdString(error.what()));
     }
@@ -3698,7 +3760,7 @@ void NgShell::add_to_active_set(Doc &doc) {
             const QJsonObject feature = QJsonDocument::fromJson(QByteArray::fromStdString(doc.document->query(
                                             QStringLiteral(R"({"query":"feature","uid":"%1"})").arg(uid).toUtf8().constData()))).object();
             const QString type = feature.value(QStringLiteral("type")).toString();
-            const bool surface = type == QLatin1String("curve_extrude") || type == QLatin1String("ruled_surface") || type == QLatin1String("curve_sweep") || type == QLatin1String("join") || type == QLatin1String("fill") || type == QLatin1String("extrapolate") || type == QLatin1String("heal") || type == QLatin1String("blend")
+            const bool surface = type == QLatin1String("curve_extrude") || type == QLatin1String("ruled_surface") || type == QLatin1String("curve_sweep") || type == QLatin1String("join") || type == QLatin1String("trim") || type == QLatin1String("fill") || type == QLatin1String("extrapolate") || type == QLatin1String("heal") || type == QLatin1String("blend")
                                  || (type == QLatin1String("split") && !bodies_of_feature(*doc.document, uid).isEmpty())
                                  || type == QLatin1String("curve_revolve") || type == QLatin1String("extract") || type == QLatin1String("offset_surface") || type == QLatin1String("multi_loft")
                                  || ((type == QLatin1String("extrude") || type == QLatin1String("revolve"))
@@ -3708,7 +3770,7 @@ void NgShell::add_to_active_set(Doc &doc) {
             }
             QJsonArray held = sets.value(QStringLiteral("sets")).toArray();
             if (held.isEmpty()) {
-                held.append(QJsonObject{{QStringLiteral("id"), QStringLiteral("GS1")}, {QStringLiteral("name"), QStringLiteral("Geometrical Set.1")},
+                held.append(QJsonObject{{QStringLiteral("id"), QStringLiteral("GS1")}, {QStringLiteral("name"), QStringLiteral("Geometry Folder.1")},
                                         {QStringLiteral("parent"), QStringLiteral("root")}, {QStringLiteral("members"), QJsonArray()}});
                 sets.insert(QStringLiteral("sets"), held);
                 sets.insert(QStringLiteral("counter"), 1);
@@ -3892,14 +3954,15 @@ void NgShell::refresh_from_part_windows(Doc &assembly) {
 
 bool NgShell::limit_menu(QMenu *menu) {
     // The View and Window menus are wholly of viewing; the drawing submenu wholly of drawings.
-    QStringList live = {tr("&Import..."), tr("Save &as..."), tr("Save A&ll"), tr("Save Mana&gement..."), tr("E&xit"), tr("&Drawing"), tr("&Options..."),
+    QStringList live = {tr("&Import..."), tr("E&xport..."), tr("Save &as..."), tr("Save A&ll"), tr("Save Mana&gement..."), tr("E&xit"), tr("&Drawing"), tr("&Options..."),
                         tr("&Assembly"), tr("Insert &Part..."), tr("&Ground / Release"), tr("Rigid Grou&p"), tr("&Interference Check..."), tr("Degrees of &freedom..."), tr("&Coincidence..."), tr("Co&ntact..."), tr("&Offset..."), tr("An&gle..."), tr("&Delete\tDel"), tr("&Measure"), tr("Measure &Inertia..."), tr("Measure I&nertia..."), tr("&Axis System..."), tr("Sketch"), tr("Extrude"), tr("Extruded Cut"), tr("Revolve"), tr("Revolved Cut"), tr("Plane"), tr("Axis"), tr("Hole"),
                         tr("Edge Fillet..."), tr("Variable Radius Fillet..."), tr("Chordal Fillet..."), tr("Chamfer..."),
                         tr("Mirror..."), tr("Rectangular Pattern..."), tr("Circular Pattern..."),
                         tr("Draft Angle..."), tr("Shell..."),
                         tr("&Body"), tr("Add..."), tr("Remove..."), tr("Intersect..."), tr("Split..."),
                         tr("&Copy"), tr("&Paste"), tr("Paste &Special..."),
-                        tr("&Update"), tr("Lin&ks..."), tr("Check &Geometry..."), tr("Healing..."), tr("Join...")};
+                        tr("&Update"), tr("Lin&ks..."), tr("Check &Geometry..."), tr("Healing..."), tr("Join..."), tr("Solid from Surfaces..."),
+                        tr("&Point..."), tr("&Line..."), tr("Pol&yline..."), tr("&Circle..."), tr("&Spline..."), tr("&Helix..."), tr("Spi&ral..."), tr("Pro&jection..."), tr("&Intersection..."), tr("&Boundary..."), tr("E&xtract..."), tr("Extruded S&urface..."), tr("Revol&ved Surface..."), tr("&Fill..."), tr("&Join..."), tr("S&plit..."), tr("&Trim...")};
     bool any = false;
     for (QAction *action : menu->actions()) {
         if (action->isSeparator()) {
@@ -4008,6 +4071,11 @@ void NgShell::update_part_bar() {
     bar_rib_->setEnabled(!sketching && unused_sketch);
     bar_slot_->setEnabled(!sketching && unused_sketch && has_body);
     bar_hole_->setEnabled(!sketching && has_body);
+    for (QAction *curve : {bar_point_, bar_line_, bar_circle_, bar_spline_, bar_helix_, bar_projection_, bar_intersect_, bar_boundary_, bar_surface_extrude_, bar_surface_revolve_, bar_fill_}) {
+        if (curve != nullptr) {
+            curve->setEnabled(!sketching);
+        }
+    }
     if (bar_plane_ != nullptr) {
         bar_plane_->setEnabled(!sketching);
     }
@@ -4025,6 +4093,8 @@ void NgShell::update_part_bar() {
     bar_remove_face_->setEnabled(!sketching && has_body);
     bar_boolean_->setEnabled(!sketching && has_body);
     bar_split_->setEnabled(!sketching && has_body);
+    bar_trim_->setEnabled(!sketching);   // curves alone can be trimmed too
+    bar_solid_->setEnabled(!sketching);
 }
 
 void NgShell::apply_icon_size() {
@@ -8159,7 +8229,7 @@ int NgShell::dump_dialogs(const QString &folder) {
         name.remove(QRegularExpression(QStringLiteral("\\.\\.\\.$")));
         name = name.trimmed();
         if (name.isEmpty() || seen.contains(name) || name == tr("&Drawing").remove(QLatin1Char('&')) || name == tr("Body")
-            || name == tr("Geometrical Set")) {   // a drawing opens a window, not a dialog
+            || name == tr("Geometry Folder")) {   // a drawing opens a window, not a dialog
             continue;
         }
         seen.push_back(name);
@@ -9126,6 +9196,8 @@ void NgShell::edit_construction(Doc &doc, const QString &uid) {
             boundary_dialog(doc, uid);
         } else if (type == QLatin1String("join_curve")) {
             join_dialog(doc, uid);
+        } else if (type == QLatin1String("trim_curve")) {
+            trim_dialog(doc, uid);
         } else if (type == QLatin1String("split_curve")) {
             split_dialog(doc, uid);
         } else if (type == QLatin1String("circle")) {
@@ -9301,6 +9373,8 @@ void NgShell::on_tree_double_click(Doc &doc, const QModelIndex &index) {
                 fill_dialog(doc, uid);
             } else if (feature.value(QStringLiteral("type")).toString() == QLatin1String("join")) {
                 join_dialog(doc, uid);
+            } else if (feature.value(QStringLiteral("type")).toString() == QLatin1String("trim")) {
+                trim_dialog(doc, uid);
             } else if (feature.value(QStringLiteral("type")).toString() == QLatin1String("split")) {
                 split_dialog(doc, uid);
             } else if (feature.value(QStringLiteral("type")).toString() == QLatin1String("curve_revolve")
@@ -9741,8 +9815,8 @@ void NgShell::set_workbench_menu(const QString &id) {
         // kernel cannot do yet stands greyed, what nobody asked for (annotations, knowledge templates,
         // instantiating from a document) is left out until it is needed (docs/PLAN-DALSI.md).
         insert_menu_->addAction(tr("&Body"), this, [this] { insert_body(); });
-        insert_menu_->addAction(tr("&Geometrical Set"), this, [this] { insert_geo_set(); });
-        grey_all(insert_menu_, {QT_TR_NOOP("&Ordered Geometrical Set")});
+        insert_menu_->addAction(tr("&Geometry Folder"), this, [this] { insert_geo_set(); });
+        grey_all(insert_menu_, {QT_TR_NOOP("&Ordered Geometry Folder")});
         insert_menu_->addSeparator();
         grey_all(insert_menu_->addMenu(tr("&Constraints")),
                  {QT_TR_NOOP("Constraint"), QT_TR_NOOP("Constraint Defined in Dialog Box...")});
@@ -9777,11 +9851,39 @@ void NgShell::set_workbench_menu(const QString &id) {
             dress_up->addAction(tr("Thickness..."), this, [this] { insert_thickness(); });
             dress_up->addAction(tr("Remove Face..."), this, [this] { insert_remove_face(); });
         }
+        {
+            QMenu *curves = insert_menu_->addMenu(tr("Cur&ves and Surfaces"));
+            const auto part_doc = [this]() -> Doc * {
+                Doc *doc = active_doc();
+                return doc != nullptr && !doc->document->is_product() ? doc : nullptr;
+            };
+            curves->addAction(tr("&Point..."), this, [this, part_doc] { if (part_doc() != nullptr) { point_dialog(); } });
+            curves->addAction(tr("&Line..."), this, [this] { insert_line(); });
+            curves->addAction(tr("Pol&yline..."), this, [this, part_doc] { if (Doc *doc = part_doc()) { polyline_dialog(*doc, QString()); } });
+            curves->addAction(tr("&Circle..."), this, [this, part_doc] { if (Doc *doc = part_doc()) { circle_dialog(*doc, QString()); } });
+            curves->addAction(tr("&Spline..."), this, [this, part_doc] { if (Doc *doc = part_doc()) { spline_dialog(*doc, QString()); } });
+            curves->addAction(tr("&Helix..."), this, [this, part_doc] { if (Doc *doc = part_doc()) { helix_dialog(*doc, QString()); } });
+            curves->addAction(tr("Spi&ral..."), this, [this, part_doc] { if (Doc *doc = part_doc()) { spiral_dialog(*doc, QString()); } });
+            curves->addSeparator();
+            curves->addAction(tr("Pro&jection..."), this, [this, part_doc] { if (Doc *doc = part_doc()) { project_dialog(*doc, QString()); } });
+            curves->addAction(tr("&Intersection..."), this, [this, part_doc] { if (Doc *doc = part_doc()) { intersect_dialog(*doc, QString()); } });
+            curves->addAction(tr("&Boundary..."), this, [this, part_doc] { if (Doc *doc = part_doc()) { boundary_dialog(*doc, QString()); } });
+            curves->addAction(tr("E&xtract..."), this, [this, part_doc] { if (Doc *doc = part_doc()) { extract_dialog(*doc, QString()); } });
+            curves->addSeparator();
+            curves->addAction(tr("Extruded S&urface..."), this, [this, part_doc] { if (Doc *doc = part_doc()) { surface_extrude_dialog(*doc, QString()); } });
+            curves->addAction(tr("Revol&ved Surface..."), this, [this, part_doc] { if (Doc *doc = part_doc()) { revolve_surface_dialog(*doc, QString()); } });
+            curves->addAction(tr("&Fill..."), this, [this, part_doc] { if (Doc *doc = part_doc()) { fill_dialog(*doc, QString()); } });
+            curves->addSeparator();
+            curves->addAction(tr("&Join..."), this, [this, part_doc] { if (Doc *doc = part_doc()) { join_dialog(*doc, QString()); } });
+            curves->addAction(tr("S&plit..."), this, [this, part_doc] { if (Doc *doc = part_doc()) { split_dialog(*doc, QString()); } });
+            curves->addAction(tr("&Trim..."), this, [this, part_doc] { if (Doc *doc = part_doc()) { trim_dialog(*doc, QString()); } });
+        }
         QMenu *surface_based = insert_menu_->addMenu(tr("Surface-Ba&sed Features"));
         surface_based->addAction(tr("Split..."), this, [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { split_dialog(*doc); } });
+        surface_based->addAction(tr("Trim..."), this, [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { trim_dialog(*doc); } });
         surface_based->addAction(tr("Healing..."), this, [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { heal_dialog(*doc); } });
         surface_based->addAction(tr("Join..."), this, [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { join_dialog(*doc); } });
-        surface_based->addAction(tr("Close Surface..."), this, [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { close_surface_dialog(*doc, QString()); } });
+        surface_based->addAction(tr("Solid from Surfaces..."), this, [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { close_surface_dialog(*doc, QString()); } });
         surface_based->addAction(tr("Thick Surface..."), this, [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { thick_dialog(*doc, QString()); } });
         QMenu *transforms = insert_menu_->addMenu(tr("T&ransformation Features"));
         transforms->addAction(tr("Translation..."), this, [this] { if (Doc *doc = active_doc(); doc != nullptr && !doc->document->is_product()) { translate_dialog(*doc, QString()); } });
@@ -10714,7 +10816,7 @@ void NgShell::on_tree_menu(Doc &doc, const QModelIndex &at, const QPoint &global
         menu.addSeparator();
         if (is_wire_element(feature_type) || selected_elements(doc, at, false, nullptr).contains(uid)) {
             // A point, a line or a plane can be moved into a Geometrical Set (or out of the sets).
-            QMenu *into = menu.addMenu(tr("Move to Geometrical Set"));
+            QMenu *into = menu.addMenu(tr("Move to Geometry Folder"));
             const QJsonObject all = geo_sets(doc);
             const QJsonArray list = all.value(QStringLiteral("sets")).toArray();
             const QStringList several = selected_elements(doc, at, false, nullptr);   // the whole selection moves with its row
@@ -10745,6 +10847,7 @@ void NgShell::on_tree_menu(Doc &doc, const QModelIndex &at, const QPoint &global
                                  || feature_type == QLatin1String("ruled_surface")
                                  || feature_type == QLatin1String("split")
                                  || feature_type == QLatin1String("join")
+                                 || feature_type == QLatin1String("trim")
                                  || feature_type == QLatin1String("fill")
                                  || feature_type == QLatin1String("blend")
                                  || feature_type == QLatin1String("heal")
@@ -12725,7 +12828,7 @@ void NgShell::copy_element(Doc &doc, const QString &uid) {
     body_clip_component_ = doc.context_component;
     body_clip_names_ = doc.context != nullptr ? doc.context_names : QStringList();
     body_clip_file_ = QFileInfo(QString::fromStdString(doc.document->path())).absoluteFilePath();
-    hint_->setText(QCoreApplication::translate("cadcat", "Element copied: Paste into a Geometrical Set, or Paste Special"));
+    hint_->setText(QCoreApplication::translate("cadcat", "Element copied: Paste into a Geometry Folder, or Paste Special"));
 }
 
 // The elements of a many-row selection that `at` belongs to (any such selection when `at` is invalid): what Copy takes
@@ -12813,7 +12916,7 @@ bool NgShell::copy_selection(Doc &doc, const QModelIndex &at) {
     body_clip_file_ = QFileInfo(QString::fromStdString(doc.document->path())).absoluteFilePath();
     log_line(QStringLiteral("copy %1 selected elements").arg(snapshot.features.size()));
     hint_->setText(left_out > 0 ? QCoreApplication::translate("cadcat", "%1 element(s) copied; %2 selected row(s) are no elements and stay out").arg(snapshot.features.size()).arg(left_out)
-                                : QCoreApplication::translate("cadcat", "%1 element(s) copied: Paste into a Geometrical Set, or Paste Special").arg(snapshot.features.size()));
+                                : QCoreApplication::translate("cadcat", "%1 element(s) copied: Paste into a Geometry Folder, or Paste Special").arg(snapshot.features.size()));
     return true;
 }
 
@@ -12872,7 +12975,7 @@ void NgShell::copy_set(Doc &doc, const QString &set_id) {
         return;
     }
     if (snapshot.empty()) {
-        hint_->setText(QCoreApplication::translate("cadcat", "Copy: this Geometrical Set holds nothing yet"));
+        hint_->setText(QCoreApplication::translate("cadcat", "Copy: this Geometry Folder holds nothing yet"));
         return;
     }
     body_clip_ = snapshot;
@@ -12882,7 +12985,7 @@ void NgShell::copy_set(Doc &doc, const QString &set_id) {
     body_clip_component_ = doc.context_component;
     body_clip_names_ = doc.context != nullptr ? doc.context_names : QStringList();
     body_clip_file_ = QFileInfo(QString::fromStdString(doc.document->path())).absoluteFilePath();
-    hint_->setText(QCoreApplication::translate("cadcat", "%1 copied: Paste into a Geometrical Set, or Paste Special").arg(name));
+    hint_->setText(QCoreApplication::translate("cadcat", "%1 copied: Paste into a Geometry Folder, or Paste Special").arg(name));
 }
 
 QString NgShell::link_context_element(Doc &doc, const QString &context_uid, QString &why) {
@@ -12978,7 +13081,7 @@ void NgShell::paste_body(Doc &doc, const QString &target_kind, const QString &ta
         // Classic CAD: a plain Paste has its place - bodies at the top of the part, elements in a Geometrical Set or at the
         // top (a set of their own); anywhere else only Paste Special may put something in.
         QMessageBox::critical(this, QCoreApplication::translate("cadcat", "Error Pasting Data"),
-                              elements ? QCoreApplication::translate("cadcat", "Paste is forbidden : Pasting an ordered geometrical set under a mechanical body is forbidden.")
+                              elements ? QCoreApplication::translate("cadcat", "Paste is forbidden : Pasting an ordered geometry folder under a mechanical body is forbidden.")
                                        : QCoreApplication::translate("cadcat", "Paste is forbidden : Pasting a body below the part is forbidden. Use Paste Special."));
         return;
     }
@@ -13260,7 +13363,7 @@ void NgShell::paste_body(Doc &doc, const QString &target_kind, const QString &ta
             const int counter = sets.value(QStringLiteral("counter")).toInt(list.size()) + 1;
             list.append(QJsonObject{{QStringLiteral("id"), QStringLiteral("GS%1").arg(counter)},
                                     {QStringLiteral("name"), external ? QStringLiteral("External References")
-                                                                      : QStringLiteral("Geometrical Set.%1").arg(list.size() + 1)},
+                                                                      : QStringLiteral("Geometry Folder.%1").arg(list.size() + 1)},
                                     {QStringLiteral("parent"), QStringLiteral("root")},
                                     {QStringLiteral("members"), QJsonArray::fromStringList(members)}});
             sets.insert(QStringLiteral("counter"), counter);

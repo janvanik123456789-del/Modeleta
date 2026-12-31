@@ -9,6 +9,7 @@
 
 #include "NgDocument.hpp"
 #include "NgNames.hpp"
+#include "NgPanel.hpp"
 #include "NgViewer.hpp"
 
 #include <QCoreApplication>
@@ -59,6 +60,7 @@ private:
 } // namespace
 
 void NgShell::circle_dialog(Doc &doc_ref, const QString &edit_uid) {
+    close_form();   // a form before this one takes its preview back first
     Doc *doc = &doc_ref;
     const NgViewer::Preselection held_at_start = doc->viewer->preselection();   // before anything drops it
     NgViewer *viewer = doc->viewer;
@@ -91,6 +93,7 @@ void NgShell::circle_dialog(Doc &doc_ref, const QString &edit_uid) {
 
     auto *dialog = new QDialog(this);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setObjectName(QStringLiteral("circle_panel"));
     dialog->setWindowTitle(QCoreApplication::translate("cadcat", "Circle Definition"));
     dialog->setStyleSheet(QStringLiteral("QLineEdit[active=\"true\"] { background: #cfe3ff; border: 1px solid #3b78d8; }"));
     dialog->setMinimumWidth(430);
@@ -161,12 +164,14 @@ void NgShell::circle_dialog(Doc &doc_ref, const QString &edit_uid) {
         limits_form->addRow(text, angle);
     }
     columns->addWidget(limits, 0, Qt::AlignTop);
+    limits->setProperty(kUnmadeProperty, true);   // only the full circle is made yet
 
     auto *status = new QLabel(dialog);
     status->setWordWrap(true);
     layout->addWidget(status);
     auto *buttons = new QHBoxLayout;
     auto *ok = new QPushButton(QCoreApplication::translate("cadcat", "OK"), dialog);
+    ok->setObjectName(QStringLiteral("form_ok"));
     ok->setDefault(true);
     auto *cancel = new QPushButton(QCoreApplication::translate("cadcat", "Cancel"), dialog);
     auto *preview = new QPushButton(QCoreApplication::translate("cadcat", "Preview"), dialog);
@@ -362,14 +367,14 @@ void NgShell::circle_dialog(Doc &doc_ref, const QString &edit_uid) {
             status->setText(QString::fromStdString(error.what()));
         }
     };
-    const auto take_picks = [viewer, own, uses, take_point, put] {
+    const auto take_picks = [doc, viewer, own, uses, take_point, put] {
         const std::vector<NgViewer::PickedName> names = viewer->picked_names();
         if (names.empty() || own(names.back().body)) {
             return;
         }
         const NgViewer::PickedName &last = names.back();
         if (last.kind == QLatin1String("vertex")) {
-            take_point(Element{QJsonObject{{QStringLiteral("body"), last.body}, {last.kind, last.name}}, QCoreApplication::translate("cadcat", "Vertex %1").arg(short_name(last.name))});
+            take_point(Element{QJsonObject{{QStringLiteral("body"), last.body}, {last.kind, last.name}}, vertex_label(*doc, last.body, last.name)});
         } else if (last.kind == QLatin1String("face") && uses(SUPPORT)) {
             put(SUPPORT, Element{QJsonObject{{QStringLiteral("body"), last.body}, {last.kind, last.name}}, QCoreApplication::translate("cadcat", "Face %1").arg(last.name)});
         } else if (last.kind == QLatin1String("edge") && uses(TANGENT)) {
@@ -414,12 +419,13 @@ void NgShell::circle_dialog(Doc &doc_ref, const QString &edit_uid) {
         dialog->accept();
     });
     connect(cancel, &QPushButton::clicked, dialog, &QDialog::reject);
-    connect(dialog, &QDialog::finished, this, [doc, state, viewer, alive, take_back] {
+    connect(dialog, &QDialog::finished, this, [doc, state, viewer, dialog, alive, take_back] {
         if (!alive()) {
             return;
         }
         doc->plane_listener = nullptr;
         doc->construction_listener = nullptr;
+        QObject::disconnect(viewer, nullptr, dialog, nullptr);
         viewer->drop_picks();
         if (!state->committed) {
             take_back();   // Cancel or the window's close: what the preview made goes
@@ -431,7 +437,7 @@ void NgShell::circle_dialog(Doc &doc_ref, const QString &edit_uid) {
     if (!edit_uid.isEmpty()) {
         try {
             const QJsonObject def = feature_of(edit_uid).value(QStringLiteral("def")).toObject();
-            const auto element = [query, feature_of](const QJsonValue &value) {
+            const auto element = [doc, query, feature_of](const QJsonValue &value) {
                 Element held{value, QCoreApplication::translate("cadcat", "(as defined)")};
                 const QJsonObject object = value.toObject();
                 QString uid = value.toString();
@@ -454,7 +460,7 @@ void NgShell::circle_dialog(Doc &doc_ref, const QString &edit_uid) {
                 } else if (object.contains(QStringLiteral("face"))) {
                     held.label = QCoreApplication::translate("cadcat", "Face %1").arg(object.value(QStringLiteral("face")).toString());
                 } else if (object.contains(QStringLiteral("vertex"))) {
-                    held.label = QCoreApplication::translate("cadcat", "Vertex %1").arg(short_name(object.value(QStringLiteral("vertex")).toString()));
+                    held.label = vertex_label(*doc, object.value(QStringLiteral("body")).toString(), object.value(QStringLiteral("vertex")).toString());
                 } else if (object.contains(QStringLiteral("edges"))) {
                     held.label = QCoreApplication::translate("cadcat", "Edge %1").arg(short_name(object.value(QStringLiteral("edges")).toArray().at(0).toString()));
                 }
@@ -497,7 +503,8 @@ void NgShell::circle_dialog(Doc &doc_ref, const QString &edit_uid) {
         status->setText(QCoreApplication::translate("cadcat", "Click the center, then a plane or a face"));
         replay_preselection(*doc, held_at_start);   // selected before the command
     }
-    dialog->show();   // not modal: the elements are picked meanwhile
+    fit_panel(dialog);
+    dock_form(dialog);   // not modal: the elements are picked meanwhile
     hint_->setText(QCoreApplication::translate("cadcat", "Circle Definition: click the points and the support"));
 }
 

@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::geom_ref::{GeomRef, Want};
+use super::path::{SketchCurves, construction_curves};
 use super::{
     BodyChange, CheckContext, EvalContext, Evaluate, FeatureInfo, FeatureOutput, References,
     is_false,
@@ -28,6 +29,9 @@ pub struct FillElement {
     /// Or the curve of a feature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feature: Option<FeatureUid>,
+    /// Or a sketch: all its curves but the construction ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sketch: Option<FeatureUid>,
     /// Tangent to the face beside the edge.
     #[serde(default, skip_serializing_if = "is_false")]
     pub tangent: bool,
@@ -72,7 +76,7 @@ impl FeatureInfo for FillDef {
             if let Some(body) = side.body {
                 references.body(body);
             }
-            if let Some(feature) = side.feature {
+            if let Some(feature) = side.feature.or(side.sketch) {
                 references.features.insert(feature);
             }
         }
@@ -88,6 +92,14 @@ impl FeatureInfo for FillDef {
         }
         for side in &self.boundary {
             match (side.body, side.feature) {
+                (None, None) if side.sketch.is_some() && !side.tangent => {
+                    if let Some(sketch) = side.sketch {
+                        ctx.sketch(sketch)?;
+                    }
+                }
+                _ if side.sketch.is_some() => {
+                    return Err("a sketch is a boundary of its own".to_owned());
+                }
                 (Some(body), None) if side.edge.is_some() || side.near.is_some() => ctx.body(body)?,
                 (None, Some(feature)) if !side.tangent => {
                     let entry = ctx.feature(feature)?;
@@ -97,7 +109,7 @@ impl FeatureInfo for FillDef {
                 }
                 _ => {
                     return Err(
-                        "a boundary is an edge of a body or a curve (tangent: an edge only)"
+                        "a boundary is an edge of a body, a curve or a sketch (tangent: an edge only)"
                             .to_owned(),
                     );
                 }
@@ -133,7 +145,28 @@ impl<K: Kernel> Evaluate<K> for FillDef {
                     side.face.clone().unwrap_or_default(),
                 ),
                 (None, Some(feature)) => Held::Curve(ctx.feature_curve(feature)?.to_vec()),
-                (None, None) => return Err("a boundary is missing".to_owned()),
+                (None, None) => {
+                    let sketch = side.sketch.ok_or("a boundary is missing")?;
+                    let construction = construction_curves(ctx, sketch);
+                    let curves: Vec<_> = ctx
+                        .sketch(sketch)?
+                        .solved
+                        .curves
+                        .keys()
+                        .filter(|id| !construction.contains(id))
+                        .copied()
+                        .collect();
+                    if curves.is_empty() {
+                        return Err(format!("{} has no curves", ctx.feature_name(sketch)));
+                    }
+                    let set = SketchCurves {
+                        sketch,
+                        curves,
+                        chain: false,
+                        reversed: false,
+                    };
+                    Held::Curve(set.curves(ctx)?.1)
+                }
             });
         }
         let mut through = Vec::with_capacity(self.points.len());

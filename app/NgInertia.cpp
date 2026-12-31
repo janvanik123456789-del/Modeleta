@@ -144,7 +144,7 @@ NgInertiaDialog::NgInertiaDialog(QWidget *parent) : QDialog(parent, Qt::Tool | Q
     keep_->setToolTip(QCoreApplication::translate("cadcat", "Every measure made while this is on is kept in the tree under Measures"));
     layout->addWidget(keep_);
     create_ = new QPushButton(QCoreApplication::translate("cadcat", "Create geometry"));
-    create_->setToolTip(QCoreApplication::translate("cadcat", "A point at the center of gravity, in a Geometrical Set of the part"));
+    create_->setToolTip(QCoreApplication::translate("cadcat", "A point at the center of gravity, in a Geometry Folder of the part"));
     create_->setEnabled(false);
     layout->addWidget(create_);
     connect(create_, &QPushButton::clicked, this, [this] {

@@ -144,6 +144,7 @@ void NgShell::export_step() {
     QSettings settings;
     auto *dialog = new QDialog(this);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setObjectName(QStringLiteral("export_dialog"));
     dialog->setWindowTitle(QCoreApplication::translate("cadcat", "Export"));
     auto *layout = new QVBoxLayout(dialog);
     auto *form = new QFormLayout;

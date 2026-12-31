@@ -82,7 +82,7 @@ QString classic_kind(const QString &type, const QString &operation) {
         {"construction_axis", "Line"},
         {"line", "Line"},
         {"spline", "Spline"},
-        {"corner", "Corner"}, {"connect_curve", "Connect"}, {"curve_move", "Translate"}, {"polyline", "Polyline"}, {"circle", "Circle"}, {"helix_curve", "Helix"}, {"spiral_curve", "Spiral"}, {"curve_copy", "Curve"}, {"split", "Split"}, {"split_curve", "Split"}, {"join", "Join"}, {"join_curve", "Join"}, {"fill", "Fill"}, {"boundary", "Boundary"}, {"extract", "Extract"}, {"blend", "Blend"}, {"extrapolate", "Extrapol"}, {"heal", "Healing"},
+        {"corner", "Corner"}, {"connect_curve", "Connect"}, {"curve_move", "Translate"}, {"polyline", "Polyline"}, {"circle", "Circle"}, {"helix_curve", "Helix"}, {"spiral_curve", "Spiral"}, {"curve_copy", "Curve"}, {"split", "Split"}, {"split_curve", "Split"}, {"trim_curve", "Trim"}, {"join", "Join"}, {"join_curve", "Join"}, {"fill", "Fill"}, {"boundary", "Boundary"}, {"extract", "Extract"}, {"blend", "Blend"}, {"extrapolate", "Extrapol"}, {"heal", "Healing"},
         {"construction_point", "Point"},
         {"ruled_surface", QT_TRANSLATE_NOOP("cadcat", "Extrude")},   // a strip off an edge, made by the Extruded Surface
         {"curve_extrude", QT_TRANSLATE_NOOP("cadcat", "Extrude")},   // a surface from a line, made by the Extruded Surface
@@ -188,7 +188,7 @@ QString icon_key(const QString &type, const QString &operation) {
         {"mirror", "mirror"}, {"rectangular_pattern", "pattern"}, {"circular_pattern", "pattern"},
         {"pattern_at_points", "pattern"}, {"path_pattern", "pattern"}, {"rib", "rib"}, {"web", "rib"}, {"loft", "loft"},
         {"coordinate_system", "axis_system"}, {"construction_plane", "plane"},
-        {"construction_axis", "line"}, {"construction_point", "point"}, {"line", "line"}, {"spline", "gs_spline"}, {"corner", "gs_corner"}, {"connect_curve", "gs_connect"}, {"curve_move", "gs_translate"}, {"polyline", "gs_polyline"}, {"circle", "gs_circle"}, {"helix_curve", "gs_helix"}, {"spiral_curve", "gs_spiral"}, {"curve_copy", "gs_spline"}, {"curve_sweep", "gs_sweep"}, {"split", "gs_split"}, {"split_curve", "gs_split"}, {"join", "gs_join"}, {"join_curve", "gs_join"}, {"fill", "gs_fill"}, {"boundary", "gs_boundary"}, {"extract", "gs_extract"}, {"intersect", "gs_intersect"}, {"multi_loft", "gs_loft"}, {"project_curve", "gs_project"}, {"offset_surface", "gs_offset"}, {"blend", "gs_blend"}, {"heal", "gs_heal"}, {"extrapolate", "gs_extrapolate"},
+        {"construction_axis", "line"}, {"construction_point", "point"}, {"line", "line"}, {"spline", "gs_spline"}, {"corner", "gs_corner"}, {"connect_curve", "gs_connect"}, {"curve_move", "gs_translate"}, {"polyline", "gs_polyline"}, {"circle", "gs_circle"}, {"helix_curve", "gs_helix"}, {"spiral_curve", "gs_spiral"}, {"curve_copy", "gs_spline"}, {"curve_sweep", "gs_sweep"}, {"split", "gs_split"}, {"split_curve", "gs_split"}, {"trim", "gs_trim"}, {"trim_curve", "gs_trim"}, {"join", "gs_join"}, {"join_curve", "gs_join"}, {"fill", "gs_fill"}, {"boundary", "gs_boundary"}, {"extract", "gs_extract"}, {"intersect", "gs_intersect"}, {"multi_loft", "gs_loft"}, {"project_curve", "gs_project"}, {"offset_surface", "gs_offset"}, {"blend", "gs_blend"}, {"heal", "gs_heal"}, {"extrapolate", "gs_extrapolate"},
     };
     if (type == QLatin1String("sketch") && (operation == QLatin1String("dead") || operation.startsWith(QLatin1String("ext")))) {
         return QStringLiteral("sketch_") + operation;   // the sketch with the red flash, or the green arrow
@@ -196,7 +196,7 @@ QString icon_key(const QString &type, const QString &operation) {
     const QString key = keys.value(type, QStringLiteral("feature"));
     // Wireframe imported or pasted as a result is fixed in place: its icon wears the closed padlock, a linked one the open one.
     if (type.startsWith(QLatin1String("construction_")) || type == QLatin1String("line") || type == QLatin1String("spline") || type == QLatin1String("corner") || type == QLatin1String("connect_curve") || type == QLatin1String("curve_move")
-        || type == QLatin1String("polyline") || type == QLatin1String("circle") || type == QLatin1String("helix_curve") || type == QLatin1String("spiral_curve") || type == QLatin1String("curve_copy") || type == QLatin1String("split_curve") || type == QLatin1String("join_curve") || type == QLatin1String("boundary")) {
+        || type == QLatin1String("polyline") || type == QLatin1String("circle") || type == QLatin1String("helix_curve") || type == QLatin1String("spiral_curve") || type == QLatin1String("curve_copy") || type == QLatin1String("split_curve") || type == QLatin1String("trim_curve") || type == QLatin1String("join_curve") || type == QLatin1String("boundary")) {
         if (operation == QLatin1String("dead")) {
             return key + QStringLiteral("_dead");
         }
@@ -214,7 +214,7 @@ QString icon_key(const QString &type, const QString &operation) {
 // number (`Extrude3`; the construction features are `Plane2`, `Axis1`, `Point1`).
 bool has_default_name(const QString &type, const QString &name) {
     static const QHash<QString, QString> aliases = {
-        {"construction_plane", "Plane"}, {"project_curve", "Project"}, {"construction_axis", "Axis"}, {"construction_point", "Point"}, {"curve_copy", "Curve"}, {"curve_sweep", QT_TRANSLATE_NOOP("cadcat", "Sweep")}, {"curve_revolve", QT_TRANSLATE_NOOP("cadcat", "Revolve")}, {"split_curve", "Split"}, {"join_curve", "Join"}, {"extrapolate", "Extrapol"}, {"heal", "Healing"}, {"blend", "Blend"}, {"boundary", "Boundary"},
+        {"construction_plane", "Plane"}, {"project_curve", "Project"}, {"construction_axis", "Axis"}, {"construction_point", "Point"}, {"curve_copy", "Curve"}, {"curve_sweep", QT_TRANSLATE_NOOP("cadcat", "Sweep")}, {"curve_revolve", QT_TRANSLATE_NOOP("cadcat", "Revolve")}, {"split_curve", "Split"}, {"trim_curve", "Trim"}, {"join_curve", "Join"}, {"extrapolate", "Extrapol"}, {"heal", "Healing"}, {"blend", "Blend"}, {"boundary", "Boundary"},
     };
     QString base = aliases.value(type);
     if (base.isEmpty()) {

@@ -73,7 +73,7 @@ inline bool is_feature_curve(const QString &type) {
     return type == QLatin1String("spline") || type == QLatin1String("corner") || type == QLatin1String("connect_curve") || type == QLatin1String("curve_move") || type == QLatin1String("polyline")
            || type == QLatin1String("circle") || type == QLatin1String("helix_curve") || type == QLatin1String("spiral_curve")
            || type == QLatin1String("curve_copy")
-           || type == QLatin1String("split_curve")
+           || type == QLatin1String("split_curve") || type == QLatin1String("trim_curve")
            || type == QLatin1String("join_curve")
            || type == QLatin1String("boundary")
            || type == QLatin1String("intersect") || type == QLatin1String("project_curve");

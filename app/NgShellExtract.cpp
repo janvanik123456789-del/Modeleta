@@ -8,6 +8,7 @@
 #include "NgShell.hpp"
 
 #include "NgDocument.hpp"
+#include "NgPanel.hpp"
 #include "NgTreeOverlay.hpp"
 #include "NgViewer.hpp"
 
@@ -33,6 +34,7 @@
 namespace cadcat {
 
 void NgShell::extract_dialog(Doc &doc_ref, const QString &edit_uid) {
+    close_form();   // a form before this one takes its preview back first
     Doc *doc = &doc_ref;
     const NgViewer::Preselection held_at_start = doc->viewer->preselection();   // before anything drops it
     NgViewer *viewer = doc->viewer;
@@ -64,12 +66,12 @@ void NgShell::extract_dialog(Doc &doc_ref, const QString &edit_uid) {
 
     auto *dialog = new QDialog(this);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setObjectName(QStringLiteral("extract_panel"));
     dialog->setWindowTitle(QCoreApplication::translate("cadcat", "Extract Definition"));
     dialog->setStyleSheet(QStringLiteral("QLabel, QLineEdit, QComboBox, QCheckBox, QPushButton { font-size: 8pt; }"
                                          "QLineEdit, QComboBox { min-height: 17px; max-height: 17px; }"
                                          "QLineEdit[active=\"true\"] { background: #cfe3ff; border: 1px solid #3b78d8; }"
                                          "QPushButton { padding: 2px 8px; min-width: 40px; }"));
-    dialog->setMinimumWidth(260);
     auto *layout = new QVBoxLayout(dialog);
     layout->setContentsMargins(8, 8, 8, 8);
     layout->setSpacing(4);
@@ -89,6 +91,7 @@ void NgShell::extract_dialog(Doc &doc_ref, const QString &edit_uid) {
     auto *support = new QLineEdit(dialog);
     support->setPlaceholderText(QCoreApplication::translate("cadcat", "No selection"));
     support->setEnabled(false);
+    support->setProperty(kUnmadeProperty, true);
     form->addRow(QCoreApplication::translate("cadcat", "Support:"), support);
     auto *complementary = new QCheckBox(QCoreApplication::translate("cadcat", "Complementary mode"), dialog);
     layout->addWidget(complementary);
@@ -98,6 +101,7 @@ void NgShell::extract_dialog(Doc &doc_ref, const QString &edit_uid) {
     layout->addWidget(status);
     auto *buttons = new QHBoxLayout;
     auto *ok = new QPushButton(QCoreApplication::translate("cadcat", "OK"), dialog);
+    ok->setObjectName(QStringLiteral("form_ok"));
     ok->setDefault(true);
     auto *cancel = new QPushButton(QCoreApplication::translate("cadcat", "Cancel"), dialog);
     auto *preview = new QPushButton(QCoreApplication::translate("cadcat", "Preview"), dialog);
@@ -239,10 +243,11 @@ void NgShell::extract_dialog(Doc &doc_ref, const QString &edit_uid) {
         dialog->accept();
     });
     connect(cancel, &QPushButton::clicked, dialog, &QDialog::reject);
-    connect(dialog, &QDialog::finished, this, [doc, viewer, state, alive, take_back] {
+    connect(dialog, &QDialog::finished, this, [doc, viewer, state, alive, take_back, dialog] {
         if (!alive()) {
             return;
         }
+        QObject::disconnect(viewer, nullptr, dialog, nullptr);
         viewer->drop_picks();
         if (!state->committed) {
             take_back();   // Cancel or the window's close: what Preview made goes
@@ -275,7 +280,8 @@ void NgShell::extract_dialog(Doc &doc_ref, const QString &edit_uid) {
             }
         }
     }
-    dialog->show();   // not modal: the faces are picked meanwhile
+    fit_panel(dialog);
+    dock_form(dialog);   // not modal: the elements are picked meanwhile
     hint_->setText(QCoreApplication::translate("cadcat", "Extract: click the face(s) of a solid or a surface"));
 }
 

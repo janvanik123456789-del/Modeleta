@@ -65,8 +65,6 @@ Id příkazu se nikdy nemění. Druh říká, co spuštění udělá: pohled (m�
 | `solid.hole` | Díra | Vyvrtá díru s průměrem, hloubkou, závitem nebo zahloubením |  | formulář |
 | `solid.fillet` | Zaoblení hran | Zaoblí vybrané hrany poloměrem |  | formulář |
 | `solid.chamfer` | Sražení | Sraží vybrané hrany |  | formulář |
-| `pattern.mirror` | Zrcadlit | Přidá zrcadlenou kopii tělesa podle roviny |  | formulář |
-| `pattern.repeat` | Obdélníkové pole | Rozmístí prvek do řad a sloupců |  | formulář |
 | `solid.draft` | Úkos | Nakloní plochy o úhel úkosu pro odlévání |  | formulář |
 | `solid.shell` | Skořepina | Vyduté těleso se stěnami dané tloušťky |  | formulář |
 | `solid.move_face` | Posunout plochu | Posune plochy nebo celý otvor o vzdálenost |  | formulář |
@@ -74,12 +72,9 @@ Id příkazu se nikdy nemění. Druh říká, co spuštění udělá: pohled (m�
 | `solid.remove_face` | Odstranit plochu | Odstraní plochy a těleso zacelí |  | formulář |
 | `surface.thicken` | Zesílená plocha | Dá ploše tloušťku z jedné nebo z obou stran |  | formulář |
 | `solid.add` | Sjednotit | Připojí vybrané těleso k pracovnímu objektu |  | formulář |
-| `transform.split` | Rozdělit | Rozdělí těleso, plochu nebo křivku jiným prvkem |  | formulář |
-| `surface.check` | Kontrola geometrie | Vypíše vady těles a ukáže, kde jsou |  | formulář |
-| `surface.heal` | Opravit plochy | Zavře mezery mezi plochami |  | formulář |
-| `surface.join` | Spojit | Spojí plochy nebo křivky v jednu |  | formulář |
+| `surface.solid` | Těleso z ploch | Udělá z plochy těleso a uzavře její rovinné otvory |  | formulář |
 
-## Transformace
+## Společné
 
 | Id | Název | Co dělá | Klávesa | Druh |
 |---|---|---|---|---|
@@ -88,22 +83,36 @@ Id příkazu se nikdy nemění. Druh říká, co spuštění udělá: pohled (m�
 | `transform.symmetry` | Symetrie | Zrcadlí těleso nebo plochu podle roviny, přímky nebo bodu |  | formulář |
 | `transform.scale` | Měřítko | Zvětší nebo zmenší prvek kolem bodu v poměru |  | formulář |
 | `transform.affinity` | Afinita | Natáhne prvek různými poměry ve třech osách |  | formulář |
+| `transform.split` | Rozdělit | Rozdělí těleso, plochu nebo křivku jiným prvkem |  | formulář |
+| `surface.trim` | Ořez | Ořízne dvě plochy nebo dvě křivky navzájem a zbylé části spojí |  | formulář |
+| `pattern.mirror` | Zrcadlit | Přidá zrcadlenou kopii tělesa podle roviny |  | formulář |
+| `pattern.repeat` | Obdélníkové pole | Rozmístí prvek do řad a sloupců |  | formulář |
+| `surface.check` | Kontrola geometrie | Vypíše vady těles a ukáže, kde jsou |  | formulář |
 
-## Dráty a plochy
+## Křivky a plochy
 
 | Id | Název | Co dělá | Klávesa | Druh |
 |---|---|---|---|---|
-| `surface.project` | Průmět | Promítne křivku na plochu ve směru |  | formulář |
-| `surface.intersect` | Průnik | Vytvoří křivku, kde se dvě plochy nebo roviny potkají |  | formulář |
-| `surface.extrude` | Vytažená plocha | Vytvoří plochu z náčrtu nebo hrany |  | formulář |
-| `surface.revolve` | Rotační plocha | Vytvoří plochu otočením náčrtu nebo křivky kolem osy |  | formulář |
 | `surface.sphere` | Koule | Vytvoří kouli |  | formulář |
 | `surface.cylinder` | Válec | Vytvoří válec |  | formulář |
 | `surface.offset` | Odsazení | Vytvoří plochu v odstupu od jiné |  | formulář |
 | `surface.sweep` | Tažená plocha | Povede profil po vodicí křivce v plochu |  | formulář |
 | `surface.loft` | Plocha z průřezů | Vytvoří plochu přes křivky řezů podle vodicích křivek |  | formulář |
+| `curve.point` | Bod | Vytvoří bod ze souřadnic, na křivce nebo mezi dvěma body |  | formulář |
+| `curve.line` | Přímka | Vytvoří přímku mezi body, ve směru nebo pod úhlem |  | formulář |
+| `curve.circle` | Kružnice | Vytvoří kružnici ze středu, bodů nebo tečny |  | formulář |
+| `curve.spline` | Spline | Vytvoří hladkou křivku body, popřípadě s tečnami |  | formulář |
+| `curve.helix` | Šroubovice | Vytvoří šroubovici kolem osy; v nabídce tlačítka je spirála v rovině nebo na ploše |  | formulář |
+| `surface.project` | Průmět | Promítne křivku na plochu ve směru |  | formulář |
+| `surface.intersect` | Průnik | Vytvoří křivku, kde se dvě plochy nebo roviny potkají |  | formulář |
+| `curve.boundary` | Hranice | Vezme okraj plochy jako křivku; v nabídce tlačítka je vyjmutí ploch |  | formulář |
+| `surface.extrude` | Vytažená plocha | Vytvoří plochu z náčrtu nebo hrany |  | formulář |
+| `surface.revolve` | Rotační plocha | Vytvoří plochu otočením náčrtu nebo křivky kolem osy |  | formulář |
+| `surface.fill` | Výplň | Uzavře otvor plochou přes jeho hrany a křivky |  | formulář |
 | `solid.plane` | Rovina | Vytvoří novou rovinu pro náčrt |  | formulář |
 | `solid.axis` | Osa | Vytvoří osu díry, válce nebo kužele |  | formulář |
+| `surface.join` | Spojit | Spojí plochy nebo křivky v jednu |  | formulář |
+| `surface.heal` | Opravit plochy | Zavře mezery mezi plochami |  | formulář |
 
 ## Nástroje
 

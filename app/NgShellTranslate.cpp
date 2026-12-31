@@ -238,7 +238,7 @@ void NgShell::translate_dialog(Doc &doc_ref, const QString &edit_uid, int kind) 
     result->setToolTip(QCoreApplication::translate("cadcat", "Move: the element itself goes to the mirrored place. Copy: it stays and a mirrored one is made"));
     form->addRow(QCoreApplication::translate("cadcat", "Result:"), result);
     auto *into = new QComboBox(dialog);
-    into->setToolTip(QCoreApplication::translate("cadcat", "The Geometrical Set the copy goes into"));
+    into->setToolTip(QCoreApplication::translate("cadcat", "The Geometry Folder the copy goes into"));
     form->addRow(QCoreApplication::translate("cadcat", "Into:"), into);
     auto *hide = new QCheckBox(QCoreApplication::translate("cadcat", "Hide initial element"), dialog);
     layout->addWidget(hide);
@@ -347,7 +347,7 @@ void NgShell::translate_dialog(Doc &doc_ref, const QString &edit_uid, int kind) 
             }
         }
         if (into->count() == 0) {
-            into->addItem(QCoreApplication::translate("cadcat", "Geometrical Set.1 (new)"), QString());
+            into->addItem(QCoreApplication::translate("cadcat", "Geometry Folder.1 (new)"), QString());
             return;
         }
         const QString active = sets.value(QStringLiteral("active")).toString();

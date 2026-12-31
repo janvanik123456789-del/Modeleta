@@ -11,6 +11,7 @@
 
 #include "NgBodyCopy.hpp"
 #include "NgDocument.hpp"
+#include "NgPanel.hpp"
 #include "NgTreeOverlay.hpp"
 #include "NgViewer.hpp"
 
@@ -47,6 +48,7 @@ struct JoinItem {
 } // namespace
 
 void NgShell::join_dialog(Doc &doc_ref, const QString &edit_uid) {
+    close_form();   // a form before this one takes its preview back first
     Doc *doc = &doc_ref;
     const NgViewer::Preselection held_at_start = doc->viewer->preselection();   // before anything drops it
     NgViewer *viewer = doc->viewer;
@@ -443,6 +445,7 @@ void NgShell::join_dialog(Doc &doc_ref, const QString &edit_uid) {
     if (edit_uid.isEmpty()) {
         replay_preselection(*doc, held_at_start);   // selected before the command
     }
+    fit_panel(dialog);
     dock_form(dialog);   // not modal: the elements are picked meanwhile
     hint_->setText(QCoreApplication::translate("cadcat", "Join: click faces, surfaces, curves or edges"));
 }

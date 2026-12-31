@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MIT
 //
-// The classic CloseSurface Definition (Part Design, Surface-Based Features): a surface made a solid. One field: the object to close. Its
+// Solid from Surfaces: a surface made a solid, in the panel on the right. One field: the object to close. Its
 // faces are sewn and every opening that lies in a plane is closed by a face of its own, so a surface open on one side, or on two (a
-// cylinder pulled out as a surface), becomes a solid. The surface stays; the solid is a new body (the first one is the PartBody).
+// cylinder pulled out as a surface), becomes a solid. The surface is hidden, not removed; the solid is a new body (the first one is the PartBody).
 // The kernel's feature is `close_surface` (core/model/src/features/close_surface.rs).
 
 #include "NgShell.hpp"
 
 #include "NgDocument.hpp"
+#include "NgPanel.hpp"
 #include "NgTreeModel.hpp"
 #include "NgTreeOverlay.hpp"
 #include "NgViewer.hpp"
@@ -34,6 +35,7 @@
 namespace cadcat {
 
 void NgShell::close_surface_dialog(Doc &doc_ref, const QString &edit_uid) {
+    close_form();   // a form before this one takes its preview back first
     Doc *doc = &doc_ref;
     const NgViewer::Preselection held_at_start = doc->viewer->preselection();   // before anything drops it
     const QString row_at_start = doc->sel_kind == QLatin1String("feature") ? doc->sel_uid : QString();
@@ -41,7 +43,7 @@ void NgShell::close_surface_dialog(Doc &doc_ref, const QString &edit_uid) {
     struct State {
         QString body;    // the surface closed
         QString made;
-        bool preview = false;
+        int depth = -1;    // the undo depth before the preview, -1 with none
         bool dirty = true;
         bool committed = false;
     };
@@ -67,7 +69,9 @@ void NgShell::close_surface_dialog(Doc &doc_ref, const QString &edit_uid) {
 
     auto *dialog = new QDialog(this);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
-    dialog->setWindowTitle(QCoreApplication::translate("cadcat", "CloseSurface Definition"));
+    dialog->setWindowTitle(QCoreApplication::translate("cadcat", "Solid from Surfaces"));
+    dialog->setObjectName(QStringLiteral("solid_panel"));
+    dialog->setProperty("previews_in_document", true);
     dialog->setStyleSheet(QStringLiteral("QLabel, QLineEdit, QPushButton { font-size: 8pt; }"
                                          "QLineEdit { min-height: 17px; max-height: 17px; }"
                                          "QLineEdit[active=\"true\"] { background: #cfe3ff; border: 1px solid #3b78d8; }"
@@ -83,13 +87,14 @@ void NgShell::close_surface_dialog(Doc &doc_ref, const QString &edit_uid) {
     surface->setReadOnly(true);
     surface->setProperty("active", true);
     surface->setPlaceholderText(QCoreApplication::translate("cadcat", "click a surface"));
-    form->addRow(QCoreApplication::translate("cadcat", "Object to close:"), surface);
+    form->addRow(QCoreApplication::translate("cadcat", "Surface to close:"), surface);
     auto *status = new QLabel(dialog);
     status->setWordWrap(true);
     layout->addWidget(status);
     auto *buttons = new QHBoxLayout;
     auto *ok = new QPushButton(QCoreApplication::translate("cadcat", "OK"), dialog);
     ok->setDefault(true);
+    ok->setObjectName(QStringLiteral("form_ok"));
     auto *cancel = new QPushButton(QCoreApplication::translate("cadcat", "Cancel"), dialog);
     buttons->addStretch();
     buttons->addWidget(ok);
@@ -97,23 +102,41 @@ void NgShell::close_surface_dialog(Doc &doc_ref, const QString &edit_uid) {
     layout->addLayout(buttons);
 
     const auto alive = [this, doc] { return std::find(docs_.begin(), docs_.end(), doc) != docs_.end(); };
-    const auto take_back = [this, doc, state, alive, edit_uid] {
-        if (!state->preview || !alive()) {
+    const auto depth_now = [query] {
+        return query(QStringLiteral(R"({"query":"document"})")).object().value(QStringLiteral("undo_depth")).toInt();
+    };
+    const auto take_back = [this, doc, state, alive, depth_now, edit_uid] {
+        if (state->depth < 0 || !alive()) {
             return;
         }
         try {
-            doc->document->command(R"({"cmd":"undo"})");
+            for (int guard = 0; guard < 4 && depth_now() > state->depth; ++guard) {
+                doc->document->command(R"({"cmd":"undo"})");
+            }
         } catch (const KernelError &) {
         }
-        state->preview = false;
+        state->depth = -1;
         if (edit_uid.isEmpty()) {
             state->made.clear();
         }
         rebuild_tree(*doc);
         refresh_document(*doc, false);
     };
-    // The solid as the dialog stands: "" when it worked, else what to say.
-    const auto apply = [this, doc, state, alive, take_back, edit_uid]() -> QString {
+    const auto send = [doc](const QJsonObject &command, QString &uid) -> QString {
+        try {
+            const QJsonObject answer = QJsonDocument::fromJson(QByteArray::fromStdString(
+                                           doc->document->command(QJsonDocument(command).toJson(QJsonDocument::Compact).toStdString())))
+                                           .object();
+            uid = answer.value(QStringLiteral("uid")).toString();
+            return answer.value(QStringLiteral("error")).toString();
+        } catch (const KernelError &error) {
+            const QString text = QString::fromStdString(error.what());
+            const auto placed = text.indexOf(QLatin1String("\n[placed:"));
+            return placed >= 0 ? text.left(placed) : text;
+        }
+    };
+    // The solid as the dialog stands: "" when it worked, else what to say. A preview is taken back first.
+    const auto apply = [this, doc, state, alive, take_back, depth_now, send, edit_uid](bool final) -> QString {
         if (!alive()) {
             return QCoreApplication::translate("cadcat", "The window is closed");
         }
@@ -122,35 +145,35 @@ void NgShell::close_surface_dialog(Doc &doc_ref, const QString &edit_uid) {
         }
         take_back();
         const QJsonObject def{{QStringLiteral("type"), QStringLiteral("close_surface")}, {QStringLiteral("body"), state->body}};
-        const QJsonObject command = edit_uid.isEmpty()
-                                        ? QJsonObject{{QStringLiteral("cmd"), QStringLiteral("add_feature")}, {QStringLiteral("def"), def}}
-                                        : QJsonObject{{QStringLiteral("cmd"), QStringLiteral("edit_feature")}, {QStringLiteral("uid"), edit_uid}, {QStringLiteral("def"), def}};
-        const auto features = [doc] {
-            return QJsonDocument::fromJson(QByteArray::fromStdString(doc->document->query(R"({"query":"timeline"})"))).object()
-                .value(QStringLiteral("features")).toArray().size();
-        };
-        try {
-            const auto before = features();
-            const QJsonObject result = QJsonDocument::fromJson(QByteArray::fromStdString(doc->document->command(QJsonDocument(command).toJson(QJsonDocument::Compact).toStdString()))).object();
-            const QString error = result.value(QStringLiteral("error")).toString();
-            if (!error.isEmpty()) {
-                if (features() > before || !edit_uid.isEmpty()) {
-                    doc->document->command(R"({"cmd":"undo"})");   // a failed solid leaves nothing behind
-                }
-                rebuild_tree(*doc);
-                refresh_document(*doc, false);
-                return error;
+        const int depth = depth_now();
+        QString uid;
+        const QString error = send(edit_uid.isEmpty()
+                                       ? QJsonObject{{QStringLiteral("cmd"), QStringLiteral("add_feature")}, {QStringLiteral("def"), def}}
+                                       : QJsonObject{{QStringLiteral("cmd"), QStringLiteral("edit_feature")}, {QStringLiteral("uid"), edit_uid}, {QStringLiteral("def"), def}},
+                                   uid);
+        if (!error.isEmpty()) {
+            for (int guard = 0; guard < 4 && depth_now() > depth; ++guard) {
+                QString unused;
+                send(QJsonObject{{QStringLiteral("cmd"), QStringLiteral("undo")}}, unused);
             }
-            state->made = edit_uid.isEmpty() ? result.value(QStringLiteral("uid")).toString() : edit_uid;
-            state->preview = true;
-            state->dirty = false;
             rebuild_tree(*doc);
             refresh_document(*doc, false);
-        } catch (const KernelError &error) {
-            const QString text = QString::fromStdString(error.what());
-            const auto placed = text.indexOf(QLatin1String("\n[placed:"));
-            return placed >= 0 ? text.left(placed) : text;
+            return error;
         }
+        state->made = edit_uid.isEmpty() ? uid : edit_uid;
+        QString unused;
+        send(QJsonObject{{QStringLiteral("cmd"), QStringLiteral("set_body_visible")}, {QStringLiteral("uid"), state->body}, {QStringLiteral("visible"), false}}, unused);
+        state->dirty = false;
+        if (!final) {
+            state->depth = depth;
+        } else {
+            state->depth = -1;
+            if (depth_now() > depth + 1) {
+                send(QJsonObject{{QStringLiteral("cmd"), QStringLiteral("merge_undo")}, {QStringLiteral("depth"), depth}, {QStringLiteral("label"), QStringLiteral("CloseSurface")}}, unused);
+            }
+        }
+        rebuild_tree(*doc);
+        refresh_document(*doc, false);
         return QString();
     };
     const auto say = [status](const QString &error) {
@@ -169,7 +192,7 @@ void NgShell::close_surface_dialog(Doc &doc_ref, const QString &edit_uid) {
         state->body = body;
         surface->setText(name_of(body.section(QLatin1Char('.'), 0, 0)));
         state->dirty = true;
-        say(apply());
+        say(apply(false));
     };
     const auto take_feature = [doc, take_body](const QString &uid) {
         try {
@@ -192,19 +215,17 @@ void NgShell::close_surface_dialog(Doc &doc_ref, const QString &edit_uid) {
         }
     });
     connect(ok, &QPushButton::clicked, dialog, [this, dialog, apply, say, state, doc, alive, edit_uid] {
-        if (state->dirty || !state->preview) {
-            const QString error = apply();
-            if (!error.isEmpty()) {
-                say(error);
-                return;
-            }
+        const QString error = apply(true);
+        if (!error.isEmpty()) {
+            say(error);
+            return;
         }
         state->committed = true;
         if (alive()) {
             rebuild_tree(*doc);
             refresh_document(*doc, false);
             update_part_bar();
-            hint_->setText(edit_uid.isEmpty() ? QCoreApplication::translate("cadcat", "CloseSurface added") : QCoreApplication::translate("cadcat", "CloseSurface edited"));
+            hint_->setText(edit_uid.isEmpty() ? QCoreApplication::translate("cadcat", "Solid from Surfaces added") : QCoreApplication::translate("cadcat", "Solid from Surfaces edited"));
         }
         dialog->accept();
     });
@@ -241,8 +262,9 @@ void NgShell::close_surface_dialog(Doc &doc_ref, const QString &edit_uid) {
             take_feature(row_at_start);
         }
     }
-    dialog->show();   // not modal: the surface is picked meanwhile
-    hint_->setText(QCoreApplication::translate("cadcat", "CloseSurface: click the surface to close"));
+    fit_panel(dialog);
+    dock_form(dialog);
+    hint_->setText(QCoreApplication::translate("cadcat", "Solid from Surfaces: click the surface to close"));
 }
 
 // Diagnostics (CADCAT_DEBUG_CLOSE=<log file>): CADCAT_DEBUG_CLOSE_SPEC {"object": uid} drives the window on the opened part, then Undo,
@@ -279,7 +301,7 @@ void NgShell::debug_close() {
     };
     const auto window = [this]() -> QDialog * {
         for (QDialog *dialog : findChildren<QDialog *>()) {
-            if (dialog->isVisible() && shown_as(dialog->windowTitle(), QStringLiteral("CloseSurface Definition"))) {
+            if (dialog->isVisible() && shown_as(dialog->windowTitle(), QStringLiteral("Solid from Surfaces"))) {
                 return dialog;
             }
         }

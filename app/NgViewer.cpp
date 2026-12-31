@@ -380,6 +380,25 @@ Handle(StdSelect_BRepOwner) owner_by_priority_below_face(const Handle(AIS_Intera
     return vertex.IsNull() ? owner_of_kind(context, TopAbs_EDGE) : vertex;
 }
 
+// The first vertex of one of `bodies` under the cursor that no face lies in front of; null when there is none.
+Handle(StdSelect_BRepOwner) vertex_in_front(const Handle(AIS_InteractiveContext) &context, const std::vector<Handle(AIS_Shape)> &bodies) {
+    const Handle(StdSelect_ViewerSelector3d) &selector = context->MainSelector();
+    for (int rank = 1; rank <= selector->NbPicked(); ++rank) {
+        const Handle(StdSelect_BRepOwner) owner = Handle(StdSelect_BRepOwner)::DownCast(selector->Picked(rank));
+        if (owner.IsNull() || !owner->HasShape()
+            || std::none_of(bodies.begin(), bodies.end(), [&owner](const Handle(AIS_Shape) &shape) { return shape == owner->Selectable(); })) {
+            continue;
+        }
+        if (owner->Shape().ShapeType() == TopAbs_FACE) {
+            break;
+        }
+        if (owner->Shape().ShapeType() == TopAbs_VERTEX) {
+            return owner;
+        }
+    }
+    return Handle(StdSelect_BRepOwner)();
+}
+
 // The placement's 4x4 as an OCCT transform; none when the kernel's
 // matrix is the identity (root bodies always are).
 // The pattern of each type of line of the Graphic Properties (1 solid ... 7), as OpenGL's 16-bit stipple.
@@ -1934,6 +1953,8 @@ void NgViewer::hover_element(const QPoint *at, bool of_chain_kind) {
             owner = owner_of_kind(occt_->context, occt_->picks.front().shape.ShapeType());
         } else if (under_datum()) {
             owner = owner_by_priority_below_face(occt_->context);
+        } else if (const Handle(StdSelect_BRepOwner) vertex = vertex_in_front(occt_->context, occt_->shapes); !vertex.IsNull()) {
+            owner = vertex;
         } else if (occt_->context->HasDetected()) {
             owner = Handle(StdSelect_BRepOwner)::DownCast(occt_->context->DetectedOwner());
         }
@@ -2482,6 +2503,31 @@ QString NgViewer::construction_kind(const QString &uid) const {
     return QString();
 }
 
+int NgViewer::vertex_number(const QString &body, const std::array<double, 3> &at) const {
+    const gp_Pnt place(at[0], at[1], at[2]);
+    for (size_t i = 0; i < occt_->shapes.size() && i < occt_->shape_uids.size(); ++i) {
+        if (QString::fromStdString(occt_->shape_uids[i]) != body) {
+            continue;
+        }
+        TopTools_IndexedMapOfShape all;
+        TopExp::MapShapes(occt_->shapes[i]->Shape(), TopAbs_VERTEX, all);
+        for (int n = 1; n <= all.Extent(); ++n) {
+            // where the picture has it: the body's own placement is in the object's transformation
+            if (BRep_Tool::Pnt(TopoDS::Vertex(all(n))).Distance(place) < 1e-6) {
+                return n;
+            }
+        }
+    }
+    return 0;
+}
+
+bool NgViewer::vertex_at(const QPoint &pos) const {
+    occt_->context->MoveTo(qRound(pos.x() * devicePixelRatioF()), qRound(pos.y() * devicePixelRatioF()), occt_->view, false);
+    const bool found = !vertex_in_front(occt_->context, occt_->shapes).IsNull();
+    occt_->context->ClearDetected(false);
+    return found;
+}
+
 QString NgViewer::construction_at(const QPoint &pos) const {
     if (!initialized_ || construction_.empty()) {
         return QString();
@@ -2612,6 +2658,9 @@ QString NgViewer::construction_at(const QPoint &pos) const {
             construction_occurrence_ = item.occurrence;
             best_frame_axis = axis_here;
         }
+    }
+    if (!best.isEmpty() && best_score >= 90 && vertex_at(pos)) {   // a point of the wireframe (below 90) stays
+        return QString();
     }
     if (best_frame_axis >= 0) {
         frame_picked_ = best;
@@ -4439,7 +4488,8 @@ void NgViewer::light_sketch_elements() {
         // A whole sketch picked in the tree ("sketch:F1:") lights all its curves.
         const QString whole = element.key.left(element.key.lastIndexOf(QLatin1Char(':')) + 1);
         const bool chosen = chosen_.contains(element.key) || (element.run.size() > 1 && chosen_.contains(whole));
-        const bool pointed = project_picking_ && element.key == hover_sketch_;
+        const bool pointed = (project_picking_ && element.key == hover_sketch_)
+                             || (sketch_picking_ && !hover_sketch_.isEmpty() && element.key.startsWith(hover_sketch_.left(hover_sketch_.lastIndexOf(QLatin1Char(':')) + 1)));
         if (!chosen && !pointed) {
             continue;
         }
@@ -5102,6 +5152,18 @@ void NgViewer::mouseMoveEvent(QMouseEvent *event) {
             apply_selection_look();
         }
     }
+    if (initialized_ && sketch_picking_ && !project_picking_ && event->buttons() == Qt::NoButton) {
+        const QString element = construction_at(event->pos()).isEmpty() ? sketch_element_at(event->pos()) : QString();
+        if (element != hover_sketch_) {
+            hover_sketch_ = element;
+            light_sketch_elements();
+            if (!element.isEmpty()) {
+                setCursor(Qt::PointingHandCursor);
+            } else {
+                unsetCursor();
+            }
+        }
+    }
     if (initialized_ && project_picking_ && event->buttons() == Qt::NoButton) {
         // A projection waits: the wireframe or the element of another sketch under the cursor lights up.
         const QString wire = construction_at(event->pos());
@@ -5386,6 +5448,15 @@ void NgViewer::mouseReleaseEvent(QMouseEvent *event) {
                 return;
             }
         }
+        if (sketch_picking_ && !project_picking_ && construction_at(event->pos()).isEmpty()) {
+            const QString element = sketch_element_at(event->pos());   // "sketch:<uid>:<curve>"
+            if (!element.isEmpty()) {
+                hover_sketch_.clear();
+                light_sketch_elements();
+                emit sketch_picked(element.section(QLatin1Char(':'), 1, 1));
+                return;
+            }
+        }
         if (project_picking_) {
             // A projection also takes wireframe curves (lines, circles, splines ...) and the elements of other sketches:
             // one click picks, Ctrl adds or takes out.
@@ -5477,6 +5548,9 @@ void NgViewer::mouseReleaseEvent(QMouseEvent *event) {
         }
         if (!ignore && forced.IsNull() && under_datum()) {
             forced = owner_by_priority_below_face(occt_->context);
+        }
+        if (!ignore && forced.IsNull()) {
+            forced = vertex_in_front(occt_->context, occt_->shapes);   // over a curve drawn across it
         }
         // Measuring, a base plane is an element as a face is.
         const int datum = measure_picking_ && forced.IsNull() ? detected_datum() : -1;

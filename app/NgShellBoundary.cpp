@@ -8,6 +8,7 @@
 
 #include "NgBodyCopy.hpp"
 #include "NgDocument.hpp"
+#include "NgPanel.hpp"
 #include "NgViewer.hpp"
 
 #include <QCoreApplication>
@@ -32,6 +33,7 @@
 namespace cadcat {
 
 void NgShell::boundary_dialog(Doc &doc_ref, const QString &edit_uid) {
+    close_form();   // a form before this one takes its preview back first
     Doc *doc = &doc_ref;
     const NgViewer::Preselection held_at_start = doc->viewer->preselection();   // before anything drops it
     NgViewer *viewer = doc->viewer;
@@ -69,11 +71,11 @@ void NgShell::boundary_dialog(Doc &doc_ref, const QString &edit_uid) {
 
     auto *dialog = new QDialog(this);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setObjectName(QStringLiteral("boundary_panel"));
     dialog->setWindowTitle(QCoreApplication::translate("cadcat", "Boundary Definition"));
     dialog->setStyleSheet(QStringLiteral("QLabel, QLineEdit, QComboBox, QPushButton { font-size: 8pt; }"
                                          "QLineEdit, QComboBox { min-height: 17px; max-height: 17px; }"
                                          "QPushButton { padding: 2px 8px; min-width: 40px; }"));
-    dialog->setMinimumWidth(270);
     auto *layout = new QVBoxLayout(dialog);
     layout->setContentsMargins(8, 8, 8, 8);
     layout->setSpacing(4);
@@ -101,6 +103,7 @@ void NgShell::boundary_dialog(Doc &doc_ref, const QString &edit_uid) {
     auto *ok = new QPushButton(QCoreApplication::translate("cadcat", "OK"), dialog);
     auto *cancel = new QPushButton(QCoreApplication::translate("cadcat", "Cancel"), dialog);
     auto *preview = new QPushButton(QCoreApplication::translate("cadcat", "Preview"), dialog);
+    ok->setObjectName(QStringLiteral("form_ok"));
     ok->setDefault(true);
     cancel->setAutoDefault(false);
     preview->setAutoDefault(false);
@@ -289,7 +292,7 @@ void NgShell::boundary_dialog(Doc &doc_ref, const QString &edit_uid) {
         hint_->setText(edit_uid.isEmpty() ? QCoreApplication::translate("cadcat", "Boundary added") : QCoreApplication::translate("cadcat", "Boundary edited"));
         dialog->accept();
     });
-    connect(dialog, &QDialog::finished, this, [viewer, dialog, state, alive, take_back] {
+    connect(dialog, &QDialog::finished, this, [viewer, dialog, state, alive, take_back, doc] {
         if (!alive()) {
             return;
         }
@@ -332,7 +335,8 @@ void NgShell::boundary_dialog(Doc &doc_ref, const QString &edit_uid) {
     if (edit_uid.isEmpty()) {
         replay_preselection(*doc, held_at_start);   // selected before the command
     }
-    dialog->show();   // not modal: the elements are picked meanwhile
+    fit_panel(dialog);
+    dock_form(dialog);   // not modal: the elements are picked meanwhile
     hint_->setText(QCoreApplication::translate("cadcat", "Boundary: click an edge (then vertices as limits), or a surface"));
 }
 

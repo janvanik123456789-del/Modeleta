@@ -14,6 +14,7 @@
 #include "NgBodyCopy.hpp"
 #include "NgDocument.hpp"
 #include "NgNames.hpp"
+#include "NgPanel.hpp"
 #include "NgSketcher.hpp"
 #include "NgViewer.hpp"
 
@@ -31,6 +32,7 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListView>
 #include <QPushButton>
 #include <QRadioButton>
 #include <QSignalBlocker>
@@ -201,6 +203,7 @@ void NgShell::follow_point_frames(Doc &doc) {
 }
 
 void NgShell::point_dialog(const QString &edit_uid) {
+    close_form();   // a form before this one takes its preview back first
     Doc *doc = active_doc();
     if (doc == nullptr || doc->document->is_product()) {
         return;
@@ -244,6 +247,7 @@ void NgShell::point_dialog(const QString &edit_uid) {
 
     auto *dialog = new QDialog(this);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setObjectName(QStringLiteral("point_panel"));
     dialog->setWindowTitle(QCoreApplication::translate("cadcat", "Point Definition"));
     dialog->setStyleSheet(QStringLiteral("QLineEdit[active=\"true\"] { background: #cfe3ff; border: 1px solid #3b78d8; }"));
     dialog->setMinimumWidth(360);
@@ -272,6 +276,7 @@ void NgShell::point_dialog(const QString &edit_uid) {
         edit->setReadOnly(true);
         edit->setEnabled(false);
         edit->setToolTip(later);
+        edit->setProperty(kUnmadeProperty, true);
         return edit;
     };
     const auto grey_spin = [dialog, later](double value, const QString &suffix) {
@@ -282,12 +287,14 @@ void NgShell::point_dialog(const QString &edit_uid) {
         box->setValue(value);
         box->setEnabled(false);
         box->setToolTip(later);
+        box->setProperty(kUnmadeProperty, true);
         return box;
     };
     const auto grey_button = [dialog, later](const QString &text) {
         auto *button = new QPushButton(text, dialog);
         button->setEnabled(false);
         button->setToolTip(later);
+        button->setProperty(kUnmadeProperty, true);
         return button;
     };
     const auto grey_radio = [dialog, later](const QString &text, bool checked) {
@@ -295,6 +302,7 @@ void NgShell::point_dialog(const QString &edit_uid) {
         radio->setChecked(checked);
         radio->setEnabled(false);
         radio->setToolTip(later);
+        radio->setProperty(kUnmadeProperty, true);
         return radio;
     };
     const auto make_length = [dialog, state](double value, const QString &suffix, double low, double high, int decimals) {
@@ -439,6 +447,11 @@ void NgShell::point_dialog(const QString &edit_uid) {
     connect(between_middle, &QPushButton::clicked, dialog, [between_ratio] { between_ratio->setValue(0.5); });
     pages->addWidget(page_between);
 
+    if (auto *list = qobject_cast<QListView *>(type->view())) {
+        for (const int unmade : {static_cast<int>(OnPlane), static_cast<int>(OnSurface), static_cast<int>(Tangent)}) {
+            list->setRowHidden(unmade, true);   // the rows stay: a point's page is its row
+        }
+    }
     connect(type, &QComboBox::currentIndexChanged, pages, &QStackedWidget::setCurrentIndex);
     // The form is as large as the page it shows: the pages that are not shown do not count in its size.
     const auto fit_to_page = [pages, dialog](int index) {
@@ -456,6 +469,7 @@ void NgShell::point_dialog(const QString &edit_uid) {
     layout->addWidget(status);
     auto *buttons = new QHBoxLayout;
     auto *ok = new QPushButton(QCoreApplication::translate("cadcat", "OK"), dialog);
+    ok->setObjectName(QStringLiteral("form_ok"));
     ok->setDefault(true);
     auto *cancel = new QPushButton(QCoreApplication::translate("cadcat", "Cancel"), dialog);
     auto *preview = new QPushButton(QCoreApplication::translate("cadcat", "Preview"), dialog);
@@ -466,11 +480,14 @@ void NgShell::point_dialog(const QString &edit_uid) {
     layout->addLayout(buttons);
 
     // What a field shows for an element.
-    const auto describe = [query](const Element &element) -> QString {
+    const auto describe = [doc, query](const Element &element) -> QString {
         if (element.empty()) {
             return QString();
         }
         if (element.kind == QLatin1String("vertex")) {
+            if (!element.name.isEmpty()) {
+                return vertex_label(*doc, element.body, element.name);
+            }
             return QCoreApplication::translate("cadcat", "Vertex (%1, %2, %3)").arg(element.at[0], 0, 'f', 2).arg(element.at[1], 0, 'f', 2).arg(element.at[2], 0, 'f', 2);
         }
         if (element.kind == QLatin1String("datum")) {
@@ -875,10 +892,11 @@ void NgShell::point_dialog(const QString &edit_uid) {
         }
     });
     connect(cancel, &QPushButton::clicked, dialog, &QDialog::reject);
-    connect(dialog, &QDialog::finished, this, [this, doc, state, viewer, alive, take_back] {
+    connect(dialog, &QDialog::finished, this, [this, doc, state, viewer, dialog, alive, take_back] {
         if (alive()) {
             doc->construction_listener = nullptr;
             viewer->set_chain_picking(false);
+            QObject::disconnect(viewer, nullptr, dialog, nullptr);
             viewer->drop_picks();
             if (!state->committed) {
                 take_back();   // Cancel or the window's close: what Preview made goes
@@ -1003,7 +1021,8 @@ void NgShell::point_dialog(const QString &edit_uid) {
     if (edit_uid.isEmpty()) {
         replay_preselection(*doc, held_at_start);   // selected before the command
     }
-    dialog->show();   // not modal: the elements are picked in the view meanwhile
+    fit_panel(dialog);
+    dock_form(dialog);   // not modal: the elements are picked in the view meanwhile
     hint_->setText(QCoreApplication::translate("cadcat", "Point Definition: click a field, then an element in the view"));
 }
 

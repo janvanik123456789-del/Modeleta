@@ -28,7 +28,6 @@
 #include <BRepBuilderAPI_Sewing.hxx>
 #include <Geom_Plane.hxx>
 #include <BRepLib_FindSurface.hxx>
-#include <ShapeAnalysis_FreeBounds.hxx>
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepClass_FaceClassifier.hxx>
 #include <BRepGProp_Face.hxx>
@@ -1978,15 +1977,20 @@ ShapePtr close_surface(const std::string& feature, const Shape& sheet, double to
     if (TopExp_Explorer(sewn->occt(), TopAbs_SOLID).More()) {
       return sewn;   // closed already
     }
-    // What is left open: loops of free edges.
-    ShapeAnalysis_FreeBounds bounds(sewn->occt(), sewing_tolerance, false, false);
-    TopExp_Explorer stray(bounds.GetOpenWires(), TopAbs_WIRE);
-    if (stray.More()) {
-      throw std::runtime_error("close surface: an edge of the surface does not close into a loop, so the opening cannot be closed");
-    }
+    // What is left open: loops of free edges. A seam is not one, so a surface of a single face (a cylinder) has
+    // its two round openings too (ShapeAnalysis_FreeBounds found none there).
     std::vector<TopoDS_Wire> loops;
-    for (TopExp_Explorer it(bounds.GetClosedWires(), TopAbs_WIRE); it.More(); it.Next()) {
-      loops.push_back(TopoDS::Wire(it.Current()));
+    for (const std::vector<int>& loop : free_loops(*sewn)) {
+      NCollection_List<TopoDS_Shape> edges;
+      for (const int e : loop) {
+        edges.Append(sewn->edge(e));
+      }
+      BRepBuilderAPI_MakeWire wire;
+      wire.Add(edges);
+      if (!wire.IsDone() || !BRep_Tool::IsClosed(wire.Wire())) {
+        throw std::runtime_error("close surface: an edge of the surface does not close into a loop, so the opening cannot be closed");
+      }
+      loops.push_back(wire.Wire());
     }
     if (loops.empty()) {
       throw std::runtime_error("close surface: the surface has no opening to close, yet it does not make a solid");

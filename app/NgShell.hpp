@@ -478,7 +478,7 @@ private:
     void user_pattern_dialog(Doc &doc, const QString &edit_uid);
     void curve_pattern_dialog(Doc &doc, const QString &edit_uid);   // copies along a curve (kernel path_pattern), turned with it or not   // the classic User Pattern: copies at the points of a sketch   // the classic Mirror: a solid or features about a plane
     void thick_dialog(Doc &doc, const QString &edit_uid);   // the classic ThickSurface: a surface made a solid
-    void close_surface_dialog(Doc &doc, const QString &edit_uid);   // the classic CloseSurface: a surface made a solid
+    void close_surface_dialog(Doc &doc, const QString &edit_uid);   // Solid from Surfaces: a surface made a solid
     void debug_close();                                            // CADCAT_DEBUG_CLOSE: runs it through its window
     void debug_thick();                                     // CADCAT_DEBUG_THICK: runs it through its window
     void debug_pattern();                                     // CADCAT_DEBUG_PATTERN: runs it through its window
@@ -498,6 +498,7 @@ private:
     void helix_dialog(Doc &doc, const QString &edit_uid);    // the classic Helix Curve Definition
     void spiral_dialog(Doc &doc, const QString &edit_uid);   // the classic Spiral Curve Definition
     void split_dialog(Doc &doc, const QString &edit_uid = QString());   // the classic Split Definition
+    void trim_dialog(Doc &doc, const QString &edit_uid = QString());   // two surfaces or curves cut by each other
     void join_dialog(Doc &doc, const QString &edit_uid = QString());   // the classic Join Definition
     bool tree_multi_ = false;    // the several selected elements were picked in the tree (not in the view)
     bool handing_over_ = false;   // while a form takes what was selected, before it is shown
@@ -518,6 +519,9 @@ private:
     // The two ends of a line of the part (made with the Line command, or any construction axis): its own range, else the kernel's drawn segment.
     static std::optional<std::pair<std::array<double, 3>, std::array<double, 3>>> line_segment(Doc &doc, const QString &uid);
     static QString preselected_construction(Doc &doc);   // the wireframe element selected in the view or tree ("F5", "F5:end", "xy"), "" else
+    // A body's vertex as a field or a list shows it: its number in the picture ("Vertex 42", as the status bar says it);
+    // its place where the body is not shown, its short name where the vertex is not there now.
+    static QString vertex_label(Doc &doc, const QString &body, const QString &vertex);
     static std::optional<std::array<double, 3>> point_of_reference(NgDocument &document, const QJsonValue &ref);   // where a point reference lies
     void insert_shaft();
     void insert_groove();
@@ -817,6 +821,18 @@ private:
     std::shared_ptr<NgHoleSession> hole_;   // what the Hole panel works on, while it is shown
     QDockWidget *form_dock_ = nullptr;
     Doc *form_doc_ = nullptr;
+    QAction *bar_point_ = nullptr;
+    QAction *bar_line_ = nullptr;
+    QAction *bar_circle_ = nullptr;
+    QAction *bar_spline_ = nullptr;
+    QAction *bar_helix_ = nullptr;
+    QAction *bar_projection_ = nullptr;
+    QAction *bar_intersect_ = nullptr;
+    QAction *bar_boundary_ = nullptr;
+    QAction *bar_surface_extrude_ = nullptr;
+    QAction *bar_surface_revolve_ = nullptr;
+    QAction *bar_fill_ = nullptr;
+    QAction *bar_solid_ = nullptr;   // Solid from Surfaces
     QAction *bar_plane_ = nullptr;
     QAction *bar_axis_ = nullptr;
     Doc *revolve_doc_ = nullptr;   // what the Revolve panel works on, while it is shown
@@ -917,6 +933,7 @@ private:
     QAction *bar_check_ = nullptr;
     QAction *bar_heal_ = nullptr;
     QAction *bar_join_ = nullptr;
+    QAction *bar_trim_ = nullptr;
     QAction *bar_pad_ = nullptr;
     QAction *bar_hole_ = nullptr;
     QAction *bar_pocket_ = nullptr;
